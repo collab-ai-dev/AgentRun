@@ -13,6 +13,7 @@ use agentrun_cp_admin::CallResult;
 use agentrun_cp_admin::clock::{Clock, SystemClock};
 use agentrun_cp_admin::http::{Call, HttpClient, Raw, decode};
 use agentrun_cp_admin::reconcile::COORDINATED;
+use agentrun_cp_admin::registry::RegistryFeed;
 use agentrun_cp_admin::store::{HttpStore, PolicyRead, StoreApi};
 use agentrun_cp_admin::tenure::{Claim, Tenure};
 use agentrun_cp_store::backend::sqlite::SqliteDatabase;
@@ -20,9 +21,10 @@ use agentrun_cp_store::backend::{Database, SystemClock as StoreClock};
 use agentrun_cp_store::http::{AppState, Tokens, router};
 use agentrun_cp_store::{CallBounds, Store};
 use agentrun_internal_api::models::{
-    AnchorPruneRequest, AnchorStateQuery, ArtifactManifest, NodeContactRecord, NodeInstanceKey,
-    NodeNotice, NodeNoticeBatch, NodeNoticeRequest, OperationLeaseRequest, QuotaMode,
-    ReapLeaseClaim, StoreWarmFailureRecord, TenantRecord, ToolkitFailRequest, ToolkitReadyRequest,
+    AnchorPruneRequest, AnchorStateQuery, ArtifactManifest, NodeContact, NodeContactQuery,
+    NodeContacts, NodeInstanceKey, NodeNotice, NodeNoticeBatch, NodeNoticeRequest,
+    OperationLeaseRequest, QuotaMode, ReapLeaseClaim, StoreWarmFailureRecord, TenantRecord,
+    ToolkitFailRequest, ToolkitReadyRequest,
 };
 use agentrun_internal_api::path::InternalPath;
 use agentrun_metrics::Registry;
@@ -100,7 +102,6 @@ fn node_record(node: &NodeInstanceKey) -> Value {
         "fact_address": "https://node-a.cell:7003",
         "admitted": true,
         "beat_interval_secs": 5,
-        "last_contact_at": 0,
         "updated_at": 0,
         "catalog": {"revision": 1, "descriptors": []},
         "capabilities": [],
@@ -232,24 +233,38 @@ async fn the_admin_worker_reads_and_writes_the_store_under_its_role() {
     assert_eq!(other.claim(&store).await, Claim::Elsewhere);
     let held = tenure.current().unwrap();
 
-    // The node snapshot: what the master round reaps from and watches.
-    let snapshot = store.node_snapshot().await.unwrap();
-    assert_eq!(snapshot.nodes.len(), 1);
-    assert!(snapshot.nodes[0].admitted);
-    assert_eq!(snapshot.nodes[0].instance, node());
+    // The node feed: what the master round reaps from and watches.
+    let feed = RegistryFeed::default();
+    let registry = feed.refresh(&store).await.unwrap();
+    assert_eq!(registry.records().count(), 1);
+    assert!(registry.admitted(&node()));
     // Contact evidence is written under the tenure's fence.
     let observed_at = clock.now_ms();
-    store
-        .record_contact(&NodeContactRecord::new(
-            node(),
-            "cell-a".to_owned(),
-            held.fence,
+    let contacts = |fence, instance| NodeContacts {
+        cell_id: "cell-a".to_owned(),
+        fence,
+        contacts: vec![NodeContact {
+            instance,
             observed_at,
-        ))
-        .await
-        .unwrap();
-    let snapshot = store.node_snapshot().await.unwrap();
-    assert_eq!(snapshot.nodes[0].last_contact_at, observed_at);
+        }],
+    };
+    let answer = store.record_contacts(&contacts(held.fence, node())).await;
+    assert!(answer.unwrap().not_admitted.is_empty());
+    let mut gone = node();
+    gone.instance_uid = uuid(0x77);
+    let of_gone = contacts(held.fence, gone.clone());
+    let answer = store.record_contacts(&of_gone).await.unwrap();
+    assert_eq!(answer.not_admitted, [gone.clone()]);
+    let query = NodeContactQuery {
+        instances: vec![node(), gone],
+    };
+    let known = store.last_contacts(&query).await.unwrap().contacts;
+    assert_eq!(known.len(), 1);
+    assert!(known[0].admitted);
+    assert_eq!(known[0].last_contact_at, observed_at);
+    // The feed tells nobody of a contact.
+    let after = feed.refresh(&store).await.unwrap();
+    assert!(Arc::ptr_eq(&registry, &after));
 
     // The tenant policy snapshot: what the quota reconcile filters approximate tenants by.
     let PolicyRead::Changed(policies) = store.policy_snapshot(None).await.unwrap() else {
@@ -503,9 +518,11 @@ async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
 
     let claim = ReapLeaseClaim::new("admin-a".to_owned(), 15);
     reached("claim_tenure", store.claim_tenure("cell-a", &claim).await);
-    reached("node_snapshot", store.node_snapshot().await);
-    let contact = NodeContactRecord::new(node(), "cell-a".to_owned(), 1, 1);
-    reached("record_contact", store.record_contact(&contact).await);
+    reached("node_changes", store.node_changes(0, 8).await);
+    let contacts = NodeContacts::new("cell-a".to_owned(), 1, Vec::new());
+    reached("record_contacts", store.record_contacts(&contacts).await);
+    let query = NodeContactQuery::default();
+    reached("last_contacts", store.last_contacts(&query).await);
     reached(
         "pending_operations",
         store.pending_operations(&COORDINATED, 0, 8).await,

@@ -13,6 +13,7 @@ use crate::facts::FactView;
 use crate::metrics::AdminMetrics;
 use crate::nodes::NodeApi;
 use crate::quota::QuotaSink;
+use crate::registry::RegistryFeed;
 use crate::store::StoreApi;
 use crate::tenure::Tenure;
 
@@ -40,6 +41,8 @@ pub struct Context<P: Ports> {
     pub settings: Settings,
     /// The control store.
     pub store: P::Store,
+    /// The node registry, followed through the store's feed.
+    pub registry: RegistryFeed,
     /// The nodes.
     pub nodes: P::Nodes,
     /// The warm controller's routes; none without an API server URL and its token.

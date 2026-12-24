@@ -30,7 +30,7 @@ deadline mirror, so an old holder that wakes from a pause is refused by comparis
 
 ## Operation reconciliation
 
-Each round first ends the operations past their deadline, read by their deadline (at most 4 pages of 256). It then reads the node registry and goes on with
+Each round first ends the operations past their deadline, read by their deadline (at most 4 pages of 256). It then reads what changed in the node registry since the last round (the node watch; all of it once, at the start) and goes on with
 its sweep of the open operations of the four coordinated kinds, at most 16 pages of 1,024, and starts a pass (a task of its own) for each one with no
 pass running in this process, at most 32 at once. The next round goes on where this one stopped, so neither a crowd of node-driven operations nor one of
 operations that make no progress keeps a later one from its pass.
@@ -70,16 +70,16 @@ The tenure holder, each round, in order:
 
 1. **Adopt.** On takeover, dial every admitted node's fact stream ([control-plane/facts.md](facts.md)).
 
-2. **Contact and deadlines.** Write each node's `last_contact_at` to the store and its sandbox expiry rows to the Redis deadline mirror, at most once per snapshot
-interval (30 s).
+2. **Contact and deadlines.** Write the nodes' last contacts to the store, up to 1,024 in one transaction, and each node's sandbox expiry rows to the Redis deadline
+mirror, at most once per snapshot interval (30 s).
 
 3. **Template targets.** Read the store's template generation; read the distributed set again when it moved and at least every 30 s; read the pushed toolkits
 every round; push the set, the toolkits and the tools images to each node in view whose accepted set differs. A node that joins is told in the round that sees it.
 
-4. **Tombstones.** Every `tombstone_prune_interval_secs` (600), drop the tombstones written more than `tombstone_retention_secs` (3 days) ago, 1,024 at a time, at
-most 16 times; the store reads its own clock. A request for a dropped sandbox answers `404`. In the same pass, drop the cluster operations that ended
-more than `operations.retention_secs` (604,800) ago, by the same batches and bound; an operation that has not ended is never dropped, and a key
-presented after its operation was dropped is a new operation ([D-63](../decisions/register.md#deviations-from-sandbox-lab)).
+4. **Prune.** Every `tombstone_prune_interval_secs` (600), ask the store to drop what it kept long enough
+([control-plane/store.md](store.md#retention)): the tombstones written more than `tombstone_retention_secs` (3 days) ago, and every other kind of
+row past its own retention. A pass drops at most 1,024 rows of a kind; while one leaves more, another follows, at most 16. A request for a
+dropped sandbox answers `404`.
 
 5. **Quota.** Every 30 s ([control-plane/facts.md](facts.md#quota-reconciliation)).
 
@@ -105,6 +105,7 @@ presented after its operation was dropped is a new operation ([D-63](../decision
 | 4 | Fewer than 30 % of admitted nodes failed their probes, once at least 4 failed |
 | 5 | This round has written fewer than 64 tombstones |
 
+A node is a suspect when this worker heard nothing from it and the store, asked once for all of them, knows no later contact another worker wrote.
 Every suspect is probed before the first tombstone (the ratio check is a barrier); a node that answers gets a fenced contact write and its reap stops for the round; a
 deadline row that cannot be read is no authority to reap; the tombstone expects no anchor, or a confirmed `Active` anchor at the node and the row's tenancy. The store
 checks again, inside its transaction: the tenure is current, the probe at most 5 s old at the time the transaction reads, the incarnation still admitted, and

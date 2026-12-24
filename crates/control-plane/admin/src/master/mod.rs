@@ -24,8 +24,6 @@ use std::sync::RwLock;
 use crate::context::{Context, Ports};
 use crate::error::{AdminError, CallError, NotHolderSnafu, Result};
 use crate::facts::{FactView, NodeIdentity};
-use crate::registry::Registry;
-use crate::store::StoreApi;
 use crate::tenure::Held;
 
 pub mod contact;
@@ -153,12 +151,8 @@ impl<P: Ports> MasterRound<P> {
         };
         let fence = start.fence;
         let mut memory = self.memory.lock().await;
-        let registry = Registry::of(
-            ctx.store
-                .node_snapshot()
-                .await
-                .map_err(call("read the node registry"))?,
-        );
+        let followed = ctx.registry.refresh(&ctx.store).await;
+        let registry = followed.map_err(call("read the node registry"))?;
 
         // 1. Adopt.
         if memory.adopted_fence != Some(fence) {

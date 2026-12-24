@@ -353,7 +353,6 @@ pub fn node_record(node: &NodeInstanceKey, tag: &str) -> Value {
         "fact_address": null,
         "admitted": true,
         "beat_interval_secs": 5,
-        "last_contact_at": 0,
         "updated_at": 0,
         "catalog": {"revision": 1, "descriptors": []},
         "capabilities": [],
@@ -879,6 +878,16 @@ impl Tx for Counting<'_> {
         self.tx.distinct(table, column, of)
     }
 
+    fn held_without(
+        &mut self,
+        table: Table,
+        column: &'static str,
+        values: &[Cell],
+        but: &[Vec<Cond>],
+    ) -> Answer<Vec<Cell>> {
+        self.tx.held_without(table, column, values, but)
+    }
+
     fn count(&mut self, table: Table, of: &[Cond]) -> Answer<i64> {
         self.tx.count(table, of)
     }
@@ -919,6 +928,16 @@ impl Tx for Counting<'_> {
         sets: &[(&'static str, Cell)],
     ) -> Answer<u64> {
         self.tx.update_where(table, of, sets)
+    }
+
+    fn raise(
+        &mut self,
+        table: Table,
+        key: &'static str,
+        column: &'static str,
+        to: &[(Cell, i64)],
+    ) -> Answer<u64> {
+        self.tx.raise(table, key, column, to)
     }
 
     fn delete(&mut self, table: Table, key: &[Cell]) -> Answer<bool> {

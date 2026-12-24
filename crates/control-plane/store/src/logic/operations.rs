@@ -13,7 +13,7 @@ use serde_json::Value as Json;
 
 use super::{artifacts, from_json, to_json};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{Refusal, Result, refuse, tell};
 use crate::schema::Table;
 
 /// A create's answer: whether it made the operation.
@@ -176,7 +176,7 @@ fn check_open(tx: &mut dyn Tx, tenant_id: &str, max_open: i64) -> Result<()> {
         ],
     )?;
     if open >= max_open {
-        return refuse(
+        return tell(
             Refusal::QuotaExceeded,
             format!("the tenant has {open} operations that have not ended, of at most {max_open}"),
         );
@@ -199,7 +199,7 @@ pub fn create(tx: &mut dyn Tx, request: &OperationCreateRequest, max_open: i64) 
             );
         }
         if v.request_digest != request.request_digest {
-            return refuse(
+            return tell(
                 Refusal::IdempotencyConflict,
                 "the key was used with another request",
             );
@@ -300,7 +300,7 @@ pub fn update(
         return Ok(stored.view);
     }
     if terminal(stored.view.status) {
-        return refuse(Refusal::LifecycleConflict, "the operation has ended");
+        return tell(Refusal::LifecycleConflict, "the operation has ended");
     }
     let now = tx.now_ms()?;
     if !holds || stored.lease_until <= now {
@@ -426,7 +426,7 @@ pub fn lease(
         return refuse(Refusal::NotFound, format!("no operation {operation_id}"));
     };
     if terminal(stored.view.status) {
-        return refuse(Refusal::LifecycleConflict, "the operation has ended");
+        return tell(Refusal::LifecycleConflict, "the operation has ended");
     }
     let now = tx.now_ms()?;
     let until = now.saturating_add(

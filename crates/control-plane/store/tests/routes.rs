@@ -4,6 +4,10 @@
 
 mod support;
 
+use agentrun_cp_store::backend::{Row, Value as Cell};
+use agentrun_cp_store::logic;
+use agentrun_cp_store::schema::Table;
+use agentrun_internal_api::models::{self, NodeInstanceKey};
 use axum::http::Method;
 use serde_json::{Value, json};
 use support::*;
@@ -22,7 +26,7 @@ async fn health_needs_no_token_and_every_other_route_needs_its_role() {
         .await
         .refused(401, "unauthenticated");
     // The collector reads the admitted incarnations it delivers condemnations to.
-    let collector = h.get("/internal/v1/nodes/snapshot", COLLECTOR).await;
+    let collector = h.get("/internal/v1/nodes/watch", COLLECTOR).await;
     assert_eq!(collector.status.as_u16(), 200);
     h.get("/internal/v1/operations/pending", COLLECTOR)
         .await
@@ -30,10 +34,10 @@ async fn health_needs_no_token_and_every_other_route_needs_its_role() {
     h.get("/internal/v1/nodes/snapshot", SCRAPER)
         .await
         .refused(403, "forbidden");
-    // The admin worker reaps from the node snapshot and reconciles quota against the tenants'
+    // The admin worker reaps from the node feed and reconciles quota against the tenants'
     // policies; the collector reads no policy.
     for path in [
-        "/internal/v1/nodes/snapshot",
+        "/internal/v1/nodes/watch",
         "/internal/v1/tenants/policies/snapshot",
     ] {
         let admin = h.get(path, ADMIN).await;
@@ -300,7 +304,7 @@ async fn a_registration_binds_the_tag_and_withdraws_the_older_incarnation() {
         .await;
     let record = reply.expect(200);
     assert_eq!(record["admitted"], true);
-    assert_eq!(record["last_contact_at"], START_MS);
+    assert!(record.get("last_contact_at").is_none());
     h.post(
         "/internal/v1/registry/nodes",
         API,
@@ -385,59 +389,144 @@ async fn the_admin_worker_retires_an_exact_incarnation() {
 }
 
 #[tokio::test]
-async fn tenures_are_claimed_by_their_role_and_contact_is_fenced() {
+async fn tenures_are_claimed_by_their_role() {
     let h = Harness::new();
-    let a = node("node-a", 1);
-    register(&h, &a, "tagaaaaa").await;
     let claim = json!({"holder": "worker-1", "lease_ttl_secs": 15});
-    let lease = h
-        .put("/internal/v1/reap-leases/cell", ADMIN, claim.clone())
-        .await;
+    let (cell, origin) = (
+        "/internal/v1/reap-leases/cell",
+        "/internal/v1/reap-leases/collector:o1",
+    );
+    let lease = h.put(cell, ADMIN, claim.clone()).await;
     let lease = lease.expect(200).clone();
     assert_eq!(lease["fence"], 1);
     assert_eq!(lease["holder"], "worker-1");
-    h.put("/internal/v1/reap-leases/cell", COLLECTOR, claim.clone())
+    h.put(cell, COLLECTOR, claim.clone())
         .await
         .refused(403, "forbidden");
-    h.put(
-        "/internal/v1/reap-leases/collector:o1",
-        ADMIN,
-        claim.clone(),
-    )
-    .await
-    .refused(403, "forbidden");
-    h.put("/internal/v1/reap-leases/collector:o1", COLLECTOR, claim)
+    h.put(origin, ADMIN, claim.clone())
+        .await
+        .refused(403, "forbidden");
+    h.put(origin, COLLECTOR, claim).await.expect(200);
+}
+
+/// What the store answers of one incarnation's contact.
+async fn last_contact(h: &Harness, node: &NodeInstanceKey) -> Value {
+    let query = json!({"instances": [node_json(node)]});
+    let answer = h.post("/internal/v1/nodes/contacts:query", ADMIN, query);
+    answer.await.expect(200)["contacts"][0].clone()
+}
+
+#[tokio::test]
+async fn contacts_are_taken_in_a_batch_under_the_tenure_and_move_no_feed() {
+    const CONTACTS: &str = "/internal/v1/nodes/contacts";
+    let h = Harness::new();
+    let nodes: Vec<_> = (0..40).map(|n| node(&format!("node-{n}"), n + 1)).collect();
+    for (n, node) in nodes.iter().enumerate() {
+        register(&h, node, &format!("tag{n:05}")).await;
+    }
+    let claim = json!({"holder": "w", "lease_ttl_secs": 120});
+    h.put("/internal/v1/reap-leases/cell", ADMIN, claim)
         .await
         .expect(200);
-    let contact = |fence: u64, at: i64| json!({"instance": node_json(&a), "cell_id": "cell", "fence": fence, "observed_at": at});
-    h.clock.advance(1_000);
-    let reply = h
-        .post(
-            "/internal/v1/nodes/contact",
-            ADMIN,
-            contact(1, START_MS + 1_000),
-        )
-        .await;
-    assert_eq!(reply.status.as_u16(), 204);
-    h.post(
-        "/internal/v1/nodes/contact",
-        ADMIN,
-        contact(2, START_MS + 1_000),
-    )
-    .await
-    .refused(409, "lifecycle_conflict");
-    let snapshot = h.get("/internal/v1/nodes/snapshot", API).await;
+    // One node starts again: its old incarnation is withdrawn.
+    let again = node("node-7", 100);
+    register(&h, &again, "tag00007").await;
+    let feed = h.read(|tx| logic::nodes::watch(tx, 0, 256)).unwrap();
+    let batch = |fence: u64, at: i64| {
+        let of = |(n, node): (usize, &NodeInstanceKey)| json!({"instance": node_json(node), "observed_at": at + n as i64});
+        let contacts: Vec<_> = nodes.iter().enumerate().map(of).collect();
+        json!({"cell_id": "cell", "fence": fence, "contacts": contacts})
+    };
+    h.clock.advance(60_000);
+    h.post(CONTACTS, ADMIN, batch(2, START_MS + 1_000))
+        .await
+        .refused(409, "lifecycle_conflict");
+    let taken = h.post(CONTACTS, ADMIN, batch(1, START_MS + 1_000)).await;
     assert_eq!(
-        snapshot.expect(200)["nodes"][0]["last_contact_at"],
-        START_MS + 1_000
+        taken.expect(200)["not_admitted"],
+        json!([node_json(&nodes[7])])
     );
-    // An older observation does not move the contact back.
-    h.post("/internal/v1/nodes/contact", ADMIN, contact(1, START_MS))
-        .await;
-    let snapshot = h.get("/internal/v1/nodes/snapshot", API).await;
+    // An older observation moves no contact back, and one of the future counts as now.
+    h.post(CONTACTS, ADMIN, batch(1, START_MS))
+        .await
+        .expect(200);
+    let last = last_contact(&h, &nodes[3]).await;
+    assert_eq!(last["last_contact_at"], START_MS + 1_003);
+    h.post(CONTACTS, ADMIN, batch(1, START_MS + 3_600_000))
+        .await
+        .expect(200);
+    let last = last_contact(&h, &nodes[3]).await;
+    assert_eq!(last["last_contact_at"], START_MS + 60_000);
+    let withdrawn = last_contact(&h, &nodes[7]).await;
+    assert_eq!(withdrawn["admitted"], false);
+    assert_eq!(withdrawn["last_contact_at"], START_MS);
+    // A node that registers again as it stands was heard of, and is no news either.
+    h.clock.advance(1_000);
+    register(&h, &nodes[3], "tag00003").await;
+    let last = last_contact(&h, &nodes[3]).await;
+    assert_eq!(last["last_contact_at"], START_MS + 61_000);
+    let after = feed.current_revision as i64;
+    let news = h.read(move |tx| logic::nodes::watch(tx, after, 256));
+    assert!(news.unwrap().events.is_empty());
+    // One batch costs what one contact costs.
+    let statements = |n: usize| {
+        let instances: Vec<_> = nodes[..n].to_vec();
+        h.write(move |tx| {
+            let contacts = instances.iter().map(|instance| models::NodeContact {
+                instance: instance.clone(),
+                observed_at: START_MS + 61_500,
+            });
+            let batch = models::NodeContacts {
+                cell_id: "cell".to_owned(),
+                fence: 1,
+                contacts: contacts.collect(),
+            };
+            logic::nodes::contacts(tx, &batch)?;
+            Ok(tx.statements())
+        })
+        .unwrap()
+    };
+    assert_eq!(statements(1), statements(40));
+}
+
+#[tokio::test]
+async fn a_replaced_incarnation_leaves_the_registry_once_nothing_names_it() {
+    let h = Harness::new();
+    let incarnations = [node("node-a", 1), node("node-a", 2), node("node-a", 3)];
+    register(&h, &incarnations[0], "tagaaaaa").await;
+    register(&h, &incarnations[1], "tagaaaaa").await;
+    register(&h, &incarnations[2], "tagaaaaa").await;
+    let retired = node("node-b", 9);
+    register(&h, &retired, "tagbbbbb").await;
+    let path = format!(
+        "/internal/v1/registry/nodes/node-b/incarnations/{}",
+        retired.instance_uid
+    );
+    h.delete(&path, ADMIN).await.expect(200);
+    let pruned = |h: &Harness| h.write(|tx| logic::nodes::prune(tx, 100)).unwrap();
+    h.clock.advance(logic::nodes::REPLACED_RETENTION_MS);
+    assert_eq!(pruned(&h), 0, "each stays for its retention");
+    h.clock.advance(1);
+    let named = incarnations[0].instance_uid;
+    let evacuation = [
+        Cell::text("node-a"),
+        Cell::text(logic::instance_text(&named)),
+        Cell::text("requested"),
+        Cell::Int(0),
+        Cell::text("{}"),
+    ];
+    let row = Row::new(Table::Evacuations, evacuation.to_vec()).unwrap();
+    h.write(|tx| tx.insert(&row)).unwrap();
+    assert_eq!(pruned(&h), 1, "an evacuation names the first");
+    h.write(|tx| tx.delete(Table::Evacuations, &row.key()))
+        .unwrap();
+    assert_eq!(pruned(&h), 1);
+    let left = h.read(logic::nodes::snapshot).unwrap().nodes;
+    let left: Vec<_> = left.into_iter().map(|n| n.instance).collect();
     assert_eq!(
-        snapshot.expect(200)["nodes"][0]["last_contact_at"],
-        START_MS + 1_000
+        left,
+        [incarnations[2].clone(), retired],
+        "a retired one stays"
     );
 }
 
@@ -967,10 +1056,8 @@ async fn the_lost_node_reap_carries_its_evidence_into_the_tombstone_transaction(
         )
         .await;
     lease.expect(200);
-    let snapshot = h.get("/internal/v1/nodes/snapshot", API).await;
-    let contact = snapshot.expect(200)["nodes"][0]["last_contact_at"]
-        .as_i64()
-        .unwrap();
+    let contact = last_contact(&h, &a).await["last_contact_at"].as_i64();
+    let contact = contact.unwrap();
     let delete = |fence: u64, probed_at: i64, last_contact: i64| {
         json!({
             "command": "delete",

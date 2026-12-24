@@ -23,6 +23,7 @@ use crate::facts::{
 };
 use crate::metrics::AdminMetrics;
 use crate::nodes::{NodeApi, NodeTarget};
+use crate::registry::RegistryFeed;
 use crate::store::{PolicyRead, StoreApi};
 use crate::tenure::Tenure;
 
@@ -90,7 +91,6 @@ pub fn node_record(node_id: &str, instance: u128, admitted: bool) -> NodeRecord 
         fact_address: Some(format!("{node_id}.internal:2674")),
         admitted,
         beat_interval_secs: 5,
-        last_contact_at: T0,
         ..NodeRecord::default()
     }
 }
@@ -151,7 +151,12 @@ pub struct StoreState {
     /// How long a claim's answer is under way after the store stamped its lease.
     pub claim_answer_ms: i64,
     pub registry: Vec<NodeRecord>,
-    pub contacts: Vec<NodeContactRecord>,
+    /// The registry the feed last answered.
+    pub registry_told: Vec<NodeRecord>,
+    /// Every contact written, with its fence.
+    pub contacts: Vec<(u64, NodeContact)>,
+    /// The last contact the store holds of a node; `T0` where it is not set.
+    pub last_contacts: BTreeMap<NodeIdentity, i64>,
     pub operations: BTreeMap<agentrun_identity::Uuid, InternalOperationView>,
     pub leases: BTreeMap<agentrun_identity::Uuid, (String, u64, i64)>,
     pub failed: Vec<(agentrun_identity::Uuid, OperationFailureRequest)>,
@@ -260,18 +265,54 @@ impl StoreApi for FakeStore {
         })
     }
 
-    async fn node_snapshot(&self) -> CallResult<NodeRegistrySnapshot> {
-        self.gate("node_snapshot")?;
-        Ok(NodeRegistrySnapshot {
+    async fn node_changes(&self, after: u64, _limit: u32) -> CallResult<NodeWatchBatch> {
+        self.gate("node_changes")?;
+        let mut s = self.state.lock();
+        // A test writes the registry whole. A changed one is answered as a feed that went back,
+        // after which its reader reads all of it.
+        let changed = s.registry_told != s.registry;
+        let whole = after == 0;
+        if whole {
+            s.registry_told = s.registry.clone();
+        }
+        let event = |node: &NodeRecord| NodeWatchEvent {
             revision: 1,
-            nodes: self.state.lock().registry.clone(),
+            node: node.clone(),
+        };
+        Ok(NodeWatchBatch {
+            requested_after: after,
+            current_revision: u64::from(whole || !changed),
+            events: if whole {
+                s.registry.iter().map(event).collect()
+            } else {
+                Vec::new()
+            },
         })
     }
 
-    async fn record_contact(&self, contact: &NodeContactRecord) -> CallResult<()> {
-        self.fenced(contact.fence)?;
-        self.state.lock().contacts.push(contact.clone());
-        Ok(())
+    async fn record_contacts(&self, request: &NodeContacts) -> CallResult<NodeContactsRecorded> {
+        self.fenced(request.fence)?;
+        let mut state = self.state.lock();
+        for contact in &request.contacts {
+            state.contacts.push((request.fence, contact.clone()));
+        }
+        Ok(NodeContactsRecorded::default())
+    }
+
+    async fn last_contacts(&self, query: &NodeContactQuery) -> CallResult<NodeContactStates> {
+        self.gate("last_contacts")?;
+        let state = self.state.lock();
+        let of = |instance: &NodeInstanceKey| NodeContactState {
+            instance: instance.clone(),
+            admitted: true,
+            last_contact_at: *state
+                .last_contacts
+                .get(&NodeIdentity::of_key(instance))
+                .unwrap_or(&T0),
+        };
+        Ok(NodeContactStates {
+            contacts: query.instances.iter().map(of).collect(),
+        })
     }
 
     async fn pending_operations(
@@ -509,7 +550,7 @@ impl StoreApi for FakeStore {
         })
     }
 
-    async fn prune(&self, _request: &AnchorPruneRequest) -> CallResult<AnchorPruneAnswer> {
+    async fn prune(&self, request: &AnchorPruneRequest) -> CallResult<AnchorPruneAnswer> {
         let mut s = self.state.lock();
         s.prunes += 1;
         let pruned = if s.prune_answers.is_empty() {
@@ -517,7 +558,8 @@ impl StoreApi for FakeStore {
         } else {
             s.prune_answers.remove(0)
         };
-        Ok(AnchorPruneAnswer { pruned })
+        let more = pruned >= u64::from(request.limit);
+        Ok(AnchorPruneAnswer { pruned, more })
     }
 
     async fn handoffs(&self, _after: Option<&str>, _limit: u32) -> CallResult<HandoffRecoveryPage> {
@@ -1171,6 +1213,7 @@ impl Rig {
             dyn_clock.clone(),
         );
         let ctx = Arc::new(Context {
+            registry: RegistryFeed::default(),
             settings,
             store: store.clone(),
             nodes: nodes.clone(),

@@ -6,10 +6,11 @@ use agentrun_internal_api::models::{
     TenantPolicySnapshot, TenantRecord, TenantRegistration, WarmSource, WarmTemplateKind,
     WarmTemplateView,
 };
+use ahash::AHashSet;
 
 use super::{from_json, network, templates, to_json};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{Refusal, Result, refuse, tell};
 use crate::policy::{self, Change};
 use crate::schema::Table;
 
@@ -241,7 +242,7 @@ pub fn put_profile(
             continue;
         }
         if row.text("source_text")? == source {
-            return refuse(
+            return tell(
                 Refusal::LifecycleConflict,
                 format!("profile {id} already names this source"),
             );
@@ -258,7 +259,7 @@ pub fn put_profile(
     let total = others + i64::from(set.count);
     let lowering = previous.as_ref().is_some_and(|p| set.count <= p.count);
     if total > budget && !lowering {
-        return refuse(
+        return tell(
             Refusal::QuotaExceeded,
             format!("the profiles' counts ({total}) exceed the budget {budget}"),
         );
@@ -350,19 +351,79 @@ fn profile_template(source: &WarmSource) -> (&str, WarmTemplateKind) {
     }
 }
 
-/// Every tenant policy, warm profile and warm view under one revision, and the template
-/// generation. The revision is the highest policy stamp at or below the horizon, or the highest
-/// catalog mark of a template a profile names, whichever is higher.
-pub fn snapshot(tx: &mut dyn Tx) -> Result<TenantPolicySnapshot> {
+/// The templates that warm profiles name, as owner and name.
+pub type NamedTemplates = AHashSet<(String, String)>;
+
+/// The highest policy stamp at or below `horizon`.
+pub fn policy_stamp(tx: &mut dyn Tx, horizon: i64) -> Result<i64> {
+    let ended = Cond::Le("policy_stamp", Value::Int(horizon));
+    let highest = tx.max(Table::Tenants, "policy_stamp", &[ended])?;
+    Ok(highest.unwrap_or(0))
+}
+
+/// The registered templates that the warm profiles name.
+pub fn named_templates(tx: &mut dyn Tx) -> Result<NamedTemplates> {
+    let mut named = NamedTemplates::default();
+    for row in tx.select(&Select::from(Table::WarmProfiles))? {
+        let profile = profile_of(&row)?;
+        let (template, _) = profile_template(&profile.source);
+        if let Some((owner, name)) = templates::name_of(template) {
+            named.insert((owner.to_owned(), name.to_owned()));
+        }
+    }
+    Ok(named)
+}
+
+/// The highest catalog mark after `after` and at or below `horizon` of one of `named`. Reads the
+/// names written since `after`, however many names there are.
+pub fn highest_mark(
+    tx: &mut dyn Tx,
+    named: &NamedTemplates,
+    after: i64,
+    horizon: i64,
+) -> Result<Option<i64>> {
+    if named.is_empty() {
+        return Ok(None);
+    }
+    let written = Select::from(Table::TemplateNames)
+        .when(Cond::Gt("stamp", Value::Int(after)))
+        .when(Cond::Le("stamp", Value::Int(horizon)));
+    let mut highest = None;
+    for row in tx.select(&written)? {
+        let name = (row.text("owner")?.to_owned(), row.text("name")?.to_owned());
+        if named.contains(&name) {
+            highest = highest.max(Some(row.int("stamp")?));
+        }
+    }
+    Ok(highest)
+}
+
+/// The revision of the policy snapshot and the template generation. The revision is the highest
+/// policy stamp at or below the horizon, or the highest catalog mark of a template a profile
+/// names, whichever is higher.
+pub fn revision(tx: &mut dyn Tx) -> Result<(i64, i64)> {
     let horizon = tx.horizon()?;
-    let mut revision = tx
-        .max(
-            Table::Tenants,
-            "policy_stamp",
-            &[Cond::Le("policy_stamp", Value::Int(horizon))],
-        )?
-        .unwrap_or(0);
+    let policies = policy_stamp(tx, horizon)?;
     let generation = templates::generation(tx, horizon)?;
+    let named = named_templates(tx)?;
+    let mark = highest_mark(tx, &named, policies, horizon)?;
+    Ok((mark.unwrap_or(policies), generation))
+}
+
+/// Every tenant policy, warm profile and warm view under one revision, and the template
+/// generation.
+pub fn snapshot(tx: &mut dyn Tx) -> Result<TenantPolicySnapshot> {
+    let (revision, generation) = revision(tx)?;
+    snapshot_at(tx, revision, generation)
+}
+
+/// The snapshot, for a caller that read its revision and the template generation in this
+/// transaction.
+pub fn snapshot_at(
+    tx: &mut dyn Tx,
+    revision: i64,
+    generation: i64,
+) -> Result<TenantPolicySnapshot> {
     let policies = tx
         .select(&Select::from(Table::TenantPolicies).asc("tenant_id"))?
         .iter()
@@ -378,16 +439,12 @@ pub fn snapshot(tx: &mut dyn Tx) -> Result<TenantPolicySnapshot> {
         .map(profile_of)
         .collect::<Result<Vec<_>>>()?;
     let mut views: Vec<WarmTemplateView> = Vec::new();
+    let mut seen = AHashSet::new();
     for profile in &profiles {
         let (template, kind) = profile_template(&profile.source);
-        if views
-            .iter()
-            .any(|v| v.tenant_id == profile.tenant_id && v.template == template && v.kind == kind)
-        {
+        let latest = matches!(kind, WarmTemplateKind::Latest);
+        if !seen.insert((profile.tenant_id.as_str(), template, latest)) {
             continue;
-        }
-        if let Some(mark) = templates::mark_of_reference(tx, template, horizon)? {
-            revision = revision.max(mark);
         }
         let record = templates::warm_read(tx, &profile.tenant_id, template, kind)?;
         views.push(WarmTemplateView {
@@ -404,31 +461,4 @@ pub fn snapshot(tx: &mut dyn Tx) -> Result<TenantPolicySnapshot> {
         warm_profiles: profiles,
         warm_templates: views,
     })
-}
-
-/// The snapshot's revision and template generation alone: what an idle poll costs.
-pub fn revision(tx: &mut dyn Tx) -> Result<(i64, i64)> {
-    let horizon = tx.horizon()?;
-    let mut revision = tx
-        .max(
-            Table::Tenants,
-            "policy_stamp",
-            &[Cond::Le("policy_stamp", Value::Int(horizon))],
-        )?
-        .unwrap_or(0);
-    let generation = templates::generation(tx, horizon)?;
-    let rows = tx.select(&Select::from(Table::WarmProfiles))?;
-    let mut seen: Vec<String> = Vec::new();
-    for row in &rows {
-        let profile = profile_of(row)?;
-        let (template, _) = profile_template(&profile.source);
-        if seen.iter().any(|t| t == template) {
-            continue;
-        }
-        seen.push(template.to_owned());
-        if let Some(mark) = templates::mark_of_reference(tx, template, horizon)? {
-            revision = revision.max(mark);
-        }
-    }
-    Ok((revision, generation))
 }

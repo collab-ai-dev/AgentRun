@@ -248,13 +248,8 @@ where
     pub async fn round(&self) -> Result<RoundReport> {
         let mut report = RoundReport::default();
         self.end_expired(&mut report).await?;
-        let registry = Arc::new(Registry::of(
-            self.ctx
-                .store
-                .node_snapshot()
-                .await
-                .map_err(call("read the node registry"))?,
-        ));
+        let followed = self.ctx.registry.refresh(&self.ctx.store).await;
+        let registry = followed.map_err(call("read the node registry"))?;
         let mut after = self.places.lock().open;
         for _ in 0..PENDING_PAGES {
             let page = self

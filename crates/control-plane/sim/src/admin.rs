@@ -18,6 +18,7 @@ use agentrun_cp_admin::facts::{
 };
 use agentrun_cp_admin::metrics::METRICS;
 use agentrun_cp_admin::nodes::{NodeApi, NodeTarget};
+use agentrun_cp_admin::registry::RegistryFeed;
 use agentrun_cp_admin::tenure::{Held, Tenure};
 use agentrun_cp_admin::worker::Worker;
 use agentrun_cp_derived::{DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCounter};
@@ -574,6 +575,7 @@ impl AdminProcess {
             Arc::clone(&clock),
         );
         let ctx = Arc::new(Context {
+            registry: RegistryFeed::default(),
             settings: parts.settings,
             store: parts.store,
             nodes: SimNodes { io: io.clone() },

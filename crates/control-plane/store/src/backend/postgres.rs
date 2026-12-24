@@ -124,6 +124,18 @@ fn describe(error: &postgres::Error) -> String {
     reason
 }
 
+/// Whether the answer to a COMMIT says that the transaction was rolled back. Only these codes
+/// prove it: a server that stops can end a session with a code of its own after it committed.
+fn rolled_back(error: &postgres::Error) -> bool {
+    error.code().is_some_and(|code| {
+        *code == SqlState::T_R_SERIALIZATION_FAILURE
+            || *code == SqlState::T_R_DEADLOCK_DETECTED
+            || *code == SqlState::QUERY_CANCELED
+            || *code == SqlState::LOCK_NOT_AVAILABLE
+            || code.code().starts_with("23")
+    })
+}
+
 fn classify(error: postgres::Error) -> StoreError {
     let reason = describe(&error);
     if error.is_closed() {
@@ -445,9 +457,10 @@ impl PostgresDatabase {
         let outcome = match result {
             Ok(()) => match conn.client.batch_execute("COMMIT") {
                 Ok(()) => Ok(()),
-                Err(error) if error.code().is_some() && !error.is_closed() => Err(classify(error)),
+                // A read wrote nothing: whether its end was heard changes nothing.
+                Err(error) if access == Access::Read || rolled_back(&error) => Err(classify(error)),
                 Err(error) => CommitUnknownSnafu {
-                    reason: error.to_string(),
+                    reason: describe(&error),
                 }
                 .fail(),
             },
@@ -610,5 +623,24 @@ impl Engine for PostgresTx<'_> {
             arrays.join(", ")
         );
         self.execute(&sql, &params)
+    }
+
+    fn raise_rows(
+        &mut self,
+        table: Table,
+        key: &'static str,
+        column: &'static str,
+        to: &[(Value, i64)],
+    ) -> Result<u64> {
+        let sql = format!(
+            "UPDATE {} AS held SET {column} = named.high FROM unnest($1::text[], $2::bigint[]) AS \
+             named (key, high) WHERE held.{key} = named.key COLLATE \"C\" AND held.{column} < named.high",
+            table.def().name,
+        );
+        let (keys, highs) = to
+            .iter()
+            .map(|(key, high)| (key.clone(), Value::Int(*high)))
+            .unzip();
+        self.execute(&sql, &[Param::List(keys), Param::List(highs)])
     }
 }

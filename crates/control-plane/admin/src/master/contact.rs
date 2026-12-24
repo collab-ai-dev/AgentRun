@@ -2,12 +2,12 @@
 //! the store under the tenure's fence, then its sandbox expiry rows to the deadline mirror. The
 //! contact goes first, so the mirror never holds what the store's contact does not back.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use agentrun_cp_derived::DeadlineEntry;
 use agentrun_cp_derived::deadlines::bucket;
-use agentrun_internal_api::models::{NodeContactRecord, NodeInstanceKey};
+use agentrun_internal_api::models::{NodeContact, NodeContacts};
 use ahash::AHashMap;
 
 use crate::context::{Context, Ports};
@@ -17,6 +17,9 @@ use crate::metrics::Target;
 use crate::registry::Registry;
 use crate::store::StoreApi;
 use crate::tenure::Held;
+
+/// The nodes one contact call names at most.
+pub(super) const CONTACTS_MAX: usize = 1_024;
 
 /// The passes of which one also looks after the mirror's hashes.
 const TEND_EVERY: u32 = 10;
@@ -56,6 +59,38 @@ pub fn deadline_rows(
     )
 }
 
+/// Writes contacts under the tenure's fence, a batch at a time; answers the nodes whose contact
+/// was not taken.
+pub(super) async fn write_contacts<P: Ports>(
+    ctx: &Context<P>,
+    held: Held,
+    contacts: &[(NodeIdentity, i64)],
+) -> BTreeSet<NodeIdentity> {
+    let mut refused = BTreeSet::new();
+    for batch in contacts.chunks(CONTACTS_MAX) {
+        let request = NodeContacts {
+            cell_id: ctx.tenure.cell_id().to_owned(),
+            fence: held.fence,
+            contacts: batch
+                .iter()
+                .map(|(node, observed_at)| NodeContact {
+                    instance: node.key(),
+                    observed_at: *observed_at,
+                })
+                .collect(),
+        };
+        match ctx.store.record_contacts(&request).await {
+            Ok(answer) => refused.extend(answer.not_admitted.iter().map(NodeIdentity::of_key)),
+            Err(error) => {
+                ctx.metrics.call_failures_total.with(Target::Store).inc();
+                tracing::debug!(nodes = batch.len(), %error, "a write of contacts failed");
+                refused.extend(batch.iter().map(|(node, _)| node.clone()));
+            }
+        }
+    }
+    refused
+}
+
 /// One step.
 pub async fn run<P: Ports>(
     ctx: &Context<P>,
@@ -78,37 +113,27 @@ pub async fn run<P: Ports>(
     }
     let now_ms = ctx.now_ms();
     let bucket_ms = i64::try_from(interval.as_millis()).unwrap_or(30_000);
-    for view in ctx.facts.views() {
-        let Some(record) = registry.get_identity(&view.node).filter(|r| r.admitted) else {
-            continue;
-        };
-        if !view.verified {
-            continue;
+    let mut views = ctx.facts.views();
+    views.retain(|view| {
+        let record = registry.get_identity(&view.node);
+        view.verified && record.is_some_and(|record| record.admitted)
+    });
+    // One write for the round's new contacts. A node whose contact the store did not take gets
+    // no deadline write.
+    let new: Vec<(NodeIdentity, i64)> = views
+        .iter()
+        .filter_map(|view| Some((view.node.clone(), view.last_frame_ms?)))
+        .filter(|(node, observed)| memory.written.get(node) != Some(observed))
+        .collect();
+    let refused = write_contacts(ctx, held, &new).await;
+    for (node, observed) in new {
+        if !refused.contains(&node) {
+            memory.written.insert(node, observed);
         }
-        if let Some(observed) = view.last_frame_ms
-            && memory.written.get(&view.node) != Some(&observed)
-            && observed > record.last_contact_at
-        {
-            let contact = NodeContactRecord {
-                instance: NodeInstanceKey {
-                    node_id: view.node.node_id.clone(),
-                    instance_uid: view.node.instance_uid,
-                },
-                cell_id: ctx.tenure.cell_id().to_owned(),
-                fence: held.fence,
-                observed_at: observed,
-            };
-            match ctx.store.record_contact(&contact).await {
-                Ok(()) => {
-                    memory.written.insert(view.node.clone(), observed);
-                }
-                Err(error) => {
-                    ctx.metrics.call_failures_total.with(Target::Store).inc();
-                    tracing::debug!(node = %view.node.node_id, error = %error, "a contact write failed");
-                    // No contact, no deadline write for the node.
-                    continue;
-                }
-            }
+    }
+    for view in views {
+        if refused.contains(&view.node) {
+            continue;
         }
         let Some(rows) = deadline_rows(&view, now_ms, bucket_ms) else {
             continue;

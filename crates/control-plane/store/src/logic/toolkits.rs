@@ -9,7 +9,7 @@ use agentrun_internal_api::models::{
 
 use super::{artifacts, copies, from_json, to_json};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{Refusal, Result, refuse, tell};
 use crate::schema::Table;
 
 /// Toolkit images the cell pushes to every node at most.
@@ -184,7 +184,7 @@ pub fn ready(tx: &mut dyn Tx, id: &str, request: &ToolkitReadyRequest) -> Result
         }
         Some(StoreToolkitState::Building) => {}
         _ => {
-            return refuse(
+            return tell(
                 Refusal::LifecycleConflict,
                 "the toolkit's build has settled",
             );
@@ -236,7 +236,7 @@ pub fn fail(tx: &mut dyn Tx, id: &str, request: &ToolkitFailRequest) -> Result<S
         Some(StoreToolkitState::Failed) => return toolkit_of(&a),
         Some(StoreToolkitState::Building) => {}
         _ => {
-            return refuse(
+            return tell(
                 Refusal::LifecycleConflict,
                 "the toolkit's build has settled",
             );
@@ -260,7 +260,7 @@ pub fn delete(tx: &mut dyn Tx, id: &str, tenant: &str) -> Result<StoreToolkit> {
     match a.toolkit_state {
         Some(StoreToolkitState::Deleted) => return toolkit_of(&a),
         Some(StoreToolkitState::Ready | StoreToolkitState::Failed) => {}
-        _ => return refuse(Refusal::LifecycleConflict, "the toolkit is still building"),
+        _ => return tell(Refusal::LifecycleConflict, "the toolkit is still building"),
     }
     if let Some(body) = a.record.toolkit.as_mut() {
         body.pushed = false;
@@ -284,7 +284,7 @@ pub fn distribute(tx: &mut dyn Tx, id: &str, request: &ToolkitPushRequest) -> Re
         a.toolkit_state,
         Some(StoreToolkitState::Deleted | StoreToolkitState::Failed)
     ) {
-        return refuse(
+        return tell(
             Refusal::LifecycleConflict,
             "the toolkit is failed or deleted",
         );
@@ -304,7 +304,7 @@ pub fn distribute(tx: &mut dyn Tx, id: &str, request: &ToolkitPushRequest) -> Re
             })
             .count();
         if pushed_now >= PUSHED_MAX {
-            return refuse(
+            return tell(
                 Refusal::QuotaExceeded,
                 format!("the cell pushes at most {PUSHED_MAX} toolkits"),
             );

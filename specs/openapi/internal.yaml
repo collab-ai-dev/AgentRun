@@ -217,19 +217,43 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/NodeRecord"}
         default: {$ref: "#/components/responses/Error"}
-  /internal/v1/nodes/contact:
+  /internal/v1/nodes/contacts:
     post:
-      operationId: postInternalNodesContact
-      summary: Record that evidence was taken from this node, under a reap tenure
+      operationId: postInternalNodesContacts
+      summary: >-
+        Record that evidence was taken from these nodes, under a reap tenure. A contact moves no
+        node in the node watch
       security:
         - {internalBearer: []}
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: "#/components/schemas/NodeContactRecord"}
+            schema: {$ref: "#/components/schemas/NodeContacts"}
       responses:
-        "204": {description: Done; no body.}
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NodeContactsRecorded"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/nodes/contacts:query:
+    post:
+      operationId: postInternalNodesContactsQuery
+      summary: Read when these node incarnations were last heard of
+      security:
+        - {internalBearer: []}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NodeContactQuery"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NodeContactStates"}
         default: {$ref: "#/components/responses/Error"}
   /internal/v1/reap-leases/{cell_id}:
     put:
@@ -2302,7 +2326,7 @@ paths:
   /internal/v1/anchors/prune:
     post:
       operationId: postInternalAnchorsPrune
-      summary: Drop the tombstones written longer ago than a retention
+      summary: Drop the rows kept longer than their retention, one bounded step of each kind
       security:
         - {internalBearer: []}
       requestBody:
@@ -3363,9 +3387,10 @@ components:
     AnchorPruneAnswer:
       type: object
       additionalProperties: false
-      required: [pruned]
+      required: [pruned, more]
       properties:
-        pruned: {type: integer, format: int64, minimum: 0}
+        pruned: {type: integer, format: int64, minimum: 0, description: "The tombstones dropped"}
+        more: {type: boolean, description: "Whether the pass stopped at its limit for some kind of row"}
     AnchorPruneRequest:
       type: object
       additionalProperties: false
@@ -5173,15 +5198,59 @@ components:
           type: array
           uniqueItems: true
           items: {$ref: "#/components/schemas/OriginObjectKey"}
-    NodeContactRecord:
+    NodeContact:
       type: object
       additionalProperties: false
-      required: [instance, cell_id, fence, observed_at]
+      required: [instance, observed_at]
       properties:
         instance: {$ref: "#/components/schemas/NodeInstanceKey"}
+        observed_at: {type: integer, format: int64}
+    NodeContactQuery:
+      type: object
+      additionalProperties: false
+      required: [instances]
+      properties:
+        instances:
+          type: array
+          maxItems: 1024
+          items: {$ref: "#/components/schemas/NodeInstanceKey"}
+    NodeContactState:
+      type: object
+      additionalProperties: false
+      required: [instance, admitted, last_contact_at]
+      properties:
+        instance: {$ref: "#/components/schemas/NodeInstanceKey"}
+        admitted: {type: boolean}
+        last_contact_at: {type: integer, format: int64}
+    NodeContactStates:
+      type: object
+      additionalProperties: false
+      required: [contacts]
+      properties:
+        contacts:
+          type: array
+          description: One entry for each incarnation asked for that is in the registry.
+          items: {$ref: "#/components/schemas/NodeContactState"}
+    NodeContacts:
+      type: object
+      additionalProperties: false
+      required: [cell_id, fence, contacts]
+      properties:
         cell_id: {type: string}
         fence: {type: integer, format: int64, minimum: 1}
-        observed_at: {type: integer, format: int64}
+        contacts:
+          type: array
+          maxItems: 1024
+          items: {$ref: "#/components/schemas/NodeContact"}
+    NodeContactsRecorded:
+      type: object
+      additionalProperties: false
+      required: [not_admitted]
+      properties:
+        not_admitted:
+          type: array
+          description: The incarnations whose contact was not recorded, since the registry does not admit them.
+          items: {$ref: "#/components/schemas/NodeInstanceKey"}
     NodeCpuLabel:
       type: object
       additionalProperties: false
@@ -5789,7 +5858,7 @@ components:
     NodeRecord:
       type: object
       additionalProperties: false
-      required: [instance, node_tag, control_address, data_plane_address, fact_address, admitted, beat_interval_secs, last_contact_at, updated_at, catalog, capabilities, allocatable, network, cpu, restore_format, remote_memory, rootfs]
+      required: [instance, node_tag, control_address, data_plane_address, fact_address, admitted, beat_interval_secs, updated_at, catalog, capabilities, allocatable, network, cpu, restore_format, remote_memory, rootfs]
       properties:
         instance: {$ref: "#/components/schemas/NodeInstanceKey"}
         node_tag: {$ref: "#/components/schemas/NodeTag"}
@@ -5806,8 +5875,10 @@ components:
           minimum: 1
           maximum: 300
           description: Declared by the admitted node and validated against the cell placement freshness policy.
-        last_contact_at: {type: integer, format: int64}
-        updated_at: {type: integer, format: int64}
+        updated_at:
+          type: integer
+          format: int64
+          description: When the row last changed. A contact does not change it (see NodeContactState).
         catalog: {$ref: "#/components/schemas/NodeResourceCatalog"}
         capabilities:
           type: array

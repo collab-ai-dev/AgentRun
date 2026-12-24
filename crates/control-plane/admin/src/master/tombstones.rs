@@ -1,6 +1,6 @@
-//! Tombstone pruning: every prune interval, drop the tombstones written more than the retention
-//! ago, 1,024 at a time, at most 16 times; the store reads its own clock and, in the same pass,
-//! drops the cluster operations that ended past their retention by the same bounds.
+//! Pruning: every prune interval, ask the store for a pass over what it keeps for a time (the
+//! tombstones written more than the retention ago, and every other row past its own), and for
+//! another while it finds more than it may drop, at most 16. The store reads its own clock.
 
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use crate::master::call;
 use crate::store::StoreApi;
 use crate::tenure::Held;
 
-/// Tombstones one batch drops at most.
+/// The rows of one kind that one batch drops at most.
 pub const BATCH: u32 = 1024;
 
 /// Batches one prune sends at most.
@@ -49,7 +49,7 @@ pub async fn run<P: Ports>(ctx: &Context<P>, memory: &mut PruneMemory, held: Hel
             .await
             .map_err(call("prune tombstones"))?;
         pruned += answer.pruned;
-        if answer.pruned < u64::from(BATCH) {
+        if !answer.more {
             break;
         }
     }

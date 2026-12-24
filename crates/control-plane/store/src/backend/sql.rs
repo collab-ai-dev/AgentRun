@@ -44,6 +44,14 @@ pub(super) trait Engine {
     ) -> Result<Vec<Vec<Value>>>;
     /// Runs one insert text for each of `rows`; the rows it inserted.
     fn insert_rows(&mut self, table: Table, rows: &[Row]) -> Result<u64>;
+    /// [`Tx::raise`] of a list that is not empty.
+    fn raise_rows(
+        &mut self,
+        table: Table,
+        key: &'static str,
+        column: &'static str,
+        to: &[(Value, i64)],
+    ) -> Result<u64>;
 }
 
 fn sql_type(dialect: Dialect, ty: ColumnType) -> &'static str {
@@ -188,46 +196,50 @@ impl Text {
     fn filter(&mut self, def: &TableDef, filter: &[Cond]) {
         for (i, cond) in filter.iter().enumerate() {
             self.sql.push_str(if i == 0 { " WHERE " } else { " AND " });
-            match cond {
-                Cond::Eq(c, v) => self.compare(def, c, "=", v),
-                Cond::Ne(c, v) => self.compare(def, c, "<>", v),
-                Cond::Lt(c, v) => self.compare(def, c, "<", v),
-                Cond::Le(c, v) => self.compare(def, c, "<=", v),
-                Cond::Gt(c, v) => self.compare(def, c, ">", v),
-                Cond::Ge(c, v) => self.compare(def, c, ">=", v),
-                Cond::In(c, vs) => {
-                    let list = Param::List(vs.clone());
-                    match self.dialect {
-                        Dialect::Postgres => {
-                            self.sql.push_str(&format!("{c} = ANY("));
-                            self.bind(list);
-                            self.sql.push(')');
-                        }
-                        Dialect::Sqlite => {
-                            self.sql
-                                .push_str(&format!("{c} IN (SELECT value FROM json_each("));
-                            self.bind(list);
-                            self.sql.push_str("))");
-                        }
+            self.cond(def, cond);
+        }
+    }
+
+    fn cond(&mut self, def: &TableDef, cond: &Cond) {
+        match cond {
+            Cond::Eq(c, v) => self.compare(def, c, "=", v),
+            Cond::Ne(c, v) => self.compare(def, c, "<>", v),
+            Cond::Lt(c, v) => self.compare(def, c, "<", v),
+            Cond::Le(c, v) => self.compare(def, c, "<=", v),
+            Cond::Gt(c, v) => self.compare(def, c, ">", v),
+            Cond::Ge(c, v) => self.compare(def, c, ">=", v),
+            Cond::In(c, vs) => {
+                let list = Param::List(vs.clone());
+                match self.dialect {
+                    Dialect::Postgres => {
+                        self.sql.push_str(&format!("{c} = ANY("));
+                        self.bind(list);
+                        self.sql.push(')');
+                    }
+                    Dialect::Sqlite => {
+                        self.sql
+                            .push_str(&format!("{c} IN (SELECT value FROM json_each("));
+                        self.bind(list);
+                        self.sql.push_str("))");
                     }
                 }
-                Cond::Within(c, of) => {
-                    let inner = of.table.def();
-                    self.sql
-                        .push_str(&format!("{c} IN (SELECT {} FROM {}", of.column, inner.name));
-                    self.filter(inner, &of.filter);
-                    self.sql.push(')');
+            }
+            Cond::Within(c, of) => {
+                let inner = of.table.def();
+                self.sql
+                    .push_str(&format!("{c} IN (SELECT {} FROM {}", of.column, inner.name));
+                self.filter(inner, &of.filter);
+                self.sql.push(')');
+            }
+            Cond::IsNull(c) => self.sql.push_str(&format!("{c} IS NULL")),
+            Cond::NotNull(c) => self.sql.push_str(&format!("{c} IS NOT NULL")),
+            Cond::After(columns, values) => {
+                self.sql.push_str(&format!("({}) > (", columns.join(", ")));
+                for (i, value) in values.iter().enumerate() {
+                    self.sql.push_str(if i == 0 { "" } else { ", " });
+                    self.bind(Param::One(value.clone()));
                 }
-                Cond::IsNull(c) => self.sql.push_str(&format!("{c} IS NULL")),
-                Cond::NotNull(c) => self.sql.push_str(&format!("{c} IS NOT NULL")),
-                Cond::After(columns, values) => {
-                    self.sql.push_str(&format!("({}) > (", columns.join(", ")));
-                    for (i, value) in values.iter().enumerate() {
-                        self.sql.push_str(if i == 0 { "" } else { ", " });
-                        self.bind(Param::One(value.clone()));
-                    }
-                    self.sql.push(')');
-                }
+                self.sql.push(')');
             }
         }
     }
@@ -351,6 +363,53 @@ impl<E: Engine> Tx for E {
         Ok(rows.into_iter().flatten().collect())
     }
 
+    fn held_without(
+        &mut self,
+        table: Table,
+        column: &'static str,
+        values: &[Value],
+        but: &[Vec<Cond>],
+    ) -> Result<Vec<Value>> {
+        if values.is_empty() {
+            return Ok(Vec::new());
+        }
+        let def = table.def();
+        let (dialect, list) = (self.dialect(), Param::List(values.to_vec()));
+        let mut text = match dialect {
+            Dialect::Postgres => {
+                let mut text = Text::new(dialect, "SELECT named.value FROM unnest(".to_owned());
+                text.bind(list);
+                text.sql.push_str("::text[]) AS named (value)");
+                text
+            }
+            Dialect::Sqlite => {
+                let mut text = Text::new(dialect, "SELECT named.value FROM json_each(".to_owned());
+                text.bind(list);
+                text.sql.push_str(") AS named");
+                text
+            }
+        };
+        let named = match dialect {
+            Dialect::Postgres => "named.value COLLATE \"C\"",
+            Dialect::Sqlite => "named.value",
+        };
+        let row = format!(
+            "EXISTS (SELECT 1 FROM {} WHERE {column} = {named}",
+            def.name
+        );
+        text.sql.push_str(&format!(" WHERE {row})"));
+        for filter in but {
+            text.sql.push_str(&format!(" AND NOT {row}"));
+            for cond in filter {
+                text.sql.push_str(" AND ");
+                text.cond(def, cond);
+            }
+            text.sql.push(')');
+        }
+        let rows = self.rows(&text.sql, &text.params, &[ColumnType::Text])?;
+        Ok(rows.into_iter().flatten().collect())
+    }
+
     fn count(&mut self, table: Table, filter: &[Cond]) -> Result<i64> {
         let def = table.def();
         let mut text = Text::new(self.dialect(), format!("SELECT count(*) FROM {}", def.name));
@@ -446,6 +505,19 @@ impl<E: Engine> Tx for E {
         text.set(sets);
         text.filter(def, filter);
         self.execute(&text.sql, &text.params)
+    }
+
+    fn raise(
+        &mut self,
+        table: Table,
+        key: &'static str,
+        column: &'static str,
+        to: &[(Value, i64)],
+    ) -> Result<u64> {
+        if to.is_empty() {
+            return Ok(0);
+        }
+        self.raise_rows(table, key, column, to)
     }
 
     fn delete(&mut self, table: Table, key: &[Value]) -> Result<bool> {

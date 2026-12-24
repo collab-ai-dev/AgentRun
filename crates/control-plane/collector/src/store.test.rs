@@ -55,7 +55,6 @@ fn node(id: &str, admitted: bool) -> Value {
         "fact_address": null,
         "admitted": admitted,
         "beat_interval_secs": 5,
-        "last_contact_at": 0,
         "updated_at": 0,
         "catalog": {"revision": 1, "descriptors": []},
         "capabilities": [],
@@ -86,9 +85,13 @@ fn answer(method: &str, path: &str) -> Response {
         ("POST", "/internal/v1/origins/o1/condemnations") => condemnation("recorded"),
         ("PUT", "/internal/v1/origins/o1/condemnations/4/decision") => condemnation("decided"),
         ("PUT", "/internal/v1/origins/o1/condemnations/4/purge") => condemnation("purged"),
-        ("GET", "/internal/v1/nodes/snapshot") => json!({
-            "revision": 9,
-            "nodes": [node("node-a", true), node("node-b", false)]
+        ("GET", "/internal/v1/nodes/watch") => json!({
+            "requested_after": 0,
+            "current_revision": 9,
+            "events": [
+                {"revision": 3, "node": node("node-a", true)},
+                {"revision": 5, "node": node("node-b", false)}
+            ]
         }),
         ("PUT", "/internal/v1/condemnations/o1/4") => json!({
             "instance": {"node_id": "node-a", "instance_uid": UID},
@@ -217,7 +220,7 @@ async fn every_store_call_takes_its_route_and_model() {
             ("POST", "/internal/v1/origins/o1/condemnations"),
             ("PUT", "/internal/v1/origins/o1/condemnations/4/decision"),
             ("PUT", "/internal/v1/origins/o1/condemnations/4/purge"),
-            ("GET", "/internal/v1/nodes/snapshot"),
+            ("GET", "/internal/v1/nodes/watch"),
         ]
     );
     assert!(

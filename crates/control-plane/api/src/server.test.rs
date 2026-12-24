@@ -18,6 +18,7 @@ domain = "cell-a"
 
 [store]
 url = "http://store"
+transport = "trusted-proxy"
 token_file = "/s/store"
 
 [ticket]

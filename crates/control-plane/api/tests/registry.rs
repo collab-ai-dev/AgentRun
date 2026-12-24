@@ -52,15 +52,12 @@ async fn registry(store: &Router) -> internal::NodeRegistrySnapshot {
     serde_json::from_slice(&body).unwrap()
 }
 
-/// The admitted rows by node ID. The time of a contact is left out: it is no news of the feed.
+/// The admitted rows by node ID.
 fn admitted(nodes: Vec<internal::NodeRecord>) -> BTreeMap<String, internal::NodeRecord> {
     nodes
         .into_iter()
         .filter(|node| node.admitted)
-        .map(|mut node| {
-            node.last_contact_at = 0;
-            (node.instance.node_id.clone(), node)
-        })
+        .map(|node| (node.instance.node_id.clone(), node))
         .collect()
 }
 

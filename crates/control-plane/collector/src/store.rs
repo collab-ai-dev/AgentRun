@@ -3,12 +3,13 @@
 //! incarnations it must hear from. [`ControlStore`] is the seam a test fakes; [`HttpStore`] calls
 //! the store API.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 
 use agentrun_internal_api::models::{
     Condemnation, CondemnationDecisionRequest, CondemnationList, CondemnationPurgeRequest,
-    CondemnationRecordRequest, NodeInstanceKey, NodeRegistrySnapshot, ObjectReachAnswer,
+    CondemnationRecordRequest, NodeInstanceKey, NodeWatchBatch, NodeWatchEvent, ObjectReachAnswer,
     ObjectReachQuery, ReapLease, ReapLeaseClaim,
 };
 use agentrun_internal_api::path::{InternalPath, InternalUrl};
@@ -22,6 +23,9 @@ pub const TENURE_PREFIX: &str = "collector:";
 
 /// The objects one reach question names at most.
 pub const REACH_BATCH: usize = 1_000;
+
+/// The nodes one page of the registry asks for.
+const NODE_PAGE: usize = 256;
 
 /// The name of `origin`'s collection tenure.
 pub fn tenure_name(origin: &str) -> String {
@@ -284,20 +288,40 @@ impl ControlStore for HttpStore {
     }
 
     async fn admitted_nodes(&self) -> Result<Vec<AdmittedNode>, CallError> {
-        let snapshot: NodeRegistrySnapshot = self
-            .caller
-            .call::<_, ()>(
-                "a read of the admitted nodes",
-                Method::GET,
-                &self.url(&InternalPath::new("/internal/v1/nodes/snapshot")),
-                &self.token,
-                None,
-            )
-            .await?;
-        Ok(snapshot
-            .nodes
-            .into_iter()
-            .filter(|node| node.admitted)
+        let mut nodes = BTreeMap::new();
+        let mut after = 0;
+        loop {
+            let path = InternalPath::new("/internal/v1/nodes/watch")
+                .query("after", after)
+                .query("limit", NODE_PAGE);
+            let page: NodeWatchBatch = self
+                .caller
+                .call::<_, ()>(
+                    "a read of the admitted nodes",
+                    Method::GET,
+                    &self.url(&path),
+                    &self.token,
+                    None,
+                )
+                .await?;
+            let more = page.events.len() >= NODE_PAGE;
+            // Rows come in the order they were written: a node withdrawn between two pages is
+            // answered again as withdrawn.
+            for NodeWatchEvent { node, .. } in page.events {
+                let key = (node.instance.node_id.clone(), node.instance.instance_uid);
+                if node.admitted {
+                    nodes.insert(key, node);
+                } else {
+                    nodes.remove(&key);
+                }
+            }
+            if !more {
+                break;
+            }
+            after = page.current_revision;
+        }
+        Ok(nodes
+            .into_values()
             .map(|node| AdmittedNode {
                 instance: node.instance,
                 control_address: node.control_address,

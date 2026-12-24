@@ -100,7 +100,7 @@ A write takes its locks in this order, and never another:
 | `unavailable` | Unreachable, shutting down, out of connections, or a standby | `503`, retryable |
 | `contended` | A deadlock, a serialization failure, or a key inserted first, after the reruns | `503`, retryable |
 | `timed_out` | A statement or a row wait past its bound; not run again inside the call | `503`, retryable |
-| `commit_unknown` | A commit whose answer was lost | `503`, retryable: the caller's key, fence or expectation decides the retry |
+| `commit_unknown` | A write whose COMMIT was sent and not refused by a code that proves a rollback (a serialization failure, a deadlock, a broken constraint, a cancelled statement, a lock not granted). A server that stops can commit and then end the session with a code of its own | `503`, retryable, never run again inside the call: the caller's key, fence or expectation decides the retry |
 | `backend` | Any other database error | `500`, not retryable |
 
 **Exact replay** settles an unknown commit. Every store write is keyed so that a retry finds what
@@ -153,7 +153,7 @@ above `max_class`, a quota limit and margin that do not add up to a 64-bit integ
 
 | Table | Columns | Writer | Notes |
 |---|---|---|---|
-| `nodes` | PK (`node_id`, `instance_uid`), `last_contact_at`, `updated_at`, `stamp`, `body` (addresses, capacity catalog, capabilities, state `admitted` or `withdrawn`, withdrawal reason) | API server (registration), reap owner (contact), admin (retirement) | Index on `stamp` for the node watch |
+| `nodes` | PK (`node_id`, `instance_uid`), `last_contact_at`, `updated_at`, `stamp`, `body` (addresses, capacity catalog, capabilities, state `admitted` or `withdrawn`, withdrawal reason) | API server (registration), reap owner (contacts), admin (retirement) | Index on `stamp` for the node watch. A contact, and a registration equal to the row, write `last_contact_at` alone and no stamp: the watch tells of no contact. |
 | `node_tags` | `tag` PK, `node_id` UNIQUE | First accepted registration | One tag names one node; one node bears one tag |
 | `tenures` | `name` PK (`cell` for the reap tenure, `collector:<origin>` per origin), `holder`, `fence` (monotonic), `lease_until`, `observer_resumed_at` | Admin worker, collector | A claim answers the holder and the fence. The claim locks the row: the incumbent with an unexpired lease renews, and only `lease_until` moves (the fence and `observer_resumed_at` stay, or nothing would ever be reaped); another holder's unexpired lease gives no lease; a vacant or expired lease starts a new tenure with `fence + 1` (1 when the row is first inserted) and `observer_resumed_at = now`, because silence counts only while somebody listened |
 
@@ -220,6 +220,22 @@ its restore lease. An archive commit whose operation is gone still commits: the 
 | `stamps` | `name` PK, `value` | SQLite only: the stamp counter |
 | `store_layout` | `layout` | The layout number |
 
+## Retention
+
+The admin worker's prune asks for passes ([control-plane/workers.md](workers.md#master-round)). The store drops the oldest rows of each kind first,
+by its own clock, and leaves a row that another transaction holds to the next pass.
+
+| Rows | Dropped |
+|---|---|
+| A sandbox's tombstone | `tombstone_retention_secs` after its write, at least a day |
+| An operation | 7 days after it ended (`operations.retention_secs`). One that has not ended is never dropped; a key presented after the drop is a new operation ([D-63](../decisions/register.md#deviations-from-sandbox-lab)) |
+| A node incarnation that another one replaced | 7 days after its withdrawal, once no anchor and no evacuation names it; a retired one stays |
+| A purged artifact record with its manifest and grants | 7 days after its purge, once no record names it as its parent. What it reached is dropped at the purge |
+| A purged condemnation | 7 days after its purge, at most 100 of an origin a pass. The latest one of an origin stays: the next is numbered after it |
+| The row of a `deleted` copy | 90 days after its decision, and not while its origin has an unfinished condemnation. The row is the only proof against a registration that names the copy late |
+
+The row of a `present` copy is never dropped: without it nobody knows the object at the origin.
+
 ## Stamps, the horizon and feeds
 
 A write stamps the rows a feed reads with the stamp of its transaction: on PostgreSQL its
@@ -244,9 +260,18 @@ horizon has ended. A feed lags the newest commit by the longest write transactio
 The policy snapshot (`GET /internal/v1/tenants/policies/snapshot`) answers every tenant policy, warm
 profile and warm view under one revision. A poller sends the revision it holds as `If-None-Match`;
 the store answers `304` with no body when it matches, and the snapshot with `ETag` otherwise. Both
-answers carry `AgentRun-Template-Generation`. An idle cell costs a poll one revision read.
+answers carry `AgentRun-Template-Generation` and the `ETag`, and `If-None-Match` may name several revisions. Each store replica remembers what
+its polls learned under the pair of the policy stamp and the template generation: an idle poll reads those two whatever the cell
+holds, a template that no profile names costs one read of the names written since, and all pollers of one change are sent one encoded snapshot.
 
 ## Access roles
+
+The store API is served over one [transport](../security/isolation.md#transport-between-processes) (`--transport`, `loopback-cleartext`
+by default, which any other address refuses). Over `tls` a caller shows a certificate of the cell's CA before it can send a token. A
+probe has none, so `--health-listen` serves `/healthz` by itself on a port of its own. A cell moves from cleartext without a gap:
+the store is set to `permissive`, its callers to https URLs, and the store to `tls` once
+`agentrun_control_store_connections_total{transport="cleartext"}` stands still. On `SIGHUP` the store reads its certificate, key and CA
+again; open connections stay, and new ones take what it read.
 
 Each caller presents a token of its own; the store admits it to its role's routes and to no other.
 `/healthz` needs none. No two roles may share a token. The store has no tenant credential: the API
@@ -259,8 +284,8 @@ Every store route, its request and answer types are in [contracts/schemas/intern
 | Role | Routes |
 |---|---|
 | API server | Tenants and policies, node registration and watch, operations, archives and handoffs, anchors, artifact reads, templates, network policies, the toolkit catalog, a toolkit's delete and push flag, tools release reads |
-| Admin worker | Pending operations and leases, node contact, the reap tenure, artifact staging and transitions, a published version's registration, toolkit settlement, the pushed toolkits, the toolkit allowlist, tools releases, archived counts and anchor states, evacuation progress, node notices, node retirement |
-| Collector | An origin's tenure, copies, condemnations |
+| Admin worker | Pending operations and leases, the node watch and the nodes' contacts, the tenant policy snapshot, the reap tenure, artifact staging and transitions, a published version's registration, toolkit settlement, the pushed toolkits, the toolkit allowlist, tools releases, archived counts and anchor states, evacuation progress, node notices, node retirement |
+| Collector | An origin's tenure, copies, condemnations; the node watch |
 | Scraper | `/internal/v1/metrics` |
 
 ## Derived state

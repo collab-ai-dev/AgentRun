@@ -6,7 +6,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use agentrun_internal_api::models::NodeRecord;
+use agentrun_internal_api::models::{NodeInstanceKey, NodeRecord};
 
 pub mod stream;
 
@@ -25,6 +25,22 @@ impl NodeIdentity {
         NodeIdentity {
             node_id: record.instance.node_id.clone(),
             instance_uid: record.instance.instance_uid,
+        }
+    }
+
+    /// The identity of a wire key.
+    pub fn of_key(key: &NodeInstanceKey) -> Self {
+        NodeIdentity {
+            node_id: key.node_id.clone(),
+            instance_uid: key.instance_uid,
+        }
+    }
+
+    /// The wire key of this identity.
+    pub fn key(&self) -> NodeInstanceKey {
+        NodeInstanceKey {
+            node_id: self.node_id.clone(),
+            instance_uid: self.instance_uid,
         }
     }
 }

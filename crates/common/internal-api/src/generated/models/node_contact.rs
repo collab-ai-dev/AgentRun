@@ -5,28 +5,17 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NodeContactRecord {
+pub struct NodeContact {
     #[serde(rename = "instance")]
     pub instance: models::NodeInstanceKey,
-    #[serde(rename = "cell_id")]
-    pub cell_id: String,
-    #[serde(rename = "fence")]
-    pub fence: u64,
     #[serde(rename = "observed_at")]
     pub observed_at: i64,
 }
 
-impl NodeContactRecord {
-    pub fn new(
-        instance: models::NodeInstanceKey,
-        cell_id: String,
-        fence: u64,
-        observed_at: i64,
-    ) -> NodeContactRecord {
-        NodeContactRecord {
+impl NodeContact {
+    pub fn new(instance: models::NodeInstanceKey, observed_at: i64) -> NodeContact {
+        NodeContact {
             instance,
-            cell_id,
-            fence,
             observed_at,
         }
     }

@@ -426,7 +426,6 @@ pub(crate) fn node_record(
         fact_address: Some(format!("https://{node}.facts.test:7443")),
         admitted: true,
         beat_interval_secs: 5,
-        last_contact_at: 0,
         updated_at: 0,
         catalog: internal::NodeResourceCatalog {
             revision: 1,

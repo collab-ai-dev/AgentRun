@@ -120,7 +120,6 @@ fn node_record(node: &AdmittedNode) -> NodeRecord {
         "fact_address": null,
         "admitted": true,
         "beat_interval_secs": 5,
-        "last_contact_at": 0,
         "updated_at": 0,
         "catalog": {"revision": 1, "descriptors": []},
         "capabilities": [],

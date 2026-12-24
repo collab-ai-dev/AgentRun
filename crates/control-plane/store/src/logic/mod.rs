@@ -24,6 +24,8 @@ pub mod network;
 pub mod nodes;
 pub mod notices;
 pub mod operations;
+pub mod policy_feed;
+pub mod retention;
 pub mod templates;
 pub mod tenants;
 pub mod tenures;

@@ -122,10 +122,10 @@ fn a_page_changes_only_the_nodes_it_names() {
     );
     assert!(view.by_tag(&tag(3)).is_some());
 
-    // A contact changes no address: the node keeps its entry, and the view stands.
-    let mut contacted = row(3, 1);
-    contacted.last_contact_at = 77;
-    let applied = table.apply(page(9, 10, vec![(10, contacted)]), read_at(300));
+    // A row written again with the same addresses keeps its entry, and the view stands.
+    let mut again = row(3, 1);
+    again.updated_at = 77;
+    let applied = table.apply(page(9, 10, vec![(10, again)]), read_at(300));
     assert_eq!(applied, Applied::Done);
     assert!(Arc::ptr_eq(&table.view(), &view));
     assert_eq!(table.cursor(), 10);

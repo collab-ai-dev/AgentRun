@@ -28,7 +28,7 @@ spec:
           args:
             - --worker-id=$(POD_NAME)
             - --cell-id=default
-            - --store-url=http://agentrun-store:2671
+            - --store-url=https://agentrun-store:2671
             - --api-server-url=https://agentrun-api-server:8443
             - --metrics-listen=0.0.0.0:2672
             - --tls-cert=/etc/agentrun-admin/tls/tls.crt

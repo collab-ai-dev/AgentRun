@@ -234,7 +234,6 @@ fn node_record(node: &SimNode) -> Result<NodeRecord> {
         "fact_address": format!("https://{}.sim:7003", node.node_id),
         "admitted": true,
         "beat_interval_secs": node.spec.beat_secs,
-        "last_contact_at": 0,
         "updated_at": 0,
         "catalog": {"revision": 1, "descriptors": []},
         "capabilities": ["virt.hardware"],

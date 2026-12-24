@@ -13,7 +13,7 @@ use agentrun_internal_api::models::{
     RemoteMemoryBackend, RootfsRealization, SandboxClass, TenantVirt,
 };
 use agentrun_telemetry::ExportSection;
-use agentrun_tls::{ConnectorSettings, ListenerMode};
+use agentrun_tls::{ConnectorSettings, DialMode, ListenerMode};
 use serde::Deserialize;
 
 use crate::error::{ApiError, Result};
@@ -485,6 +485,10 @@ impl PlacementSection {
 pub struct StoreSection {
     /// The store API's origin, `http://` or `https://`.
     pub url: String,
+    /// `tls`, `loopback-cleartext` or `trusted-proxy`; the URL's scheme says which where this is
+    /// absent, and cleartext off the host needs `trusted-proxy`.
+    #[serde(default)]
+    pub transport: Option<String>,
     /// The API server role's token.
     pub token_file: PathBuf,
 }
@@ -966,12 +970,11 @@ impl ServerConfig {
         if transport.serves_tls() && self.tls.is_none() {
             return refuse(format!("api.transport {transport} needs [tls]"));
         }
-        if self.store.url.starts_with("https://") && self.tls.is_none() {
-            return refuse("an https store needs [tls]".into());
-        }
-        if !(self.store.url.starts_with("http://") || self.store.url.starts_with("https://")) {
-            return refuse("store.url is not an http or https origin".into());
-        }
+        let dial = self.store.transport.as_deref();
+        dial.map(str::parse)
+            .transpose()
+            .and_then(|stated| DialMode::of(&self.store.url, stated, self.tls.is_some()))
+            .map_err(|error| ApiError::config(format!("[store]: {error}")))?;
         if let Some(migration) = &self.migration {
             migration.settings()?;
         }

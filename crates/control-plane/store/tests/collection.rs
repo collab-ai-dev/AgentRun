@@ -9,9 +9,9 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use agentrun_cp_store::backend::{Cond, Lock, Select, Value as Cell};
+use agentrun_cp_store::backend::{Clock, Cond, Lock, Select, Value as Cell};
 use agentrun_cp_store::error::{Refusal, StoreError};
-use agentrun_cp_store::logic::{artifacts, condemnations, templates};
+use agentrun_cp_store::logic::{artifacts, condemnations, retention, templates};
 use agentrun_cp_store::schema::Table;
 use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::{
@@ -998,4 +998,123 @@ async fn a_checkpoint_its_peers_hold_names_no_object_and_is_purged_at_its_releas
     let record = h.get(&path, ADMIN).await;
     assert_eq!(record.expect(200)["state"], "purged");
     assert_eq!(rows(&h, Table::ArtifactBlobs), 0);
+}
+
+const DAY_MS: i64 = 24 * HOUR_MS;
+
+/// One pass of the store's prune; whether it left more.
+fn prune(h: &Harness, limit: i32) -> bool {
+    let request = serde_json::from_value(json!({"retention_secs": 86_400, "limit": limit}));
+    let request = request.unwrap();
+    h.write(|tx| retention::prune(tx, &request)).unwrap().more
+}
+
+/// One whole round that takes `name`'s copy.
+async fn collect(h: &Harness, name: &str) -> Value {
+    let taken = [candidate(name, &[copy(name)])];
+    let c = record(h, "enforce", h.clock.now_ms(), &taken).await;
+    decide(h, &c, &[], &[]).await.expect(200);
+    purge(h, &c, true).await.expect(200).clone()
+}
+
+#[tokio::test]
+async fn what_a_round_purged_is_forgotten_by_its_age() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let gone = object("gone");
+    released(&h, &t, 1, &gone).await;
+    h.clock.advance(HOUR_MS + 1);
+    let of = template_artifact(&t, 1);
+    let held = |table: Table| {
+        let id = [Cond::Eq("artifact_id", Cell::text(&of))];
+        h.read(|tx| tx.count(table, &id)).unwrap()
+    };
+    let numbers = || {
+        let all = Select::from(Table::Condemnations).asc("condemnation_id");
+        let ids = h.read(|tx| tx.pluck(&all, "condemnation_id")).unwrap();
+        ids.iter()
+            .map(|id| match id {
+                Cell::Int(id) => *id,
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(collect(&h, &gone).await["artifacts"], json!([of]));
+    assert_eq!(held(Table::ArtifactBlobs), 0, "it reaches nothing any more");
+    h.clock.advance(retention::PURGED_RETENTION_MS);
+    assert!(!prune(&h, 10));
+    assert_eq!(held(Table::Artifacts), 1, "at its retention to the letter");
+    assert_eq!(held(Table::ArtifactContents), 1);
+    h.clock.advance(1);
+    assert!(!prune(&h, 10));
+    for table in [
+        Table::Artifacts,
+        Table::ArtifactContents,
+        Table::ArtifactGrants,
+        Table::ArtifactBlobs,
+        Table::ArtifactRefs,
+    ] {
+        assert_eq!(held(table), 0, "{table:?}");
+    }
+    // The latest condemnation stays for its number, and the copy's row as the proof against who
+    // binds it late.
+    assert_eq!(numbers(), [1]);
+    assert_eq!(state(&h, &gone, &copy(&gone)).as_deref(), Some("deleted"));
+    let late = registration_naming(&t, 7, &gone, &copy(&gone), true);
+    let late = h.post("/internal/v1/templates", API, late).await;
+    late.refused(409, "lifecycle_conflict");
+    collect(&h, &object("stray")).await;
+    prune(&h, 10);
+    assert_eq!(numbers(), [2]);
+    // Ninety days after the decision the copy's row goes, but never beside an unfinished round.
+    h.clock.advance(83 * DAY_MS);
+    let open = record(&h, "observe", h.clock.now_ms(), &[]).await;
+    assert_eq!(open["condemnation_id"], 3);
+    prune(&h, 10);
+    assert_eq!(state(&h, &gone, &copy(&gone)).as_deref(), Some("deleted"));
+    purge(&h, &open, false).await.expect(200);
+    prune(&h, 10);
+    assert_eq!(state(&h, &gone, &copy(&gone)), None);
+    let stray = object("stray");
+    assert_eq!(state(&h, &stray, &copy(&stray)).as_deref(), Some("deleted"));
+}
+
+#[tokio::test]
+async fn a_purged_parent_is_forgotten_with_its_last_child() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    released(&h, &t, 1, &object("first")).await;
+    h.clock.advance(retention::PURGED_RETENTION_MS + DAY_MS);
+    let now = h.clock.now_ms();
+    let old = now - retention::PURGED_RETENTION_MS - 1;
+    // Each is the parent of the one after it, and the last was purged a moment ago. The parents
+    // fill the first pages, and hide nothing behind them.
+    let id = |n: i64| template_artifact(&t, 500 + u128::try_from(n).unwrap());
+    h.write(|tx| {
+        let first = tx.select(&Select::from(Table::Artifacts).limit(1))?;
+        for n in 0..6 {
+            let mut row = first[0].clone();
+            row.set("artifact_id", id(n))?;
+            row.set("state", "purged")?;
+            row.set("purged_at", if n == 4 { now } else { old - 10 + n })?;
+            let parent = (1..5).contains(&n).then(|| id(n - 1));
+            row.set("parent_id", Cell::opt_text(parent))?;
+            tx.insert(&row)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let left = || {
+        let is = |n: &i64| {
+            let key = [Cell::text(id(*n))];
+            let row = h.read(|tx| tx.get(Table::Artifacts, &key, Lock::None));
+            row.unwrap().is_some()
+        };
+        (0..6).filter(is).collect::<Vec<_>>()
+    };
+    assert!(!prune(&h, 2));
+    assert_eq!(left(), [0, 1, 2, 3, 4]);
+    h.clock.advance(retention::PURGED_RETENTION_MS + 1);
+    while prune(&h, 5) {}
+    assert_eq!(left(), Vec::<i64>::new());
 }

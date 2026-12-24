@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{copies, from_json, templates, to_json, toolkits};
 use crate::backend::{Cond, Lock, Of, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{Refusal, Result, refuse, tell};
 use crate::schema::Table;
 
 /// The stored state of an artifact only peers hold (a handoff's checkpoint). The wire has no such
@@ -529,11 +529,11 @@ pub fn stage(tx: &mut dyn Tx, request: &ArtifactStageRequest) -> Result<Internal
     }
     if let Some(parent) = &request.parent_id {
         let Some(p) = load(tx, parent, Lock::Share, false)? else {
-            return refuse(Refusal::NotFound, format!("no parent artifact {parent}"));
+            return tell(Refusal::NotFound, format!("no parent artifact {parent}"));
         };
         let grants = grants_of(tx, parent)?;
         if !readable_by(&p.record, &grants, &request.tenant_id) || p.state != "ready" {
-            return refuse(Refusal::NotFound, format!("no parent artifact {parent}"));
+            return tell(Refusal::NotFound, format!("no parent artifact {parent}"));
         }
     }
     let toolkit_state = if request.kind == ArtifactKind::Toolkit {
@@ -751,64 +751,67 @@ pub fn granted(column: &'static str, reader: &str) -> Cond {
     )
 }
 
+/// The rows whose `column` names a private artifact of `tenant`: an artifact ID says its owner.
+fn owned(column: &'static str, tenant: &str) -> Vec<Cond> {
+    vec![
+        Cond::Ge(column, Value::text(format!("art1-{tenant}-"))),
+        Cond::Lt(column, Value::text(format!("art1-{tenant}."))),
+    ]
+}
+
 /// Those of these names that belong only to artifacts `tenant` may not read, so that a
 /// tenant cannot claim another tenant's object by naming it. A name nobody holds is anyone's.
+/// One statement, which costs the same however many artifacts hold the names.
 pub fn unreadable(
     tx: &mut dyn Tx,
     names: &BTreeSet<String>,
     tenant: &str,
 ) -> Result<BTreeSet<String>> {
-    if names.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let named = Cond::In("digest", names.iter().map(Value::text).collect());
-    let mut held = |more: Vec<Cond>| -> Result<BTreeSet<String>> {
-        let filter: Vec<Cond> = std::iter::once(named.clone()).chain(more).collect();
-        let found = tx.distinct(Table::ArtifactBlobs, "digest", &filter)?;
-        Ok(found
-            .into_iter()
-            .filter_map(|digest| match digest {
-                Value::Text(digest) => Some(digest),
-                _ => None,
-            })
-            .collect())
-    };
-    let mut unreadable = held(Vec::new())?;
-    for readable in [
-        vec![Cond::Within(
-            "artifact_id",
-            Of {
-                table: Table::Artifacts,
-                column: "artifact_id",
-                filter: vec![Cond::Eq("tenant_id", Value::text(tenant))],
-            },
-        )],
+    let names: Vec<Value> = names.iter().map(Value::text).collect();
+    let readable = [
         published("artifact_id"),
+        owned("artifact_id", tenant),
         vec![granted("artifact_id", tenant)],
-    ] {
-        if unreadable.is_empty() {
-            break;
-        }
-        for name in held(readable)? {
-            unreadable.remove(&name);
-        }
-    }
-    Ok(unreadable)
+    ];
+    let found = tx.held_without(Table::ArtifactBlobs, "digest", &names, &readable)?;
+    Ok(found
+        .into_iter()
+        .filter_map(|name| match name {
+            Value::Text(name) => Some(name),
+            _ => None,
+        })
+        .collect())
 }
 
-/// Refuses a closure that names a blob belonging only to artifacts `tenant` may not read.
-pub fn check_blobs(tx: &mut dyn Tx, manifest: &ArtifactManifest, tenant: &str) -> Result<()> {
+/// What the store knows of a closure's names before the commit that lays it down takes a lock.
+#[derive(Debug)]
+pub struct NamesAsked {
+    unreadable: BTreeSet<String>,
+}
+
+/// Asks which of a closure's objects belong only to artifacts `tenant` may not read. A commit
+/// asks before its first lock, and refuses by the answer only once it knows that it is no repeat
+/// of one that is done.
+pub fn ask_names(tx: &mut dyn Tx, manifest: &ArtifactManifest, tenant: &str) -> Result<NamesAsked> {
     let names = manifest
         .blobs
         .iter()
         .map(|b| blob_name(&b.digest))
         .collect();
-    match unreadable(tx, &names, tenant)?.first() {
-        Some(name) => refuse(
-            Refusal::Forbidden,
-            format!("the tenant may not name the object {name}"),
-        ),
-        None => Ok(()),
+    let unreadable = unreadable(tx, &names, tenant)?;
+    Ok(NamesAsked { unreadable })
+}
+
+impl NamesAsked {
+    /// Refuses a closure that names an object of another tenant alone.
+    fn check(&self) -> Result<()> {
+        match self.unreadable.first() {
+            Some(name) => tell(
+                Refusal::Forbidden,
+                format!("the tenant may not name the object {name}"),
+            ),
+            None => Ok(()),
+        }
     }
 }
 
@@ -954,6 +957,7 @@ pub fn ready(
     let Some(peek) = peek else {
         return refuse(Refusal::NotFound, format!("no artifact {artifact_id}"));
     };
+    let names = ask_names(tx, &request.manifest, &peek.record.tenant_id)?;
     if let Some(parent) = &peek.record.parent_id {
         tx.get(Table::Artifacts, &[Value::text(parent)], Lock::Update)?;
     }
@@ -990,7 +994,7 @@ pub fn ready(
         &tenant,
         artifact.record.kind,
     )?;
-    check_blobs(tx, &request.manifest, &tenant)?;
+    names.check()?;
     let stamp = tx.stamp()?;
     let r = &mut artifact.record;
     r.manifest = Some(request.manifest.clone());
@@ -1076,9 +1080,11 @@ pub fn delete(tx: &mut dyn Tx, artifact_id: &str, tenant: &str) -> Result<Intern
     )?;
     for row in &holders {
         if row.text("kind")? != refs::OPERATION {
-            return refuse(
+            let holder = row.text("holder")?;
+            tracing::info!(%artifact_id, %holder, "an artifact in use is not deleted");
+            return tell(
                 Refusal::LifecycleConflict,
-                format!("artifact {artifact_id} is held by {}", row.text("holder")?),
+                format!("artifact {artifact_id} is in use: what was made of it still needs it"),
             );
         }
     }
@@ -1132,6 +1138,7 @@ pub fn query(
 pub fn commit_checkpoint(
     tx: &mut dyn Tx,
     artifact: &agentrun_internal_api::models::ArchiveArtifact,
+    names: &NamesAsked,
     tenant_id: &str,
     binding: agentrun_internal_api::models::RecoveryBinding,
     origin: &NodeInstanceKey,
@@ -1144,7 +1151,7 @@ pub fn commit_checkpoint(
         tenant_id,
         ArtifactKind::Snapshot,
     )?;
-    check_blobs(tx, &artifact.manifest, tenant_id)?;
+    names.check()?;
     let now = tx.now_ms()?;
     let stamp = tx.stamp()?;
     let state = if held.is_some() { HELD } else { "ready" };

@@ -1,0 +1,127 @@
+//! The store's listeners: the store API over the transport its operator chose, and a second port
+//! for a supervisor's probes.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use agentrun_tls::{
+    HopIdentity, HopListener, HopStream, IdentityFiles, ListenerMode, ListenerSettings,
+    PeerCertificates,
+};
+use axum::Router;
+use axum::serve::{Listener, ListenerExt};
+use snafu::ResultExt;
+
+use crate::error::{ConfigSnafu, Result, TransportSnafu};
+use crate::metrics::{Hop, METRICS};
+
+/// The listener's flags, shared by the server and its check.
+#[derive(Clone, Debug, clap::Args)]
+pub struct ListenFlags {
+    /// Where the store API listens.
+    #[arg(long, default_value = "127.0.0.1:2671")]
+    pub listen: SocketAddr,
+    /// The store API's transport: `loopback-cleartext`, `trusted-proxy`, `permissive` or `tls`.
+    /// `permissive` serves mutual TLS and cleartext on one port, for a rollout.
+    #[arg(long, default_value_t = ListenerMode::LoopbackCleartext)]
+    pub transport: ListenerMode,
+    /// Where `/healthz` is served by itself, in cleartext and without a token, for a probe that
+    /// shows no certificate.
+    #[arg(long)]
+    pub health_listen: Option<SocketAddr>,
+    /// This process's certificate chain (PEM).
+    #[arg(long, requires_all = ["tls_key", "tls_ca"])]
+    pub tls_cert: Option<PathBuf>,
+    /// The certificate's private key (PEM), under the secret-file rules.
+    #[arg(long, requires_all = ["tls_cert", "tls_ca"])]
+    pub tls_key: Option<PathBuf>,
+    /// The CA of the cell's processes (PEM): a caller shows a certificate it signed.
+    #[arg(long, requires_all = ["tls_cert", "tls_key"])]
+    pub tls_ca: Option<PathBuf>,
+}
+
+impl ListenFlags {
+    /// The process's transport identity, read from its files; none without them.
+    pub fn identity(&self) -> Result<Option<HopIdentity>> {
+        let (Some(certificate), Some(key), Some(ca)) =
+            (&self.tls_cert, &self.tls_key, &self.tls_ca)
+        else {
+            return Ok(None);
+        };
+        let files = IdentityFiles {
+            certificate: certificate.clone(),
+            key: key.clone(),
+            ca: ca.clone(),
+        };
+        HopIdentity::load(&files)
+            .context(TransportSnafu {
+                what: "--tls-cert, --tls-key and --tls-ca",
+            })
+            .map(Some)
+    }
+
+    /// Checks the flags against each other and reads the identity's files. Nothing is bound.
+    pub fn check(&self) -> Result<Option<HopIdentity>> {
+        let identity = self.identity()?;
+        self.transport
+            .check(self.listen, identity.as_ref())
+            .context(TransportSnafu {
+                what: "--transport",
+            })?;
+        if self.health_listen == Some(self.listen) && self.listen.port() != 0 {
+            return ConfigSnafu {
+                reason: "--health-listen is a port of its own, not the store API's",
+            }
+            .fail();
+        }
+        Ok(identity)
+    }
+
+    /// Binds the store API's listener. A TLS caller shows a certificate of the cell's CA; each
+    /// connection is counted by its transport, so an operator sees when the last cleartext
+    /// caller has moved.
+    pub async fn bind(
+        &self,
+        identity: Option<HopIdentity>,
+    ) -> Result<impl Listener<Io = HopStream, Addr = agentrun_tls::HopPeer>> {
+        let settings = ListenerSettings::new(self.transport, PeerCertificates::Required);
+        let listener = HopListener::bind(self.listen, settings, identity)
+            .await
+            .context(TransportSnafu { what: "--listen" })?;
+        tracing::info!(listen = %listener.local_addr(), transport = %self.transport, "serving the store API");
+        Ok(listener.tap_io(|stream| {
+            let hop = match stream {
+                HopStream::Tls(_) => Hop::Tls,
+                HopStream::Cleartext(_) => Hop::Cleartext,
+            };
+            METRICS.connections_total.with(hop).inc();
+        }))
+    }
+
+    /// Serves the probes' port, where there is one, until the process ends.
+    pub async fn serve_health(&self) -> Result<()> {
+        let Some(listen) = self.health_listen else {
+            return Ok(());
+        };
+        let listener = tokio::net::TcpListener::bind(listen)
+            .await
+            .map_err(|error| {
+                ConfigSnafu {
+                    reason: format!("--health-listen {listen}: {error}"),
+                }
+                .build()
+            })?;
+        tracing::info!(%listen, transport = "cleartext", "serving the health probes");
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, health_router()).await {
+                tracing::error!(%error, "the health listener ended");
+            }
+        });
+        Ok(())
+    }
+}
+
+/// The probes' routes and nothing else.
+pub fn health_router() -> Router {
+    Router::new().route("/healthz", axum::routing::get(crate::http::healthz))
+}

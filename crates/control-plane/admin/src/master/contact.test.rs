@@ -26,9 +26,7 @@ async fn contact_goes_first_under_the_fence_then_the_deadlines() {
     let rig = Rig::new();
     let held = rig.hold().await;
     let now = rig.clock.now_ms();
-    let mut record = node_record("n1", 1, true);
-    record.last_contact_at = now - 10_000;
-    let registry = Registry::from_records(vec![record]);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
     let mut v = view("n1", 1, now);
     v.roster = Some(vec![sandbox(
         "s1",
@@ -41,8 +39,8 @@ async fn contact_goes_first_under_the_fence_then_the_deadlines() {
     run(&rig.ctx, &registry, &mut memory, held).await.unwrap();
     let contacts = rig.store.state.lock().contacts.clone();
     assert_eq!(contacts.len(), 1);
-    assert_eq!(contacts[0].fence, held.fence);
-    assert_eq!(contacts[0].observed_at, now);
+    assert_eq!(contacts[0].0, held.fence);
+    assert_eq!(contacts[0].1.observed_at, now);
     let read = rig
         .ctx
         .deadlines
@@ -70,9 +68,7 @@ async fn an_old_holder_s_contact_is_refused_and_its_deadlines_unwritten() {
     let held = rig.hold().await;
     rig.take_over();
     let now = rig.clock.now_ms();
-    let mut record = node_record("n1", 1, true);
-    record.last_contact_at = now - 10_000;
-    let registry = Registry::from_records(vec![record]);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
     let mut v = view("n1", 1, now);
     v.roster = Some(vec![sandbox(
         "s1",

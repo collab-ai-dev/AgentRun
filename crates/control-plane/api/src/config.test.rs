@@ -77,6 +77,7 @@ fn the_rules_of_a_start_refuse() {
         (MINIMAL.replace("127.0.0.1:8443", "0.0.0.0:8443"), "loopback"),
         (MINIMAL.replace("loopback-cleartext", "tls"), "[tls]"),
         (MINIMAL.replace("http://127.0.0.1:2671", "https://store:2671"), "https store"),
+        (MINIMAL.replace("http://127.0.0.1:2671", "http://store:2671"), "a token in cleartext off the host"),
         (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 0"), "auth_epoch"),
         (
             MINIMAL.replace(

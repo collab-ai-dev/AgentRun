@@ -8,13 +8,14 @@ use agentrun_internal_api::models::{
     AnchorCommand, AnchorPruneAnswer, AnchorPruneRequest, AnchorStateQuery, AnchorStates,
     AnchorWrite, ArchivedAnchorCounts, ArtifactReadyAnswer, ArtifactReadyRequest,
     ArtifactSealRequest, Evacuation, EvacuationPage, EvacuationProgress, ExpiredOperationPage,
-    HandoffRecoveryPage, InternalArtifactRecord, InternalOperationView, NodeContactRecord,
-    NodeNotice, NodeNoticeBatch, NodeNoticePage, NodeRegistrySnapshot, OperationEventBatch,
-    OperationFailureRequest, OperationKind, OperationLease, OperationLeaseRequest,
-    OperationUpdateRequest, PushedToolkits, ReapLease, ReapLeaseClaim, SandboxAnchor,
-    SandboxAnchorSnapshot, StoreDistributedTemplates, StoreTemplateRecord,
-    StoreTemplateRegistration, StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord,
-    StoreWarmProfile, TenantPolicySnapshot, ToolkitFailRequest, ToolkitReadyRequest, ToolsReleases,
+    HandoffRecoveryPage, InternalArtifactRecord, InternalOperationView, NodeContactQuery,
+    NodeContactStates, NodeContacts, NodeContactsRecorded, NodeNotice, NodeNoticeBatch,
+    NodeNoticePage, NodeWatchBatch, OperationEventBatch, OperationFailureRequest, OperationKind,
+    OperationLease, OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease,
+    ReapLeaseClaim, SandboxAnchor, SandboxAnchorSnapshot, StoreDistributedTemplates,
+    StoreTemplateRecord, StoreTemplateRegistration, StoreTemplateStartupRecord, StoreToolkit,
+    StoreWarmFailureRecord, StoreWarmProfile, TenantPolicySnapshot, ToolkitFailRequest,
+    ToolkitReadyRequest, ToolsReleases,
 };
 use agentrun_internal_api::path::InternalPath;
 use http::Method;
@@ -47,14 +48,26 @@ pub trait StoreApi: Send + Sync + 'static {
         claim: &ReapLeaseClaim,
     ) -> impl Future<Output = CallResult<ReapLease>> + Send;
 
-    /// The admitted-node registry.
-    fn node_snapshot(&self) -> impl Future<Output = CallResult<NodeRegistrySnapshot>> + Send;
-
-    /// Records a node's contact under the tenure's fence.
-    fn record_contact(
+    /// The registry's rows written after the revision `after`, `limit` of them and more only to
+    /// finish a revision.
+    fn node_changes(
         &self,
-        contact: &NodeContactRecord,
-    ) -> impl Future<Output = CallResult<()>> + Send;
+        after: u64,
+        limit: u32,
+    ) -> impl Future<Output = CallResult<NodeWatchBatch>> + Send;
+
+    /// Records nodes' contacts under the tenure's fence; answers the incarnations the registry
+    /// does not admit.
+    fn record_contacts(
+        &self,
+        contacts: &NodeContacts,
+    ) -> impl Future<Output = CallResult<NodeContactsRecorded>> + Send;
+
+    /// When each of some incarnations was last heard of.
+    fn last_contacts(
+        &self,
+        query: &NodeContactQuery,
+    ) -> impl Future<Output = CallResult<NodeContactStates>> + Send;
 
     /// A page of the open operations of `kinds` written after the stamp `after`, oldest last
     /// write first; its `next` is where the page that follows starts.
@@ -347,15 +360,23 @@ impl StoreApi for HttpStore {
             .await
     }
 
-    async fn node_snapshot(&self) -> CallResult<NodeRegistrySnapshot> {
-        let path = InternalPath::new("/internal/v1/nodes/snapshot");
+    async fn node_changes(&self, after: u64, limit: u32) -> CallResult<NodeWatchBatch> {
+        let path = InternalPath::new("/internal/v1/nodes/watch")
+            .query("after", after)
+            .query("limit", limit);
         self.json("read the node registry", Method::GET, path, NO_BODY)
             .await
     }
 
-    async fn record_contact(&self, contact: &NodeContactRecord) -> CallResult<()> {
-        let path = InternalPath::new("/internal/v1/nodes/contact");
-        self.empty("record a node's contact", Method::POST, path, Some(contact))
+    async fn record_contacts(&self, contacts: &NodeContacts) -> CallResult<NodeContactsRecorded> {
+        let path = InternalPath::new("/internal/v1/nodes/contacts");
+        self.json("record contacts", Method::POST, path, Some(contacts))
+            .await
+    }
+
+    async fn last_contacts(&self, query: &NodeContactQuery) -> CallResult<NodeContactStates> {
+        let path = InternalPath::new("/internal/v1/nodes/contacts:query");
+        self.json("read the last contacts", Method::POST, path, Some(query))
             .await
     }
 

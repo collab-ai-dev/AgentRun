@@ -6,6 +6,8 @@
 
 mod support;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agentrun_cp_store::backend::postgres::{PostgresDatabase, PostgresSettings, Transport};
@@ -18,6 +20,7 @@ use agentrun_internal_api::models::{
     AnchorCommand, NodeInstanceKey, NodeRecord, OperationCreateRequest, SandboxAnchor,
     StoreArchiveCommit,
 };
+use parking_lot::Mutex;
 use serde_json::json;
 use support::*;
 
@@ -36,6 +39,11 @@ fn store(test: &str) -> Option<(Store, String)> {
         eprintln!("{test}: not run: {URL_VARIABLE} names no PostgreSQL database");
         return None;
     };
+    Some(store_at(test, url))
+}
+
+/// A store on a schema of its own of the database at `url`.
+fn store_at(test: &str, url: String) -> (Store, String) {
     let schema = format!("agentrun_{test}_{}", uuid::Uuid::new_v4().simple());
     let settings = PostgresSettings {
         url,
@@ -45,16 +53,11 @@ fn store(test: &str) -> Option<(Store, String)> {
         replicas: 1,
     };
     let db = PostgresDatabase::open(settings).unwrap();
-    Some((
-        Store::new(
-            Database::Postgres(Box::new(db)),
-            CallBounds {
-                call_threads: 4,
-                call_queue: 64,
-            },
-        ),
-        schema,
-    ))
+    let bounds = CallBounds {
+        call_threads: 4,
+        call_queue: 64,
+    };
+    (Store::new(Database::Postgres(Box::new(db)), bounds), schema)
 }
 
 fn write<T>(
@@ -252,4 +255,110 @@ fn concurrent_creates_of_one_operation_make_it_once() {
     let error: StoreError =
         write(&store, move |tx| operations::create(tx, &other, 256)).unwrap_err();
     assert_eq!(error.refusal(), Some(Refusal::IdempotencyConflict));
+}
+
+/// What a client hears of a COMMIT the server ran.
+#[derive(Clone, Copy, Debug)]
+enum Heard {
+    /// The connection ends.
+    Nothing,
+    /// The server ends the session with a code of its own, as one that stops does.
+    Shutdown,
+}
+
+/// A relay to the PostgreSQL server at `server` that, once armed, forwards the next COMMIT, waits
+/// for its answer and lets the client hear `Heard` instead of it.
+fn relay(server: String, armed: Arc<Mutex<Option<Heard>>>) -> u16 {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (mut client, armed) = (client.unwrap(), Arc::clone(&armed));
+            let mut upstream = TcpStream::connect(&server).unwrap();
+            let commit: Arc<Mutex<Option<Heard>>> = Arc::default();
+            let (mut answers, mut back) =
+                (upstream.try_clone().unwrap(), client.try_clone().unwrap());
+            let decided = Arc::clone(&commit);
+            std::thread::spawn(move || {
+                let mut buffer = [0; 65_536];
+                while let Ok(n @ 1..) = answers.read(&mut buffer) {
+                    let heard = *decided.lock();
+                    if let Some(heard) = heard {
+                        if let Heard::Shutdown = heard {
+                            let fields = b"SFATAL\0VFATAL\0C57P01\0Mterminating connection\0\0";
+                            let mut message = vec![b'E'];
+                            message.extend((fields.len() as u32 + 4).to_be_bytes());
+                            message.extend(fields);
+                            back.write_all(&message).unwrap();
+                        }
+                        break;
+                    }
+                    if back.write_all(&buffer[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = back.shutdown(Shutdown::Both);
+                let _ = answers.shutdown(Shutdown::Both);
+            });
+            std::thread::spawn(move || {
+                let mut buffer = [0; 65_536];
+                while let Ok(n @ 1..) = client.read(&mut buffer) {
+                    if buffer[..n].windows(7).any(|w| w == b"COMMIT\0") {
+                        *commit.lock() = armed.lock().take();
+                    }
+                    if upstream.write_all(&buffer[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = upstream.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn a_commit_whose_answer_was_lost_is_unknown_and_its_body_runs_once() {
+    let Ok(url) = std::env::var(URL_VARIABLE) else {
+        eprintln!("lost commits: not run: {URL_VARIABLE} names no PostgreSQL database");
+        return;
+    };
+    let (account, rest) = url.split_once('@').unwrap();
+    let (server, database) = rest.split_once('/').unwrap();
+    let armed: Arc<Mutex<Option<Heard>>> = Arc::default();
+    let port = relay(server.to_owned(), Arc::clone(&armed));
+    let through = format!("{account}@127.0.0.1:{port}/{database}");
+    let (store, _) = store_at("lost", through);
+    for (n, heard) in [(1, Heard::Nothing), (2, Heard::Shutdown)] {
+        let request: OperationCreateRequest = boundary::from_value(json!({
+            "operation_id": op(n).to_string(), "tenant_id": TENANT,
+            "idempotency_key": format!("k{n}"), "request_digest": digest("a"),
+            "sandbox_id": null, "kind": "fork", "requested_completion": "children_terminal",
+            "coordinator_plan": null, "artifact_stage": null, "children": [],
+            "deadline": 1_800_000_060_000_i64
+        }))
+        .unwrap();
+        let runs = AtomicUsize::new(0);
+        *armed.lock() = Some(heard);
+        let lost = write(&store, |tx| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            operations::create(tx, &request, 256)
+        });
+        let error = lost.map(|c| c.created).unwrap_err();
+        assert!(
+            matches!(error, StoreError::CommitUnknown { .. }),
+            "{heard:?}: {error}"
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "{heard:?}");
+        // It was committed: the caller's own repeat finds it.
+        let again = write(&store, |tx| operations::create(tx, &request, 256));
+        assert!(!again.unwrap().created, "{heard:?}");
+        // A read's lost end is asked again.
+        *armed.lock() = Some(heard);
+        let id = op(n);
+        let found = read(&store, |tx| operations::get(tx, &id));
+        assert!(found.is_ok(), "{heard:?}: {found:?}");
+    }
 }

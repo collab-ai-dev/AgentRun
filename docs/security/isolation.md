@@ -118,6 +118,10 @@ Every listener that carries a bearer token, a ticket or forwarded metadata names
 | Node control API, node fact and placement listener, the control store | Required |
 | Node data plane (network process, its own identity), API servers | Checked where presented (tenants reach them) |
 
+**A token leaves its host over TLS only.** A process that dials the control store or an API server takes the transport from the URL's scheme: `https://` needs the process's
+identity, and `http://` to an address that is not loopback is refused at the start and by `--check`. An operator whose network encrypts the path says so by `trusted-proxy`
+(`store.transport` of an API server, `store_transport` of the collector, `--store-transport` and `--api-server-transport` of the admin worker).
+
 Every connection is TLS 1.3; a peer's certificate must chain to the CA, and the bearer token, ticket or metadata still names its role. **No request waits for a handshake**:
 clients keep HTTP/2 connections, ping them idle every 20 s, close them after 600 s unused, and resume sessions from tickets.
 When a node attaches, each API server opens its pooled connection to the node's control API at once (a `GET /livez`), so

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use agentrun_internal_api::models::CondemnationMode;
 use agentrun_origin::OriginConfig;
-use agentrun_tls::IdentityFiles;
+use agentrun_tls::{DialMode, IdentityFiles};
 use serde::Deserialize;
 use snafu::ResultExt;
 
@@ -33,6 +33,10 @@ pub struct CollectorConfig {
     /// The control store's API.
     #[serde(default = "default_store_url")]
     pub store_url: String,
+    /// `tls`, `loopback-cleartext` or `trusted-proxy`; the URL's scheme says which where this is
+    /// absent, and cleartext off the host needs `trusted-proxy`.
+    #[serde(default)]
+    pub store_transport: Option<String>,
     /// The collection settings.
     #[serde(default)]
     pub collector: CollectionSettings,
@@ -215,32 +219,15 @@ impl CollectorConfig {
     pub fn validate(&self) -> Result<(), CollectorError> {
         self.collector.validate()?;
         self.origin.validate().context(OriginSnafu)?;
-        let scheme = self
-            .store_url
-            .split_once("://")
-            .map(|(scheme, rest)| (scheme, rest.is_empty()));
-        match scheme {
-            Some(("http", false)) => {}
-            Some(("https", false)) if self.tls.is_some() => {}
-            Some(("https", false)) => {
-                return InvalidConfigSnafu {
-                    reason: "an https store_url needs [tls]".to_owned(),
+        let stated = self.store_transport.as_deref().map(str::parse).transpose();
+        stated
+            .and_then(|stated| DialMode::of(&self.store_url, stated, self.tls.is_some()))
+            .map_err(|error| {
+                InvalidConfigSnafu {
+                    reason: format!("the control store: {error}"),
                 }
-                .fail();
-            }
-            _ => {
-                return InvalidConfigSnafu {
-                    reason: format!("store_url {:?} is not an http or https URL", self.store_url),
-                }
-                .fail();
-            }
-        }
-        if self.store_url.parse::<http::Uri>().is_err() {
-            return InvalidConfigSnafu {
-                reason: format!("store_url {:?} does not parse", self.store_url),
-            }
-            .fail();
-        }
+                .build()
+            })?;
         Ok(())
     }
 }

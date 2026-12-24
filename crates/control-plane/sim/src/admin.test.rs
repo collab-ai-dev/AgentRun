@@ -12,7 +12,6 @@ fn record(node: &str, uid: u8) -> NodeRecord {
         "fact_address": "https://n:3",
         "admitted": true,
         "beat_interval_secs": 1,
-        "last_contact_at": 0,
         "updated_at": 0,
         "catalog": {"revision": 1, "descriptors": []},
         "capabilities": [],

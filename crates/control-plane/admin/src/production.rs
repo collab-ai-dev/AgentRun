@@ -8,7 +8,7 @@ use std::time::Duration;
 use agentrun_cp_derived::redis::RedisBackend;
 use agentrun_cp_derived::{AnyBackend, DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCounter};
 use agentrun_identity::ProcessEpoch;
-use agentrun_tls::{ConnectorSettings, HopIdentity, IdentityFiles, PooledConnector};
+use agentrun_tls::{ConnectorSettings, DialMode, HopIdentity, IdentityFiles, PooledConnector};
 
 use crate::api::HttpApiServers;
 use crate::clock::{Clock, SystemClock};
@@ -19,6 +19,7 @@ use crate::facts::stream::StreamFacts;
 use crate::http::HttpClient;
 use crate::metrics::METRICS;
 use crate::nodes::HttpNodes;
+use crate::registry::RegistryFeed;
 use crate::store::HttpStore;
 use crate::tenure::Tenure;
 use snafu::IntoError;
@@ -68,17 +69,13 @@ pub fn check(flags: &Flags, tokens: &Tokens) -> Result<Settings> {
     derived
         .validate()
         .map_err(|source| DerivedSnafu.into_error(source))?;
-    if !flags.store_url.starts_with("http://") && !flags.store_url.starts_with("https://") {
-        return ConfigSnafu {
-            reason: "--store-url is an http or https URL".to_owned(),
+    let store = std::iter::once((&flags.store_url, flags.store_transport));
+    let api_servers = flags.api_server_url.iter();
+    for (url, stated) in store.chain(api_servers.map(|url| (url, flags.api_server_transport))) {
+        if let Err(error) = DialMode::of(url, stated, flags.tls_cert.is_some()) {
+            let reason = error.to_string();
+            return ConfigSnafu { reason }.fail();
         }
-        .fail();
-    }
-    if flags.store_url.starts_with("https://") && flags.tls_cert.is_none() {
-        return ConfigSnafu {
-            reason: "an https store needs --tls-cert, --tls-key and --tls-ca".to_owned(),
-        }
-        .fail();
     }
     if let Some(file) = &flags.metrics_file
         && !file.is_absolute()
@@ -181,6 +178,7 @@ pub fn build(
         Arc::clone(&clock),
     );
     Ok(Arc::new(Context {
+        registry: RegistryFeed::default(),
         quota,
         settings,
         store,

@@ -9,7 +9,7 @@ use agentrun_internal_api::models::{
 
 use super::from_json;
 use crate::backend::{Cond, Lock, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{Refusal, Result, refuse, tell};
 use crate::schema::Table;
 
 /// What a guest and its start ask of a release.
@@ -51,7 +51,7 @@ impl Pinned<'_> {
             Os::Windows => tools_image::System::Windows,
             Os::Macos => tools_image::System::Macos,
             Os::Android => {
-                return refuse(
+                return tell(
                     Refusal::LifecycleConflict,
                     "no tools release serves an android guest",
                 );
@@ -155,7 +155,7 @@ fn release(tx: &mut dyn Tx, of: &Pinned<'_>) -> Result<ToolsRelease> {
         };
         let release: ToolsRelease = from_json("tools release", row.text("body")?)?;
         if release.state == ToolsReleaseState::Retired {
-            return refuse(
+            return tell(
                 Refusal::LifecycleConflict,
                 format!("tools release {name} is retired"),
             );
@@ -163,7 +163,7 @@ fn release(tx: &mut dyn Tx, of: &Pinned<'_>) -> Result<ToolsRelease> {
         if let Some(drive) = of.drive
             && !release.images.iter().any(|i| i.digest == drive)
         {
-            return refuse(
+            return tell(
                 Refusal::LifecycleConflict,
                 format!("the source guest booted {drive}, which is no image of {name}"),
             );
@@ -188,13 +188,13 @@ fn release(tx: &mut dyn Tx, of: &Pinned<'_>) -> Result<ToolsRelease> {
         }
     }
     match of.drive {
-        Some(drive) => refuse(
+        Some(drive) => tell(
             Refusal::LifecycleConflict,
             format!(
                 "the source guest booted {drive}, which is no image of an active tools release"
             ),
         ),
-        None => refuse(
+        None => tell(
             Refusal::LifecycleConflict,
             "no tools release is active: stage one and activate it",
         ),

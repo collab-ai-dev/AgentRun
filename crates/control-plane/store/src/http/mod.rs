@@ -24,6 +24,7 @@ mod roles;
 mod routes;
 
 pub use roles::{AccessRole, Tokens};
+pub(crate) use routes::healthz;
 
 /// The header that carries the template generation beside a policy snapshot.
 pub const TEMPLATE_GENERATION_HEADER: &str = "agentrun-template-generation";
@@ -105,6 +106,12 @@ pub(crate) fn json<T: Serialize>(status: StatusCode, body: &T) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+/// An answer whose JSON body is encoded already.
+pub(crate) fn encoded(body: Bytes) -> Response {
+    let kind = HeaderValue::from_static("application/json");
+    (StatusCode::OK, [(header::CONTENT_TYPE, kind)], body).into_response()
 }
 
 /// The internal error body of an error.

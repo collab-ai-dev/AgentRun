@@ -14,21 +14,32 @@ fn silence_counts_from_the_later_of_contact_and_the_observer() {
         node_record("n1", 1, true),
         node_record("n2", 2, false),
     ]);
-    assert_eq!(
-        suspects(&registry, &[], T0, T0 + HOUR, HOUR).len(),
-        1,
-        "a withdrawn node is never judged"
-    );
+    let quiet = |views: &[NodeView], resumed| silent(&registry, views, resumed, T0 + HOUR, HOUR);
+    assert_eq!(quiet(&[], T0).len(), 1, "a withdrawn node is never judged");
     assert!(
-        suspects(&registry, &[], T0 + 10, T0 + HOUR, HOUR).is_empty(),
+        quiet(&[], T0 + 10).is_empty(),
         "a new observer heard nothing yet"
     );
     let mut v = view("n1", 1, T0 + 10);
     v.last_frame_ms = Some(T0 + 10);
-    assert!(
-        suspects(&registry, &[v], T0, T0 + HOUR, HOUR).is_empty(),
-        "a frame is contact"
-    );
+    assert!(quiet(&[v], T0).is_empty(), "a frame is contact");
+    // What this worker did not hear, another one may have: the store says.
+    let suspects = |state: Option<(bool, i64)>| {
+        let states: Vec<_> = state
+            .map(|(admitted, last_contact_at)| NodeContactState {
+                instance: identity("n1", 1).key(),
+                admitted,
+                last_contact_at,
+            })
+            .into_iter()
+            .collect();
+        confirmed(quiet(&[], T0), &states, T0 + HOUR, HOUR)
+    };
+    let suspect = suspects(Some((true, T0 - 5)));
+    assert_eq!(suspect[0].last_contact_at, T0 - 5);
+    for no_evidence in [None, Some((true, T0 + 1)), Some((false, T0 - 5))] {
+        assert!(suspects(no_evidence).is_empty(), "{no_evidence:?}");
+    }
 }
 
 #[test]
@@ -174,7 +185,7 @@ async fn a_node_that_answers_its_probe_is_not_reaped_and_gets_contact() {
         0
     );
     assert!(rig.store.state.lock().anchor_writes.is_empty());
-    assert_eq!(rig.store.state.lock().contacts[0].observed_at, at);
+    assert_eq!(rig.store.state.lock().contacts[0].1.observed_at, at);
 }
 
 #[tokio::test]

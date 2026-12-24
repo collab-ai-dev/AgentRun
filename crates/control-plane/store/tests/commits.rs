@@ -4,6 +4,14 @@
 
 mod support;
 
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+use agentrun_cp_store::backend::{Cond, Row, Select, Value as Cell};
+use agentrun_cp_store::error::Refusal;
+use agentrun_cp_store::logic::{archives, artifacts};
+use agentrun_cp_store::schema::Table;
+use agentrun_internal_api::models::{ArchiveCommitOutcome, StoreArchiveCommit};
 use serde_json::{Value, json};
 use support::*;
 
@@ -117,4 +125,168 @@ async fn a_handoff_moves_its_sandbox_only_where_its_migration_says() {
     }
     let answer = h.post(HANDOFFS, API, own).await;
     assert_eq!(answer.expect(200)["outcome"], "committed");
+}
+
+/// A commit of `sandbox_id` whose closure is `objects`.
+fn commit_of(sandbox_id: &str, n: u128, objects: &[String]) -> StoreArchiveCommit {
+    let mut commit = Commit::new(sandbox_id, 0, n).body(&node("node-a", 1));
+    let artifact = &mut commit["commit"]["artifact"];
+    let blob = |(i, name): (usize, &String)| {
+        let hex = name.strip_prefix("sha256:").unwrap();
+        json!({"name": format!("b{i}"), "digest": hex, "size": 1, "media_type": "m"})
+    };
+    artifact["manifest"]["blobs"] = objects.iter().enumerate().map(blob).collect();
+    let manifest = serde_json::from_value(artifact["manifest"].clone()).unwrap();
+    artifact["manifest_digest"] = json!(artifacts::manifest_digest(&manifest).unwrap());
+    artifact["object_digests"] = json!(objects);
+    artifact["object_count"] = json!(objects.len());
+    artifact["copies"] = copies(objects);
+    serde_json::from_value(commit).unwrap()
+}
+
+/// An artifact of `tenant` that reaches `names`, made as a copy of the first artifact there is.
+fn holder(h: &Harness, id: &str, tenant: &str, names: &[String]) {
+    h.write(|tx| {
+        let first = tx.select(&Select::from(Table::Artifacts).limit(1))?;
+        let mut row = first[0].clone();
+        row.set("artifact_id", id)?;
+        row.set("tenant_id", tenant)?;
+        tx.insert_new(&row)?;
+        artifacts::index_reach(tx, id, names.iter().cloned())
+    })
+    .unwrap();
+}
+
+fn grant(id: &str, reader: &str) -> Row {
+    let values = vec![Cell::text(id), Cell::text(reader)];
+    Row::new(Table::ArtifactGrants, values).unwrap()
+}
+
+fn uuid_of(n: u128) -> agentrun_identity::Uuid {
+    agentrun_identity::Uuid::from_bytes(n.to_be_bytes())
+}
+
+/// Who may name an object: its owner, whoever it was granted to, everybody where it is
+/// published, and anybody where nobody holds it.
+#[tokio::test]
+async fn an_object_is_named_by_who_may_read_an_artifact_that_holds_it() {
+    let h = Harness::new();
+    register(&h, &node("node-a", 1), "tagaaaaa").await;
+    let sandboxes: Vec<_> = (1..=9).map(|n| sandbox("tagaaaaa", n)).collect();
+    let commit = |n: usize, objects: &[String]| {
+        let commit = commit_of(&sandboxes[n], n as u128 + 1, objects);
+        h.write(move |tx| archives::commit(tx, &commit))
+    };
+    commit(0, &[digest("first")]).unwrap();
+    let foreign = |n: u128| format!("art1-tenant02-{}", uuid_of(n));
+    holder(&h, &foreign(1), "tenant02", &[digest("theirs")]);
+    holder(&h, &foreign(2), "tenant02", &[digest("granted")]);
+    h.write(|tx| tx.insert(&grant(&foreign(2), TENANT)))
+        .unwrap();
+    let published = format!("art1-pub-tenant02-{}", uuid_of(3));
+    holder(&h, &published, "tenant02", &[digest("published")]);
+    // The tenant whose ID is a part of another's holds nothing for it.
+    let longer = format!("art1-{TENANT}x-{}", uuid_of(4));
+    holder(&h, &longer, "tenant01x", &[digest("longer")]);
+    for (n, seed) in ["first", "granted", "published", "unknown"]
+        .into_iter()
+        .enumerate()
+    {
+        let outcome = commit(n + 1, &[digest(seed)]).unwrap();
+        assert_eq!(outcome, ArchiveCommitOutcome::Committed, "{seed}");
+    }
+    for seed in ["theirs", "longer"] {
+        let refused = commit(5, &[digest("first"), digest(seed)]).unwrap_err();
+        assert_eq!(refused.refusal(), Some(Refusal::Forbidden), "{seed}");
+        assert!(refused.to_string().contains(&digest(seed)), "{refused}");
+    }
+    // Its own artifact beside the other's makes it readable again.
+    let own = format!("art1-{TENANT}-{}", uuid_of(5));
+    holder(&h, &own, TENANT, &[digest("theirs")]);
+    commit(5, &[digest("theirs")]).unwrap();
+    // A grant taken back: a commit that is done stays done, and a new one is refused.
+    h.write(|tx| tx.delete(Table::ArtifactGrants, &grant(&foreign(2), TENANT).key()))
+        .unwrap();
+    // (Its checkpoint from before the grant went holds the object: take that away too.)
+    h.write(|tx| {
+        let name = Cond::Eq("digest", Cell::text(digest("granted")));
+        let own = Cond::Ne("artifact_id", Cell::text(foreign(2)));
+        tx.delete_where(Table::ArtifactBlobs, &[name, own])
+    })
+    .unwrap();
+    let again = commit(2, &[digest("granted")]).unwrap();
+    assert_eq!(again, ArchiveCommitOutcome::Committed, "a repeat");
+    let refused = commit(6, &[digest("granted")]).unwrap_err();
+    assert_eq!(refused.refusal(), Some(Refusal::Forbidden));
+}
+
+/// A commit's round trips do not grow with the objects it names, nor its work with the artifacts
+/// that hold them.
+#[tokio::test]
+async fn a_commit_costs_the_same_statements_whatever_it_names() {
+    let h = Harness::new();
+    register(&h, &node("node-a", 1), "tagaaaaa").await;
+    let run = |n: u128, objects: &[String]| {
+        let sandbox = sandbox("tagaaaaa", n);
+        let commit = commit_of(&sandbox, n, objects);
+        let (outcome, statements) = h
+            .write(move |tx| {
+                let outcome = archives::commit(tx, &commit)?;
+                Ok((outcome, tx.statements()))
+            })
+            .unwrap();
+        assert_eq!(outcome, ArchiveCommitOutcome::Committed);
+        statements
+    };
+    let named = |n: usize| -> Vec<String> { (0..n).map(|i| digest(&format!("o{i}"))).collect() };
+    let few = run(1, &named(10));
+    assert_eq!(run(2, &named(10)), few);
+    assert_eq!(run(3, &named(4_000)), few);
+}
+
+/// A base object that tens of thousands of other tenants' artifacts hold is looked up as one that
+/// a single artifact holds.
+#[tokio::test]
+async fn an_object_that_many_artifacts_hold_is_looked_up_like_any_other() {
+    let h = Harness::new();
+    register(&h, &node("node-a", 1), "tagaaaaa").await;
+    let first = commit_of(&sandbox("tagaaaaa", 1), 1, &[digest("first")]);
+    h.write(|tx| archives::commit(tx, &first)).unwrap();
+    let base = digest("base");
+    for batch in 0..10u128 {
+        h.write(|tx| {
+            let first = tx.select(&Select::from(Table::Artifacts).limit(1))?;
+            let (mut artifacts, mut blobs) = (Vec::new(), Vec::new());
+            for n in 0..2_000 {
+                let id = format!("art1-tenant02-{}", uuid_of(batch << 32 | n));
+                let mut row = first[0].clone();
+                row.set("artifact_id", id.as_str())?;
+                row.set("tenant_id", "tenant02")?;
+                artifacts.push(row);
+                let values = vec![Cell::text(&base), Cell::text(id)];
+                blobs.push(Row::new(Table::ArtifactBlobs, values)?);
+            }
+            tx.insert_all(Table::Artifacts, &artifacts)?;
+            tx.insert_all(Table::ArtifactBlobs, &blobs)
+        })
+        .unwrap();
+    }
+    let mine = format!("art1-{TENANT}-{}", uuid_of(7));
+    holder(&h, &mine, TENANT, &[base.clone(), digest("rare")]);
+    let median = |name: String| {
+        let names: BTreeSet<String> = [name].into();
+        let mut times: Vec<_> = (0..41)
+            .map(|_| {
+                let begun = Instant::now();
+                let unreadable = h.read(|tx| artifacts::unreadable(tx, &names, TENANT));
+                assert!(unreadable.unwrap().is_empty());
+                begun.elapsed()
+            })
+            .collect();
+        times.sort();
+        times[20]
+    };
+    let (rare, shared) = (median(digest("rare")), median(base));
+    let bound = rare * 10 + Duration::from_millis(1);
+    assert!(shared < bound, "{shared:?} beside {rare:?}");
 }

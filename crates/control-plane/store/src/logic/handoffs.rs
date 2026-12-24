@@ -14,7 +14,7 @@ use serde_json::json;
 use super::{anchors, from_json, operations, tenancy, to_json};
 use crate::anchor::{self, Command, Refused};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{Refusal, Result, refuse, tell};
 use crate::schema::Table;
 
 /// What a handoff recovery row holds.
@@ -153,7 +153,7 @@ pub fn get(tx: &mut dyn Tx, sandbox_id: &str) -> Result<HandoffRecovery> {
 
 fn refused(refused: Refused) -> Result<AnchorWrite> {
     match refused {
-        Refused::Deleted => refuse(Refusal::Gone, "the sandbox is deleted"),
+        Refused::Deleted => tell(Refusal::Gone, "the sandbox is deleted"),
         Refused::LeaseOver => refuse(Refusal::LifecycleConflict, "the lease has already passed"),
         Refused::Overflow => refuse(Refusal::LifecycleConflict, "the tenancy would overflow"),
         _ => refuse(
@@ -329,7 +329,7 @@ pub fn exhaust(tx: &mut dyn Tx, sandbox_id: &str) -> Result<AnchorWrite> {
     let anchor = match current {
         Some(a @ SandboxAnchor::ArchivedAnchor(_)) => a,
         Some(SandboxAnchor::DeletedAnchor(_)) => {
-            return refuse(Refusal::Gone, "the sandbox is deleted");
+            return tell(Refusal::Gone, "the sandbox is deleted");
         }
         Some(SandboxAnchor::ActiveAnchor(_)) => {
             return refuse(

@@ -1,0 +1,234 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+//! The store's listeners: who reaches the store API over which transport, and what a probe sees.
+
+mod support;
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use agentrun_cp_store::metrics::{Hop, METRICS};
+use agentrun_cp_store::serve::ListenFlags;
+use agentrun_tls::{ConnectorSettings, HopIdentity, IdentityFiles, ListenerMode, PooledConnector};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::serve::Listener;
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SanType};
+use support::*;
+
+/// A CA of its own.
+struct Ca {
+    pem: String,
+    issuer: Issuer<'static, KeyPair>,
+}
+
+impl Ca {
+    fn new() -> Self {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let key = KeyPair::generate().unwrap();
+        let pem = params.self_signed(&key).unwrap().pem();
+        Ca {
+            pem,
+            issuer: Issuer::new(params, key),
+        }
+    }
+
+    /// The files of a certificate for 127.0.0.1 under `dir`.
+    fn issue(&self, dir: &Path) -> IdentityFiles {
+        let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        let address = SanType::IpAddress("127.0.0.1".parse().unwrap());
+        params.subject_alt_names.push(address);
+        let key = KeyPair::generate().unwrap();
+        let leaf = params.signed_by(&key, &self.issuer).unwrap();
+        let write = |name: &str, text: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            path
+        };
+        IdentityFiles {
+            certificate: write("tls.crt", &leaf.pem()),
+            key: write("tls.key", &key.serialize_pem()),
+            ca: write("ca.crt", &self.pem),
+        }
+    }
+}
+
+fn flags(transport: ListenerMode, files: Option<&IdentityFiles>) -> ListenFlags {
+    ListenFlags {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        transport,
+        health_listen: None,
+        tls_cert: files.map(|f| f.certificate.clone()),
+        tls_key: files.map(|f| f.key.clone()),
+        tls_ca: files.map(|f| f.ca.clone()),
+    }
+}
+
+/// Serves the harness's store over `flags`.
+async fn serve(h: &Harness, flags: &ListenFlags) -> (SocketAddr, Option<HopIdentity>) {
+    let identity = flags.check().unwrap();
+    let listener = flags.bind(identity.clone()).await.unwrap();
+    let address = listener.local_addr().unwrap().address;
+    let app = h.app.clone();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (address, identity)
+}
+
+fn dialer(files: &IdentityFiles) -> PooledConnector<Body> {
+    let settings = ConnectorSettings {
+        connect_timeout: Duration::from_secs(5),
+        ..ConnectorSettings::default()
+    };
+    PooledConnector::new(HopIdentity::load(files).unwrap(), settings)
+}
+
+async fn snapshot(
+    over: &PooledConnector<Body>,
+    address: SocketAddr,
+    token: Option<&str>,
+) -> Result<StatusCode, String> {
+    let mut request =
+        Request::builder().uri(format!("https://{address}/internal/v1/nodes/snapshot"));
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let request = request.body(Body::empty()).unwrap();
+    let answered = over.request(request).await.map_err(|e| e.to_string())?;
+    Ok(answered.status())
+}
+
+#[tokio::test]
+async fn a_caller_shows_a_certificate_of_the_cell_and_then_its_role() {
+    let (ca, other) = (Ca::new(), Ca::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let own = ca.issue(dirs[0].path());
+    let caller = ca.issue(dirs[1].path());
+    let mut foreign = other.issue(dirs[2].path());
+    // The stranger trusts the cell's CA and is not of it.
+    foreign.ca = own.ca.clone();
+    let h = Harness::new();
+    let (address, _) = serve(&h, &flags(ListenerMode::Tls, Some(&own))).await;
+    let over = dialer(&caller);
+    assert_eq!(snapshot(&over, address, Some(API)).await.unwrap(), 200);
+    assert_eq!(snapshot(&over, address, None).await.unwrap(), 401);
+    assert!(
+        snapshot(&dialer(&foreign), address, Some(API))
+            .await
+            .is_err()
+    );
+    // Cleartext, and so a caller without any certificate, gets no answer.
+    assert!(cleartext(address).await.is_err());
+}
+
+#[tokio::test]
+async fn a_permissive_port_serves_both_and_counts_the_callers_left_on_cleartext() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Ca::new().issue(dir.path());
+    let h = Harness::new();
+    let (address, _) = serve(&h, &flags(ListenerMode::Permissive, Some(&files))).await;
+    let left = || METRICS.connections_total.get(Hop::Cleartext);
+    let before = left();
+    assert_eq!(
+        snapshot(&dialer(&files), address, Some(API)).await.unwrap(),
+        200
+    );
+    assert_eq!(left(), before);
+    assert_eq!(
+        cleartext(address).await.unwrap(),
+        "HTTP/1.1 401 Unauthorized"
+    );
+    assert_eq!(left(), before + 1);
+}
+
+#[tokio::test]
+async fn a_rotated_certificate_reaches_new_connections_and_ends_no_call() {
+    let (ca, dir) = (Ca::new(), tempfile::tempdir().unwrap());
+    let files = ca.issue(dir.path());
+    let h = Harness::new();
+    let (address, identity) = serve(&h, &flags(ListenerMode::Tls, Some(&files))).await;
+    let identity = identity.unwrap();
+    let held = dialer(&files);
+    assert_eq!(snapshot(&held, address, Some(API)).await.unwrap(), 200);
+    let old = identity.certificate();
+    ca.issue(dir.path());
+    identity.reload().unwrap();
+    assert_ne!(identity.certificate(), old);
+    assert_eq!(snapshot(&held, address, Some(API)).await.unwrap(), 200);
+    let fresh = snapshot(&dialer(&files), address, Some(API)).await;
+    assert_eq!(fresh.unwrap(), 200);
+    // Files that do not load leave what is served.
+    std::fs::write(&files.certificate, "not a certificate").unwrap();
+    assert!(identity.reload().is_err());
+    assert_eq!(snapshot(&held, address, Some(API)).await.unwrap(), 200);
+}
+
+/// The status line one cleartext request is answered with.
+async fn cleartext(address: SocketAddr) -> std::io::Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(address).await?;
+    let request =
+        "GET /internal/v1/nodes/snapshot HTTP/1.1\r\nhost: s\r\nconnection: close\r\n\r\n";
+    stream.write_all(request.as_bytes()).await?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await?;
+    let text = String::from_utf8_lossy(&answer).into_owned();
+    match text.lines().next() {
+        Some(line) if line.starts_with("HTTP/") => Ok(line.to_owned()),
+        _ => Err(std::io::ErrorKind::ConnectionAborted.into()),
+    }
+}
+
+#[tokio::test]
+async fn the_probe_port_answers_health_and_nothing_of_the_store() {
+    use tower::ServiceExt;
+    for (path, status) in [("/healthz", 200), ("/internal/v1/nodes/snapshot", 404)] {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let app = agentrun_cp_store::serve::health_router();
+        assert_eq!(
+            app.oneshot(request).await.unwrap().status(),
+            status,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn the_store_is_not_started_in_cleartext_off_its_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agentrun-store"));
+    for role in ["api-server", "admin-worker", "collector", "scraper"] {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path().join(role);
+        std::fs::write(&path, format!("{role}-{}", "0".repeat(40))).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        command.arg(format!("--{role}-token-file")).arg(path);
+    }
+    let database = dir.path().join("store.db");
+    command.args(["--check", "--backend", "sqlite", "--sqlite-path"]);
+    command.arg(database);
+    let local = command.output().unwrap();
+    let said = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(local.status.success(), "{}", said(&local));
+    command.args(["--listen", "0.0.0.0:0"]);
+    let refused = command.output().unwrap();
+    assert!(!refused.status.success());
+    let text = said(&refused);
+    assert!(text.contains("--transport"), "{text}");
+    command.args(["--transport", "trusted-proxy"]);
+    assert!(command.output().unwrap().status.success());
+    // A pod's init container copies its secrets with no other flag.
+    let (from, into) = (dir.path().join("mounted"), dir.path().join("own"));
+    std::fs::create_dir(&from).unwrap();
+    std::fs::create_dir(&into).unwrap();
+    std::fs::write(from.join("scraper.token"), "a token").unwrap();
+    let mut install = Command::new(env!("CARGO_BIN_EXE_agentrun-store"));
+    install.arg("--install-secrets").arg(&from);
+    let done = install.arg("--into").arg(&into).output().unwrap();
+    assert!(done.status.success(), "{}", said(&done));
+    assert!(into.join("scraper.token").is_file());
+}

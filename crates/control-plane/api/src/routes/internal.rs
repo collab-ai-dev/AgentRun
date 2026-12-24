@@ -220,7 +220,6 @@ async fn register(
                 fact_address: request.fact_address,
                 admitted: true,
                 beat_interval_secs: request.beat_interval_secs,
-                last_contact_at: now,
                 updated_at: now,
                 catalog: request.catalog,
                 capabilities: request.capabilities,

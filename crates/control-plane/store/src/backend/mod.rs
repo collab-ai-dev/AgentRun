@@ -325,6 +325,16 @@ pub trait Tx {
         filter: &[Cond],
     ) -> Result<Vec<Value>>;
 
+    /// Those of `values` that some row holds in `column`, but no row that one of `but` matches as
+    /// well. Each value is looked up by itself: one that many rows hold costs what one row costs.
+    fn held_without(
+        &mut self,
+        table: Table,
+        column: &'static str,
+        values: &[Value],
+        but: &[Vec<Cond>],
+    ) -> Result<Vec<Value>>;
+
     /// How many rows match.
     fn count(&mut self, table: Table, filter: &[Cond]) -> Result<i64>;
 
@@ -359,6 +369,16 @@ pub trait Tx {
         table: Table,
         filter: &[Cond],
         sets: &[(&'static str, Value)],
+    ) -> Result<u64>;
+
+    /// Sets `column` of the row whose `key` column is each value to the number beside it, where the
+    /// row holds a lower one; how many rows moved.
+    fn raise(
+        &mut self,
+        table: Table,
+        key: &'static str,
+        column: &'static str,
+        to: &[(Value, i64)],
     ) -> Result<u64>;
 
     /// Deletes the row with this key; whether one was there.

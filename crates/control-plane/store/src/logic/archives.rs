@@ -270,6 +270,7 @@ pub fn commit(tx: &mut dyn Tx, request: &StoreArchiveCommit) -> Result<ArchiveCo
     let caller = &request.caller;
     let (tenant, _) = sandbox_parts(&commit.sandbox_id)?;
     let t = check_commit(commit, &tenant)?;
+    let names = artifacts::ask_names(tx, &commit.artifact.manifest, &tenant)?;
     // The anchor; then the operation it ends; then the artifact it binds.
     let current = anchors::load(tx, &commit.sandbox_id, Lock::Update)?;
     if let Some(op) = &commit.operation_id
@@ -306,6 +307,7 @@ pub fn commit(tx: &mut dyn Tx, request: &StoreArchiveCommit) -> Result<ArchiveCo
     artifacts::commit_checkpoint(
         tx,
         &commit.artifact,
+        &names,
         &tenant,
         binding_of(&commit.sandbox_id, t, commit.artifact.pause_operation_id),
         caller,
@@ -423,6 +425,7 @@ pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<ArchiveC
     let caller = &request.caller;
     let (tenant, _) = sandbox_parts(&commit.sandbox_id)?;
     let t = check_commit(commit, &tenant)?;
+    let names = artifacts::ask_names(tx, &commit.artifact.manifest, &tenant)?;
     let current = anchors::load(tx, &commit.sandbox_id, Lock::Update)?;
     let migration = operations::observed(
         tx,
@@ -485,6 +488,7 @@ pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<ArchiveC
     artifacts::commit_checkpoint(
         tx,
         &commit.artifact,
+        &names,
         &tenant,
         binding_of(&commit.sandbox_id, t, commit.artifact.pause_operation_id),
         caller,
@@ -573,6 +577,7 @@ pub fn replica_commit(
             "the replica's artifact is not the round's recovery checkpoint",
         );
     }
+    let names = artifacts::ask_names(tx, &commit.artifact.manifest, &tenant)?;
     let current = anchors::load(tx, &commit.sandbox_id, Lock::Update)?;
     if let Some(existing) = artifacts::load(tx, &commit.artifact.artifact_id, Lock::Update, false)?
     {
@@ -618,6 +623,7 @@ pub fn replica_commit(
     artifacts::commit_checkpoint(
         tx,
         &commit.artifact,
+        &names,
         &tenant,
         binding_of(&commit.sandbox_id, t, round_uuid),
         caller,

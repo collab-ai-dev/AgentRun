@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 use crate::backend::{Access, Database, Tx};
 use crate::error::{InvariantSnafu, OverloadedSnafu, PanickedSnafu, Result, StoreError};
 use crate::logic::Limits;
+use crate::logic::policy_feed::PolicyFeed;
 use crate::metrics::{CallAccess, CallOutcome, METRICS, RerunCause};
 
 /// Reruns of one transaction inside its call.
@@ -44,6 +45,7 @@ struct Inner {
     db: Database,
     bounds: CallBounds,
     limits: Limits,
+    policy_feed: PolicyFeed,
     permits: Arc<Semaphore>,
     admitted: AtomicUsize,
 }
@@ -136,6 +138,7 @@ impl Store {
                     call_queue: bounds.call_queue,
                 },
                 limits,
+                policy_feed: PolicyFeed::default(),
                 permits: Arc::new(Semaphore::new(threads)),
                 admitted: AtomicUsize::new(0),
             }),
@@ -150,6 +153,11 @@ impl Store {
     /// What one tenant may hold open at once.
     pub fn limits(&self) -> Limits {
         self.inner.limits
+    }
+
+    /// What the polls of the tenant policies learned.
+    pub fn policy_feed(&self) -> &PolicyFeed {
+        &self.inner.policy_feed
     }
 
     /// The call bounds.

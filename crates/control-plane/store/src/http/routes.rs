@@ -18,14 +18,15 @@ use serde::Deserialize;
 
 use super::{
     AccessRole as R, Answer, AppState, TEMPLATE_GENERATION_HEADER, TEMPLATE_MARK_HEADER,
-    TOOLKIT_REVISION_HEADER, admit, bad_request, decode, error, json, marked, not_found, respond,
-    respond_commit, respond_empty, respond_marked,
+    TOOLKIT_REVISION_HEADER, admit, bad_request, decode, encoded, error, json, marked, not_found,
+    respond, respond_commit, respond_empty, respond_marked,
 };
 use crate::backend::{Access, Tx};
 use crate::error::{Refusal, StoreError, refusal};
+use crate::logic::policy_feed::Poll;
 use crate::logic::{
     anchors, archives, artifacts, condemnations, copies, evacuations, handoffs, network, nodes,
-    notices, operations, page, templates, tenants, tenures, toolkits,
+    notices, operations, page, retention, templates, tenants, tenures, toolkits,
 };
 
 const A: R = R::ApiServer;
@@ -51,7 +52,11 @@ pub(super) fn router() -> Router<AppState> {
         // Nodes and tenures.
         .route("/internal/v1/nodes/snapshot", get(get_nodes_snapshot))
         .route("/internal/v1/nodes/watch", get(get_nodes_watch))
-        .route("/internal/v1/nodes/contact", post(post_contact))
+        .route("/internal/v1/nodes/contacts", post(post_contacts))
+        .route(
+            "/internal/v1/nodes/contacts:query",
+            post(post_contacts_query),
+        )
         .route("/internal/v1/registry/nodes", post(post_registry_node))
         .route(
             "/internal/v1/registry/nodes/{node_id}/incarnations/{instance_uid}",
@@ -337,14 +342,23 @@ struct ExpiredQuery {
     kind: Option<String>,
 }
 
-/// The revision of the entity tag a conditional read sends.
-fn held_revision(headers: &HeaderMap) -> Option<i64> {
-    let tag = headers.get(header::IF_NONE_MATCH)?.to_str().ok()?;
-    tag.trim().trim_matches('"').parse().ok()
+/// The revisions of the entity tags a conditional read sends.
+fn held_revisions(headers: &HeaderMap) -> Vec<i64> {
+    let lists = headers.get_all(header::IF_NONE_MATCH);
+    let tags = lists.iter().filter_map(|list| list.to_str().ok());
+    tags.flat_map(|list| list.split(','))
+        .filter_map(|tag| {
+            tag.trim()
+                .trim_start_matches("W/")
+                .trim_matches('"')
+                .parse()
+                .ok()
+        })
+        .collect()
 }
 
 /// An answer under the entity tag of its revision.
-fn tagged(mut answer: Response, revision: u64) -> Response {
+fn tagged(mut answer: Response, revision: i64) -> Response {
     if let Ok(tag) = HeaderValue::from_str(&format!("\"{revision}\"")) {
         answer.headers_mut().insert(header::ETAG, tag);
     }
@@ -367,7 +381,7 @@ fn kinds_of(text: Option<&str>) -> crate::error::Result<Vec<models::OperationKin
         .collect()
 }
 
-async fn healthz() -> Response {
+pub(crate) async fn healthz() -> Response {
     (StatusCode::OK, "ok").into_response()
 }
 
@@ -410,44 +424,33 @@ async fn post_policy(State(s): State<AppState>, headers: HeaderMap, body: Bytes)
     .await
 }
 
-enum Snapshot {
-    NotModified(i64),
-    Full(Box<models::TenantPolicySnapshot>),
-}
-
 async fn get_snapshot(State(s): State<AppState>, headers: HeaderMap) -> Response {
     // The admin worker reconciles quota against the tenants' policies.
     admit_or_return!(s, headers, &[A, W]);
-    let held = held_revision(&headers);
-    let result = s
+    let (held, store) = (held_revisions(&headers), s.store.clone());
+    let polled = s
         .store
-        .read(move |tx| {
-            let (revision, generation) = tenants::revision(tx)?;
-            if held == Some(revision) {
-                return Ok(Snapshot::NotModified(generation));
-            }
-            Ok(Snapshot::Full(Box::new(tenants::snapshot(tx)?)))
-        })
+        .read(move |tx| store.policy_feed().poll(tx, &held))
         .await;
-    let generation_header =
-        |g: i64| HeaderValue::from_str(&g.to_string()).unwrap_or(HeaderValue::from_static("0"));
-    match result {
-        Ok(Snapshot::NotModified(generation)) => {
-            let mut r = StatusCode::NOT_MODIFIED.into_response();
-            r.headers_mut()
-                .insert(TEMPLATE_GENERATION_HEADER, generation_header(generation));
-            r
+    let (mut answer, generation) = match polled {
+        Ok(Poll::NotModified {
+            revision,
+            generation,
+        }) => {
+            let unchanged = StatusCode::NOT_MODIFIED.into_response();
+            (tagged(unchanged, revision), generation)
         }
-        Ok(Snapshot::Full(snapshot)) => {
-            let mut r = tagged(json(StatusCode::OK, &snapshot), snapshot.revision);
-            r.headers_mut().insert(
-                TEMPLATE_GENERATION_HEADER,
-                generation_header(i64::try_from(snapshot.template_generation).unwrap_or(0)),
-            );
-            r
-        }
-        Err(e) => error(&e),
-    }
+        Ok(Poll::Snapshot {
+            revision,
+            generation,
+            body,
+        }) => (tagged(encoded(body), revision), generation),
+        Err(e) => return error(&e),
+    };
+    answer
+        .headers_mut()
+        .insert(TEMPLATE_GENERATION_HEADER, HeaderValue::from(generation));
+    answer
 }
 
 async fn put_profile(
@@ -493,9 +496,7 @@ async fn put_profile_failure(
 // ---- nodes and tenures
 
 async fn get_nodes_snapshot(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    // The admin worker reaps lost nodes from it, and the collector reads the admitted
-    // incarnations it delivers condemnations to.
-    admit_or_return!(s, headers, &[A, W, C]);
+    admit_or_return!(s, headers, &[A, W]);
     respond(&s, Access::Read, |tx| nodes::snapshot(tx).map(Answer::ok)).await
 }
 
@@ -504,7 +505,9 @@ async fn get_nodes_watch(
     headers: HeaderMap,
     query: Result<Query<WatchQuery>, QueryRejection>,
 ) -> Response {
-    admit_or_return!(s, headers, &[A]);
+    // The admin worker reaps lost nodes from it, and the collector reads the admitted
+    // incarnations it delivers condemnations to.
+    admit_or_return!(s, headers, &[A, W, C]);
     let q = query_or_return!(query);
     let after = q.after.unwrap_or(0);
     let limit = page(q.limit);
@@ -514,10 +517,26 @@ async fn get_nodes_watch(
     .await
 }
 
-async fn post_contact(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn post_contacts(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     admit_or_return!(s, headers, &[W]);
-    let request = decode_or_return!(models::NodeContactRecord, body);
-    respond_empty(&s, Access::Write, move |tx| nodes::contact(tx, &request)).await
+    let request = decode_or_return!(models::NodeContacts, body);
+    respond(&s, Access::Write, move |tx| {
+        nodes::contacts(tx, &request).map(Answer::ok)
+    })
+    .await
+}
+
+async fn post_contacts_query(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    admit_or_return!(s, headers, &[W]);
+    let query = decode_or_return!(models::NodeContactQuery, body);
+    respond(&s, Access::Read, move |tx| {
+        nodes::last_contacts(tx, &query).map(Answer::ok)
+    })
+    .await
 }
 
 async fn post_registry_node(
@@ -776,11 +795,7 @@ async fn post_anchor_prune(State(s): State<AppState>, headers: HeaderMap, body: 
     admit_or_return!(s, headers, &[W]);
     let request = decode_or_return!(models::AnchorPruneRequest, body);
     respond(&s, Access::Write, move |tx| {
-        let answer = anchors::prune(tx, &request)?;
-        // The same pass drops the cluster operations that ended past their retention, by the
-        // same bound; an operation that has not ended is never dropped.
-        operations::prune(tx, operations::RETENTION_MS, i64::from(request.limit))?;
-        Ok(Answer::ok(answer))
+        retention::prune(tx, &request).map(Answer::ok)
     })
     .await
 }
@@ -1454,19 +1469,25 @@ where
 
 async fn get_toolkits(State(s): State<AppState>, headers: HeaderMap) -> Response {
     admit_or_return!(s, headers, &[A]);
-    let held = held_revision(&headers);
+    let held = held_revisions(&headers);
     let result = s
         .store
         .read(move |tx| {
-            if held.is_some() && held == Some(toolkits::revision(tx)?) {
-                return Ok(None);
+            if !held.is_empty() {
+                let revision = toolkits::revision(tx)?;
+                if held.contains(&revision) {
+                    return Ok(Err(revision));
+                }
             }
-            toolkits::catalog(tx).map(Some)
+            toolkits::catalog(tx).map(Ok)
         })
         .await;
     match result {
-        Ok(None) => StatusCode::NOT_MODIFIED.into_response(),
-        Ok(Some(catalog)) => tagged(json(StatusCode::OK, &catalog), catalog.revision),
+        Ok(Err(revision)) => tagged(StatusCode::NOT_MODIFIED.into_response(), revision),
+        Ok(Ok(catalog)) => {
+            let revision = i64::try_from(catalog.revision).unwrap_or(0);
+            tagged(json(StatusCode::OK, &catalog), revision)
+        }
         Err(e) => error(&e),
     }
 }

@@ -2,9 +2,8 @@
 //! transition owes (references, releases, notices, the handoff recovery), and the anchor reads.
 
 use agentrun_internal_api::models::{
-    AnchorCommand, AnchorPruneAnswer, AnchorPruneRequest, AnchorStateQuery, AnchorStates,
-    AnchorWrite, ArchivedAnchorCounts, NodeAnchorFence, NodeInstanceKey, SandboxAnchor,
-    SandboxAnchorSnapshot, TenantArchivedCount,
+    AnchorCommand, AnchorStateQuery, AnchorStates, AnchorWrite, ArchivedAnchorCounts,
+    NodeAnchorFence, NodeInstanceKey, SandboxAnchor, SandboxAnchorSnapshot, TenantArchivedCount,
 };
 
 use super::{
@@ -479,11 +478,8 @@ pub fn states(tx: &mut dyn Tx, query: &AnchorStateQuery) -> Result<AnchorStates>
 }
 
 /// Drops tombstones written longer ago than the retention, in bounded steps.
-pub fn prune(tx: &mut dyn Tx, request: &AnchorPruneRequest) -> Result<AnchorPruneAnswer> {
+pub fn prune(tx: &mut dyn Tx, retention_ms: i64, limit: i64) -> Result<u64> {
     let now = tx.now_ms()?;
-    let retention_ms = i64::try_from(request.retention_secs)
-        .unwrap_or(i64::MAX)
-        .saturating_mul(1000);
     let rows = tx.select(
         &Select::from(Table::Anchors)
             .when(Cond::NotNull("written_at"))
@@ -492,7 +488,7 @@ pub fn prune(tx: &mut dyn Tx, request: &AnchorPruneRequest) -> Result<AnchorPrun
                 Value::Int(now.saturating_sub(retention_ms)),
             ))
             .asc("written_at")
-            .limit(i64::from(request.limit))
+            .limit(limit)
             .lock(Lock::UpdateSkipLocked),
     )?;
     let mut pruned = 0u64;
@@ -501,5 +497,5 @@ pub fn prune(tx: &mut dyn Tx, request: &AnchorPruneRequest) -> Result<AnchorPrun
             pruned += 1;
         }
     }
-    Ok(AnchorPruneAnswer { pruned })
+    Ok(pruned)
 }

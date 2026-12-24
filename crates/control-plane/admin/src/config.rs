@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_internal_api::seal::SealKeys;
+use agentrun_tls::DialMode;
 use clap::Parser;
 
 use crate::error::{ConfigSnafu, Result};
@@ -39,9 +40,16 @@ pub struct Flags {
     /// The control store.
     #[arg(long, default_value = "http://127.0.0.1:2671")]
     pub store_url: String,
+    /// How the store is reached: `tls`, `loopback-cleartext` or `trusted-proxy`. The URL's scheme
+    /// says which where this is absent, and cleartext off the host needs `trusted-proxy`.
+    #[arg(long)]
+    pub store_transport: Option<DialMode>,
     /// An API server the warm controller and the migrator call; repeatable, at most 16 used.
     #[arg(long)]
     pub api_server_url: Vec<String>,
+    /// How the API servers are reached, as `--store-transport`.
+    #[arg(long)]
+    pub api_server_transport: Option<DialMode>,
     /// The master round's period.
     #[arg(long, default_value_t = 5)]
     pub interval_secs: u64,

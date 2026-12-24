@@ -6,6 +6,7 @@
 
 mod support;
 
+use agentrun_cp_store::logic::policy_feed::Poll;
 use agentrun_cp_store::logic::{nodes, templates, tenants};
 use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::{NodeRecord, WarmTemplateKind};
@@ -145,4 +146,101 @@ async fn catalog_changes_answer_the_names_marked_after_a_generation() {
     assert_eq!(rest.entries.len(), 1);
     assert_eq!(rest.entries[0].name, "n2");
     assert!(rest.next.is_none());
+}
+
+/// Puts `count` profiles of `t`'s template `name`, each with a source of its own.
+async fn put_profiles(h: &Harness, t: &str, names: std::ops::Range<usize>) {
+    for n in names {
+        let source = json!({"kind": "boot", "template": format!("{t}/base{n}")});
+        let profile = json!({"source": source, "count": 1, "budget": 1_000});
+        let path = format!("/internal/v1/tenants/{t}/warm-profiles/p{n}");
+        h.put(&path, API, profile).await.expect(200);
+    }
+}
+
+fn poll(h: &Harness, held: Option<i64>) -> (Poll, Reads) {
+    let store = h.store.clone();
+    let held: Vec<i64> = held.into_iter().collect();
+    counted(h, move |tx| store.policy_feed().poll(tx, &held))
+}
+
+#[tokio::test]
+async fn an_idle_policy_poll_reads_the_same_whatever_the_cell_holds() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    put_profiles(&h, &t, 0..1).await;
+    let revision = |poll: &Poll| match poll {
+        Poll::Snapshot { revision, .. } | Poll::NotModified { revision, .. } => *revision,
+    };
+    let (first, _) = poll(&h, None);
+    let held = revision(&first);
+    let (idle, few) = poll(&h, Some(held));
+    assert!(matches!(idle, Poll::NotModified { .. }), "{idle:?}");
+    put_profiles(&h, &t, 1..8).await;
+    let (changed, _) = poll(&h, Some(held));
+    assert!(matches!(changed, Poll::Snapshot { .. }));
+    let held = revision(&changed);
+    let (idle, many) = poll(&h, Some(held));
+    assert!(matches!(idle, Poll::NotModified { .. }));
+    assert_eq!(few.statements, many.statements);
+    assert_eq!(many.rows, few.rows, "no profile and no template is read");
+    // A template that no profile names changes nothing for a poller; one that a profile names
+    // makes one new snapshot, and every poller is sent the same one.
+    let other = registration_of(&t, "other", 1);
+    let made = h.post("/internal/v1/templates", API, other).await;
+    made.expect(201);
+    let (idle, _) = poll(&h, Some(held));
+    assert!(matches!(idle, Poll::NotModified { .. }), "{idle:?}");
+    let used = registration_of(&t, "base7", 2);
+    h.post("/internal/v1/templates", API, used)
+        .await
+        .expect(201);
+    let bodies: Vec<_> = (0..10)
+        .map(|_| match poll(&h, Some(held)).0 {
+            Poll::Snapshot { body, revision, .. } => (body.as_ptr() as usize, revision),
+            unchanged => panic!("{unchanged:?}"),
+        })
+        .collect();
+    assert!(bodies.iter().all(|one| *one == bodies[0]), "{bodies:?}");
+    // What is polled is what a reader without the memory finds.
+    let whole = h.read(tenants::snapshot).unwrap();
+    assert_eq!(whole.revision as i64, bodies[0].1);
+    let sent = h.get("/internal/v1/tenants/policies/snapshot", API).await;
+    assert_eq!(sent.expect(200), &serde_json::to_value(&whole).unwrap());
+}
+
+#[tokio::test]
+async fn a_conditional_read_takes_a_list_of_tags_and_always_answers_its_own() {
+    use tower::ServiceExt;
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    put_profiles(&h, &t, 0..1).await;
+    let ask = async |path: &str, tags: Option<&str>| {
+        let mut request = axum::http::Request::builder()
+            .uri(path)
+            .header("authorization", format!("Bearer {API}"));
+        if let Some(tags) = tags {
+            request = request.header("if-none-match", tags);
+        }
+        let request = request.body(axum::body::Body::empty()).unwrap();
+        let answer = h.app.clone().oneshot(request).await.unwrap();
+        let tag = answer.headers()["etag"].to_str().unwrap().to_owned();
+        (answer.status().as_u16(), tag)
+    };
+    for path in [
+        "/internal/v1/tenants/policies/snapshot",
+        "/internal/v1/toolkits",
+    ] {
+        let (status, tag) = ask(path, None).await;
+        assert_eq!(status, 200);
+        let lists = [
+            tag.clone(),
+            format!("\"999\", W/{tag}"),
+            format!("\"x\",{tag}"),
+        ];
+        for list in lists {
+            assert_eq!(ask(path, Some(&list)).await, (304, tag.clone()), "{list}");
+        }
+        assert_eq!(ask(path, Some("\"999\"")).await, (200, tag));
+    }
 }

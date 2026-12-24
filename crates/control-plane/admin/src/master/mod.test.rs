@@ -58,7 +58,7 @@ async fn a_step_that_fails_does_not_stop_the_next() {
     let rig = Rig::new();
     rig.hold().await;
     rig.store.state.lock().registry = vec![node_record("n1", 1, true)];
-    rig.store.state.lock().unavailable.insert("node_snapshot");
+    rig.store.state.lock().unavailable.insert("node_changes");
     let round = MasterRound::new(Arc::clone(&rig.ctx), Arc::new(Policies::default()));
     assert!(round.round().await.is_err(), "no registry, no round");
     rig.store.state.lock().unavailable.clear();

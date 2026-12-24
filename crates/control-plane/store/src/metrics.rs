@@ -44,6 +44,16 @@ pub enum CallAccess {
     Write,
 }
 
+/// What a connection to the store API came over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "transport")]
+pub enum Hop {
+    /// Mutual TLS.
+    Tls,
+    /// Cleartext.
+    Cleartext,
+}
+
 /// 12 edges from 100 µs to 10 s.
 pub const CALL_EDGES: [f64; 12] = [
     0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.05, 0.25, 1.0, 2.5, 10.0,
@@ -57,6 +67,11 @@ pub struct StoreMetrics {
     pub calls_total: Counter<CallOutcome, { CallOutcome::CARDINALITY }>,
     /// Transactions run again inside their call, by cause.
     pub reruns_total: Counter<RerunCause, { RerunCause::CARDINALITY }>,
+    /// Policy snapshots built: one for each change, however many poll for it.
+    pub policy_snapshots_total: Counter,
+    /// Connections accepted, by transport: what tells an operator that no caller is left on
+    /// cleartext before a permissive listener takes TLS only.
+    pub connections_total: Counter<Hop, { Hop::CARDINALITY }>,
     /// Each call's time from its admission to its answer, by access.
     #[metric(buckets = CALL_EDGES)]
     pub call_seconds: Histogram<12, CallAccess, { CallAccess::CARDINALITY }>,

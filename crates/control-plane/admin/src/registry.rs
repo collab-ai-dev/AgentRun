@@ -1,24 +1,74 @@
-//! The node registry as one read of the store found it: every incarnation, admitted or withdrawn.
+//! The node registry as the store's node feed tells it: every incarnation, admitted or withdrawn.
+//! The first read takes the feed from its beginning, a page at a time; each later one takes what
+//! changed, which in a quiet cell is nothing.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use agentrun_internal_api::models::{NodeInstanceKey, NodeRecord, NodeRegistrySnapshot};
+use agentrun_internal_api::models::{NodeInstanceKey, NodeRecord};
 
+use crate::error::CallResult;
 use crate::facts::NodeIdentity;
 use crate::nodes::NodeTarget;
+use crate::store::StoreApi;
 
-/// One read of the registry.
+/// The rows one read of the feed asks for.
+const FEED_PAGE: u32 = 256;
+
+/// The registry this process follows.
+#[derive(Debug, Default)]
+pub struct RegistryFeed {
+    held: tokio::sync::Mutex<Followed>,
+}
+
+#[derive(Debug, Default)]
+struct Followed {
+    registry: Arc<Registry>,
+    /// The revision the registry carries.
+    revision: u64,
+}
+
+impl RegistryFeed {
+    /// The registry with every change the store's horizon has passed. A read that fails changes
+    /// nothing: the next one goes on from the same revision.
+    pub async fn refresh<S: StoreApi>(&self, store: &S) -> CallResult<Arc<Registry>> {
+        let mut held = self.held.lock().await;
+        loop {
+            let batch = store.node_changes(held.revision, FEED_PAGE).await?;
+            if batch.current_revision < held.revision {
+                // The database went back, as after a restore: what was read from it is another
+                // history's.
+                tracing::warn!(
+                    held = held.revision,
+                    answered = batch.current_revision,
+                    "the node feed went back: reading the registry again from its beginning"
+                );
+                *held = Followed::default();
+                continue;
+            }
+            let more = batch.events.len() >= FEED_PAGE as usize;
+            if !batch.events.is_empty() {
+                let registry = Arc::make_mut(&mut held.registry);
+                for event in batch.events {
+                    let node = NodeIdentity::of(&event.node);
+                    registry.nodes.insert(node, event.node);
+                }
+            }
+            held.revision = batch.current_revision;
+            if !more {
+                return Ok(Arc::clone(&held.registry));
+            }
+        }
+    }
+}
+
+/// The registry at one revision.
 #[derive(Clone, Debug, Default)]
 pub struct Registry {
     nodes: BTreeMap<NodeIdentity, NodeRecord>,
 }
 
 impl Registry {
-    /// The registry of a snapshot.
-    pub fn of(snapshot: NodeRegistrySnapshot) -> Self {
-        Registry::from_records(snapshot.nodes)
-    }
-
     /// The registry of some rows.
     pub fn from_records(records: Vec<NodeRecord>) -> Self {
         Registry {
@@ -29,16 +79,9 @@ impl Registry {
         }
     }
 
-    fn key(instance: &NodeInstanceKey) -> NodeIdentity {
-        NodeIdentity {
-            node_id: instance.node_id.clone(),
-            instance_uid: instance.instance_uid,
-        }
-    }
-
     /// One incarnation's row.
     pub fn get(&self, instance: &NodeInstanceKey) -> Option<&NodeRecord> {
-        self.nodes.get(&Registry::key(instance))
+        self.nodes.get(&NodeIdentity::of_key(instance))
     }
 
     /// One incarnation's row by its identity.
@@ -96,3 +139,7 @@ impl Registry {
         self.nodes.values()
     }
 }
+
+#[cfg(test)]
+#[path = "registry.test.rs"]
+mod tests;

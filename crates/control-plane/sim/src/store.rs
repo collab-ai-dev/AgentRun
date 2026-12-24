@@ -15,8 +15,8 @@ use agentrun_cp_admin::store::{PolicyRead, StoreApi};
 use agentrun_cp_store::backend::sqlite::SqliteDatabase;
 use agentrun_cp_store::backend::{Access, Database, Lock, Row, Tx, Value};
 use agentrun_cp_store::logic::{
-    anchors, artifacts, evacuations, handoffs, nodes, notices, operations, page, templates,
-    tenants, tenures, toolkits,
+    anchors, artifacts, evacuations, handoffs, nodes, notices, operations, page, retention,
+    templates, tenants, tenures, toolkits,
 };
 use agentrun_cp_store::schema::Table;
 use agentrun_cp_store::{CallBounds, Store, StoreError};
@@ -26,13 +26,14 @@ use agentrun_internal_api::models::{
     AnchorWrite, ArchivedAnchorCounts, ArtifactReadyAnswer, ArtifactReadyOutcome,
     ArtifactReadyRequest, ArtifactSealRequest, Evacuation, EvacuationPage, EvacuationProgress,
     ExpiredOperationPage, HandoffRecoveryPage, InternalArtifactRecord, InternalOperationView,
-    NodeContactRecord, NodeNotice, NodeNoticeBatch, NodeNoticePage, NodeRecord,
-    NodeRegistrySnapshot, OperationEventBatch, OperationFailureRequest, OperationKind,
-    OperationLease, OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease,
-    ReapLeaseClaim, SandboxAnchor, SandboxAnchorSnapshot, StoreDistributedTemplates,
-    StoreTemplateRecord, StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord,
-    StoreWarmProfile, StoreWarmProfileSet, TenantPolicy, TenantPolicySnapshot, TenantRecord,
-    ToolkitFailRequest, ToolkitReadyRequest, ToolsReleases,
+    NodeContactQuery, NodeContactStates, NodeContacts, NodeContactsRecorded, NodeNotice,
+    NodeNoticeBatch, NodeNoticePage, NodeRecord, NodeRegistrySnapshot, NodeWatchBatch,
+    OperationEventBatch, OperationFailureRequest, OperationKind, OperationLease,
+    OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease, ReapLeaseClaim,
+    SandboxAnchor, SandboxAnchorSnapshot, StoreDistributedTemplates, StoreTemplateRecord,
+    StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord, StoreWarmProfile,
+    StoreWarmProfileSet, TenantPolicy, TenantPolicySnapshot, TenantRecord, ToolkitFailRequest,
+    ToolkitReadyRequest, ToolsReleases,
 };
 use agentrun_scheduling::NodeKey;
 use parking_lot::Mutex;
@@ -308,13 +309,22 @@ impl StoreApi for SimStore {
         lease
     }
 
-    async fn node_snapshot(&self) -> CallResult<NodeRegistrySnapshot> {
-        self.call("read the node registry", Access::Read, &nodes::snapshot)
+    async fn node_changes(&self, after: u64, limit: u32) -> CallResult<NodeWatchBatch> {
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
+        self.call("read the node registry", Access::Read, &|tx| {
+            nodes::watch(tx, after, i64::from(limit))
+        })
     }
 
-    async fn record_contact(&self, contact: &NodeContactRecord) -> CallResult<()> {
-        self.call("record a node's contact", Access::Write, &|tx| {
-            nodes::contact(tx, contact)
+    async fn record_contacts(&self, contacts: &NodeContacts) -> CallResult<NodeContactsRecorded> {
+        self.call("record contacts", Access::Write, &|tx| {
+            nodes::contacts(tx, contacts)
+        })
+    }
+
+    async fn last_contacts(&self, query: &NodeContactQuery) -> CallResult<NodeContactStates> {
+        self.call("read the last contacts", Access::Read, &|tx| {
+            nodes::last_contacts(tx, query)
         })
     }
 
@@ -453,9 +463,7 @@ impl StoreApi for SimStore {
 
     async fn prune(&self, request: &AnchorPruneRequest) -> CallResult<AnchorPruneAnswer> {
         self.call("prune tombstones", Access::Write, &|tx| {
-            let answer = anchors::prune(tx, request)?;
-            operations::prune(tx, operations::RETENTION_MS, i64::from(request.limit))?;
-            Ok(answer)
+            retention::prune(tx, request)
         })
     }
 

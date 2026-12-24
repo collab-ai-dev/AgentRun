@@ -17,9 +17,9 @@
 use agentrun_cp_derived::{DeadlineEntry, DeadlineView};
 use agentrun_internal_api::models::{
     AbsentAnchorExpectation, ActiveAnchorExpectation, AnchorCommand, AnchorExpectation,
-    DeleteAnchorCommand, DeletedReason, InternalErrorCode, NodeAnchorFence, NodeContactRecord,
-    NodeInstanceKey, NodeProbe, NodeRecord, SandboxAnchor, absent_anchor_expectation,
-    active_anchor_expectation, delete_anchor_command, node_probe,
+    DeleteAnchorCommand, DeletedReason, InternalErrorCode, NodeAnchorFence, NodeContactQuery,
+    NodeContactState, NodeInstanceKey, NodeProbe, NodeRecord, SandboxAnchor,
+    absent_anchor_expectation, active_anchor_expectation, delete_anchor_command, node_probe,
 };
 use ahash::AHashMap;
 
@@ -28,13 +28,22 @@ use crate::error::Result;
 use crate::facts::{FactView, NodeIdentity, NodeView, Probe};
 use crate::join::join_all;
 use crate::master::RoundFacts;
-use crate::metrics::ProbeOutcome;
+use crate::master::contact::{CONTACTS_MAX, write_contacts};
+use crate::metrics::{ProbeOutcome, Target};
 use crate::registry::Registry;
 use crate::store::StoreApi;
 use crate::tenure::Held;
 
-/// The admitted nodes silent for `evict_after_ms` at `now_ms`.
-pub fn suspects(
+/// A node whose silence the store confirmed, and the contact the decision about it saw.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Suspect {
+    pub record: NodeRecord,
+    pub last_contact_at: i64,
+}
+
+/// The admitted nodes this worker heard nothing of for `evict_after_ms` at `now_ms`. Another
+/// worker may have: the store knows ([`confirmed`]).
+pub fn silent(
     registry: &Registry,
     views: &[NodeView],
     observer_resumed_at_ms: i64,
@@ -51,11 +60,27 @@ pub fn suspects(
                 .find(|v| v.node == node)
                 .and_then(|v| v.last_frame_ms)
                 .unwrap_or(0);
-            let since = record
-                .last_contact_at
-                .max(heard)
-                .max(observer_resumed_at_ms);
-            now_ms.saturating_sub(since) >= evict_after_ms
+            now_ms.saturating_sub(heard.max(observer_resumed_at_ms)) >= evict_after_ms
+        })
+        .collect()
+}
+
+/// The silent nodes whose last contact in the store is as old, and that are still admitted.
+pub fn confirmed(
+    silent: Vec<NodeRecord>,
+    states: &[NodeContactState],
+    now_ms: i64,
+    evict_after_ms: i64,
+) -> Vec<Suspect> {
+    silent
+        .into_iter()
+        .filter_map(|record| {
+            let state = states.iter().find(|s| s.instance == record.instance)?;
+            let old = now_ms.saturating_sub(state.last_contact_at) >= evict_after_ms;
+            (state.admitted && old).then_some(Suspect {
+                record,
+                last_contact_at: state.last_contact_at,
+            })
         })
         .collect()
 }
@@ -116,7 +141,7 @@ pub fn expectation(
 /// The tombstone of one expired sandbox on an unreachable node.
 pub fn tombstone(
     expect: AnchorExpectation,
-    record: &NodeRecord,
+    suspect: &Suspect,
     entry: &DeadlineEntry,
     probed_at_ms: i64,
     cell_id: &str,
@@ -127,16 +152,16 @@ pub fn tombstone(
         expect,
         reason: DeletedReason::Expired,
         operation_id: None,
-        source: Some(record.instance.clone()),
+        source: Some(suspect.record.instance.clone()),
         restore_spec: None,
         expires_at: entry.expiry_bucket_ms,
         node_fence: Some(NodeAnchorFence {
-            instance: record.instance.clone(),
+            instance: suspect.record.instance.clone(),
             probe: NodeProbe {
                 probed_at: probed_at_ms,
                 outcome: node_probe::Outcome::Unreachable,
             },
-            last_contact_at: record.last_contact_at,
+            last_contact_at: suspect.last_contact_at,
             cell_id: cell_id.to_owned(),
             reap_fence: fence,
         }),
@@ -154,40 +179,50 @@ pub async fn run<P: Ports>(
     let now = ctx.now_ms();
     let views = ctx.facts.views();
     let evict_ms = i64::try_from(s.evict_after.as_millis()).unwrap_or(i64::MAX);
-    let suspects = suspects(registry, &views, held.observer_resumed_at_ms, now, evict_ms);
+    let silent = silent(registry, &views, held.observer_resumed_at_ms, now, evict_ms);
+    // The registry says nothing of contacts: the store is asked, for these few nodes only. In a
+    // healthy cell there are none.
+    let mut states = Vec::new();
+    for batch in silent.chunks(CONTACTS_MAX) {
+        let instances = batch.iter().map(|record| record.instance.clone()).collect();
+        let query = NodeContactQuery { instances };
+        match ctx.store.last_contacts(&query).await {
+            Ok(answer) => states.extend(answer.contacts),
+            Err(error) => {
+                ctx.metrics.call_failures_total.with(Target::Store).inc();
+                tracing::debug!(%error, "the silent nodes' contacts could not be read");
+            }
+        }
+    }
+    let suspects = confirmed(silent, &states, now, evict_ms);
     if suspects.is_empty() {
         return Ok(0);
     }
     // Every suspect is probed before the first tombstone.
     let probes = futures_join(ctx, &suspects).await;
     let mut failed = Vec::new();
-    for (record, probe) in suspects.iter().zip(probes) {
+    let mut answered = Vec::new();
+    for (suspect, probe) in suspects.iter().zip(probes) {
+        let node = NodeIdentity::of(&suspect.record);
         match probe {
             Probe::Answered { at_ms } => {
                 ctx.metrics.probes_total.with(ProbeOutcome::Answered).inc();
-                let contact = NodeContactRecord {
-                    instance: record.instance.clone(),
-                    cell_id: ctx.tenure.cell_id().to_owned(),
-                    fence: held.fence,
-                    observed_at: at_ms,
-                };
-                if let Err(error) = ctx.store.record_contact(&contact).await {
-                    tracing::debug!(error = %error, "a probed node's contact was not written");
-                }
+                answered.push((node, at_ms));
             }
             Probe::Unreachable { probed_at_ms } => {
                 ctx.metrics
                     .probes_total
                     .with(ProbeOutcome::Unreachable)
                     .inc();
-                facts.unreachable.insert(NodeIdentity::of(record));
-                failed.push((record.clone(), probed_at_ms));
+                facts.unreachable.insert(node);
+                failed.push((suspect.clone(), probed_at_ms));
             }
             Probe::NoStream => {
                 ctx.metrics.probes_total.with(ProbeOutcome::NoStream).inc();
             }
         }
     }
+    write_contacts(ctx, held, &answered).await;
     let admitted = registry.admitted_records().len();
     if halted(
         failed.len(),
@@ -205,7 +240,8 @@ pub async fn run<P: Ports>(
     }
     let snapshot_ms = i64::try_from(s.snapshot_interval.as_millis()).unwrap_or(30_000);
     let mut written = 0usize;
-    'nodes: for (record, probed_at_ms) in failed {
+    'nodes: for (suspect, probed_at_ms) in failed {
+        let record = &suspect.record;
         let instance = record.instance.instance_uid.to_string();
         let DeadlineView::Known { entries, .. } = ctx
             .deadlines
@@ -231,7 +267,7 @@ pub async fn run<P: Ports>(
             };
             let command = tombstone(
                 expect,
-                &record,
+                &suspect,
                 &entry,
                 probed_at_ms,
                 ctx.tenure.cell_id(),
@@ -251,10 +287,10 @@ pub async fn run<P: Ports>(
     Ok(written)
 }
 
-async fn futures_join<P: Ports>(ctx: &Context<P>, suspects: &[NodeRecord]) -> Vec<Probe> {
+async fn futures_join<P: Ports>(ctx: &Context<P>, suspects: &[Suspect]) -> Vec<Probe> {
     let timeout = ctx.settings.probe_timeout;
-    let probes = suspects.iter().map(|r| {
-        let node = NodeIdentity::of(r);
+    let probes = suspects.iter().map(|suspect| {
+        let node = NodeIdentity::of(&suspect.record);
         async move { ctx.facts.probe(&node, timeout).await }
     });
     join_all(probes).await

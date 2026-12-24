@@ -971,6 +971,7 @@ create_wait_timeout_secs = 30
 
 [store]
 url = "{STORE}"
+transport = "trusted-proxy"
 token_file = "/s/store"
 
 [ticket]

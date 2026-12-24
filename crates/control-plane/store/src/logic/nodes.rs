@@ -2,10 +2,11 @@
 //! feeds: the snapshot and the watch.
 
 use agentrun_internal_api::models::{
-    NodeContactRecord, NodeRecord, NodeRegistrySnapshot, NodeWatchBatch, NodeWatchEvent,
+    NodeContactQuery, NodeContactState, NodeContactStates, NodeContacts, NodeContactsRecorded,
+    NodeRecord, NodeRegistrySnapshot, NodeWatchBatch, NodeWatchEvent,
 };
 
-use super::{from_json, instance_text, node_key, tenures, to_json};
+use super::{from_json, instance_text, tenures, to_json};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, refuse};
 use crate::schema::Table;
@@ -17,12 +18,16 @@ const RETIRED: &str = "retired";
 fn record_of(row: &Row) -> Result<NodeRecord> {
     let mut record: NodeRecord = from_json("node", row.text("body")?)?;
     record.admitted = row.int("admitted")? == 1;
-    record.last_contact_at = row.int("last_contact_at")?;
     record.updated_at = row.int("updated_at")?;
     Ok(record)
 }
 
-fn row_of(record: &NodeRecord, withdrawal: Option<&str>, stamp: i64) -> Result<Row> {
+fn row_of(
+    record: &NodeRecord,
+    withdrawal: Option<&str>,
+    last_contact_at: i64,
+    stamp: i64,
+) -> Result<Row> {
     Row::new(
         Table::Nodes,
         vec![
@@ -31,7 +36,7 @@ fn row_of(record: &NodeRecord, withdrawal: Option<&str>, stamp: i64) -> Result<R
             Value::text(&record.node_tag),
             Value::from(record.admitted),
             Value::opt_text(withdrawal),
-            Value::Int(record.last_contact_at),
+            Value::Int(last_contact_at),
             Value::Int(record.updated_at),
             Value::Int(stamp),
             Value::text(to_json("node", record)?),
@@ -86,9 +91,11 @@ pub fn register(tx: &mut dyn Tx, record: &NodeRecord) -> Result<NodeRecord> {
             .lock(Lock::Update),
     )?;
     let now = tx.now_ms()?;
-    let stamp = tx.stamp()?;
     let instance = instance_text(&record.instance.instance_uid);
-    let mut existing: Option<NodeRecord> = None;
+    let mut stored = record.clone();
+    stored.admitted = true;
+    let mut held = None;
+    let mut replaced = Vec::new();
     for row in &rows {
         if row.text("instance_uid")? == instance {
             if let Some(reason) = row.opt_text("withdrawal")? {
@@ -97,29 +104,48 @@ pub fn register(tx: &mut dyn Tx, record: &NodeRecord) -> Result<NodeRecord> {
                     format!("incarnation {instance} of {node_id} is withdrawn ({reason})"),
                 );
             }
-            existing = Some(record_of(row)?);
-            continue;
-        }
-        if row.int("admitted")? == 1 {
-            let mut other = record_of(row)?;
-            other.admitted = false;
-            other.updated_at = now;
-            tx.update(&row_of(&other, Some(REPLACED), stamp)?)?;
+            held = Some(row);
+        } else if row.int("admitted")? == 1 {
+            replaced.push(row);
         }
     }
-    let mut stored = record.clone();
-    stored.admitted = true;
+    if let (Some(row), true) = (held, replaced.is_empty()) {
+        // The node says again what the registry holds: it was heard of, and no reader of the feed
+        // is told of a change that is none.
+        let before = record_of(row)?;
+        stored.updated_at = before.updated_at;
+        if stored == before {
+            heard(tx, &[(Value::text(&instance), now)])?;
+            return Ok(before);
+        }
+    }
+    let stamp = tx.stamp()?;
+    for row in replaced {
+        let mut other = record_of(row)?;
+        other.admitted = false;
+        other.updated_at = now;
+        let last_contact_at = row.int("last_contact_at")?;
+        tx.update(&row_of(&other, Some(REPLACED), last_contact_at, stamp)?)?;
+    }
     stored.updated_at = now;
-    stored.last_contact_at = existing
-        .as_ref()
-        .map_or(now, |e| e.last_contact_at.max(now));
-    let row = row_of(&stored, None, stamp)?;
-    if existing.is_some() {
+    let last_contact_at = held
+        .map(|row| row.int("last_contact_at"))
+        .transpose()?
+        .map_or(now, |last| last.max(now));
+    let row = row_of(&stored, None, last_contact_at, stamp)?;
+    if held.is_some() {
         tx.update(&row)?;
     } else {
         tx.insert(&row)?;
     }
     Ok(stored)
+}
+
+/// Raises the contact times of incarnations, by their instance. It moves no stamp: a contact
+/// is no change of the registry, and the feed of an idle cell stays quiet.
+fn heard(tx: &mut dyn Tx, contacts: &[(Value, i64)]) -> Result<()> {
+    tx.raise(Table::Nodes, "instance_uid", "last_contact_at", contacts)
+        .map(drop)
 }
 
 /// Retires one exact incarnation for good.
@@ -139,37 +165,109 @@ pub fn retire(tx: &mut dyn Tx, node_id: &str, instance_uid: &str) -> Result<Node
     record.admitted = false;
     record.updated_at = tx.now_ms()?;
     let stamp = tx.stamp()?;
-    tx.update(&row_of(&record, Some(RETIRED), stamp)?)?;
+    let last_contact_at = row.int("last_contact_at")?;
+    tx.update(&row_of(&record, Some(RETIRED), last_contact_at, stamp)?)?;
     Ok(record)
 }
 
-/// Records that evidence was taken from a node, under the reap tenure's fence.
-pub fn contact(tx: &mut dyn Tx, contact: &NodeContactRecord) -> Result<()> {
-    tenures::check_fence(tx, &contact.cell_id, contact.fence, None)?;
-    let Some(row) = tx.get(Table::Nodes, &node_key(&contact.instance), Lock::Update)? else {
-        return refuse(
-            Refusal::NotFound,
-            format!(
-                "no incarnation {} of {}",
-                contact.instance.instance_uid, contact.instance.node_id
-            ),
-        );
-    };
-    if row.int("admitted")? != 1 {
-        return refuse(Refusal::LifecycleConflict, "the incarnation is withdrawn");
-    }
+/// Records that evidence was taken from nodes, under the reap tenure's fence, and answers the
+/// incarnations the registry does not admit. One batch is a fixed number of statements.
+pub fn contacts(tx: &mut dyn Tx, request: &NodeContacts) -> Result<NodeContactsRecorded> {
+    tenures::check_fence(tx, &request.cell_id, request.fence, None)?;
     let now = tx.now_ms()?;
-    let observed = contact.observed_at.min(now);
-    let mut record = record_of(&row)?;
-    if observed <= record.last_contact_at {
-        return Ok(());
+    // Locked in the order of the key, so that two writers never wait in a circle.
+    let instances = request.contacts.iter();
+    let admitted = tx.pluck(
+        &Select::from(Table::Nodes)
+            .when(Cond::In(
+                "instance_uid",
+                instances
+                    .map(|c| Value::text(instance_text(&c.instance.instance_uid)))
+                    .collect(),
+            ))
+            .when(Cond::Eq("admitted", Value::Int(1)))
+            .asc("node_id")
+            .asc("instance_uid")
+            .lock(Lock::Update),
+        "instance_uid",
+    )?;
+    let mut observed = Vec::with_capacity(admitted.len());
+    let mut not_admitted = Vec::new();
+    for contact in &request.contacts {
+        let instance = Value::text(instance_text(&contact.instance.instance_uid));
+        if admitted.contains(&instance) {
+            observed.push((instance, contact.observed_at.min(now)));
+        } else {
+            not_admitted.push(contact.instance.clone());
+        }
     }
-    record.last_contact_at = observed;
-    record.updated_at = now;
-    let stamp = tx.stamp()?;
-    let withdrawal = row.opt_text("withdrawal")?.map(str::to_owned);
-    tx.update(&row_of(&record, withdrawal.as_deref(), stamp)?)?;
-    Ok(())
+    heard(tx, &observed)?;
+    Ok(NodeContactsRecorded { not_admitted })
+}
+
+/// When each of these incarnations was last heard of: what a decision about a silent node is
+/// made from, since the feed does not carry it.
+pub fn last_contacts(tx: &mut dyn Tx, query: &NodeContactQuery) -> Result<NodeContactStates> {
+    let instances = query.instances.iter();
+    let rows = tx.select(
+        &Select::from(Table::Nodes)
+            .when(Cond::In(
+                "instance_uid",
+                instances
+                    .map(|i| Value::text(instance_text(&i.instance_uid)))
+                    .collect(),
+            ))
+            .asc("node_id")
+            .asc("instance_uid"),
+    )?;
+    let contacts = rows
+        .iter()
+        .map(|row| {
+            Ok(NodeContactState {
+                instance: record_of(row)?.instance,
+                admitted: row.int("admitted")? == 1,
+                last_contact_at: row.int("last_contact_at")?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(NodeContactStates { contacts })
+}
+
+/// How long a replaced incarnation stays in the registry.
+pub const REPLACED_RETENTION_MS: i64 = 7 * 86_400_000;
+
+/// Drops at most `limit` incarnations that another of their node replaced longer ago than the
+/// retention and that nothing names any more; answers how many. An incarnation an operator
+/// retired stays: its row is what keeps it from being admitted again.
+pub fn prune(tx: &mut dyn Tx, limit: i64) -> Result<u64> {
+    let before = tx.now_ms()?.saturating_sub(REPLACED_RETENTION_MS);
+    let rows = tx.select(
+        &Select::from(Table::Nodes)
+            .when(Cond::Eq("withdrawal", Value::text(REPLACED)))
+            .when(Cond::Lt("updated_at", Value::Int(before)))
+            .asc("updated_at")
+            .limit(limit)
+            .lock(Lock::UpdateSkipLocked),
+    )?;
+    let mut dropped = 0;
+    for row in rows {
+        let [node, instance] = [row.text("node_id")?, row.text("instance_uid")?].map(Value::text);
+        let owned = Select::from(Table::Anchors)
+            .when(Cond::Eq("owner_node", node.clone()))
+            .when(Cond::Eq("owner_instance", instance.clone()))
+            .limit(1);
+        let evacuated = Select::from(Table::Evacuations)
+            .when(Cond::Eq("node_id", node))
+            .when(Cond::Eq("instance_uid", instance))
+            .limit(1);
+        if tx.pluck(&owned, "sandbox_id")?.is_empty()
+            && tx.pluck(&evacuated, "node_id")?.is_empty()
+            && tx.delete(Table::Nodes, &row.key())?
+        {
+            dropped += 1;
+        }
+    }
+    Ok(dropped)
 }
 
 /// Every node row, and the horizon as the cursor a watch starts from.

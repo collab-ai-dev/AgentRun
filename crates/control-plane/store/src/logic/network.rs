@@ -11,7 +11,7 @@ use agentrun_network_policy::CanonicalPolicy;
 
 use super::{from_json, to_json};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{Refusal, Result, refuse, tell};
 use crate::schema::Table;
 
 /// Versions one tenant holds at most.
@@ -26,7 +26,7 @@ pub fn digest_of(document: &NetworkPolicyDocument) -> Result<String> {
     let json = to_json("network policy", document)?;
     match CanonicalPolicy::from_json(json.as_bytes()) {
         Ok(policy) => Ok(policy.digest().to_string()),
-        Err(e) => refuse(
+        Err(e) => tell(
             Refusal::InvalidRequest,
             format!("the network policy is invalid: {e}"),
         ),

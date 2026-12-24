@@ -138,15 +138,27 @@
    }
   },
   {
-   "path": "/internal/v1/nodes/contact",
+   "path": "/internal/v1/nodes/contacts",
    "method": "POST",
-   "summary": "Record that evidence was taken from this node, under a reap tenure",
+   "summary": "Record that evidence was taken from these nodes, under a reap tenure. A contact moves no node in the node watch",
    "credential": [
     "internalBearer"
    ],
-   "request": "NodeContactRecord",
+   "request": "NodeContacts",
    "answers": {
-    "204": null
+    "200": "NodeContactsRecorded"
+   }
+  },
+  {
+   "path": "/internal/v1/nodes/contacts:query",
+   "method": "POST",
+   "summary": "Read when these node incarnations were last heard of",
+   "credential": [
+    "internalBearer"
+   ],
+   "request": "NodeContactQuery",
+   "answers": {
+    "200": "NodeContactStates"
    }
   },
   {
@@ -1394,7 +1406,7 @@
   {
    "path": "/internal/v1/anchors/prune",
    "method": "POST",
-   "summary": "Drop the tombstones written longer ago than a retention",
+   "summary": "Drop the rows kept longer than their retention, one bounded step of each kind",
    "credential": [
     "internalBearer"
    ],
@@ -2139,13 +2151,19 @@
    "type": "object",
    "additionalProperties": false,
    "required": [
-    "pruned"
+    "pruned",
+    "more"
    ],
    "properties": {
     "pruned": {
      "type": "integer",
      "format": "int64",
-     "minimum": 0
+     "minimum": 0,
+     "description": "The tombstones dropped"
+    },
+    "more": {
+     "type": "boolean",
+     "description": "Whether the pass stopped at its limit for some kind of row"
     }
    }
   },
@@ -7528,19 +7546,85 @@
     }
    }
   },
-  "NodeContactRecord": {
+  "NodeContact": {
    "type": "object",
    "additionalProperties": false,
    "required": [
     "instance",
-    "cell_id",
-    "fence",
     "observed_at"
    ],
    "properties": {
     "instance": {
      "$ref": "#/$defs/NodeInstanceKey"
     },
+    "observed_at": {
+     "type": "integer",
+     "format": "int64"
+    }
+   }
+  },
+  "NodeContactQuery": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "instances"
+   ],
+   "properties": {
+    "instances": {
+     "type": "array",
+     "maxItems": 1024,
+     "items": {
+      "$ref": "#/$defs/NodeInstanceKey"
+     }
+    }
+   }
+  },
+  "NodeContactState": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "instance",
+    "admitted",
+    "last_contact_at"
+   ],
+   "properties": {
+    "instance": {
+     "$ref": "#/$defs/NodeInstanceKey"
+    },
+    "admitted": {
+     "type": "boolean"
+    },
+    "last_contact_at": {
+     "type": "integer",
+     "format": "int64"
+    }
+   }
+  },
+  "NodeContactStates": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "contacts"
+   ],
+   "properties": {
+    "contacts": {
+     "type": "array",
+     "description": "One entry for each incarnation asked for that is in the registry.",
+     "items": {
+      "$ref": "#/$defs/NodeContactState"
+     }
+    }
+   }
+  },
+  "NodeContacts": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "cell_id",
+    "fence",
+    "contacts"
+   ],
+   "properties": {
     "cell_id": {
      "type": "string"
     },
@@ -7549,9 +7633,28 @@
      "format": "int64",
      "minimum": 1
     },
-    "observed_at": {
-     "type": "integer",
-     "format": "int64"
+    "contacts": {
+     "type": "array",
+     "maxItems": 1024,
+     "items": {
+      "$ref": "#/$defs/NodeContact"
+     }
+    }
+   }
+  },
+  "NodeContactsRecorded": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "not_admitted"
+   ],
+   "properties": {
+    "not_admitted": {
+     "type": "array",
+     "description": "The incarnations whose contact was not recorded, since the registry does not admit them.",
+     "items": {
+      "$ref": "#/$defs/NodeInstanceKey"
+     }
     }
    }
   },
@@ -9280,7 +9383,6 @@
     "fact_address",
     "admitted",
     "beat_interval_secs",
-    "last_contact_at",
     "updated_at",
     "catalog",
     "capabilities",
@@ -9327,13 +9429,10 @@
      "maximum": 300,
      "description": "Declared by the admitted node and validated against the cell placement freshness policy."
     },
-    "last_contact_at": {
-     "type": "integer",
-     "format": "int64"
-    },
     "updated_at": {
      "type": "integer",
-     "format": "int64"
+     "format": "int64",
+     "description": "When the row last changed. A contact does not change it (see NodeContactState)."
     },
     "catalog": {
      "$ref": "#/$defs/NodeResourceCatalog"
@@ -9369,6 +9468,10 @@
     },
     "rootfs": {
      "$ref": "#/$defs/QualifiedRootfsRealizations"
+    },
+    "peer": {
+     "description": "The remote process's peer endpoint, where it serves its peers; left out where it serves none. A handoff's target imports the closure from the source by it, and the cell's range members name it.",
+     "$ref": "#/$defs/NodePeerEndpoint"
     }
    }
   },

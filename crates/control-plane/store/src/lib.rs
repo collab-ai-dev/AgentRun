@@ -19,6 +19,7 @@ pub mod maintenance;
 pub mod metrics;
 pub mod policy;
 pub mod schema;
+pub mod serve;
 
 pub use call::{CallBounds, Store};
 pub use error::{Refusal, StoreError};

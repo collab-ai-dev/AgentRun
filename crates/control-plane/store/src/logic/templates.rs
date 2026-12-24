@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use super::{artifacts, copies, from_json, to_json, tools};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, UnprovenSnafu, refuse};
+use crate::error::{Refusal, Result, UnprovenSnafu, refuse, tell};
 use crate::schema::Table;
 
 /// Startup checkpoints one version holds at most.
@@ -213,12 +213,9 @@ fn parse_reference(reference: &str) -> Option<(&str, &str, Option<i64>)> {
     }
 }
 
-/// The stamp of the name a template reference names, at or below the horizon.
-pub fn mark_of_reference(tx: &mut dyn Tx, reference: &str, horizon: i64) -> Result<Option<i64>> {
-    let Some((owner, name, _)) = parse_reference(reference) else {
-        return Ok(None);
-    };
-    Ok(mark(tx, owner, name)?.filter(|stamp| *stamp <= horizon))
+/// The owner and the name a reference of a registered template holds.
+pub fn name_of(reference: &str) -> Option<(&str, &str)> {
+    parse_reference(reference).map(|(owner, name, _)| (owner, name))
 }
 
 /// One version, as its row holds it.
@@ -408,7 +405,7 @@ fn sharing_allows(tx: &mut dyn Tx, owner: &str, published: bool, grants: &[Strin
     if allowed {
         Ok(())
     } else {
-        refuse(
+        tell(
             Refusal::Forbidden,
             "the owner's sharing policy does not allow this audience",
         )
@@ -466,7 +463,7 @@ fn check_held(
     // An assigned name states no bytes: no copy shows that the owner holds it.
     let shown = |name: &&String| own.contains(name.as_str()) && name.starts_with("sha256:");
     if let Some(name) = unreadable.iter().find(|name| !shown(name)) {
-        return refuse(
+        return tell(
             Refusal::Forbidden,
             format!("the registration brings no copy of object {name} that shows its bytes"),
         );
@@ -507,14 +504,14 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         );
     }
     if grants.iter().any(|g| g == owner) {
-        return refuse(
+        return tell(
             Refusal::InvalidRequest,
             "the owner is never in its own grants",
         );
     }
     let drive = match &request.startup {
         Some(startup) if startup.tools_drive_digest.is_none() => {
-            return refuse(
+            return tell(
                 Refusal::InvalidRequest,
                 "the startup checkpoint names no tools drive",
             );
@@ -581,7 +578,7 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         None => 1,
     };
     if version > i64::from(u32::MAX) {
-        return refuse(Refusal::LifecycleConflict, "the name's versions are spent");
+        return tell(Refusal::LifecycleConflict, "the name's versions are spent");
     }
     if tx
         .get(
@@ -752,7 +749,7 @@ fn put_startup(
         );
     }
     if artifact.state != "ready" {
-        return refuse(
+        return tell(
             Refusal::LifecycleConflict,
             "the startup checkpoint is not ready",
         );
@@ -761,7 +758,7 @@ fn put_startup(
     if let (Some(booted), Some(pinned)) = (&startup.tools_drive_digest, pinned)
         && booted != pinned
     {
-        return refuse(
+        return tell(
             Refusal::LifecycleConflict,
             format!(
                 "the checkpoint's guest booted {booted}, and the version is pinned to {pinned}"
@@ -778,7 +775,7 @@ fn put_startup(
         }
     }
     if existing.is_none() && rows.len() >= STARTUPS_MAX {
-        return refuse(
+        return tell(
             Refusal::LifecycleConflict,
             format!("a version holds at most {STARTUPS_MAX} startup checkpoints"),
         );
@@ -1238,7 +1235,7 @@ pub fn distribute(
             let distributed =
                 tx.count(Table::TemplateNames, &[Cond::NotNull("distribution_level")])?;
             if distributed >= DISTRIBUTED_MAX {
-                return refuse(
+                return tell(
                     Refusal::QuotaExceeded,
                     format!("the cell distributes at most {DISTRIBUTED_MAX} templates"),
                 );

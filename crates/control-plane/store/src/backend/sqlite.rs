@@ -482,6 +482,27 @@ impl Engine for SqliteTx<'_> {
         }
         Ok(inserted)
     }
+
+    fn raise_rows(
+        &mut self,
+        table: Table,
+        key: &'static str,
+        column: &'static str,
+        to: &[(Value, i64)],
+    ) -> Result<u64> {
+        self.statements += 1;
+        let sql = format!(
+            "UPDATE {} SET {column} = ?2 WHERE {key} = ?1 AND {column} < ?2",
+            table.def().name,
+        );
+        let mut stmt = self.conn.prepare_cached(&sql).map_err(classify)?;
+        let mut raised = 0;
+        for (key, high) in to {
+            let bound = [key, &Value::Int(*high)];
+            raised += stmt.execute(params_from_iter(bound)).map_err(classify)? as u64;
+        }
+        Ok(raised)
+    }
 }
 
 #[cfg(test)]

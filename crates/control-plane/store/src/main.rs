@@ -6,7 +6,6 @@
 
 use agentrun_allocator as _;
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -16,17 +15,19 @@ use agentrun_cp_store::config::{self, BackendSettings, DatabaseFlags, MetricsFla
 use agentrun_cp_store::http::{self, AppState, Tokens};
 use agentrun_cp_store::logic::Limits;
 use agentrun_cp_store::metrics::METRICS;
+use agentrun_cp_store::serve::ListenFlags;
 use agentrun_cp_store::{CallBounds, Store};
 use agentrun_metrics::{Exporter, Registry};
+use agentrun_tls::HopIdentity;
 use clap::Parser;
 
 /// The control store.
 #[derive(Debug, Parser)]
 #[command(name = "agentrun-store", version)]
 struct Flags {
-    /// Where the store API listens.
-    #[arg(long, default_value = "127.0.0.1:2671")]
-    listen: SocketAddr,
+    /// The listeners and the transport.
+    #[command(flatten)]
+    listen: ListenFlags,
     /// The database.
     #[command(flatten)]
     database: DatabaseFlags,
@@ -44,17 +45,17 @@ struct Flags {
     #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(i64).range(1..=1024))]
     max_open_operations: i64,
     /// The API server role's token file.
-    #[arg(long)]
-    api_server_token_file: PathBuf,
+    #[arg(long, required_unless_present = "install_secrets")]
+    api_server_token_file: Option<PathBuf>,
     /// The admin worker role's token file.
-    #[arg(long)]
-    admin_worker_token_file: PathBuf,
+    #[arg(long, required_unless_present = "install_secrets")]
+    admin_worker_token_file: Option<PathBuf>,
     /// The collector role's token file.
-    #[arg(long)]
-    collector_token_file: PathBuf,
+    #[arg(long, required_unless_present = "install_secrets")]
+    collector_token_file: Option<PathBuf>,
     /// The scraper role's token file.
-    #[arg(long)]
-    scraper_token_file: PathBuf,
+    #[arg(long, required_unless_present = "install_secrets")]
+    scraper_token_file: Option<PathBuf>,
     /// The files the metrics are written to.
     #[command(flatten)]
     metrics: MetricsFlags,
@@ -64,6 +65,13 @@ struct Flags {
     /// Checks the flags and the files they name, then exits without opening the database.
     #[arg(long)]
     check: bool,
+    /// Copy the secrets of a mounted Secret into `--into` as files this process takes, and exit;
+    /// reads nothing else. For the init container of a pod.
+    #[arg(long, value_name = "DIR", requires = "into")]
+    install_secrets: Option<PathBuf>,
+    /// Where `--install-secrets` puts them.
+    #[arg(long, value_name = "DIR", requires = "install_secrets")]
+    into: Option<PathBuf>,
 }
 
 static REGISTRY: Registry = Registry::new();
@@ -76,7 +84,10 @@ fn settings(flags: &Flags) -> Result<BackendSettings, String> {
 }
 
 fn tokens(flags: &Flags) -> Result<Tokens, String> {
-    let read = |p: &PathBuf| config::read_secret(p).map_err(|e| e.to_string());
+    let read = |file: &Option<PathBuf>| match file {
+        Some(file) => config::read_secret(file).map_err(|e| e.to_string()),
+        None => Err("a role's token file is not named".to_owned()),
+    };
     Tokens::new(
         read(&flags.api_server_token_file)?,
         read(&flags.admin_worker_token_file)?,
@@ -109,11 +120,42 @@ async fn shutdown() {
     }
 }
 
+/// Reads the transport identity's files again on each `SIGHUP`. New connections take what it
+/// reads and the ones already made stay; files that do not load leave the old identity.
+fn reload_on_hangup(identity: Option<HopIdentity>) -> Result<(), String> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut hangup =
+        signal(SignalKind::hangup()).map_err(|e| format!("cannot take SIGHUP: {e}"))?;
+    tokio::spawn(async move {
+        while hangup.recv().await.is_some() {
+            match identity.as_ref().map(HopIdentity::reload) {
+                Some(Ok(_)) => tracing::info!("the transport identity was read again"),
+                Some(Err(error)) => tracing::warn!(%error, "the transport identity is refused"),
+                None => tracing::info!("SIGHUP: this process has no transport identity to read"),
+            }
+        }
+    });
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let flags = Flags::parse();
+    if let (Some(from), Some(into)) = (&flags.install_secrets, &flags.into) {
+        return match agentrun_secret_file::install_secrets(from, into) {
+            Ok(names) => {
+                println!("agentrun-store: installed {}", names.join(", "));
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("agentrun-store: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if flags.check {
         let checked = settings(&flags)
             .and_then(|_| tokens(&flags))
+            .and_then(|_| flags.listen.check().map_err(|e| e.to_string()))
             .and_then(|_| flags.metrics.export().map_err(|e| e.to_string()));
         return match checked {
             Ok(_) => {
@@ -159,6 +201,7 @@ fn main() -> ExitCode {
 async fn serve(flags: Flags) -> Result<(), String> {
     let settings = settings(&flags)?;
     let tokens = tokens(&flags)?;
+    let identity = flags.listen.check().map_err(|e| e.to_string())?;
     let bounds = CallBounds {
         call_threads: flags.call_threads,
         call_queue: flags.call_queue,
@@ -184,10 +227,14 @@ async fn serve(flags: Flags) -> Result<(), String> {
         tokens: Arc::new(tokens),
         registry: &REGISTRY,
     };
-    let listener = tokio::net::TcpListener::bind(flags.listen)
+    let listener = flags
+        .listen
+        .bind(identity.clone())
         .await
-        .map_err(|e| format!("cannot listen on {}: {e}", flags.listen))?;
-    tracing::info!(listen = %flags.listen, "serving the store API");
+        .map_err(|e| e.to_string())?;
+    let health = flags.listen.serve_health().await;
+    health.map_err(|e| e.to_string())?;
+    reload_on_hangup(identity)?;
     let served = axum::serve(listener, http::router(state))
         .with_graceful_shutdown(shutdown())
         .await;

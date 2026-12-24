@@ -154,6 +154,8 @@ pub enum StoreError {
     Refused {
         refusal: Refusal,
         message: String,
+        /// Whether the message is written for the tenant whose request it refuses.
+        told: bool,
         #[snafu(implicit)]
         location: Location,
     },
@@ -249,6 +251,15 @@ pub enum StoreError {
     #[snafu(display("invalid configuration: {reason}"))]
     Config {
         reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A listener's transport or the files of its identity are refused.
+    #[snafu(display("{what}: {source}"))]
+    Transport {
+        what: &'static str,
+        source: agentrun_tls::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -362,6 +373,23 @@ pub(crate) fn refusal(refusal: Refusal, message: impl Into<String>) -> StoreErro
     RefusedSnafu {
         refusal,
         message: message.into(),
+        told: false,
+    }
+    .build()
+}
+
+/// A refusal whose words the tenant reads too: they name nothing but what is the tenant's own or
+/// what it asked for.
+pub(crate) fn tell<T>(refusal: Refusal, message: impl Into<String>) -> Result<T> {
+    Err(telling(refusal, message))
+}
+
+/// A refusal written for the tenant, as an error value.
+pub(crate) fn telling(refusal: Refusal, message: impl Into<String>) -> StoreError {
+    RefusedSnafu {
+        refusal,
+        message: message.into(),
+        told: true,
     }
     .build()
 }

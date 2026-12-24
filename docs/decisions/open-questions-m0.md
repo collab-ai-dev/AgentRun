@@ -62,15 +62,6 @@ template version records, template distribution, the operation resource, an obje
 **Meanwhile**: `specs/openapi/public.yaml` shapes each from the fields the pages mention and the internal schema's matching
 types; a page that adds the table decides them.
 
-### Workers that read the node registry
-
-The collector delivers condemnations to every admitted node incarnation and refuses a decision when the admitted set moved
-([artifacts/collection.md](../artifacts/collection.md)), but the role table of [control-plane/store.md](../control-plane/store.md#access-roles)
-grants the collector only an origin's tenure, copies and condemnations; the admin worker likewise reaps lost nodes and reconciles quota
-([control-plane/workers.md](../control-plane/workers.md)) with no read of the node registry or the tenants' policies in its row.
-**Meanwhile**: the store admits the collector and the admin worker to the read-only admitted-node snapshot, and the admin worker to
-the tenants' policy snapshot.
-
 ### A held resume on a backend with no unseal
 
 A held resume ([vmm/README.md](../vmm/README.md#operations)) unseals the drives a capture sealed. Neither backend's API, as

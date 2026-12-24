@@ -138,6 +138,17 @@ fn an_https_store_needs_an_identity() {
 }
 
 #[test]
+fn a_token_leaves_the_host_in_cleartext_only_by_name() {
+    let remote = "store_url = \"http://store:2671\"";
+    let error = parse(&format!("{remote}\n{ORIGIN}")).unwrap_err();
+    assert!(error.to_string().contains("cleartext"), "{error}");
+    let named = format!("{remote}\nstore_transport = \"trusted-proxy\"\n{ORIGIN}");
+    assert!(parse(&named).is_ok());
+    let unknown = format!("{remote}\nstore_transport = \"cleartext\"\n{ORIGIN}");
+    assert!(parse(&unknown).is_err());
+}
+
+#[test]
 fn a_store_url_is_http_or_https() {
     for url in ["store:2671", "ftp://store", "http://", "http://bad host"] {
         let text = format!("store_url = \"{url}\"\n{ORIGIN}");
