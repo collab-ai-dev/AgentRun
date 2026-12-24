@@ -39,7 +39,8 @@ fn the_defaults_hold() {
     assert_eq!(config.owner_connect_timeout().as_millis(), 300);
     assert_eq!(config.head_bounds().body_idle.as_secs(), 620);
     assert_eq!(config.head_bounds().head.as_secs(), 120);
-    assert_eq!(config.drain().as_secs(), 10);
+    assert_eq!(config.stop_bounds().drain.as_secs(), 10);
+    assert_eq!(config.stop_bounds().lame_duck.as_secs(), 5);
     assert_eq!(config.clock_skew_secs, 30);
     assert_eq!(config.sdk_domain, None);
     assert_eq!(config.control_plane.node_table_refresh_secs, 30);
@@ -97,6 +98,9 @@ fn unknown_keys_and_bad_values_are_refused() {
         "sdk_domain = \"SDK.Example.com\"",
         "sdk_domain = \"bad..domain\"",
         "sdk_domain = \"\"",
+        "lame_duck_secs = 61",
+        "client_idle_timeout_secs = 0",
+        "relay_idle_timeout_secs = 59",
         "sdk_domain = \"localhost\"",
         "browser_domain = \"apps\"",
         "sdk_domain = \"a.example\"\nbrowser_domain = \"a.example\"",

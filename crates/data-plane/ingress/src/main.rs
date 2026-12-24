@@ -1,6 +1,6 @@
 //! `agentrun-ingress`: the public ingress. It reads its file, loads its keys, serves the public
-//! listener and the metrics listener, and on a stop drains: admission closes, relays finish for
-//! the drain time, then what is left ends. `--check` checks the file and reads no secret.
+//! listener and the metrics listener, and on a stop drains: it says that it is not ready and serves
+//! on for a moment, admission closes, relays finish, then what is left ends. `--check` checks the file and reads no secret.
 
 #![forbid(unsafe_code)]
 
@@ -21,9 +21,13 @@ use agentrun_telemetry::{LogStyle, LogWriter, MetricsAddress, MetricsListener};
 use agentrun_ticket::{ForwardingKey, OfflineVerifier};
 use agentrun_tls::{HopIdentity, read_secret_file};
 use clap::Parser;
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
 
 static REGISTRY: Registry = Registry::new();
+
+/// How long the process waits for its own tasks after the last connection ended.
+const TAIL: Duration = Duration::from_secs(1);
 
 /// The public ingress.
 #[derive(Debug, Parser)]
@@ -91,17 +95,24 @@ fn main() -> ExitCode {
     }
 }
 
-async fn stop_signal() {
-    let interrupt = tokio::signal::ctrl_c();
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(mut term) => {
-            tokio::select! {
-                _ = interrupt => {}
-                _ = term.recv() => {}
-            }
-        }
-        Err(_) => {
-            let _ = interrupt.await;
+/// The signals that stop the process. They are caught from here on, also a second one.
+struct Signals {
+    interrupt: Signal,
+    terminate: Signal,
+}
+
+impl Signals {
+    fn catch() -> std::io::Result<Self> {
+        Ok(Signals {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    async fn next(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
         }
     }
 }
@@ -189,21 +200,21 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", config.listen))?;
+    let mut signals = Signals::catch().map_err(|e| format!("cannot catch signals: {e}"))?;
     tracing::info!(listen = %config.listen, ready = owners.ready(), "serving the public ingress");
     let serving = tokio::spawn(serve(listener, Arc::clone(&ingress)));
 
-    stop_signal().await;
-    tracing::info!(
-        drain_secs = config.drain_secs,
-        "stopping: admission is closed"
-    );
-    let stopped = drain.stop(config.drain()).await;
+    signals.next().await;
+    let bounds = config.stop_bounds();
+    tracing::info!(?bounds, "stopping");
+    let stopped = drain.stop(bounds, signals.next()).await;
     tracing::info!(ended = stopped.ended, left = stopped.left, "stopped");
     let _ = stop_tx.send(true);
-    let _ = serving.await;
-    let _ = refresh.await;
-    let _ = kept.await;
-    let _ = metrics_task.await;
+    // A collector that keeps its connection must not keep the process.
+    let tail = async { tokio::join!(serving, refresh, kept, metrics_task) };
+    if tokio::time::timeout(TAIL, tail).await.is_err() {
+        tracing::warn!("a task did not end with the process");
+    }
     agentrun_telemetry::finish_export(exporter);
     Ok(())
 }

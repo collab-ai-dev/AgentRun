@@ -232,8 +232,22 @@ is more than `forwarded_metadata_max_age_secs` (30) from its own clock in either
 
 ## Stop and drain
 
-A stop closes admission and every connection between two requests, lets relays finish for `drain_secs` (10), then ends what is left and waits up to 2 s. A client whose stream ends reconnects to another replica;
-replicas stand in for each other. Metrics are served on a second listener (`--metrics-listen`, `127.0.0.1:2681`) that only the operator's collector reaches.
+A balancer learns only from its next health checks that a replica goes, so a stop has a phase in which the replica says so and still serves:
+
+| Phase | Listener | Requests | `/readyz`, `/livez` | Ends |
+|---|---|---|---|---|
+| Open | Accepts | Served | 200 (503 without a node table), 200 | With the first `SIGTERM` or `SIGINT` |
+| Lame duck | Accepts | Served, with `Connection: close` | 503, 200 | After `lame_duck_secs` (5) |
+| Draining | Closed; connections between two requests close | 503 `owner_unavailable` with `Connection: close`, for a request whose head was half received | None can be asked | When no work is left, or after `drain_secs` (10) |
+| Stopped | Closed | Every stream ends | None can be asked | When no work is left, or after 2 s |
+
+A second signal leads to the last phase at once. The process waits at most 1 s for its own tasks after that, so a stop lasts at most `lame_duck_secs` + `drain_secs` +
+3 s, and what stops the process must wait longer. A liveness probe fails while the listener is closed: its period times its failures is above `drain_secs` + 2 s. A client
+whose stream ends reconnects to another replica; replicas stand in for each other.
+
+The two health routes answer before every rule for requests, so a probe may be HTTP/1.0 without a `Host`. On a host that names a sandbox the paths are the sandbox's.
+
+Metrics are served on a second listener (`--metrics-listen`, `127.0.0.1:2681`) that only the operator's collector reaches.
 
 ## What it never does
 
@@ -281,7 +295,8 @@ replicas stand in for each other. Metrics are served on a second listener (`--me
 | `metadata_key_file` | 32 bytes, unpadded base64url, a regular file of at most 16 KiB with no group or other permission, not a symlink |
 | `owner_connect_timeout_ms`, `request_idle_timeout_ms`, `response_header_timeout_ms` | 300 (1 to 5,000), 620,000 and 120,000 (100 to 3,600,000); [Waits](#waits). The first is below the third |
 | `client_idle_timeout_secs`, `relay_idle_timeout_secs` | 75 (1 to 3,600) and 620 (60 to 86,400, or 0 for no bound); [Connections of clients](#connections-of-clients) |
-| `max_connections`, `drain_secs`, `clock_skew_secs` | Bounds |
+| `lame_duck_secs`, `drain_secs` | 5 (0 to 60) and 10; [Stop and drain](#stop-and-drain) |
+| `max_connections`, `clock_skew_secs` | Bounds |
 | `browser_domain` | Serve the browser origin under this domain; [Origins](#origins) |
 | `sdk_domain` | Serve the E2B SDK origin under this domain, another than `browser_domain` |
 | `control_plane.endpoints`, `service_token_file` | API server origins and the one service token |

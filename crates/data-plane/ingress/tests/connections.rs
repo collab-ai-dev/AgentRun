@@ -211,7 +211,7 @@ async fn a_stop_closes_an_idle_connection_at_once_and_an_open_stream_at_its_end(
     tokio::time::sleep(millis(50)).await;
     let stopping = tokio::spawn({
         let drain = std::sync::Arc::clone(&h.drain);
-        async move { drain.stop(millis(1_000)).await }
+        async move { drain.stop(stop(0, 1_000), std::future::pending()).await }
     });
     assert!(closed_after(&mut idle).await < millis(500));
     assert!(closed_after(&mut kept).await < millis(500));
@@ -222,4 +222,72 @@ async fn a_stop_closes_an_idle_connection_at_once_and_an_open_stream_at_its_end(
         "{waited:?}"
     );
     assert!(stopping.await.unwrap().ended >= 1);
+}
+
+/// The status, and whether the answer closes the connection.
+async fn ask(stream: &mut TcpStream, request: &str) -> (u16, bool) {
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let head = read_head(stream).await.to_ascii_lowercase();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, head.contains("connection: close"))
+}
+
+/// A balancer hears that the replica goes while the replica still serves.
+#[tokio::test]
+async fn a_stopping_replica_says_so_and_serves_on_for_a_moment() {
+    let h = cell(Behavior::Echo, 10_000, 10_000, None).await;
+    let probe = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
+    let mut kept = TcpStream::connect(h.address).await.unwrap();
+    assert_eq!(ask(&mut kept, &probe("/readyz")).await, (200, false));
+    // Half of a head, whose rest arrives when admission is closed.
+    let mut half = TcpStream::connect(h.address).await.unwrap();
+    let request = head("");
+    let (first, rest) = request.split_at(20);
+    half.write_all(first.as_bytes()).await.unwrap();
+
+    let drain = std::sync::Arc::clone(&h.drain);
+    let started = Instant::now();
+    let stopping =
+        tokio::spawn(async move { drain.stop(stop(1_000, 5_000), std::future::pending()).await });
+    while h.drain.phase() == agentrun_dp_ingress::Phase::Open {
+        tokio::time::sleep(millis(1)).await;
+    }
+    assert_eq!(ask(&mut kept, &probe("/readyz")).await, (503, true));
+    let mut other = TcpStream::connect(h.address).await.unwrap();
+    assert_eq!(ask(&mut other, &probe("/livez")).await, (200, true));
+    let mut new = TcpStream::connect(h.address).await.unwrap();
+    assert_eq!(ask(&mut new, &head("")).await, (200, true));
+    assert!(started.elapsed() < millis(1_000));
+
+    while h.drain.is_open() {
+        tokio::time::sleep(millis(5)).await;
+    }
+    assert!(started.elapsed() >= millis(1_000));
+    tokio::time::sleep(millis(50)).await;
+    assert!(TcpStream::connect(h.address).await.is_err());
+    assert_eq!(ask(&mut half, rest).await, (503, true));
+    assert_eq!(stopping.await.unwrap().left, 0);
+}
+
+/// Some balancers probe with HTTP/1.0 and no header at all.
+#[tokio::test]
+async fn a_probe_needs_no_host() {
+    let h = cell(Behavior::Echo, 10_000, 10_000, None).await;
+    for path in ["/livez", "/readyz"] {
+        let raw = send_raw(h.address, format!("GET {path} HTTP/1.0\r\n\r\n").as_bytes()).await;
+        assert_eq!(raw.status, 200, "{path}");
+    }
+    let raw = send_raw(
+        h.address,
+        b"GET /readyz HTTP/1.1\r\nHost: a\r\nHost: b\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(raw.status, 400);
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = send_raw(
+        h.address,
+        format!("GET {target} HTTP/1.0\r\n\r\n").as_bytes(),
+    )
+    .await;
+    assert_eq!(raw.status, 400, "a request for a sandbox names its host");
 }

@@ -876,7 +876,8 @@ async fn a_draining_replica_lets_relays_finish_and_refuses_new_requests() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let drain = Arc::clone(&h.drain);
-    let stopping = tokio::spawn(async move { drain.stop(Duration::from_secs(10)).await });
+    let stopping =
+        tokio::spawn(async move { drain.stop(stop(0, 10_000), std::future::pending()).await });
     while h.drain.is_open() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }

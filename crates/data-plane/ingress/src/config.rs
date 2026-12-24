@@ -17,6 +17,7 @@ use serde::Deserialize;
 use snafu::ResultExt;
 
 use crate::connection::ConnectionBounds;
+use crate::drain::StopBounds;
 use crate::error::{IngressError, InvalidConfigSnafu, KeySnafu, ParseConfigSnafu, ReadConfigSnafu};
 use crate::route::Domains;
 use crate::server::HEAD_TIMEOUT;
@@ -59,6 +60,10 @@ pub struct IngressConfig {
     /// is above the owner's own bound for a silent stream, which then ends it first.
     #[serde(default = "default_relay_idle_timeout_secs")]
     pub relay_idle_timeout_secs: u64,
+    /// How long a stopping replica serves on while it answers that it is not ready, so that the
+    /// balancer sends new connections elsewhere before they are refused.
+    #[serde(default = "default_lame_duck_secs")]
+    pub lame_duck_secs: u64,
     /// How long a stop lets relays finish.
     #[serde(default = "default_drain_secs")]
     pub drain_secs: u64,
@@ -165,6 +170,9 @@ fn default_client_idle_timeout_secs() -> u64 {
 fn default_relay_idle_timeout_secs() -> u64 {
     620
 }
+fn default_lame_duck_secs() -> u64 {
+    5
+}
 fn default_drain_secs() -> u64 {
     10
 }
@@ -259,6 +267,7 @@ impl IngressConfig {
             self.response_header_timeout_ms,
             100..=3_600_000,
         )?;
+        in_range("lame_duck_secs", self.lame_duck_secs, 0..=60)?;
         in_range(
             "client_idle_timeout_secs",
             self.client_idle_timeout_secs,
@@ -403,9 +412,12 @@ impl IngressConfig {
         Duration::from_millis(self.owner_connect_timeout_ms)
     }
 
-    /// How long a stop lets relays finish.
-    pub fn drain(&self) -> Duration {
-        Duration::from_secs(self.drain_secs)
+    /// How long the phases of a stop last.
+    pub fn stop_bounds(&self) -> StopBounds {
+        StopBounds {
+            lame_duck: Duration::from_secs(self.lame_duck_secs),
+            drain: Duration::from_secs(self.drain_secs),
+        }
     }
 }
 

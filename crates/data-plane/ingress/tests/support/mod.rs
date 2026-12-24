@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use agentrun_dp_ingress::{
     ApiError, ConnectionBounds, ControlPlane, Domains, Drain, IngressSettings, LookupSettings,
-    OwnerClients, OwnerLookup, PublicIngress, TableAnswer, TrustedProxies, serve,
+    OwnerClients, OwnerLookup, PublicIngress, StopBounds, TableAnswer, TrustedProxies, serve,
 };
 use agentrun_identity::{NodeTag, RequestId, SandboxId};
 use agentrun_internal_api::models::{DataPlaneNode, DataPlaneNodeTable, DataPlaneOwner};
@@ -443,6 +443,14 @@ impl ControlPlane for FakeControl {
             Some((origin, _)) => Ok(DataPlaneOwner::new(sandbox.to_string(), origin)),
             None => Err(ApiError::unavailable("no API server")),
         }
+    }
+}
+
+/// The bounds of a stop, in milliseconds.
+pub fn stop(lame_duck: u64, drain: u64) -> StopBounds {
+    StopBounds {
+        lame_duck: Duration::from_millis(lame_duck),
+        drain: Duration::from_millis(drain),
     }
 }
 

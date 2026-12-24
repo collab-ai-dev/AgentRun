@@ -36,7 +36,7 @@ use agentrun_ticket::{
 };
 use bytes::Bytes;
 use http::header::{
-    CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, COOKIE, LOCATION, REFERRER_POLICY,
+    CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, COOKIE, HOST, LOCATION, REFERRER_POLICY,
     SEC_WEBSOCKET_ACCEPT, SET_COOKIE, TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
@@ -52,7 +52,7 @@ use crate::body::{BodySlot, client_body};
 use crate::checks::{self, connection_tokens};
 use crate::client::TrustedProxies;
 use crate::connection::{ClientConnection, ConnectionBounds, Open, OpenBody};
-use crate::drain::Drain;
+use crate::drain::{Drain, Phase};
 use crate::error::{ConnectionLimitSnafu, RequestError, SdkPortSnafu, TicketSnafu};
 use crate::metrics::{AnswerCode, EVENTS, ForwardOutcome, METRICS, REQUESTS, count_cut};
 use crate::owner_client::{OwnerClients, Sent};
@@ -382,7 +382,7 @@ impl<C: ControlPlane> PublicIngress<C> {
         if inbound == InboundId::Replaced {
             EVENTS.record_invalid_request_id();
         }
-        let response = match self.serve(request, client, open, request_id).await {
+        let mut response = match self.serve(request, client, open, request_id).await {
             Ok(response) => response,
             Err(error) => {
                 let code = error.data_plane_code();
@@ -391,21 +391,42 @@ impl<C: ControlPlane> PublicIngress<C> {
                 error.answer(request_id).map(boxed)
             }
         };
+        if self.drain.phase() != Phase::Open && response.status() != StatusCode::SWITCHING_PROTOCOLS
+        {
+            // The client's next request opens a connection, which the balancer leads elsewhere.
+            response
+                .headers_mut()
+                .insert(CONNECTION, HeaderValue::from_static("close"));
+        }
         // Counted and timed at the answer's head: a relay's or a tunnel's life is not a
         // request's duration.
         REQUESTS.record(response.status().as_u16(), started.elapsed());
         response
     }
 
-    fn health(&self, parts: &http::request::Parts, host: &str) -> Option<Response<ProxyBody>> {
-        if !matches!(parts.method, Method::GET | Method::HEAD) {
+    /// The answer to a health probe. On a host that names a sandbox the path is the sandbox's.
+    fn health(&self, parts: &http::request::Parts) -> Option<Response<ProxyBody>> {
+        if !matches!(parts.method, Method::GET | Method::HEAD)
+            || !matches!(parts.uri.path(), "/livez" | "/readyz")
+        {
             return None;
         }
-        if self.settings.domains.label(&host_name(host)).is_some() {
+        let mut hosts = parts.headers.get_all(HOST).iter();
+        if let Some(host) = hosts.next()
+            && (hosts.next().is_some()
+                || self
+                    .settings
+                    .domains
+                    .label(&host_name(host.to_str().ok()?))
+                    .is_some())
+        {
             return None;
         }
         match parts.uri.path() {
             "/livez" => Some(text("ok\n", StatusCode::OK)),
+            "/readyz" if self.drain.phase() != Phase::Open => {
+                Some(text("stopping\n", StatusCode::SERVICE_UNAVAILABLE))
+            }
             "/readyz" if self.owners.ready() => Some(text("ready\n", StatusCode::OK)),
             "/readyz" => Some(text("no node table yet\n", StatusCode::SERVICE_UNAVAILABLE)),
             _ => None,
@@ -419,16 +440,18 @@ impl<C: ControlPlane> PublicIngress<C> {
         open: Open,
         request_id: RequestId,
     ) -> Result<Response<ProxyBody>, RequestError> {
+        let (mut parts, body) = request.into_parts();
+        // Before every rule for requests: a probe may be HTTP/1.0 without a Host, and one that
+        // meets a drain asks whether the process lives.
+        if let Some(health) = self.health(&parts) {
+            return Ok(health);
+        }
         if !self.drain.is_open() {
             return Err(RequestError::owner_unavailable(
                 "the ingress replica is draining",
             ));
         }
-        let (mut parts, body) = request.into_parts();
         let shape = checks::check(&parts)?;
-        if let Some(health) = self.health(&parts, &shape.host) {
-            return Ok(health);
-        }
         let route = route::parse(
             parts.uri.path(),
             parts.uri.query(),

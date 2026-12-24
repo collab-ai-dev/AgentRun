@@ -45,7 +45,7 @@ pub use cache::{Cache, SHARDS};
 pub use client::{TrustedProxies, X_FORWARDED_FOR};
 pub use config::{ControlPlaneConfig, IngressConfig, TicketKeyConfig, TlsConfig};
 pub use connection::{ClientConnection, ConnectionBounds};
-pub use drain::{Drain, DrainGuard, END_WAIT, Phase, Stopped};
+pub use drain::{Drain, DrainGuard, END_WAIT, Phase, StopBounds, Stopped};
 pub use error::{ApiError, IngressError, RequestError};
 pub use metrics::{
     AnswerCode, ApiOutcome, EVENTS, ForwardOutcome, IngressEvent, IngressMetrics, LookupSource,
