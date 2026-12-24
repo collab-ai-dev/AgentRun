@@ -5,6 +5,8 @@ use agentrun_metrics::{Collection, Counter, Gauge, LabelSet, Registry, ShardedCo
 use agentrun_telemetry::{EVENTS_TOTAL, EdgeEvent, EventSeries, LOG_EVENTS_DROPPED, RequestSeries};
 use agentrun_tls::SharedEnd;
 
+use crate::admission::AdmissionBound;
+
 /// A data-plane code the ingress answered itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "code")]
@@ -84,6 +86,16 @@ pub enum ApiOutcome {
     Unanswered,
 }
 
+/// The open descriptors of the process, or how many it may have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "kind")]
+pub enum DescriptorKind {
+    /// Open, counted every 15 s.
+    Open,
+    /// The process's limit.
+    Limit,
+}
+
 /// Where an owner was found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "source")]
@@ -120,6 +132,18 @@ pub struct IngressMetrics {
     pub silent_connections_total: Counter,
     /// Relays holding a connection permit.
     pub relays: Gauge,
+    /// Relays refused at a bound, by the bound.
+    pub admission_refusals_total: Counter<AdmissionBound, { AdmissionBound::CARDINALITY }>,
+    /// Connections of clients, idle ones included.
+    pub client_connections: Gauge,
+    /// Times the listener waited for a client's connection to end before it accepted the next.
+    pub accept_waits_total: Counter,
+    /// Connections ended because their client's address had too many that showed no ticket.
+    pub crowded_connections_total: Counter,
+    /// Connections closed as soon as they were accepted because no descriptor was left.
+    pub shed_connections_total: Counter,
+    /// Open descriptors of the process, and its limit.
+    pub descriptors: Gauge<DescriptorKind, { DescriptorKind::CARDINALITY }>,
     /// Bridged upgrades.
     pub tunnels: Gauge,
     /// Nodes that lately opened no connection or gave no answer.

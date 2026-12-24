@@ -5,7 +5,7 @@
 //! 2. Parse the route and take the ticket from the origin's carrier; refuse a second
 //!    `Authorization` (a caller's single one travels to the owner).
 //! 3. Verify the ticket offline and require the `ingress` profile for this sandbox and port.
-//! 4. Take a connection permit, or answer `429 connection_limit`.
+//! 4. Take a place for the relay ([`crate::admission`]), or answer `429 connection_limit`.
 //! 5. Derive the client's address.
 //! 6. Seal the forwarded metadata, set the capability header to the verified ticket, and remove
 //!    every cookie (and `X-Access-Token` on the SDK origin).
@@ -46,12 +46,13 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use snafu::ResultExt;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::admission::{Admission, AdmissionBounds, RelayPermit};
 use crate::body::{BodySlot, client_body};
 use crate::checks::{self, connection_tokens};
 use crate::client::TrustedProxies;
 use crate::connection::{ClientConnection, ConnectionBounds, Open, OpenBody};
+use crate::crowd::{ClientBounds, Clients};
 use crate::drain::{Drain, Phase};
 use crate::error::{ConnectionLimitSnafu, RequestError, SdkPortSnafu, TicketSnafu};
 use crate::metrics::{AnswerCode, EVENTS, ForwardOutcome, METRICS, REQUESTS, count_cut};
@@ -109,7 +110,9 @@ pub struct IngressSettings {
     /// The bounds of an owner's response head, restarted by body progress.
     pub head_bounds: HeadBounds,
     /// Relays at once.
-    pub max_connections: usize,
+    pub admission: AdmissionBounds,
+    /// The bounds of client connections.
+    pub clients: ClientBounds,
     /// The bounds of a client's connection.
     pub connection: ConnectionBounds,
 }
@@ -120,7 +123,8 @@ pub struct PublicIngress<C> {
     verifier: OfflineVerifier,
     forwarding: ForwardingKey,
     trusted: TrustedProxies,
-    permits: Arc<Semaphore>,
+    admission: Arc<Admission>,
+    connections: Clients,
     owners: Arc<OwnerLookup<C>>,
     clients: OwnerClients,
     drain: Arc<Drain>,
@@ -131,26 +135,8 @@ impl<C> std::fmt::Debug for PublicIngress<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PublicIngress")
             .field("settings", &self.settings)
-            .field("permits", &self.permits.available_permits())
+            .field("relays", &self.admission.open())
             .finish_non_exhaustive()
-    }
-}
-
-/// A connection permit: counted while held.
-struct RelayPermit {
-    _permit: OwnedSemaphorePermit,
-}
-
-impl RelayPermit {
-    fn new(permit: OwnedSemaphorePermit) -> Self {
-        METRICS.relays.inc();
-        RelayPermit { _permit: permit }
-    }
-}
-
-impl Drop for RelayPermit {
-    fn drop(&mut self) {
-        METRICS.relays.dec();
     }
 }
 
@@ -337,7 +323,8 @@ impl<C: ControlPlane> PublicIngress<C> {
         drain: Arc<Drain>,
     ) -> Self {
         PublicIngress {
-            permits: Arc::new(Semaphore::new(settings.max_connections)),
+            admission: Admission::new(settings.admission),
+            connections: Clients::new(settings.clients),
             settings,
             verifier,
             forwarding,
@@ -347,6 +334,16 @@ impl<C: ControlPlane> PublicIngress<C> {
             drain,
             stalls: StallTable::new(StallBounds::default()),
         }
+    }
+
+    /// The client connections.
+    pub(crate) fn connections(&self) -> &Clients {
+        &self.connections
+    }
+
+    /// Whether `peer` is a trusted proxy, whose connections are those of many clients.
+    pub(crate) fn is_proxy(&self, peer: std::net::IpAddr) -> bool {
+        self.trusted.trusts(peer)
     }
 
     /// The settings.
@@ -480,6 +477,7 @@ impl<C: ControlPlane> PublicIngress<C> {
                 Access::Ingress(route.port),
             )
             .context(TicketSnafu)?;
+        connection.prove();
         let redirect = route::redirect(
             &route,
             &parts.method,
@@ -495,10 +493,10 @@ impl<C: ControlPlane> PublicIngress<C> {
                 .then(|| route::set_cookie(&route, &token, ticket.remaining_secs(now)));
             return see_other(&redirect, cookie.as_deref());
         }
-        let permit = Arc::clone(&self.permits)
-            .try_acquire_owned()
-            .map_err(|_| ConnectionLimitSnafu.build())?;
-        let permit = RelayPermit::new(permit);
+        let permit = self
+            .admission
+            .admit(route.sandbox)
+            .map_err(|bound| ConnectionLimitSnafu { bound }.build())?;
         let client = self
             .trusted
             .client(connection.peer().ip(), &parts.headers)

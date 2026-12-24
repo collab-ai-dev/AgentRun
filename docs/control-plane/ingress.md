@@ -59,7 +59,7 @@ Any other client is served without a redirect.
 
 3. Verify the ticket and require the `ingress` profile for this sandbox and port ([contracts/tickets.md](../contracts/tickets.md)).
 
-4. Take a connection permit, or answer `429 connection_limit`.
+4. Take a place for the relay ([Bounds](#bounds)), or answer `429 connection_limit`.
 
 5. Derive the client address: the peer, or the last untrusted hop of `X-Forwarded-For` when the peer is in `trusted_proxy_cidrs`.
 
@@ -98,6 +98,26 @@ which knows what happened to the request, answers first: `request_idle_timeout_m
 `response_header_timeout_ms` above the sum of the node's waits: four times its `handshake_timeout_ms` (the route before and after a wake, the
 guest's dial, the forwarder's answer), 60 s for the wake, and its `response_header_timeout_ms`: 110 s with the shipped values. No message
 carries one side's bounds to the other; a test compares the example files that ship.
+
+### Bounds
+
+| Bound | Setting, default | Past it |
+|---|---|---|
+| Client connections of the replica, idle ones included | `max_client_connections` 32,768 | The next one is not accepted until another ends: it waits in the listener's backlog (`agentrun_ingress_accept_waits_total`) |
+| Client connections of one address, an IPv6 network of 64 bits being one, that carried no request whose ticket passed | `max_client_connections_per_address` 256, 0 for no bound | The oldest of them without a request in hand ends (`agentrun_ingress_crowded_connections_total`). A trusted proxy's connections are not counted |
+| Relays of the replica: an exchange or tunnel whose ticket passed | `max_connections` 16,384 | `429 connection_limit` |
+| Relays of one tenant | `tenant_share_percent` 25 of `max_connections`, only while `tenant_share_from_percent` 50 of them are open | `429 connection_limit` |
+| Relays of one sandbox | `max_connections_per_sandbox`: 1,024, or a quarter of `max_connections` where that is less, and at least 64 | `429 connection_limit` |
+
+So a tenant that is alone uses half of a replica, and no tenant fills it: the bounds hold for each replica by itself, and no call leaves it.
+`agentrun_ingress_admission_refusals_total{bound}` says which of the three refused. A place costs a request about 0.15 µs, taken and given back.
+
+The process may need a descriptor for each client connection, one for each relay to a cleartext owner and 1,024 more. It raises its own limit
+to the hard one at start and refuses to start where that is too low, naming the number; `--check` only warns, for its shell's limit is not the
+service's. Where none is left after all, the listener gives up one it keeps back and closes the waiting connections one by one, so that their
+clients hear of it (`agentrun_ingress_shed_connections_total`, `agentrun_ingress_descriptors{kind}`).
+
+A proxy in front that hides its clients' addresses belongs in `trusted_proxy_cidrs`, or all its clients share the bound of one address.
 
 ### Connections of clients
 
@@ -234,7 +254,7 @@ is more than `forwarded_metadata_max_age_secs` (30) from its own clock in either
 | Malformed request or route | `400 invalid_ingress_request` |
 | No ticket, bad signature, unknown key, expired, another claims version | `401 invalid_capability`, `capability_expired`, `unsupported_capability_version` |
 | A ticket of another profile, sandbox or port; the SDK port on the path origin | `403 capability_scope_denied`, `sdk_port_needs_sdk_origin` |
-| The replica's connection limit | `429 connection_limit` |
+| A bound of the relays: the replica's, the tenant's share or the sandbox's ([Bounds](#bounds)) | `429 connection_limit` |
 | Absent, archived or deleted, as an API server answered | `404 not_found`, `409 owner_unresolved` or `410 gone` |
 | A restore of the sandbox is on its way, as an API server answered | `503 restoring`, with the server's `Retry-After` or what is left of it |
 | No reachable owner, draining, API unreachable or misconfigured | `503 owner_unavailable`, `Retry-After: 1` |
@@ -306,7 +326,9 @@ Metrics are served on a second listener (`--metrics-listen`, `127.0.0.1:2681`) t
 | `owner_connect_timeout_ms`, `request_idle_timeout_ms`, `response_header_timeout_ms` | 300 (1 to 5,000), 620,000 and 120,000 (100 to 3,600,000); [Waits](#waits). The first is below the third |
 | `client_idle_timeout_secs`, `relay_idle_timeout_secs` | 75 (1 to 3,600) and 620 (60 to 86,400, or 0 for no bound); [Connections of clients](#connections-of-clients) |
 | `lame_duck_secs`, `drain_secs` | 5 (0 to 60) and 10; [Stop and drain](#stop-and-drain) |
-| `max_connections`, `clock_skew_secs` | Bounds |
+| `max_connections`, `tenant_share_percent`, `tenant_share_from_percent`, `max_connections_per_sandbox` | 16,384 (to 1,000,000), 25 (1 to 100), 50 (0 to 100) and by `max_connections`; [Bounds](#bounds). A cell of one tenant sets the share to 100 |
+| `max_client_connections`, `max_client_connections_per_address` | 32,768 (at least `max_connections`) and 256; [Bounds](#bounds) |
+| `clock_skew_secs` | What a ticket's times may be off by |
 | `browser_domain` | Serve the browser origin under this domain; [Origins](#origins) |
 | `sdk_domain` | Serve the E2B SDK origin under this domain, another than `browser_domain` |
 | `control_plane.endpoints`, `service_token_file` | API server origins and the one service token |

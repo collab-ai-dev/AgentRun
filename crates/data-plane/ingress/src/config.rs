@@ -16,7 +16,9 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use snafu::ResultExt;
 
+use crate::admission::AdmissionBounds;
 use crate::connection::ConnectionBounds;
+use crate::crowd::ClientBounds;
 use crate::drain::StopBounds;
 use crate::error::{IngressError, InvalidConfigSnafu, KeySnafu, ParseConfigSnafu, ReadConfigSnafu};
 use crate::route::Domains;
@@ -41,6 +43,25 @@ pub struct IngressConfig {
     /// Relays (requests to owners and bridged upgrades) at once.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+    /// The relays of one tenant, in percent of `max_connections`, once `tenant_share_from_percent`
+    /// of them are open. 100 for a cell of one tenant.
+    #[serde(default = "default_tenant_share_percent")]
+    pub tenant_share_percent: usize,
+    /// The relays, in percent of `max_connections`, below which no tenant has a bound.
+    #[serde(default = "default_tenant_share_from_percent")]
+    pub tenant_share_from_percent: usize,
+    /// The relays of one sandbox. Without it 1,024, or a quarter of `max_connections` where that is
+    /// less, and at least 64.
+    #[serde(default)]
+    pub max_connections_per_sandbox: Option<usize>,
+    /// Client connections at once, idle ones included; the next ones wait to be accepted.
+    #[serde(default = "default_max_client_connections")]
+    pub max_client_connections: usize,
+    /// The connections of one client address (an IPv6 network of 64 bits) that carried no request
+    /// with a valid ticket; 0 for no bound. A proxy that hides its clients' addresses belongs in
+    /// `trusted_proxy_cidrs`, or all its clients share this bound.
+    #[serde(default = "default_max_client_connections_per_address")]
+    pub max_client_connections_per_address: usize,
     /// The wait for a connection to an owner, its TLS handshake included: past it nothing was
     /// sent, and the next candidate is tried.
     #[serde(default = "default_owner_connect_timeout_ms")]
@@ -170,6 +191,18 @@ fn default_client_idle_timeout_secs() -> u64 {
 fn default_relay_idle_timeout_secs() -> u64 {
     620
 }
+fn default_tenant_share_percent() -> usize {
+    25
+}
+fn default_tenant_share_from_percent() -> usize {
+    50
+}
+fn default_max_client_connections() -> usize {
+    32_768
+}
+fn default_max_client_connections_per_address() -> usize {
+    256
+}
 fn default_lame_duck_secs() -> u64 {
     5
 }
@@ -249,8 +282,34 @@ impl IngressConfig {
         self.scheme()?;
         self.trusted_proxies()?;
         self.key_set()?;
-        if self.max_connections == 0 {
-            return refuse("max_connections is above 0".to_owned());
+        let count = |name, value: usize, range| {
+            in_range(name, u64::try_from(value).unwrap_or(u64::MAX), range)
+        };
+        count("max_connections", self.max_connections, 1..=1_000_000)?;
+        count(
+            "max_client_connections",
+            self.max_client_connections,
+            1..=1_000_000,
+        )?;
+        if self.max_client_connections < self.max_connections {
+            return refuse(format!(
+                "max_client_connections ({}) is at least max_connections ({}): each relay has a client",
+                self.max_client_connections, self.max_connections
+            ));
+        }
+        count(
+            "max_client_connections_per_address",
+            self.max_client_connections_per_address,
+            0..=1_000_000,
+        )?;
+        count("tenant_share_percent", self.tenant_share_percent, 1..=100)?;
+        count(
+            "tenant_share_from_percent",
+            self.tenant_share_from_percent,
+            0..=100,
+        )?;
+        if let Some(bound) = self.max_connections_per_sandbox {
+            count("max_connections_per_sandbox", bound, 1..=1_000_000)?;
         }
         in_range(
             "owner_connect_timeout_ms",
@@ -410,6 +469,27 @@ impl IngressConfig {
     /// The bound of a connection to an owner.
     pub fn owner_connect_timeout(&self) -> Duration {
         Duration::from_millis(self.owner_connect_timeout_ms)
+    }
+
+    /// The bounds of relays.
+    pub fn admission_bounds(&self) -> AdmissionBounds {
+        let relays = self.max_connections;
+        AdmissionBounds {
+            relays,
+            share_from: relays * self.tenant_share_from_percent / 100,
+            tenant_share: (relays * self.tenant_share_percent).div_ceil(100),
+            sandbox: self
+                .max_connections_per_sandbox
+                .unwrap_or_else(|| (relays / 4).clamp(64, 1_024)),
+        }
+    }
+
+    /// The bounds of client connections.
+    pub fn client_bounds(&self) -> ClientBounds {
+        ClientBounds {
+            connections: self.max_client_connections,
+            per_address: self.max_client_connections_per_address,
+        }
     }
 
     /// How long the phases of a stop last.

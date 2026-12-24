@@ -15,7 +15,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -25,6 +25,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::crowd::{Crowd, Place, Slot};
 use crate::drain::DrainGuard;
 
 /// The bounds of a client connection.
@@ -50,32 +51,86 @@ pub(crate) enum Due {
     Silence,
 }
 
+/// What others may ask of a connection: whether it has something open, and that it ends.
+#[derive(Debug)]
+pub(crate) struct Presence {
+    /// Ends this connection at once. Only this connection's task and tunnel wait on it.
+    stop: CancellationToken,
+    /// The requests in hand and the bodies, either way, that have not ended.
+    open: AtomicUsize,
+}
+
+impl Presence {
+    pub(crate) fn new(stop: CancellationToken) -> Self {
+        Presence {
+            stop,
+            open: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn stop(&self) -> &CancellationToken {
+        &self.stop
+    }
+
+    /// Whether no request is in hand; a part of a head is none.
+    pub(crate) fn has_no_request(&self) -> bool {
+        self.open.load(Ordering::Relaxed) == 0
+    }
+
+    pub(crate) fn opened(&self) {
+        self.open.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn closed(&self) {
+        self.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// A connection of a client. It lives as long as the socket does, in a tunnel too.
 #[derive(Debug)]
 pub struct ClientConnection {
     peer: SocketAddr,
-    /// Ends this connection at once. Only this connection's task and tunnel wait on it.
-    stop: CancellationToken,
+    presence: Arc<Presence>,
+    /// Whether no request of it had a ticket that passed, so that the crowd of its client's address
+    /// still counts it.
+    unproven: AtomicBool,
+    place: Option<Place>,
+    crowd: Arc<Crowd>,
+    _slot: Slot,
     heard: Heard,
     /// When the present head began, in milliseconds since the connection opened and one more; 0
     /// outside of a head.
     head: AtomicU64,
     opened: Instant,
-    /// The requests in hand and the bodies, either way, that have not ended.
-    open: AtomicUsize,
     _guard: DrainGuard,
 }
 
 impl ClientConnection {
-    /// A connection from `peer` that `stop` ends, counted by the drain while it lives.
-    pub(crate) fn new(peer: SocketAddr, stop: CancellationToken, guard: DrainGuard) -> Arc<Self> {
+    /// A connection from `peer` that `stop` ends, counted by the drain and in its `slot` while it
+    /// lives, and in the crowd of its address until it is [proven](Self::prove). A peer that is no
+    /// client itself is in no crowd.
+    pub(crate) fn new(
+        peer: SocketAddr,
+        stop: CancellationToken,
+        guard: DrainGuard,
+        slot: Slot,
+        crowd: Arc<Crowd>,
+        is_client: bool,
+    ) -> Arc<Self> {
+        let presence = Arc::new(Presence::new(stop));
+        let place = is_client
+            .then(|| crowd.enter(peer.ip(), &presence))
+            .flatten();
         Arc::new(ClientConnection {
             peer,
-            stop,
+            presence,
+            unproven: AtomicBool::new(place.is_some()),
+            place,
+            crowd,
+            _slot: slot,
             heard: Heard::default(),
             head: AtomicU64::new(0),
             opened: Instant::now(),
-            open: AtomicUsize::new(0),
             _guard: guard,
         })
     }
@@ -87,19 +142,29 @@ impl ClientConnection {
 
     /// What ends the connection at once.
     pub(crate) fn stop(&self) -> &CancellationToken {
-        &self.stop
+        self.presence.stop()
+    }
+
+    /// A request of this connection had a ticket that passed.
+    pub(crate) fn prove(&self) {
+        if self.unproven.load(Ordering::Relaxed)
+            && self.unproven.swap(false, Ordering::Relaxed)
+            && let Some(place) = self.place
+        {
+            self.crowd.leave(place);
+        }
     }
 
     /// A request's head is whole: something is open until the answer drops.
     pub(crate) fn open(self: &Arc<Self>) -> Open {
-        self.open.fetch_add(1, Ordering::Relaxed);
+        self.presence.opened();
         self.head.store(0, Ordering::Relaxed);
         Open(Arc::clone(self))
     }
 
     /// Whether no request, no body and no part of a head is open.
     pub(crate) fn is_idle(&self) -> bool {
-        self.open.load(Ordering::Relaxed) == 0 && self.head.load(Ordering::Relaxed) == 0
+        self.presence.has_no_request() && self.head.load(Ordering::Relaxed) == 0
     }
 
     fn read(&self) {
@@ -113,7 +178,7 @@ impl ClientConnection {
 
     /// When the connection's time is up if nothing more happens, and why.
     pub(crate) fn due(&self, bounds: &ConnectionBounds) -> Option<(Instant, Due)> {
-        if self.open.load(Ordering::Relaxed) > 0 {
+        if !self.presence.has_no_request() {
             return Some((self.heard.last() + bounds.silence?, Due::Silence));
         }
         Some(match self.head.load(Ordering::Relaxed) {
@@ -126,20 +191,26 @@ impl ClientConnection {
     }
 }
 
+impl Drop for ClientConnection {
+    fn drop(&mut self) {
+        self.prove();
+    }
+}
+
 /// Something open on a connection, until it drops.
 #[derive(Debug)]
 pub(crate) struct Open(Arc<ClientConnection>);
 
 impl Clone for Open {
     fn clone(&self) -> Self {
-        self.0.open.fetch_add(1, Ordering::Relaxed);
+        self.0.presence.opened();
         Open(Arc::clone(&self.0))
     }
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
-        self.0.open.fetch_sub(1, Ordering::Relaxed);
+        self.0.presence.closed();
     }
 }
 

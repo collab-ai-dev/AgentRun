@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_dp_ingress::{
-    ApiError, ControlPlane, Domains, Drain, IngressSettings, LookupSettings, OwnerClients, OwnerLookup,
-    PublicIngress, TableAnswer, TrustedProxies,
+    ApiError, ControlPlane, Domains, Drain, IngressSettings, LookupSettings, OwnerClients,
+    OwnerLookup, PublicIngress, TableAnswer, TrustedProxies,
 };
 use agentrun_identity::{ExecutionId, NodeTag, RequestId, SandboxId, Uuid};
 use agentrun_internal_api::models::{DataPlaneNode, DataPlaneNodeTable, DataPlaneOwner};
@@ -306,7 +306,8 @@ async fn ingress(origin: String, identity: Option<HopIdentity>) -> Result<Socket
             scheme: ForwardedScheme::Https,
             domains: Domains::default(),
             head_bounds: example.head_bounds(),
-            max_connections: 1024,
+            admission: example.admission_bounds(),
+            clients: example.client_bounds(),
             connection: example.connection_bounds(),
         },
         OfflineVerifier::new(keys()?, 30),

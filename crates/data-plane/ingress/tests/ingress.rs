@@ -747,7 +747,7 @@ async fn a_post_that_reached_no_owner_may_be_sent_again() {
 #[tokio::test]
 async fn the_connection_limit_answers_429() {
     let (h, owner) = one_owner(Options {
-        max_connections: 1,
+        admission: relays(1),
         ..Options::default()
     })
     .await;

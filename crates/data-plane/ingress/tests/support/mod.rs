@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentrun_dp_ingress::{
-    ApiError, ConnectionBounds, ControlPlane, Domains, Drain, IngressSettings, LookupSettings,
-    OwnerClients, OwnerLookup, PublicIngress, StopBounds, TableAnswer, TrustedProxies, serve,
+    AdmissionBounds, ApiError, ClientBounds, ConnectionBounds, ControlPlane, Domains, Drain,
+    IngressSettings, LookupSettings, OwnerClients, OwnerLookup, PublicIngress, StopBounds,
+    TableAnswer, TrustedProxies, serve,
 };
 use agentrun_identity::{NodeTag, RequestId, SandboxId};
 use agentrun_internal_api::models::{DataPlaneNode, DataPlaneNodeTable, DataPlaneOwner};
@@ -454,10 +455,21 @@ pub fn stop(lame_duck: u64, drain: u64) -> StopBounds {
     }
 }
 
+/// So many relays, all of which one sandbox may have.
+pub fn relays(relays: usize) -> AdmissionBounds {
+    AdmissionBounds {
+        relays,
+        share_from: relays,
+        tenant_share: relays,
+        sandbox: relays,
+    }
+}
+
 /// How a test ingress is set up.
 #[derive(Clone, Debug)]
 pub struct Options {
-    pub max_connections: usize,
+    pub admission: AdmissionBounds,
+    pub clients: ClientBounds,
     pub head_bounds: HeadBounds,
     pub connect_timeout: Duration,
     pub trusted: Vec<ipnet::IpNet>,
@@ -469,7 +481,11 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
-            max_connections: 64,
+            admission: relays(64),
+            clients: ClientBounds {
+                connections: 1_024,
+                per_address: 256,
+            },
             head_bounds: HeadBounds {
                 body_idle: Duration::from_secs(10),
                 head: Duration::from_secs(10),
@@ -516,7 +532,8 @@ pub async fn start(control: FakeControl, options: Options) -> Harness {
                 browser: options.browser_domain,
             },
             head_bounds: options.head_bounds,
-            max_connections: options.max_connections,
+            admission: options.admission,
+            clients: options.clients,
             connection: options.connection,
         },
         OfflineVerifier::new(keys, 30),

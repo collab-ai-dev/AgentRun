@@ -86,6 +86,10 @@ fn unknown_keys_and_bad_values_are_refused() {
         "public_scheme = \"ftp\"",
         "trusted_proxy_cidrs = [\"10.0.0.0/33\"]",
         "max_connections = 0",
+        "max_client_connections = 16383",
+        "tenant_share_percent = 0",
+        "tenant_share_from_percent = 101",
+        "max_connections_per_sandbox = 0",
         "handshake_timeout_ms = 5000",
         "owner_connect_timeout_ms = 0",
         "owner_connect_timeout_ms = 5001",
@@ -173,4 +177,24 @@ fn origin_urls_are_checked() {
     assert!(check_origin_url("x", "https://node-a.cell:8443/").is_ok());
     assert!(check_origin_url("x", "node-a.cell:8443").is_err());
     assert!(check_origin_url("x", "http://node-a.cell:8443/x").is_err());
+}
+
+#[test]
+fn the_shares_follow_the_replica_s_bound() {
+    let bounds = |extra: &str| parse(&text(extra, "")).unwrap().admission_bounds();
+    let shipped = bounds("");
+    assert_eq!(
+        (
+            shipped.relays,
+            shipped.share_from,
+            shipped.tenant_share,
+            shipped.sandbox
+        ),
+        (16_384, 8_192, 4_096, 1_024)
+    );
+    assert_eq!(bounds("max_connections = 1000").sandbox, 250);
+    assert_eq!(bounds("max_connections = 100").sandbox, 64);
+    let single = bounds("max_connections = 3\ntenant_share_percent = 100");
+    assert_eq!(single.tenant_share, 3);
+    assert_eq!(bounds("max_connections = 3").tenant_share, 1);
 }

@@ -706,6 +706,7 @@ dependencies = [
  "ipnet",
  "parking_lot",
  "rcgen",
+ "rustix",
  "serde",
  "serde-saphyr 2.2.0",
  "serde_json",

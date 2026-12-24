@@ -3,6 +3,7 @@ use agentrun_identity::RequestId;
 use http_body_util::BodyExt;
 
 use super::*;
+use crate::admission::AdmissionBound;
 
 async fn body(response: Response<Full<Bytes>>) -> (u16, Option<String>, ErrorBody) {
     let status = response.status().as_u16();
@@ -26,7 +27,13 @@ async fn every_answer_carries_its_code_status_and_retryability() {
             SdkPortSnafu { port: 49983u16 }.build(),
             DataPlaneCode::SdkPortNeedsSdkOrigin,
         ),
-        (ConnectionLimitSnafu.build(), DataPlaneCode::ConnectionLimit),
+        (
+            ConnectionLimitSnafu {
+                bound: AdmissionBound::Tenant,
+            }
+            .build(),
+            DataPlaneCode::ConnectionLimit,
+        ),
         (NotFoundSnafu.build(), DataPlaneCode::NotFound),
         (OwnerUnresolvedSnafu.build(), DataPlaneCode::OwnerUnresolved),
         (GoneSnafu.build(), DataPlaneCode::Gone),

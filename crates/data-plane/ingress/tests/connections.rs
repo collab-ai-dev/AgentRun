@@ -8,7 +8,7 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use agentrun_dp_ingress::ConnectionBounds;
+use agentrun_dp_ingress::{AdmissionBounds, ClientBounds, ConnectionBounds, METRICS};
 use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -26,7 +26,7 @@ async fn cell(behavior: Behavior, head: u64, idle: u64, silence: Option<u64>) ->
     let control = FakeControl::default();
     control.route_tag_to(&owner.origin());
     let options = Options {
-        max_connections: 1,
+        admission: relays(1),
         connection: ConnectionBounds {
             head: millis(head),
             idle: millis(idle),
@@ -75,6 +75,94 @@ async fn permit_is_free(h: &Harness) {
         tokio::time::sleep(millis(10)).await;
     }
     panic!("the permit is still held");
+}
+
+/// A cell whose replica has these bounds of clients.
+async fn crowded(connections: usize, per_address: usize) -> Harness {
+    let owner = fake_owner().await;
+    let control = FakeControl::default();
+    control.route_tag_to(&owner.origin());
+    let options = Options {
+        clients: ClientBounds {
+            connections,
+            per_address,
+        },
+        ..Options::default()
+    };
+    start(control, options).await
+}
+
+#[tokio::test]
+async fn one_client_too_many_waits_until_another_leaves() {
+    let h = crowded(8, 0).await;
+    let mut silent = Vec::new();
+    for _ in 0..8 {
+        silent.push(TcpStream::connect(h.address).await.unwrap());
+    }
+    let waits = METRICS.accept_waits_total.get(());
+    let mut ninth = TcpStream::connect(h.address).await.unwrap();
+    ninth.write_all(head("").as_bytes()).await.unwrap();
+    let early = tokio::time::timeout(millis(300), ninth.read_u8()).await;
+    assert!(early.is_err(), "the ninth is answered: {early:?}");
+    assert!(METRICS.accept_waits_total.get(()) > waits);
+    silent.pop();
+    assert!(read_head(&mut ninth).await.starts_with("HTTP/1.1 200"));
+}
+
+#[tokio::test]
+async fn an_address_with_too_many_silent_connections_loses_its_oldest() {
+    let h = crowded(64, 4).await;
+    // Those that carried a request with a ticket are in no crowd.
+    let mut known = Vec::new();
+    for _ in 0..6 {
+        let mut client = TcpStream::connect(h.address).await.unwrap();
+        client.write_all(head("").as_bytes()).await.unwrap();
+        assert!(read_head(&mut client).await.starts_with("HTTP/1.1 200"));
+        known.push(client);
+    }
+    let mut silent = Vec::new();
+    for _ in 0..5 {
+        silent.push(TcpStream::connect(h.address).await.unwrap());
+    }
+    closed_after(&mut silent[0]).await;
+    for client in silent.iter_mut().skip(1).chain(&mut known) {
+        client.write_all(head("").as_bytes()).await.unwrap();
+        assert!(read_head(client).await.starts_with("HTTP/1.1 200"));
+    }
+}
+
+#[tokio::test]
+async fn a_sandbox_at_its_bound_leaves_room_for_another() {
+    let owner = fake_owner().await;
+    owner.set(Behavior::Quiet);
+    let control = FakeControl::default();
+    control.route_tag_to(&owner.origin());
+    let options = Options {
+        admission: AdmissionBounds {
+            sandbox: 2,
+            ..relays(64)
+        },
+        ..Options::default()
+    };
+    let h = start(control, options).await;
+    let request = |id: &str| format!("GET {} HTTP/1.1\r\nHost: {HOST}\r\n\r\n", target_of(id));
+    let other = sibling(7);
+    let mut held = Vec::new();
+    for (id, status) in [
+        (ID, "200"),
+        (ID, "200"),
+        (ID, "429"),
+        (other.as_str(), "200"),
+    ] {
+        let mut client = TcpStream::connect(h.address).await.unwrap();
+        client.write_all(request(id).as_bytes()).await.unwrap();
+        let head = read_head(&mut client).await;
+        assert!(
+            head.starts_with(&format!("HTTP/1.1 {status}")),
+            "{id}: {head}"
+        );
+        held.push(client);
+    }
 }
 
 #[tokio::test]

@@ -15,6 +15,9 @@ fn connection() -> Arc<ClientConnection> {
         "127.0.0.1:1".parse().unwrap(),
         drain.streams().child_token(),
         drain.guard(),
+        Slot::free(),
+        Crowd::new(0),
+        true,
     )
 }
 

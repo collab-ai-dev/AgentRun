@@ -19,6 +19,7 @@ use http::{HeaderValue, Method, Response};
 use http_body_util::Full;
 use snafu::{Location, Snafu};
 
+use crate::admission::AdmissionBound;
 use crate::api::AnswerClass;
 
 /// The wait an answer names when nothing says better.
@@ -56,8 +57,13 @@ pub enum RequestError {
         location: Location,
     },
 
-    #[snafu(display("the ingress replica's connection limit is reached"))]
+    #[snafu(display("{}", match bound {
+        AdmissionBound::Replica => "the ingress replica's connection limit is reached",
+        AdmissionBound::Tenant => "the tenant's share of the ingress replica's connections is used",
+        AdmissionBound::Sandbox => "the sandbox's connection limit on this ingress replica is reached",
+    }))]
     ConnectionLimit {
+        bound: AdmissionBound,
         #[snafu(implicit)]
         location: Location,
     },
@@ -350,6 +356,16 @@ pub enum IngressError {
         location: Location,
     },
 
+    #[snafu(display(
+        "the process may open {hard} descriptors and needs {need}: raise its limit (LimitNOFILE), or lower max_client_connections or max_connections"
+    ))]
+    Descriptors {
+        need: u64,
+        hard: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("a ticket key or the forwarding key is refused"))]
     Key {
         source: KeyError,
@@ -381,7 +397,8 @@ impl ErrorExt for IngressError {
             IngressError::Transport { source, .. } => source.status_code(),
             IngressError::ReadConfig { .. }
             | IngressError::ParseConfig { .. }
-            | IngressError::InvalidConfig { .. } => {
+            | IngressError::InvalidConfig { .. }
+            | IngressError::Descriptors { .. } => {
                 StatusCode::Internal(InternalCode::InvalidRequest)
             }
             IngressError::Bind { .. } => StatusCode::Public(PublicCode::Internal.answer()),

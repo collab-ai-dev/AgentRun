@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use agentrun_dp_ingress::{
     ApiClient, Drain, IngressConfig, IngressSettings, LookupSettings, NodeTableFile, OwnerClients,
-    OwnerLookup, PublicIngress, TrustedProxies, register_metrics, serve,
+    OwnerLookup, PublicIngress, TrustedProxies, check_descriptors, count_descriptors,
+    descriptors_needed, raise_descriptors, register_metrics, serve,
 };
 use agentrun_metrics::{Exporter, Registry};
 use agentrun_secret_file::{install_secrets, read_secret_file};
@@ -73,7 +74,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let descriptors = descriptors_needed(config.max_client_connections, config.max_connections);
     if flags.check {
+        // The limit of a service is its unit's, not that of the shell that checks its file.
+        if let Err(error) = check_descriptors(descriptors) {
+            eprintln!("agentrun-ingress: warning: here {error}");
+        }
         println!("agentrun-ingress: {} is valid", flags.config.display());
         return ExitCode::SUCCESS;
     }
@@ -96,6 +102,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Err(error) = raise_descriptors(descriptors) {
+        tracing::error!("{error}");
+        return ExitCode::FAILURE;
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -183,7 +193,8 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
             scheme: config.scheme().map_err(|e| e.to_string())?,
             domains: config.domains(),
             head_bounds: config.head_bounds(),
-            max_connections: config.max_connections,
+            admission: config.admission_bounds(),
+            clients: config.client_bounds(),
             connection: config.connection_bounds(),
         },
         verifier,
@@ -215,6 +226,7 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
             tracing::error!(error = %error, "the metrics listener failed");
         }
     });
+    let counted = tokio::spawn(count_descriptors(drain.streams().clone()));
     let refresh = tokio::spawn(Arc::clone(&owners).run_refresh(stop_rx.clone()));
     let kept = tokio::spawn(table_file.keep(owners.tables(), stop_rx.clone()));
     let listener = tokio::net::TcpListener::bind(config.listen)
@@ -231,7 +243,7 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
     tracing::info!(ended = stopped.ended, left = stopped.left, "stopped");
     let _ = stop_tx.send(true);
     // A collector that keeps its connection must not keep the process.
-    let tail = async { tokio::join!(serving, refresh, kept, metrics_task) };
+    let tail = async { tokio::join!(serving, refresh, kept, counted, metrics_task) };
     if tokio::time::timeout(TAIL, tail).await.is_err() {
         tracing::warn!("a task did not end with the process");
     }

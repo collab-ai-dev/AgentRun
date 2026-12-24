@@ -7,18 +7,21 @@
 //! whether it holds the sandbox. Its only calls to the control plane are two read-only routes.
 //!
 //! - [`PublicIngress`] runs the request flow ([`proxy`]): checks ([`checks`]), the two origins
-//!   ([`IngressOrigin`], [`route`]), ticket checks, connection permits, the client's address
+//!   ([`IngressOrigin`], [`route`]), ticket checks, a place for each relay ([`Admission`]), the client's address
 //!   ([`TrustedProxies`]), forwarded metadata, retries over at most three owner candidates, and
 //!   upgrades bridged byte for byte.
 //! - [`OwnerLookup`] finds owners: the route cache, the node table ([`NodeTable`],
 //!   [`NodeTableFile`]), remembered refusals, the nodes that lately did not answer
 //!   ([`PeerHealth`]) and one API question per sandbox and candidate set at a time
 //!   ([`ControlPlane`], [`ApiClient`]).
+//! - [`ClientBounds`] bound the client connections, all of them and those of one address that showed
+//!   no ticket; [`descriptors_needed`] is what they ask of the process's file limit.
 //! - [`Drain`] stops a replica: admission closes, relays finish for the drain time, what is left
 //!   ends.
 
 #![forbid(unsafe_code)]
 
+pub mod admission;
 mod api;
 mod body;
 mod cache;
@@ -26,6 +29,8 @@ pub mod checks;
 mod client;
 mod config;
 mod connection;
+mod crowd;
+mod descriptors;
 mod drain;
 mod error;
 mod metrics;
@@ -39,12 +44,17 @@ pub mod route;
 mod server;
 mod streams;
 
+pub use admission::{Admission, AdmissionBound, AdmissionBounds, RelayPermit};
 pub use api::{AnswerClass, ApiClient, MAX_API_ANSWER_BYTES};
 pub use body::{BodySlot, ClientBody, LentBody, client_body};
 pub use cache::{Cache, SHARDS};
 pub use client::{TrustedProxies, X_FORWARDED_FOR};
 pub use config::{ControlPlaneConfig, IngressConfig, TicketKeyConfig, TlsConfig};
 pub use connection::{ClientConnection, ConnectionBounds};
+pub use crowd::ClientBounds;
+pub use descriptors::{
+    check_descriptors, count_descriptors, descriptors_needed, raise_descriptors,
+};
 pub use drain::{Drain, DrainGuard, END_WAIT, Phase, StopBounds, Stopped};
 pub use error::{ApiError, IngressError, RequestError};
 pub use metrics::{

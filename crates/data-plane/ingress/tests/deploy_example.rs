@@ -8,7 +8,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use agentrun_dp_ingress::IngressConfig;
+use agentrun_dp_ingress::{IngressConfig, descriptors_needed};
 use agentrun_ticket::{KeyId, TicketIssuer};
 use serde_json::Value;
 
@@ -52,6 +52,40 @@ fn check(args: Vec<String>, shipped: &str, config: &str) {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = ingress(&args);
     assert!(output.status.success(), "{args:?}: {output:?}");
+}
+
+/// A host whose limit of open files is below what the settings need: the start names the setting to
+/// change, and a check only warns, for the limit is the service's and not the shell's.
+#[test]
+fn a_start_needs_its_descriptors() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ingress.toml");
+    std::fs::write(&file, filled_config()).unwrap();
+    let limited = |extra: &str| {
+        let script = format!("ulimit -n 1024 && exec \"$0\" --config \"$1\" {extra}");
+        Command::new("sh")
+            .args(["-c", &script, env!("CARGO_BIN_EXE_agentrun-ingress")])
+            .arg(&file)
+            .output()
+            .unwrap()
+    };
+    let said = |output: &Output| {
+        String::from_utf8_lossy(&[output.stdout.as_slice(), &output.stderr].concat()).into_owned()
+    };
+    let checked = limited("--check");
+    assert!(checked.status.success(), "{checked:?}");
+    assert!(
+        said(&checked).contains("max_client_connections"),
+        "{checked:?}"
+    );
+    let started = limited("");
+    assert!(!started.status.success(), "{started:?}");
+    let need = descriptors_needed(32_768, 16_384).to_string();
+    let said = said(&started);
+    assert!(
+        said.contains(&need) && said.contains("max_client_connections"),
+        "{said}"
+    );
 }
 
 #[test]

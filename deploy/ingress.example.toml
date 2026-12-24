@@ -14,7 +14,18 @@ trusted_proxy_cidrs = []
 ticket_keys = [{ kid = "cell-a-1", public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }]
 # The key the ingress signs forwarded metadata with, which each node checks.
 metadata_key_file = "/etc/agentrun-ingress/forwarding.key"
+# Requests and tunnels in hand at once whose ticket passed. Once half of them are open a tenant has at
+# most a quarter: `tenant_share_from_percent` and `tenant_share_percent`, 100 for a cell of one
+# tenant. One sandbox has at most `max_connections_per_sandbox`.
 max_connections = 16384
+tenant_share_percent = 25
+tenant_share_from_percent = 50
+max_connections_per_sandbox = 1024
+# Connections of clients, idle ones included; the next ones wait. The process may need as many open
+# files, one more for each of `max_connections` and 1,024 besides, or it refuses to start.
+max_client_connections = 32768
+# Those of one client address that carried no request with a valid ticket.
+max_client_connections_per_address = 256
 # A connection to an owner, its TLS handshake included. Past it nothing was sent, and the next
 # candidate is tried.
 owner_connect_timeout_ms = 300

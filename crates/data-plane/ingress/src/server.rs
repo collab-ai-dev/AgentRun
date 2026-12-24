@@ -18,6 +18,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
 
 use crate::connection::{ClientConnection, ClientSocket, Due};
+use crate::crowd::Slot;
+use crate::descriptors::Spare;
 use crate::metrics::METRICS;
 use crate::owners::ControlPlane;
 use crate::proxy::PublicIngress;
@@ -50,19 +52,32 @@ pub async fn serve<C: ControlPlane>(listener: TcpListener, ingress: Arc<PublicIn
         METRICS.stalled_streams_total.add(ended);
     });
     tokio::spawn(sweeping);
+    let mut spare = Spare::new();
+    let mut slot = None;
     loop {
-        tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((stream, peer)) => {
-                    let ingress = Arc::clone(&ingress);
-                    tokio::spawn(connection(stream, peer, ingress));
+        // A full replica stops like any other: both waits end with the drain.
+        let accepted = tokio::select! {
+            accepted = async {
+                if slot.is_none() {
+                    slot = ingress.connections().slot().await;
                 }
-                Err(error) => {
-                    tracing::warn!(error = %error, "accept failed");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            },
+                listener.accept().await
+            } => accepted,
             () = closing.cancelled() => return,
+        };
+        match accepted {
+            Ok((stream, peer)) => {
+                if let Some(slot) = slot.take() {
+                    tokio::spawn(connection(stream, peer, slot, Arc::clone(&ingress)));
+                }
+            }
+            Err(error) => {
+                if Spare::is_needed(&error) {
+                    spare.shed(&listener).await;
+                }
+                tracing::warn!(error = %error, "accept failed");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 }
@@ -83,13 +98,21 @@ fn prepare(stream: &TcpStream) -> std::io::Result<()> {
 async fn connection<C: ControlPlane>(
     stream: TcpStream,
     peer: SocketAddr,
+    slot: Slot,
     ingress: Arc<PublicIngress<C>>,
 ) {
     if let Err(error) = prepare(&stream) {
         tracing::debug!(error = %error, "cannot set the options of a client's socket");
     }
     let drain = ingress.drain();
-    let client = ClientConnection::new(peer, drain.streams().child_token(), drain.guard());
+    let client = ClientConnection::new(
+        peer,
+        drain.streams().child_token(),
+        drain.guard(),
+        slot,
+        Arc::clone(&ingress.connections().crowd),
+        !ingress.is_proxy(peer.ip()),
+    );
     let closing = drain.idle().child_token();
     let bounds = ingress.settings().connection;
     let service = service_fn({
