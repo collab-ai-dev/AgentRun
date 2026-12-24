@@ -20,9 +20,9 @@ use agentrun_internal_api::models::{
 use crate::context::{Context, Ports};
 use crate::error::{MalformedSnafu, Result};
 use crate::nodes::NodeApi;
-use crate::reconcile::publication::{self, Published, seal_request};
+use crate::reconcile::publication::{self, Published};
 use crate::reconcile::{
-    Lease, Outcome, call, fail_with, internal_error, milestone, told, untold_error,
+    Lease, Outcome, call, fail_with, internal_error, milestone, told, untold_error, version_result,
 };
 use crate::registry::Registry;
 use crate::store::StoreApi;
@@ -182,9 +182,7 @@ pub async fn pass<P: Ports>(
             }
             Build::Sealed(sealed) => {
                 lease.check()?;
-                if let Some(error) =
-                    publication::seal(ctx, &request.artifact_id, &seal_request(&sealed)).await?
-                {
+                if let Some(error) = publication::seal(ctx, &request.artifact_id, &sealed).await? {
                     return end(ctx, lease, &view, error).await;
                 }
                 view = milestone(&ctx.store, lease, &view, |u| {
@@ -241,8 +239,8 @@ pub async fn pass<P: Ports>(
                 return end(ctx, lease, &view, error).await;
             };
             lease.check()?;
-            match ctx.store.record_startup(&startup).await {
-                Ok(_) => {}
+            let version = match ctx.store.record_startup(&startup).await {
+                Ok(version) => version,
                 // The version was deleted, or holds what this checkpoint does not fit: asked again
                 // the store answers the same.
                 Err(e) if e.is_final() => {
@@ -250,10 +248,11 @@ pub async fn pass<P: Ports>(
                     return end(ctx, lease, &view, error).await;
                 }
                 Err(e) => return Err(call("record a startup checkpoint")(e)),
-            }
+            };
             milestone(&ctx.store, lease, &view, |u| {
                 u.status = OperationStatus::Completed;
                 u.phase = OperationPhase::Finalizing;
+                u.result = Some(version_result(&version, &request.artifact_id));
                 u.artifact_progress = Some(ArtifactProgress {
                     state: ArtifactProgressState::Ready,
                     manifest_digest: record.manifest_digest.clone(),

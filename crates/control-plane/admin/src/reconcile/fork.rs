@@ -48,7 +48,7 @@ use crate::facts::NodeIdentity;
 use crate::join::join_limited;
 use crate::nodes::{NodeApi, NodeTarget};
 use crate::reconcile::prepare::{Build, judge as judge_build};
-use crate::reconcile::publication::{self, Published, seal_request};
+use crate::reconcile::publication::{self, Published};
 use crate::reconcile::{
     Lease, Outcome, call, deadline_error, fail_with, internal_error, milestone, past_deadline,
     untold_error, update_of,
@@ -949,9 +949,9 @@ where
             None | Some(ArtifactProgressState::Building)
         ) {
             self.lease.check()?;
-            let seal = seal_request(&sources.sealed.artifact);
+            let sealed = &sources.sealed.artifact;
             let artifact = &self.fork_source.artifact_id;
-            if let Some(error) = publication::seal(self.ctx, artifact, &seal).await? {
+            if let Some(error) = publication::seal(self.ctx, artifact, sealed).await? {
                 // Nothing can start from a checkpoint the store does not know, and nothing keeps
                 // it: the node drops it.
                 self.capture = Capture::Failed;

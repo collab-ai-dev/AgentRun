@@ -181,10 +181,13 @@ async fn a_build_runs_through_seal_publication_and_record() {
     assert_eq!(s.readies[0].0, "ck1");
     assert_eq!(s.startups[0].template, "tpl-v1");
     assert_eq!(s.startups[0].startup.class.cpu_template, "intel-v1");
-    assert_eq!(
-        s.operations[&view.operation_id].status,
-        OperationStatus::Completed
-    );
+    let ended = &s.operations[&view.operation_id];
+    assert_eq!(ended.status, OperationStatus::Completed);
+    let made = serde_json::json!({
+        "owner": view.tenant_id, "name": "python", "version": 4, "artifact_id": "tpl-v1",
+        "startup_artifact_id": "ck1"
+    });
+    assert_eq!(ended.result.as_ref().unwrap()["template"], made);
     assert_eq!(
         rig.nodes.state.lock().prepares.len(),
         1,

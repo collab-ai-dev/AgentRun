@@ -123,6 +123,8 @@ request began.
 `failed`, `cancelled`), `revision`, the resource it acts on, its result or its error, and `created_at_ms`, `updated_at_ms`. A fork that asked for children also has `fork`, in
 every state: `requested`, `ready`, `failed` and `pending` children, `ready_nodes` and `max_ready_per_node` (how the ready ones are spread over
 nodes, two incarnations of a node being one; no node is named), and `failures`, the failed children counted by public code and `retryable`.
+A template's publication and its startup build name in `result.template` the version they are of (`owner`, `name`, `version`, `artifact_id`)
+and the checkpoint they made (`startup_artifact_id`): two builds of one name at once each name their own version.
 `GET /v1/operations/{id}/events` is a server-sent event stream of **the operation's latest snapshot**: `event: operation` with `id` the
 revision whenever a newer snapshot was read, and a keep-alive comment after 15 s of silence. The store keeps one row per operation and no
 history, so a snapshot replaces the ones before it and a stream may skip a revision. A replica reads the operations that have a stream once a

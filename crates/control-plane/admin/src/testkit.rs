@@ -240,6 +240,8 @@ pub struct StoreState {
     pub distributed_reads: usize,
     pub startups: Vec<StoreTemplateStartupRecord>,
     pub registrations: Vec<StoreTemplateRegistration>,
+    /// The artifact of the version that a registration is answered with; its own without one.
+    pub registered_as: Option<String>,
     pub toolkits: Vec<PushedToolkit>,
     pub toolkit_ready: Vec<(String, ToolkitReadyRequest)>,
     pub releases: Vec<ToolsRelease>,
@@ -807,7 +809,13 @@ impl StoreApi for FakeStore {
         s.startups.push(record.clone());
         match s.startup_refused {
             Some((code, status)) => Err(refused(code, status)),
-            None => Ok(StoreTemplateRecord::default()),
+            None => Ok(StoreTemplateRecord {
+                artifact_id: record.template.clone(),
+                owner: record.owner.clone(),
+                name: "python".to_owned(),
+                version: 4,
+                ..StoreTemplateRecord::default()
+            }),
         }
     }
 
@@ -817,8 +825,9 @@ impl StoreApi for FakeStore {
     ) -> CallResult<StoreTemplateRecord> {
         let mut s = self.state.lock();
         s.registrations.push(registration.clone());
+        let artifact_id = s.registered_as.clone();
         Ok(StoreTemplateRecord {
-            artifact_id: registration.artifact_id.clone(),
+            artifact_id: artifact_id.unwrap_or_else(|| registration.artifact_id.clone()),
             owner: registration.owner.clone(),
             name: registration.name.clone(),
             version: s.registrations.len() as u64,
@@ -978,6 +987,10 @@ pub fn capture(sealed: bool) -> NodeOperationDisposition {
         phase: NodeOperationPhase::Applied,
         fork_source_sealed: Some(NodeForkSourceSealed {
             sandbox_id: "parent".to_owned(),
+            artifact: SealedArtifactDescriptor {
+                artifact_id: "fork-ck".to_owned(),
+                ..SealedArtifactDescriptor::default()
+            },
             ..NodeForkSourceSealed::default()
         }),
         sandbox: Some(NodeSandboxRecord::default()),

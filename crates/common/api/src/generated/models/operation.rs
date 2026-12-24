@@ -16,7 +16,7 @@ pub struct Operation {
     pub revision: u64,
     #[serde(rename = "resource")]
     pub resource: models::OperationResource,
-    /// The operation's result once it succeeded.
+    /// The operation's result once it succeeded. A template's publication and its startup build name the version in `template`: `owner`, `name`, `version`, `artifact_id`, and the `startup_artifact_id` of the checkpoint they made.
     #[serde(rename = "result", deserialize_with = "Option::deserialize")]
     pub result: Option<serde_json::Value>,
     #[serde(rename = "fork", skip_serializing_if = "Option::is_none")]

@@ -417,3 +417,20 @@ fn a_desktop_shows_its_certificate_and_where_its_login_is() {
         serde_json::json!({"link_file": "link", "expires_at": 1_800_028_800})
     );
 }
+
+#[test]
+fn a_finished_build_prints_the_version_it_made() {
+    let made = serde_json::json!({
+        "template": {"owner": "acme", "name": "python", "version": 4, "artifact_id": "art1-x"}
+    });
+    let build = Operation {
+        result: Some(made),
+        ..operation()
+    };
+    let text = Output::Operation(Box::new(build)).render(Format::Text);
+    let named = text.lines().find(|line| line.starts_with("template"));
+    assert!(
+        named.is_some_and(|line| line.ends_with("acme/python@4")),
+        "{text}"
+    );
+}

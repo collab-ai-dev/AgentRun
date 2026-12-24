@@ -79,7 +79,7 @@ pub fn judge(
 }
 
 /// The seal request of a sealed checkpoint's descriptor.
-pub fn seal_request(sealed: &SealedArtifactDescriptor) -> ArtifactSealRequest {
+fn seal_request(sealed: &SealedArtifactDescriptor) -> ArtifactSealRequest {
     ArtifactSealRequest {
         operation_id: sealed.operation_id,
         compatibility_fingerprint: sealed.compatibility_fingerprint.clone(),
@@ -152,16 +152,28 @@ pub async fn drive<P: Ports>(
     }
 }
 
-/// Seals the staged artifact `artifact_id` as `request` asks: none once it is sealed, or the
-/// store's final refusal, which ends what the seal is for. A lifecycle conflict is read back: the
+/// Seals the staged artifact `artifact_id` as the checkpoint that the node answered: none once it
+/// is sealed, or the final refusal, which ends what the seal is for. A descriptor of another
+/// artifact is refused here: under this name it would be read as what it is not. A lifecycle conflict is read back: the
 /// artifact sealed or ready under the request's operation is a seal whose answer was lost;
 /// anything else is the conflict itself (a seal that names another operation than the one
 /// that staged the artifact is refused again on every pass, and the artifact never readies).
 pub async fn seal<P: Ports>(
     ctx: &Context<P>,
     artifact_id: &str,
-    request: &ArtifactSealRequest,
+    sealed: &SealedArtifactDescriptor,
 ) -> Result<Option<InternalError>> {
+    if sealed.artifact_id != artifact_id {
+        return Ok(Some(untold_error(
+            InternalErrorCode::Internal,
+            format!(
+                "the node answered the checkpoint {}, not {artifact_id}",
+                sealed.artifact_id
+            ),
+            false,
+        )));
+    }
+    let request = &seal_request(sealed);
     let refused = match ctx.store.seal_artifact(artifact_id, request).await {
         Ok(_) => return Ok(None),
         Err(e) if e.is(InternalErrorCode::LifecycleConflict) => e,

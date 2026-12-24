@@ -2703,7 +2703,9 @@ components:
         state: {$ref: "#/components/schemas/OperationState"}
         revision: {type: integer, format: int64, minimum: 1}
         resource: {$ref: "#/components/schemas/OperationResource"}
-        result: {type: [object, "null"], description: The operation's result once it succeeded.}
+        result:
+          type: [object, "null"]
+          description: "The operation's result once it succeeded. A template's publication and its startup build name the version in `template`: `owner`, `name`, `version`, `artifact_id`, and the `startup_artifact_id` of the checkpoint they made."
         fork: {$ref: "#/components/schemas/ForkProgress", description: "Of a fork that asked for children: how far they are, and what they came to."}
         error:
           oneOf:

@@ -21,7 +21,7 @@ const WHAT: &str = "a template version";
 const DRIVE_BLOCK: u32 = 4096;
 
 /// The blob of a root image's manifest that is its disk chain document.
-const CHAIN_BLOB: &str = "chain";
+pub const CHAIN_BLOB: &str = "chain";
 
 /// A template version's images, which belong together and make a root that boots.
 #[derive(Clone, Debug)]

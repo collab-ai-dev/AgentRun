@@ -245,6 +245,11 @@ cell whether some ready checkpoint restores on a node of it. Both are asked of t
 so the read and the placement cannot disagree. They count the nodes the caller's creates may run on, are computed on each read and never
 stored, and are absent while the replica hears no node.
 
+What a node published is checked before the version is registered: every manifest parses, the root's has the digest that the node names, there
+is a copy of exactly the objects the manifests name, and the version is found by a copy of the root's disk chain document. Anything else ends
+the operation with `publication_failed`, and the name keeps its newest version. A publication always makes a version of its own, for its
+checkpoint is of no other: one that publishes unchanged content every night adds a version every night, which its owner deletes.
+
 A publication registers its version with a startup checkpoint for the publishing node's class: `memory: none` boots the version on the
 publishing node with its start and cuts it once the application is ready (600 s for the boot, and the readiness timeout the start declares); `memory: source` captures the source with its disk in one pause. A version whose
 checkpoint carries its source's memory has no other; a prepare of it, a `boot` of it and warm stock of it are refused.

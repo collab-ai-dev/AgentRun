@@ -16,16 +16,17 @@
 //! re-sends an accepted node-driven operation, and a pass never repeats a side effect only
 //! because time passed: each node call is idempotent under the operation's ID or fence.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_internal_api::models::{
     InternalError, InternalErrorCode, InternalOperationView, NodeNoticeBatch, OperationEventBatch,
     OperationFailureRequest, OperationKind, OperationPhase, OperationStatus,
-    OperationUpdateRequest,
+    OperationUpdateRequest, StoreTemplateRecord,
 };
 use parking_lot::Mutex;
+use serde_json::Value;
 use tokio::sync::{Notify, watch};
 
 use crate::context::{Context, Ports};
@@ -216,6 +217,20 @@ pub async fn milestone<S: StoreApi>(
             Err(call("write an operation's milestone")(error))
         }
     }
+}
+
+/// The result of an operation that ends with a template version: which one it made, or gave its
+/// startup checkpoint `startup`. A caller starts from it without a look at the versions of the
+/// name, the newest of which may be another build's.
+fn version_result(version: &StoreTemplateRecord, startup: &str) -> HashMap<String, Value> {
+    let template = serde_json::json!({
+        "owner": version.owner,
+        "name": version.name,
+        "version": version.version,
+        "artifact_id": version.artifact_id,
+        "startup_artifact_id": startup,
+    });
+    HashMap::from([("template".to_owned(), template)])
 }
 
 /// Ends an operation as failed through its lease.

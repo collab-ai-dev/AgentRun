@@ -488,6 +488,9 @@ impl Output {
                         ),
                     ),
                 ];
+                if let Some(version) = operation.result.as_ref().and_then(template_made) {
+                    rows.push(("template", version));
+                }
                 if let Some(result) = &operation.result {
                     rows.push(("result", result.to_string()));
                 }
@@ -648,6 +651,14 @@ impl Output {
 /// A model as JSON.
 fn value<T: Serialize + ?Sized>(model: &T) -> Value {
     serde_json::to_value(model).unwrap_or(Value::Null)
+}
+
+/// The version that a finished build made, as a create names it.
+fn template_made(result: &serde_json::Value) -> Option<String> {
+    let made = result.get("template")?;
+    let (owner, name) = (made.get("owner")?.as_str()?, made.get("name")?.as_str()?);
+    let version = made.get("version")?.as_u64()?;
+    Some(format!("{owner}/{name}@{version}"))
 }
 
 #[cfg(test)]
