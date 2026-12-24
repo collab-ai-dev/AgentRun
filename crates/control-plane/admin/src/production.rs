@@ -9,6 +9,7 @@ use agentrun_cp_derived::{AnyBackend, DeadlineMirror, DerivedConfig, MemoryBacke
 use agentrun_identity::ProcessEpoch;
 use agentrun_tls::{DialMode, HopIdentity, IdentityFiles};
 
+use crate::addresses::NodeAddresses;
 use crate::api::{HttpApiServers, MAX_API_SERVERS};
 use crate::clock::{Clock, SystemClock};
 use crate::config::{Flags, Settings, Tokens};
@@ -113,6 +114,7 @@ fn settings(flags: &Flags) -> Result<Settings> {
             return ConfigSnafu { reason }.fail();
         }
     }
+    NodeAddresses::of(flags)?;
     if let Some(file) = &flags.metrics_file
         && !file.is_absolute()
     {
@@ -152,8 +154,9 @@ pub fn build(
         tokens.store.clone(),
         settings.call_timeout,
     );
+    let addresses = NodeAddresses::of(flags)?;
     let nodes = HttpNodes::new(
-        client.clone(),
+        HttpClient::to_nodes(identity.clone(), addresses.guard()),
         tokens.node_control.clone(),
         settings.call_timeout,
         settings.start_timeout,
@@ -200,6 +203,7 @@ pub fn build(
     }
     let facts = StreamFacts::new(
         identity,
+        addresses,
         tokens.node_control.clone(),
         consumer_id(&settings.worker_id),
         Arc::clone(&clock),

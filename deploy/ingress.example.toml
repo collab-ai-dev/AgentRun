@@ -64,6 +64,14 @@ route_cache_entries = 65536
 # One question to the API servers, however many of them it asks.
 lookup_timeout_ms = 2000
 
+# Where the owners may be: each states its address itself, and the requests of tenants with their
+# tickets go there. By default TLS is needed where every one of `endpoints` is `https`, and loopback,
+# link-local and multicast addresses are refused; `allowed_cidrs` names the networks of the nodes in
+# their place.
+[node_addresses]
+require_tls = true
+# allowed_cidrs = ["10.0.0.0/8"]
+
 # Where the ingress writes its metrics beside serving them on `--metrics-listen`: once when it
 # stops, to `exit_file`, whose last text is kept with `.last` added to its name; and, where
 # `[metrics.periodic]` names a file of its own, every `interval_secs` (at least 10, 60 by default).

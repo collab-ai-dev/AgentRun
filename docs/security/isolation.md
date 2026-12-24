@@ -134,8 +134,8 @@ may be there too. What is more than a scheme, a host and a port is refused (`400
 so a name that changes its answer gains nothing. With `node_addresses.require_name` the certificate of a node must also carry the URI name `agentrun-node:<node_id>`: a
 certificate that another node lost then opens nothing in its place. Turn it on once each node's certificate has the name.
 
-The collector and the public ingress hear those addresses from the control plane and dial them with what is as good as a token: the node's control token, and the tickets
-and requests of tenants. Each asks the same rule at each of its dials, by a `[node_addresses]` section of its own. Its defaults follow how the process reaches the control
+The admin worker, the collector and the public ingress hear those addresses from the control plane and dial them with what is as good as a token: the node's control token, and
+the tickets and requests of tenants. Each asks the same rule at each of its dials, by a `[node_addresses]` section of its own, the admin worker by its `--node-` flags. Its defaults follow how the process reaches the control
 plane: over `https://` to every store or API server, `http://` nodes are refused; at a loopback address, nodes may be on the host too. The ingress has no `require_name`:
 the table it routes by holds the nodes' tags and not their IDs.
 

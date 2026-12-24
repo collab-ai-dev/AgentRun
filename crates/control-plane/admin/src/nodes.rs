@@ -273,6 +273,7 @@ impl HttpNodes {
                 format!("no control token is held for node {}", node.node_id),
             )
         })?;
+        self.client.expect(&url, &node.node_id);
         let raw = self
             .client
             .call(Call {

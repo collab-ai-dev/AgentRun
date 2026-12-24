@@ -18,11 +18,12 @@ use agentrun_identity::{InstanceId, NodeId, NodeTag};
 use agentrun_internal_api::models::NodeRecord;
 use agentrun_scheduling::NodeKey;
 use agentrun_secret_file::NodeTokens;
-use agentrun_tls::{ConnectorSettings, HopIdentity, PooledConnector};
+use agentrun_tls::{ConnectorSettings, HopIdentity, PeerGuard, PooledConnector, StatedNodes};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use crate::addresses::NodeAddresses;
 use crate::clock::Clock;
 use crate::facts::dial::{Dialled, dial};
 use crate::facts::{
@@ -70,6 +71,8 @@ impl Drop for Stream {
 
 struct Inner {
     identity: Option<HopIdentity>,
+    addresses: Option<NodeAddresses>,
+    nodes: Option<Arc<StatedNodes>>,
     pool: Option<PooledConnector<tonic::body::Body>>,
     tokens: NodeTokens,
     consumer_id: String,
@@ -95,23 +98,28 @@ impl std::fmt::Debug for StreamFacts {
 
 impl StreamFacts {
     /// Streams dialled with the process's TLS `identity` (without one none is), each presenting
-    /// the token `tokens` hold for its node and naming itself `consumer_id`.
+    /// the token `tokens` hold for its node and naming itself `consumer_id`, where `addresses`
+    /// admits the node.
     pub fn new(
         identity: Option<HopIdentity>,
+        addresses: NodeAddresses,
         tokens: NodeTokens,
         consumer_id: String,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        Self::pooled(
+        let settings = ConnectorSettings::default();
+        Self::of(
             identity,
+            Some(addresses),
             tokens,
             consumer_id,
             clock,
-            ConnectorSettings::default(),
+            settings,
         )
     }
 
-    /// The same over a pool with `settings`.
+    /// Streams to nodes at any address, over a pool with `settings`.
+    #[cfg(test)]
     fn pooled(
         identity: Option<HopIdentity>,
         tokens: NodeTokens,
@@ -119,10 +127,27 @@ impl StreamFacts {
         clock: Arc<dyn Clock>,
         settings: ConnectorSettings,
     ) -> Self {
-        let pool = (identity.clone()).map(|identity| PooledConnector::new(identity, settings));
+        Self::of(identity, None, tokens, consumer_id, clock, settings)
+    }
+
+    fn of(
+        identity: Option<HopIdentity>,
+        addresses: Option<NodeAddresses>,
+        tokens: NodeTokens,
+        consumer_id: String,
+        clock: Arc<dyn Clock>,
+        settings: ConnectorSettings,
+    ) -> Self {
+        let nodes = addresses.as_ref().map(NodeAddresses::guard);
+        let pool = identity.clone().map(|identity| {
+            let guard = nodes.clone().map(|nodes| nodes as Arc<dyn PeerGuard>);
+            PooledConnector::guarded(identity, settings, guard)
+        });
         StreamFacts {
             inner: Arc::new(Inner {
                 identity,
+                addresses,
+                nodes,
                 pool,
                 tokens,
                 consumer_id,
@@ -231,6 +256,7 @@ impl FactView for StreamFacts {
             let task = tokio::spawn(run(
                 Dial {
                     pool: pool.clone(),
+                    nodes: self.inner.nodes.clone(),
                     tokens: self.inner.tokens.clone(),
                     consumer_id: self.inner.consumer_id.clone(),
                     clock: Arc::clone(&self.inner.clock),
@@ -305,7 +331,10 @@ impl FactView for StreamFacts {
 
     async fn dial(&self, node: &NodeRecord, within: Duration) -> Dialled {
         match &self.inner.identity {
-            Some(identity) => dial(identity, node, within).await,
+            Some(identity) => {
+                let addresses = self.inner.addresses.as_ref();
+                dial(identity, addresses, node, within).await
+            }
             None => Dialled::Unknown,
         }
     }
@@ -390,6 +419,8 @@ fn view_of(node: &NodeIdentity, beat_ms: i64, s: &mut Shared) -> NodeView {
 /// What a node's stream is dialled with.
 struct Dial {
     pool: PooledConnector<tonic::body::Body>,
+    /// Who is expected where, for the names of certificates.
+    nodes: Option<Arc<StatedNodes>>,
     tokens: NodeTokens,
     consumer_id: String,
     clock: Arc<dyn Clock>,
@@ -405,7 +436,11 @@ impl Dial {
         let Some(token) = self.tokens.of(self.key.node_id.as_str()) else {
             return StreamEnd::Transport("no control token is held for the node".to_owned());
         };
-        let channel = format!("https://{}", self.address)
+        let origin = format!("https://{}", self.address);
+        if let Some(nodes) = &self.nodes {
+            nodes.expect(&origin, self.key.node_id.as_str());
+        }
+        let channel = origin
             .parse::<http::Uri>()
             .map_err(|e| e.to_string())
             .and_then(|origin| self.pool.grpc(&origin).map_err(|e| e.to_string()));

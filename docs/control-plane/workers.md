@@ -351,6 +351,7 @@ The admin worker's flags, with their defaults (design goals, not measured):
 | `store_transport`, `api_server_transport` | by the URL's scheme | How each is reached: `tls`, `loopback-cleartext`, or `trusted-proxy` for cleartext off the host |
 | `tls_cert`, `tls_key`, `tls_ca` | none, all three or none | The worker's certificate and the cell's CA: without them no fact stream is dialled, and no warm stock is built |
 | `api_server_url` | none, repeatable (at most 16) | The API servers the warm controller and the migrator call |
+| `node_require_tls`, `node_allowed_cidr`, `node_require_name` | by the transport to the store and the API servers, none (repeatable), off | Where a node may be, asked at each dial of one: a call, its fact stream, and the question whether a silent node is there ([security/isolation.md](../security/isolation.md#transport-between-processes)). To a node outside nothing is sent, and it is never judged silent |
 | `redis_url`, `redis_key_prefix`, `redis_deadline_ms` | none, `cp`, 500 | The deadline mirror; without a URL it lives in memory; the prefix must equal the API servers' |
 | `check`, `install_secrets` with `into` | none | Check the settings and exit; copy the files of a mounted Secret where this process may read them, and exit |
 | `metrics_listen`, `metrics_exit_file`, `metrics_file`, `metrics_file_interval_secs` | `127.0.0.1:2672`, none, none, 60 | Metrics, served and written |

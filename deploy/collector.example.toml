@@ -36,6 +36,16 @@ call_timeout_secs = 20
 delete_concurrency = 16
 node_concurrency = 16
 
+# Where the nodes may be: each states its address itself, and its control token goes there. By
+# default TLS is needed where `store_url` is `https`, and loopback, link-local and multicast
+# addresses are refused; `allowed_cidrs` names the networks of the nodes in their place. A node
+# outside acknowledges no condemnation, so nothing is deleted while the cell admits it.
+[node_addresses]
+require_tls = true
+# allowed_cidrs = ["10.0.0.0/8"]
+# Whether a node's certificate must carry the URI name `agentrun-node:<node_id>`.
+require_name = false
+
 [metrics]
 listen = "127.0.0.1:2673"
 

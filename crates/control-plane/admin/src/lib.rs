@@ -11,11 +11,13 @@
 //! - [`warm`]: the warm controller.
 //! - [`store`], [`nodes`], [`api`], [`facts`], [`quota`]: every peer behind a trait; a node is
 //!   called with its own control token.
+//! - [`addresses`]: where the nodes may be, which each states itself.
 //! - [`config`]: the flags, and the secrets in the files that they name.
 //! - [`worker`]: the loops and their schedule.
 
 #![forbid(unsafe_code)]
 
+pub mod addresses;
 pub mod api;
 pub mod clock;
 pub mod config;

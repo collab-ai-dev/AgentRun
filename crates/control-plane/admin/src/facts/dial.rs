@@ -7,12 +7,14 @@
 //! gave no answer; and a failure of this process says nothing.
 
 use std::io::ErrorKind;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_internal_api::models::NodeRecord;
-use agentrun_tls::{ConnectorSettings, Error, HopConnector, HopIdentity};
+use agentrun_tls::{ConnectorSettings, Error, HopConnector, HopIdentity, PeerGuard};
 use http::Uri;
 
+use crate::addresses::NodeAddresses;
 use crate::join::join_limited;
 
 /// What a dial found.
@@ -52,21 +54,27 @@ fn verdict(dialled: Result<(), Error>) -> Dialled {
     }
 }
 
-/// Dials every address of `record` for at most `within`. The node answered where one did; it is
-/// silent where none did and each was dialled.
-pub async fn dial(identity: &HopIdentity, record: &NodeRecord, within: Duration) -> Dialled {
+/// Dials every address of `record` that `nodes` admits for at most `within`. The node answered where
+/// one did; it is silent where none did and each was dialled.
+pub async fn dial(
+    identity: &HopIdentity,
+    nodes: Option<&NodeAddresses>,
+    record: &NodeRecord,
+    within: Duration,
+) -> Dialled {
     let settings = ConnectorSettings {
         connect_timeout: within,
         dial_timeout: within,
         ..ConnectorSettings::default()
     };
-    let connector = HopConnector::new(identity.clone(), settings);
     let addresses = addresses(record);
     if addresses.is_empty() {
         return Dialled::Unknown;
     }
     let dials = addresses.iter().map(|address| {
-        let connector = connector.clone();
+        // Whether anything is there is the question here, and not whose certificate it has.
+        let guard = nodes.map(|nodes| nodes.guard() as Arc<dyn PeerGuard>);
+        let connector = HopConnector::new(identity.clone(), settings).guarded(guard);
         async move {
             match address.parse::<Uri>() {
                 Ok(uri) => verdict(connector.dial(&uri).await.map(drop)),

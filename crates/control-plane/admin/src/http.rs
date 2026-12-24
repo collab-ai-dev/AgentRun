@@ -12,7 +12,9 @@ use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::InternalError;
 use agentrun_internal_api::path::InternalUrl;
 use agentrun_internal_api::validate::Validated;
-use agentrun_tls::{ConnectorSettings, HopIdentity, PooledConnector};
+use agentrun_tls::{
+    ConnectorSettings, GuardedConnector, HopIdentity, PeerGuard, PooledConnector, StatedNodes,
+};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, RETRY_AFTER};
 use http::{HeaderMap, Method, Request};
@@ -58,11 +60,39 @@ pub struct Call {
     pub timeout: Duration,
 }
 
-/// The process's HTTP client: one plain pool and, with an identity, one mutual-TLS pool.
+/// The process's HTTP client: one plain pool and, with an identity, one mutual-TLS pool. Its peers
+/// are those that its operator named, or nodes, which said themselves where they are.
 #[derive(Clone, Debug)]
 pub struct HttpClient {
-    plain: Client<HttpConnector, Full<Bytes>>,
+    plain: Plain,
     tls: Option<PooledConnector<Full<Bytes>>>,
+    nodes: Option<Arc<StatedNodes>>,
+}
+
+#[derive(Clone, Debug)]
+enum Plain {
+    Named(Client<HttpConnector, Full<Bytes>>),
+    Stated(Client<GuardedConnector, Full<Bytes>>),
+}
+
+fn pool<C>(connector: C) -> Client<C, Full<Bytes>>
+where
+    C: hyper_util::client::legacy::connect::Connect + Clone,
+{
+    Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build(connector)
+}
+
+fn options<R>(connector: &mut HttpConnector<R>) {
+    connector.set_nodelay(true);
+    connector.set_connect_timeout(Some(Duration::from_secs(1)));
+}
+
+/// An error with each of its causes: the outer one alone does not say which address was refused.
+fn whole(error: &dyn std::error::Error) -> String {
+    let causes = std::iter::successors(error.source(), |cause| cause.source());
+    causes.fold(error.to_string(), |text, cause| format!("{text}: {cause}"))
 }
 
 impl HttpClient {
@@ -70,13 +100,34 @@ impl HttpClient {
     /// runtime.
     pub fn new(identity: Option<HopIdentity>) -> Self {
         let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(Duration::from_secs(1)));
-        let plain = Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(Duration::from_secs(90))
-            .build(connector);
-        let tls = identity.map(|id| PooledConnector::new(id, ConnectorSettings::default()));
-        HttpClient { plain, tls }
+        options(&mut connector);
+        HttpClient {
+            plain: Plain::Named(pool(connector)),
+            tls: identity.map(|id| PooledConnector::new(id, ConnectorSettings::default())),
+            nodes: None,
+        }
+    }
+
+    /// The same for calls to nodes alone: a connection opens only where `nodes` admits it.
+    pub fn to_nodes(identity: Option<HopIdentity>, nodes: Arc<StatedNodes>) -> Self {
+        let connector = GuardedConnector::new(Arc::clone(nodes.addresses()), options);
+        let tls = identity.map(|identity| {
+            let guard: Arc<dyn PeerGuard> = Arc::clone(&nodes) as _;
+            PooledConnector::guarded(identity, ConnectorSettings::default(), Some(guard))
+        });
+        HttpClient {
+            plain: Plain::Stated(pool(connector)),
+            tls,
+            nodes: Some(nodes),
+        }
+    }
+
+    /// The node `node_id` said that it is at `url`: the peer of a call there shows its name, where
+    /// certificates are asked for one.
+    pub fn expect(&self, url: &InternalUrl, node_id: &str) {
+        if let Some(nodes) = &self.nodes {
+            nodes.expect(url.as_str(), node_id);
+        }
     }
 
     /// Whether `https://` URLs can be called.
@@ -118,9 +169,12 @@ impl HttpClient {
             };
             tls.request(request).await
         } else {
-            self.plain.request(request).await
+            match &self.plain {
+                Plain::Named(pool) => pool.request(request).await,
+                Plain::Stated(pool) => pool.request(request).await,
+            }
         }
-        .map_err(|e| CallError::transport(what, e.to_string()))?;
+        .map_err(|e| CallError::transport(what, whole(&e)))?;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         let body = Limited::new(response.into_body(), MAX_ANSWER_BYTES)

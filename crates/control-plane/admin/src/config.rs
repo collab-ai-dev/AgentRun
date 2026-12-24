@@ -62,6 +62,17 @@ pub struct Flags {
     /// Each node's control token, a `node_id=token` line for each.
     #[arg(long)]
     pub node_control_token_file: Option<PathBuf>,
+    /// Whether a node that states an `http://` address off this host is refused. Without it, it is
+    /// where the store and every API server are reached over TLS.
+    #[arg(long)]
+    pub node_require_tls: Option<bool>,
+    /// A network that the nodes are in; repeatable. Without any they may be at every address but
+    /// loopback, link-local, multicast and unspecified ones.
+    #[arg(long, value_name = "CIDR")]
+    pub node_allowed_cidr: Vec<String>,
+    /// The certificate of each node must carry the URI name `agentrun-node:<node_id>`.
+    #[arg(long)]
+    pub node_require_name: bool,
     /// The warm controller's token for the API servers. With an API server the worker needs it,
     /// or `--no-warm-controller`.
     #[arg(long, conflicts_with = "no_warm_controller")]
