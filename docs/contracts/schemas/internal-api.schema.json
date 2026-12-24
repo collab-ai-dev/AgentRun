@@ -9189,6 +9189,29 @@
     }
    }
   },
+  "NodePeerEndpoint": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "endpoint_id",
+    "direct_addresses"
+   ],
+   "properties": {
+    "endpoint_id": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "direct_addresses": {
+     "type": "array",
+     "maxItems": 32,
+     "items": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+     }
+    }
+   }
+  },
   "NodeProbe": {
    "type": "object",
    "additionalProperties": false,
