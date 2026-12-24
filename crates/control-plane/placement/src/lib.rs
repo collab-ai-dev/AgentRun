@@ -27,6 +27,7 @@ pub mod claims;
 pub mod client;
 pub mod create;
 pub mod delivered;
+mod dials;
 mod door;
 pub mod engine;
 mod error;

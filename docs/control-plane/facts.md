@@ -26,9 +26,9 @@ token, read from its keyring at each dial.
 | Reap master | The admin worker's tenure holder only | `NodeFacts.Subscribe` | 1 | Contact evidence, deadline mirror, quota roster, warm controller | host, warm |
 
 A node admits at most `2 × (M + 2 × ceil(M / 4)) + 4` streams of both kinds, where `M` is `node.consumer_replicas` (3): two per replica that can be up at once
-in a rolling update at a 25 % surge, counting the replicas it replaces. The reap master redials 2 s after a stream ends; the scheduler at its next
-supervisor tick. The API server redials after 2 s, and doubles the pause up to 15 s while the node takes no stream, 25 % to either side. It dials at most 64 nodes at
-a time, and a replica that starts above 256 nodes spreads its first dials over one second. Every fact stream opens at cursor 0 and starts with a full roster reset.
+in a rolling update at a 25 % surge, counting the replicas it replaces. The reap master redials 2 s after a stream ends. The scheduler redials
+after 1 s, and doubles the pause up to 15 s while the node takes no channel, 25 % to either side; another address or incarnation is dialled at once. The API server redials after 2 s, and doubles the pause up to 15 s while the node takes no stream, 25 % to either side. Both
+dial at most 64 nodes at a time, and a replica that starts above 256 nodes spreads its first dials over one second. Every fact stream opens at cursor 0 and starts with a full roster reset.
 
 **One loop reads every fact stream** (`agentrun-fact-wire`). It ends the stream and dials again:
 

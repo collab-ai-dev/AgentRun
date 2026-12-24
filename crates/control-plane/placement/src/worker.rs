@@ -38,6 +38,7 @@ use crate::claims::InFlightClaims;
 use crate::client::{CallOutcome, Keyring, NodeClient, NodeDialer, NodeTarget, dial_error};
 use crate::create::Create;
 use crate::delivered::{Delivered, Delivery};
+use crate::dials::Dials;
 use crate::door::{Door, Left};
 use crate::engine::{
     Context, DispatchResult, Effect, NodeEvent, PlaceRequest, PlacementEngine, Reason, Sent,
@@ -270,7 +271,7 @@ struct Shared<D: NodeDialer> {
     clock: Arc<dyn Clock>,
     strays: Option<Arc<dyn Strays>>,
     connections: Mutex<BTreeMap<NodeKey, Connection<D::Service>>>,
-    dialing: Mutex<BTreeSet<NodeKey>>,
+    dials: Arc<Dials>,
     routes: Mutex<Routes>,
     results: mpsc::UnboundedSender<Turned>,
     inbox: Inbox,
@@ -308,7 +309,7 @@ impl<D: NodeDialer> Shared<D> {
             clock: parts.clock,
             strays: parts.strays,
             connections: Mutex::new(BTreeMap::new()),
-            dialing: Mutex::new(BTreeSet::new()),
+            dials: Dials::new(config.supervise_every),
             routes: Mutex::new(Routes::default()),
             results,
             inbox,
@@ -521,7 +522,7 @@ impl<D: NodeDialer> PlacementWorker<D> {
         self.shared.connections.lock().keys().cloned().collect()
     }
 
-    /// Reads the membership now and dials what is missing, without waiting for the next tick.
+    /// Reads the membership now and dials what is due, without waiting for the next tick.
     pub async fn supervise_now(&self) {
         supervise_once(&self.shared).await;
     }
@@ -653,18 +654,23 @@ async fn supervise_once<D: NodeDialer>(shared: &Arc<Shared<D>>) {
     for key in &stale {
         close(shared, key);
     }
-    for target in targets {
-        let attached = shared.connections.lock().contains_key(&target.key);
-        if attached || !shared.dialing.lock().insert(target.key.clone()) {
-            continue;
-        }
+    let attached = |key: &NodeKey| shared.connections.lock().contains_key(key);
+    let due = shared
+        .dials
+        .take(targets, attached, shared.config.supervise_every);
+    for (target, dialling) in due {
         let shared = Arc::clone(shared);
         tokio::spawn(async move {
+            let Some(_place) = dialling.turn().await else {
+                return;
+            };
             let key = target.key.clone();
-            if let Err(error) = connect(&shared, target).await {
-                tracing::warn!(node = %key, error = ?error, "cannot open a placement channel");
+            match connect(&shared, target).await {
+                Ok(()) => dialling.opened(),
+                Err(error) => {
+                    tracing::warn!(node = %key, error = ?error, "cannot open a placement channel");
+                }
             }
-            shared.dialing.lock().remove(&key);
         });
     }
 }
