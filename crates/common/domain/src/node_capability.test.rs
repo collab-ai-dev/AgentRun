@@ -3,7 +3,10 @@ use super::*;
 #[test]
 fn a_capability_has_one_name() {
     let names = [
-        (NodeCapability::Backend("firecracker"), "backend.firecracker"),
+        (
+            NodeCapability::Backend("firecracker"),
+            "backend.firecracker",
+        ),
         (NodeCapability::GuestSystem("linux"), "guest.linux"),
         (
             NodeCapability::Guest("macos", "x86_64"),
