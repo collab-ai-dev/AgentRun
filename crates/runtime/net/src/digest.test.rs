@@ -55,6 +55,9 @@ fn dns_servers_are_bounded_and_encoded_in_order() {
     assert!(DnsServers::new(vec![]).is_err());
     let one: std::net::SocketAddr = "9.9.9.9:53".parse().unwrap();
     assert!(DnsServers::new(vec![one, one]).is_err());
+    let mapped: std::net::SocketAddr = "[::ffff:9.9.9.9]:53".parse().unwrap();
+    assert!(DnsServers::new(vec![one, mapped]).is_err());
+    assert_eq!(DnsServers::new(vec![mapped]).unwrap().servers(), [one]);
     let four = (1..=4)
         .map(|i| format!("9.9.9.{i}:53").parse().unwrap())
         .collect();

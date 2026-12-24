@@ -116,7 +116,8 @@ refused.
 **A network's DNS servers.** A create names one to three servers, each an IP literal and a port (53 by
 default). The guest is not changed: its resolver configuration keeps the node's address and the proxy chooses
 the upstream. The API refuses a host name, a duplicate, a fourth server, and an unspecified, loopback,
-link-local, multicast or broadcast address; placement requires egress of each server's family. A node refuses
+link-local, multicast or broadcast address; placement requires egress of each server's family. An IPv4 address
+written as a mapped IPv6 one (`::ffff:192.0.2.53`) is that IPv4 server, also in the search for duplicates. A node refuses
 a server inside the deny set (by its address or by the IPv4 address a NAT64 prefix embeds) and a node address,
 as `unsupported_combination`. **Every query asks the permitted servers in order**: an I/O error, the end of an
 attempt, `SERVFAIL`, `NOTIMP` or `REFUSED` moves it to the next; each attempt has the shorter of 700 ms and its

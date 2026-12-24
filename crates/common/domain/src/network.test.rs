@@ -65,6 +65,7 @@ fn a_network_names_one_to_three_servers_a_node_may_ask() {
         "fe80::1",
         "ff02::1",
         "::ffff:127.0.0.1",
+        "fe80::1%eth0",
         "dns.example",
         "",
     ] {
@@ -77,6 +78,15 @@ fn a_network_names_one_to_three_servers_a_node_may_ask() {
     assert!(is_invalid(check_dns_servers([
         ("9.9.9.9", None),
         ("9.9.9.9", Some(53))
+    ])));
+    // However it is written, an IPv4 server is one server.
+    assert_eq!(
+        one("::ffff:9.9.9.9").unwrap(),
+        ["9.9.9.9:53".parse().unwrap()]
+    );
+    assert!(is_invalid(check_dns_servers([
+        ("9.9.9.9", None),
+        ("::ffff:9.9.9.9", Some(53))
     ])));
     let four = ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"].map(|a| (a, None));
     assert!(check_dns_servers(four.into_iter().take(3)).is_ok());

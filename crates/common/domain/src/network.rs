@@ -29,8 +29,9 @@ pub const DNS_SERVERS_MAX: usize = 3;
 const DNS_PORT: u32 = 53;
 
 /// Checks a network's DNS servers, each an address and its port (53 where it names none): one to
-/// three, none twice, each an address some node may ask. A node refuses more: what lies inside
-/// its own deny set, and its own addresses.
+/// three, none twice, each an address some node may ask. An IPv4 address that is written as a
+/// mapped IPv6 one is the IPv4 address: its packets are. A node refuses more: what lies inside its
+/// own deny set, and its own addresses.
 pub fn check_dns_servers<'a>(
     servers: impl IntoIterator<Item = (&'a str, Option<u32>)>,
 ) -> Result<Vec<SocketAddr>> {
@@ -43,7 +44,8 @@ pub fn check_dns_servers<'a>(
         let Ok(ip) = address.parse::<IpAddr>() else {
             return invalid_member(WHAT, address, "not an IP address");
         };
-        let unreachable = match ip.to_canonical() {
+        let ip = ip.to_canonical();
+        let unreachable = match ip {
             IpAddr::V4(v4) => {
                 v4.is_unspecified()
                     || v4.is_loopback()

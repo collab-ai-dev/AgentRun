@@ -49,8 +49,12 @@ fn digests(hash: &mut Sha256, list: &[PolicyDigest]) {
 pub struct DnsServers(Vec<SocketAddr>);
 
 impl DnsServers {
-    /// Checks a list: one to three servers, none twice.
-    pub fn new(servers: Vec<SocketAddr>) -> Result<Self> {
+    /// Checks a list: one to three servers, none twice. A server whose IPv4 address is written as
+    /// a mapped IPv6 one is the IPv4 server.
+    pub fn new(mut servers: Vec<SocketAddr>) -> Result<Self> {
+        for server in &mut servers {
+            *server = SocketAddr::new(server.ip().to_canonical(), server.port());
+        }
         ensure!(
             (1..=MAX_DNS_SERVERS).contains(&servers.len()),
             InvalidSettingSnafu {

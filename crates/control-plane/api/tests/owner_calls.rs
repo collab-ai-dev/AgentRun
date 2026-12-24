@@ -244,3 +244,43 @@ async fn a_verb_whose_end_is_not_known_goes_to_no_other_node() {
         assert_eq!(calls.take(), ["nodeb POST pause"]);
     }
 }
+
+/// The servers that a sandbox asks for its names are part of its network: what is sent for its
+/// next run, or for the run it has, names the same ones.
+#[tokio::test]
+async fn a_sandbox_keeps_its_dns_servers_over_a_policy_update_and_a_restore() {
+    let (cell, _, id) = cell_with_a_sandbox(0).await;
+    let dns =
+        json!({"servers": [{"address": "192.0.2.53"}, {"address": "2001:db8::53", "port": 5353}]});
+    let servers = |dns: &Option<agentrun_internal_api::models::NetworkDns>| {
+        let mut sent = serde_json::to_value(dns).unwrap();
+        for server in sent["servers"].as_array_mut().unwrap() {
+            server
+                .as_object_mut()
+                .unwrap()
+                .retain(|_, value| !value.is_null());
+        }
+        sent
+    };
+    cell.nodes[0]
+        .records
+        .lock()
+        .get_mut(&id.to_string())
+        .unwrap()
+        .effective_network
+        .dns = serde_json::from_value(dns.clone()).unwrap();
+    let update = json!({"expected_revision": 1, "policy": {"restrictions": []}});
+    let updated = verb(&cell, &id, Method::PUT, "/network-policy", update).await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    let sent = cell.nodes[0].policy_updates.lock()[0].network.dns.clone();
+    assert_eq!(servers(&sent), dns);
+
+    cell.archive(&cell.nodes[0], &id, None).await;
+    let resumed = verb(&cell, &id, Method::POST, ":resume", json!({})).await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+    let sent = cell.nodes.iter().find_map(|node| {
+        let sent = node.restores.sent.lock();
+        sent.first().map(|request| request.restore_spec.clone())
+    });
+    assert_eq!(servers(&sent.unwrap().effective_network.dns), dns);
+}
