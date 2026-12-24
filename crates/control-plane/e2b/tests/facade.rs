@@ -9,9 +9,9 @@ mod support;
 use std::time::Duration;
 
 use agentrun_api::models::{
-    CreateSource, EgressMode, ExpiryAction, MountAccess, NetworkInput, NetworkInspectionProfile,
-    NetworkPolicyAllowMode, NetworkPolicySelection, OperationState, PauseKind, RestoreFrom,
-    SandboxState,
+    CreateSource, EgressMode, ExpiryAction, LiveFsCapture, MountAccess, NetworkInput,
+    NetworkInspectionProfile, NetworkPolicyAllowMode, NetworkPolicySelection, OperationState,
+    PauseKind, RestoreFrom, SandboxState,
 };
 use agentrun_cp_e2b::{
     NEXT_TOKEN_HEADER, NativeError, RateDecision, RateGroup, RateHeaders, RateVerdict, Startup,
@@ -360,6 +360,25 @@ async fn create_answers_201_with_a_ticket_for_the_daemon() {
             "issue_ticket"
         ]
     );
+}
+
+#[tokio::test]
+async fn volumes_do_not_keep_a_create_from_its_startup_checkpoint() {
+    let h = Harness::new();
+    let mut create = sdk_create("snap:2");
+    create["volumeMounts"] = json!([
+        {"name": "s3://data?access=read_only", "path": "/mnt/data"},
+        {"name": "s3://work?access=exclusive", "path": "/mnt/work"}
+    ]);
+    let reply = h.call("POST", "/sandboxes", Some(create)).await;
+    assert_eq!(reply.status, 201, "{reply:?}");
+    let create = &h.backend.creates()[0];
+    assert!(matches!(create.source, CreateSource::RestoreSource(_)));
+    let paths = create.mounts.iter().flatten();
+    let paths: Vec<_> = paths.map(|mount| mount.guest_path.as_deref()).collect();
+    assert_eq!(paths, [Some("/mnt/data"), Some("/mnt/work")]);
+    let capture = create.live_fs.as_ref().unwrap().capture;
+    assert_eq!(capture, LiveFsCapture::RemountOnResume);
 }
 
 #[tokio::test]
@@ -934,6 +953,8 @@ async fn kill_answers_204_and_a_second_kill_404() {
     assert_eq!(keys.len(), 2);
     assert_ne!(keys[0], keys[1]);
     assert!(keys.iter().all(|k| k.starts_with("e2b-") && k.len() == 36));
+    let path = format!("/sandboxes/{id}/pause");
+    assert_eq!(h.call("POST", &path, None).await.status, 404);
 }
 
 // ---------------------------------------------------------------- pause
@@ -1006,6 +1027,10 @@ async fn a_pause_the_mounts_do_not_allow_raises_in_the_sdk() {
         )
         .await;
     assert_eq!(reply.status, 400);
+    let raw = h
+        .call_raw("POST", &format!("/sandboxes/{id}/pause"), "[]")
+        .await;
+    assert_eq!(raw.status, 400);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1183,6 +1208,21 @@ async fn connect_resumes_a_paused_sandbox_whatever_its_auto_resume() {
     assert_eq!(ops, ["get", "resume", "issue_ticket"]);
 }
 
+/// The lifetime the sandbox was created with ends sooner than the one asked for now.
+#[tokio::test]
+async fn connect_gives_a_resumed_sandbox_the_timeout_it_names() {
+    let h = Harness::new();
+    let id = h.backend.insert(SandboxState::Paused);
+    h.backend
+        .update(&id, |r| r.effective_lifecycle.ttl_secs = Some(60));
+    let path = format!("/sandboxes/{id}/connect");
+    let reply = h.call("POST", &path, Some(json!({"timeout": 600}))).await;
+    assert_eq!(reply.status, 201, "{reply:?}");
+    let record = h.backend.sandbox(&id).unwrap();
+    assert_eq!(record.state, SandboxState::Running);
+    assert_eq!(record.expires_at_ms, Some(h.backend.now() + 600_000));
+}
+
 #[tokio::test(start_paused = true)]
 async fn connect_waits_out_a_pause_then_resumes() {
     let h = Harness::new();
@@ -1335,6 +1375,10 @@ async fn timeout_of_a_paused_sandbox_answers_404() {
         .await;
     assert_eq!(reply.status, 404);
     assert!(reply.error_message().ends_with("is paused"));
+    h.backend.update(&id, |r| r.archived = true);
+    let path = format!("/sandboxes/{id}/timeout");
+    let archived = h.call("POST", &path, Some(json!({"timeout": 30}))).await;
+    assert_eq!(archived.status, 404, "an archived one is a paused one");
     assert!(h.backend.patches().is_empty());
 }
 

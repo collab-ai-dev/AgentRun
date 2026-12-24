@@ -163,6 +163,9 @@ fn a_mount_names_its_cache_bounds_and_the_sandbox_s_hold_budget() {
     assert_eq!(mounts[0].cache_lookups, Some(MountCacheLookups::Positive));
     assert_eq!(live_fs.hold_budget_ms, Some(30_000));
 
+    let all = VolumeUrl::parse("s3://bucket?cache_lookups=all").unwrap();
+    assert_eq!(all.cache_lookups, Some(MountCacheLookups::All));
+
     // A mount that names none leaves each to the native default.
     let (mounts, live_fs) = live_mounts(&[mount("s3://bucket", "/mnt/b")])
         .unwrap()

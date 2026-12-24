@@ -35,25 +35,27 @@ fn the_end_of_time_is_never() {
 }
 
 #[test]
-fn every_day_of_four_centuries_round_trips_through_its_text() {
-    // Day by day from 1970 for 400 years: dates stay consecutive and well formed.
-    let mut previous: Option<(u64, u64, u64)> = None;
+fn every_day_of_four_centuries_is_the_day_a_calendar_counts() {
+    let (mut year, mut month, mut date) = (1970, 1, 1);
     for day in 0..146_097u64 {
-        let text = rfc3339_seconds(day * 86_400);
-        let year: u64 = text[0..4].parse().unwrap();
-        let month: u64 = text[5..7].parse().unwrap();
-        let date: u64 = text[8..10].parse().unwrap();
-        assert!((1..=12).contains(&month), "{text}");
-        assert!((1..=31).contains(&date), "{text}");
-        if let Some((y, m, d)) = previous {
-            let next_day = (year, month, date) == (y, m, d + 1);
-            let next_month = (year, month, date) == (y, m + 1, 1);
-            let next_year = (year, month, date) == (y + 1, 1, 1) && m == 12 && d == 31;
-            assert!(
-                next_day || next_month || next_year,
-                "{text} after {y}-{m}-{d}"
-            );
+        assert_eq!(
+            rfc3339_seconds(day * 86_400 + 3_661),
+            format!("{year:04}-{month:02}-{date:02}T01:01:01Z")
+        );
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        let days = match month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        date += 1;
+        if date > days {
+            (month, date) = (month + 1, 1);
         }
-        previous = Some((year, month, date));
+        if month > 12 {
+            (year, month) = (year + 1, 1);
+        }
     }
+    assert_eq!((year, month, date), (2370, 1, 1), "one whole cycle");
 }
