@@ -51,7 +51,7 @@ use crate::checks::{self, connection_tokens};
 use crate::client::TrustedProxies;
 use crate::drain::{Drain, wait_phase};
 use crate::error::{ConnectionLimitSnafu, RequestError, SdkPortSnafu, TicketSnafu};
-use crate::metrics::{AnswerCode, EVENTS, ForwardOutcome, METRICS, REQUESTS};
+use crate::metrics::{AnswerCode, EVENTS, ForwardOutcome, METRICS, REQUESTS, count_cut};
 use crate::owner_client::{OwnerClients, Sent};
 use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLookup};
 use crate::route::{
@@ -158,6 +158,8 @@ impl Drop for RelayPermit {
 /// An owner's answer on its way to the client: the permit is held until it ends.
 struct RelayBody {
     inner: Incoming,
+    /// Whether the answer came over a connection that other requests share.
+    shared: bool,
     _permit: Option<RelayPermit>,
 }
 
@@ -169,7 +171,13 @@ impl Body for RelayBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        Pin::new(&mut self.inner).poll_frame(cx)
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Err(error))) = &polled
+            && self.shared
+        {
+            count_cut(error);
+        }
+        polled
     }
 
     fn is_end_stream(&self) -> bool {
@@ -603,10 +611,10 @@ impl<C: ControlPlane> PublicIngress<C> {
         mut response: Response<Incoming>,
         forward: &mut Forward,
     ) -> Result<Response<ProxyBody>, RequestError> {
+        // The connection to a TLS owner carries the streams of many sandboxes.
+        let shared = response.version() == http::Version::HTTP_2;
         let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS
-            || (forward.upgrade
-                && response.version() == http::Version::HTTP_2
-                && response.status() == StatusCode::OK);
+            || (forward.upgrade && shared && response.status() == StatusCode::OK);
         if switched {
             let Some(client_upgrade) = forward.on_upgrade.take() else {
                 METRICS.forwards_total.with(ForwardOutcome::Failed).inc();
@@ -663,8 +671,10 @@ impl<C: ControlPlane> PublicIngress<C> {
                 let mut owner = TokioIo::new(owner);
                 tokio::select! {
                     copied = tokio::io::copy_bidirectional(&mut client, &mut owner) => {
-                        if let Ok((up, down)) = copied {
-                            tracing::debug!(up, down, "a bridged stream ended");
+                        match copied {
+                            Ok((up, down)) => tracing::debug!(up, down, "a bridged stream ended"),
+                            Err(error) if shared => count_cut(&error),
+                            Err(error) => tracing::debug!(%error, "a bridged stream failed"),
                         }
                     }
                     _ = wait_phase(&mut phase, true) => {}
@@ -689,6 +699,7 @@ impl<C: ControlPlane> PublicIngress<C> {
             parts,
             boxed(RelayBody {
                 inner: body,
+                shared,
                 _permit: permit,
             }),
         ))

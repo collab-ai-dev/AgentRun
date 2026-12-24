@@ -122,6 +122,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std", "
 # ---- HTTP: the node control API, the public API, the facade
 axum = "0.8"
 hyper = "1"
+# The HTTP/2 library under hyper: the only source of the reason a peer gave when it ended a connection.
+h2 = "0.4"
 hyper-util = "0.1"
 http = "1"
 # hyper 1's body adapters: a whole request body and the frames of a response body (the origin's client).

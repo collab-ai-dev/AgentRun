@@ -3,6 +3,7 @@
 use agentrun_error::DataPlaneCode;
 use agentrun_metrics::{Collection, Counter, Gauge, LabelSet, Registry, ShardedCounter};
 use agentrun_telemetry::{EVENTS_TOTAL, EdgeEvent, EventSeries, LOG_EVENTS_DROPPED, RequestSeries};
+use agentrun_tls::SharedEnd;
 
 /// A data-plane code the ingress answered itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -109,6 +110,9 @@ pub struct IngressMetrics {
     pub forwards_total: Counter<ForwardOutcome, { ForwardOutcome::CARDINALITY }>,
     /// Owner candidates, by where they were found.
     pub lookups_total: ShardedCounter<SHARDS, LookupSource, { LookupSource::CARDINALITY }>,
+    /// Requests, answers and bridged upgrades that the end of their shared connection to a TLS
+    /// owner cut, by the reason it was told.
+    pub streams_cut_total: Counter<SharedEnd, { SharedEnd::CARDINALITY }>,
     /// Relays holding a connection permit.
     pub relays: Gauge,
     /// Bridged upgrades.
@@ -168,4 +172,12 @@ pub fn register_metrics(registry: &Registry) {
     registry.register(&EVENTS);
     registry.register_collection(&REQUESTS);
     registry.register(&LOG_EVENTS_DROPPED);
+}
+
+/// Counts a stream to a TLS owner that ended with `error`, if the end of its connection cut it.
+pub(crate) fn count_cut(error: &(dyn std::error::Error + 'static)) {
+    if let Some(reason) = SharedEnd::of(error) {
+        METRICS.streams_cut_total.with(reason).inc();
+        tracing::debug!(?reason, "the end of a shared connection cut a stream");
+    }
 }

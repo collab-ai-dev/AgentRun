@@ -14,6 +14,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 use crate::body::LentBody;
+use crate::metrics::count_cut;
 
 /// The client pools of each transport.
 pub const POOLS: usize = 8;
@@ -160,7 +161,12 @@ impl OwnerClients {
                 dialed: !Self::is_tls(origin) || caused_by_dial(&error),
                 reason: error.to_string(),
             },
-            Err(error) => Sent::Failed(error.to_string()),
+            Err(error) => {
+                if Self::is_tls(origin) {
+                    count_cut(&error);
+                }
+                Sent::Failed(error.to_string())
+            }
         }
     }
 }

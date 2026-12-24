@@ -280,6 +280,7 @@ impl PeerServer {
         let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
         builder
             .timer(TokioTimer::new())
+            .max_pending_accept_reset_streams(agentrun_tls::MAX_PENDING_RESETS)
             .keep_alive_interval(Some(self.settings.ping))
             .keep_alive_timeout(self.settings.ping * 2);
         let connection = builder.serve_connection(TokioIo::new(tls), service);

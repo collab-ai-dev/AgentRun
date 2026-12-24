@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_node_config::Transport;
-use agentrun_tls::{HopIdentity, PeerCertificates};
+use agentrun_tls::{HopIdentity, MAX_PENDING_RESETS, PeerCertificates, SharedEnd};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
@@ -22,6 +22,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 use crate::guest::GuestDial;
+use crate::metrics::METRICS;
 use crate::service::Ingress;
 
 /// The streams one connection carries.
@@ -147,11 +148,15 @@ async fn connection<D, S>(
         .timer(TokioTimer::new())
         .enable_connect_protocol()
         .max_concurrent_streams(MAX_STREAMS)
+        .max_pending_accept_reset_streams(MAX_PENDING_RESETS)
         .keep_alive_interval(PING_INTERVAL);
     let served = builder
         .serve_connection_with_upgrades(TokioIo::new(stream), service)
         .into_owned();
     if let Err(error) = watcher.watch(served).await {
+        if let Some(reason) = SharedEnd::of(error.as_ref()) {
+            METRICS.connection_errors_total.with(reason).inc();
+        }
         tracing::debug!(%error, "a data-plane connection ended");
     }
 }

@@ -16,7 +16,9 @@ or TLS ([security/isolation.md](../../security/isolation.md#transport-between-pr
 and HTTP/2 with extended CONNECT (RFC 8441): the public ingress keeps HTTP/2 connections to a TLS owner, and an
 upgrade arrives as a CONNECT stream whose `:protocol` names it. The owner turns it into the HTTP/1.1 `GET` with
 `Upgrade` it stands for before it checks anything, and answers the guest's `101` as `200`. A connection carries
-up to 4,096 streams and is pinged every 20 s. Every accepted connection sets `TCP_NODELAY`
+up to 4,096 streams and is pinged every 20 s. Up to 4,096 of them may be reset before the process accepted them; one more ends the
+connection. The HTTP/2 library ends it at 21, which guards a listener that strangers reach: here twenty clients that give up while the process
+gets no processor would cut the streams of every other sandbox on the connection. Every accepted connection sets `TCP_NODELAY`
 ([security/isolation.md](../../security/isolation.md#transport-between-processes)).
 
 **Owner ingress is the final authority on whether this node holds a sandbox.** The public ingress routes by a

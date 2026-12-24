@@ -9,8 +9,10 @@ publish.workspace = true
 
 [dependencies]
 agentrun-error.workspace = true
+agentrun-metrics.workspace = true
 arc-swap.workspace = true
 axum.workspace = true
+h2.workspace = true
 http.workspace = true
 hyper = { workspace = true, features = ["client", "http2"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http2", "tokio"] }

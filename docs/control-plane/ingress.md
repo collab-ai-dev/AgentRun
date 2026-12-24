@@ -81,6 +81,11 @@ an upgrade being an extended CONNECT stream whose `200` it answers the client as
 keepalive on a cleartext connection (15 s idle, 5 s between 3 probes) and by HTTP/2 pings on a TLS one. `TCP_USER_TIMEOUT` is not set: it
 would also end an upload to a living guest that pauses.
 
+A connection to a TLS owner carries streams of many sandboxes and tenants, so its end cuts them all. The proxy counts the streams cut
+(`agentrun_ingress_streams_cut_total{reason}`), the owner the connections
+(`agentrun_net_connection_errors_total{reason}`). The reason is `no_error`, `enhance_your_calm`, `protocol`, `other` or `broken`; a request
+the owner had read learns only that the connection is gone, `broken`, and the owner's own count has the reason.
+
 ### Retry rules
 
 | Outcome at a candidate | Next |

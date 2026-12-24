@@ -240,3 +240,142 @@ async fn a_drain_stops_accepting_and_ends_what_is_left() {
         }
     );
 }
+
+/// A connection whose serving side sees nothing of it while the gate is shut: a process that has
+/// no processor for a moment, after which everything that arrived is read at once.
+struct Gated {
+    io: tokio::io::DuplexStream,
+    gate: Arc<Gate>,
+}
+
+#[derive(Default)]
+struct Gate {
+    shut: std::sync::atomic::AtomicBool,
+    waiting: parking_lot::Mutex<Option<std::task::Waker>>,
+}
+
+impl Gate {
+    fn set(&self, shut: bool) {
+        self.shut.store(shut, std::sync::atomic::Ordering::SeqCst);
+        if let Some(waker) = self.waiting.lock().take() {
+            waker.wake();
+        }
+    }
+}
+
+impl AsyncRead for Gated {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        *self.gate.waiting.lock() = Some(cx.waker().clone());
+        if self.gate.shut.load(std::sync::atomic::Ordering::SeqCst) {
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Gated {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// Opens a tunnel on one HTTP/2 connection, lets `resets` requests of that connection arrive and
+/// go before the owner accepts any of them, and says whether the tunnel still carries bytes.
+async fn a_tunnel_survives(resets: usize) -> bool {
+    let h = harness();
+    h.ingress
+        .table
+        .restate(vec![running(sandbox(1), run(1, 1))]);
+    let gate = Arc::new(Gate::default());
+    let (client, io) = tokio::io::duplex(8 << 20);
+    let served = Gated {
+        io,
+        gate: Arc::clone(&gate),
+    };
+    let graceful = GracefulShutdown::new();
+    tokio::spawn(connection(
+        Arc::clone(&h.ingress),
+        served,
+        graceful.watcher(),
+    ));
+    let (mut sender, driver) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+            .await
+            .unwrap();
+    tokio::spawn(driver);
+    let token = connect_ticket(&h.issuer, sandbox(1));
+    let mut request = Request::builder()
+        .method(Method::CONNECT)
+        .version(Version::HTTP_2)
+        .uri(format!(
+            "http://owner/v1/sandboxes/{}/ports/7000",
+            sandbox(1)
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("agentrun-vsock"));
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut tunnel = TokioIo::new(hyper::upgrade::on(response).await.unwrap());
+
+    gate.set(true);
+    for _ in 0..resets {
+        let request = Request::builder()
+            .uri("http://owner/v1/sandboxes/none/ports/1")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        sender.ready().await.unwrap();
+        let answer = tokio::spawn(sender.send_request(request));
+        tokio::task::yield_now().await;
+        answer.abort();
+        let _ = answer.await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    gate.set(false);
+
+    let echo = async {
+        tunnel.write_all(b"still here").await?;
+        let mut echoed = [0u8; 10];
+        tunnel.read_exact(&mut echoed).await?;
+        std::io::Result::Ok(echoed == *b"still here")
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(20), echo).await,
+        Ok(Ok(true))
+    )
+}
+
+#[tokio::test]
+async fn requests_given_up_before_they_were_accepted_do_not_end_the_others_connection() {
+    assert!(a_tunnel_survives(100).await);
+}
+
+#[tokio::test]
+async fn the_number_of_requests_given_up_before_they_were_accepted_is_bounded() {
+    assert!(!a_tunnel_survives(2 * MAX_PENDING_RESETS).await);
+}

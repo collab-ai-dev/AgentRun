@@ -26,6 +26,7 @@ mod identity;
 mod listener;
 mod role;
 mod secret;
+mod shared;
 #[cfg(test)]
 #[path = "support.test.rs"]
 mod support;
@@ -38,3 +39,4 @@ pub use identity::{CLIENT_ALPN, HopIdentity, IdentityFiles, PeerCertificates, SE
 pub use listener::{HopConnection, HopListener, HopStream, ListenerMode, ListenerSettings};
 pub use role::{CallerRole, HopPeer, Transport};
 pub use secret::{MAX_SECRET_BYTES, read_secret_file};
+pub use shared::{MAX_PENDING_RESETS, SharedEnd};

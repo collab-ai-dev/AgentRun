@@ -3,6 +3,7 @@
 
 use agentrun_metrics::{Collection, Counter, Gauge, LabelSet, Registry};
 use agentrun_telemetry::{EVENTS_TOTAL, EdgeEvent, EventSeries, LOG_EVENTS_DROPPED, RequestSeries};
+use agentrun_tls::SharedEnd;
 
 /// Why a session was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
@@ -71,6 +72,9 @@ pub struct IngressMetrics {
     pub wakes_total: Counter<WakeLabel, { WakeLabel::CARDINALITY }>,
     /// Bytes relayed between clients and guests, by direction.
     pub relay_bytes_total: Counter<Direction, { Direction::CARDINALITY }>,
+    /// Data-plane connections that ended with an error, by the reason: each cut every stream of
+    /// every sandbox on it.
+    pub connection_errors_total: Counter<SharedEnd, { SharedEnd::CARDINALITY }>,
     /// Drained closes of SDK routes acknowledged.
     pub sdk_closes_total: Counter,
     /// Network channel connections the process refused or ended for a broken rule.
