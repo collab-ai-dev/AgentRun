@@ -118,6 +118,7 @@ caches (`cache_*{cache}`, `sparse` or `hydration`) and the replica rounds.
 | `agentrun_nodes_unadmitted` | Registered nodes whose incarnation this replica's configuration does not admit. Above 0 for 10 minutes, a reload is missing or was refused: alert on it |
 | `agentrun_api_node_feed_rows_total`, `agentrun_api_node_registry_reads_total{why}` (`first`, `periodic`, `refused`) | Rows the node watch answered, and reads of the whole registry |
 | `agentrun_api_unknown_tags_total{answer}` (`absent`, `found`, `behind`) | Sandbox IDs whose tag no node of the table bears, by what came of them |
+| `agentrun_directory_entries`, `agentrun_directory_owners` | Sandboxes the replica's own view of the directory holds, and the node incarnations they name ([control-plane/anchors.md](../control-plane/anchors.md#local-view)). The first follows the live sandboxes of the cell; one that only rises is a defect |
 | `agentrun_policies_unpushed` | Configured tenants whose policy the store has neither taken nor refused yet |
 | `agentrun_policies_stale` | Configured tenants whose file states an older credential epoch than the store holds; their tokens are refused on this replica |
 | `agentrun_template_reads_total{source}` (`catalog`, `store`), `agentrun_warm_refill_total` | Template versions read for creates, by where the read was answered; refills a take started |

@@ -111,6 +111,7 @@ fn not_offered(what: &str) -> ApiError {
 
 async fn metrics(Axum(s): Axum<State>) -> Response {
     s.auth.policies().note_age();
+    s.service.owner().note_directory();
     let text = TextEncoder::encode_to_string(s.registry);
     (
         StatusCode::OK,

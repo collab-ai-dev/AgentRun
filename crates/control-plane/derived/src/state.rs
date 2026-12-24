@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use agentrun_identity::SandboxId;
+
 use crate::backend::DerivedBackend;
 use crate::config::DerivedConfig;
 use crate::deadlines::DeadlineMirror;
@@ -79,41 +81,43 @@ impl<B: DerivedBackend> DerivedState<B> {
     pub fn publish(&self, entry: Entry) -> Result<Answer> {
         entry.validate()?;
         let change = Change::Publish(entry);
-        let answer = self
-            .view
-            .apply(std::slice::from_ref(&change))
-            .first()
-            .copied()
-            .unwrap_or(Answer::Unchanged);
-        self.writer.enqueue(change);
-        Ok(answer)
+        Ok(self.change(change))
     }
 
     /// Removes a hint by version, locally at once and then in the shared directory.
-    pub fn remove(&self, sandbox_id: &str, version: Version) -> Answer {
-        let change = Change::Remove {
-            sandbox_id: sandbox_id.to_owned(),
+    pub fn remove(&self, sandbox: &SandboxId, version: Version) -> Answer {
+        self.change(Change::Remove {
+            sandbox_id: sandbox.to_string(),
             version,
-        };
+        })
+    }
+
+    fn change(&self, change: Change) -> Answer {
         let answer = self
             .view
             .apply(std::slice::from_ref(&change))
             .first()
             .copied()
             .unwrap_or(Answer::Unchanged);
-        self.writer.enqueue(change);
+        if self.backend.is_shared() {
+            self.writer.enqueue(change);
+        }
         answer
     }
 
     /// Looks a sandbox up: the local view, then the shared directory. A shared read that fails is
     /// skipped (counted), and resolution goes on to the tag node; only a routable entry is a hint.
-    pub async fn lookup(&self, sandbox_id: &str) -> Hint {
-        if let Some(entry) = self.view.get(sandbox_id) {
-            if entry.routable() {
-                return Hint::Local(entry);
+    pub async fn lookup(&self, sandbox: &SandboxId) -> Hint {
+        if let Some(held) = self.view.snapshot().find(sandbox) {
+            if held.routable() {
+                return Hint::Local(held.entry());
             }
             return Hint::None;
         }
+        if !self.backend.is_shared() {
+            return Hint::None;
+        }
+        let sandbox_id = &sandbox.to_string();
         let key = self.config.sandbox_key(sandbox_id);
         let deadline = Duration::from_millis(self.config.deadline_ms);
         match tokio::time::timeout(deadline, self.backend.read(&key, sandbox_id)).await {

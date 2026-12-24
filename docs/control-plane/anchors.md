@@ -125,8 +125,18 @@ one owner question per replica.
 ### Local view
 
 Each replica keeps the directory in a tree two levels deep of 256-pointer tables, each node behind
-a reference count. A publish copies the top table; a change copies the one table and the one leaf on
-its path the first time each changes after a publish. Readers take a snapshot without a lock.
+a reference count. The last two bytes of the ID's number are the path: they are random in every ID,
+so nothing is hashed. A leaf is an array sorted by the whole sandbox ID and found by binary search.
+A row takes 56 bytes: the ID, the tenancy, the sequence, the state, and the place of its owner in a
+table of owners, where the node, its incarnation and its address are kept once for all its rows.
+
+A batch of changes is sorted by path and published once. It copies the top table, and each table and
+leaf it changes once. A change that loses by the version rule copies nothing. Readers take a
+snapshot without a lock, and a lookup allocates nothing. An incarnation that ends takes all its rows
+in one pass, and its place is used again. `agentrun_directory_entries` and
+`agentrun_directory_owners` count both.
+
+A replica without Redis has no second copy: its view is its whole directory.
 
 ## Owner resolution
 

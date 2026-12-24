@@ -85,6 +85,12 @@ pub struct QuotaRound {
 
 /// What the derived state asks of its store.
 pub trait DerivedBackend: Send + Sync + 'static {
+    /// Whether other processes read this store. Where none does, a replica's own view is the
+    /// whole directory, and nothing is kept a second time.
+    fn is_shared(&self) -> bool {
+        true
+    }
+
     /// Publishes a directory entry under `key`, renewing the key's life for `ttl_secs`.
     fn publish(
         &self,
@@ -173,18 +179,68 @@ impl Stored {
     }
 }
 
-/// The derived state in one replica's memory: the same rules as the Redis scripts.
+/// No store at all: a replica without Redis. Its local view is its whole directory, and what only
+/// a shared store can answer is unavailable.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoBackend;
+
+/// The answer to what needs a shared store.
+fn no_store<T>() -> Result<T> {
+    UnavailableSnafu {
+        reason: "this replica has no shared store",
+    }
+    .fail()
+}
+
+impl DerivedBackend for NoBackend {
+    fn is_shared(&self) -> bool {
+        false
+    }
+
+    async fn publish(&self, _: &str, _: &Entry, _: u64) -> Result<Answer> {
+        Ok(Answer::Unchanged)
+    }
+
+    async fn remove(&self, _: &str, _: &Version) -> Result<Answer> {
+        Ok(Answer::Unchanged)
+    }
+
+    async fn read(&self, _: &str, _: &str) -> Result<Option<Entry>> {
+        Ok(None)
+    }
+
+    async fn write_deadlines(&self, _: &str, _: &DeadlineWrite) -> Result<bool> {
+        no_store()
+    }
+
+    async fn read_deadlines(&self, _: &str) -> Result<Vec<(String, String)>> {
+        no_store()
+    }
+
+    async fn quota_acquire(&self, _: &str, _: QuotaAsk) -> Result<QuotaAnswer> {
+        no_store()
+    }
+
+    async fn quota_return(&self, _: &str, _: u64) -> Result<u64> {
+        no_store()
+    }
+
+    async fn quota_overwrite(&self, _: &[(String, u64)], _: QuotaRound) -> Result<bool> {
+        no_store()
+    }
+
+    async fn now_ms(&self) -> Result<i64> {
+        no_store()
+    }
+}
+
+/// The derived state in one process's memory, for tests: the same rules as the Redis scripts, and
+/// a clock that only [`MemoryBackend::advance`] moves.
 #[derive(Clone, Debug)]
 pub struct MemoryBackend {
     stored: Arc<Mutex<Stored>>,
     clock: Arc<AtomicI64>,
     failures: Arc<AtomicUsize>,
-}
-
-impl Default for MemoryBackend {
-    fn default() -> Self {
-        MemoryBackend::new(0)
-    }
 }
 
 impl MemoryBackend {

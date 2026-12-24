@@ -186,7 +186,7 @@ async fn the_tag_node_holds_the_run_and_it_is_published() {
     assert_eq!(node.node_id.as_str(), "nodea");
     assert_eq!(record.sandbox_id, ID);
     assert!(
-        f.derived.view().get(ID).is_some(),
+        f.derived.view().get(&sandbox()).is_some(),
         "the hint enters the local view"
     );
     assert_eq!(
@@ -349,7 +349,7 @@ async fn a_hint_the_owner_does_not_hold_is_dropped() {
             agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(2)),
         ),
     );
-    assert!(f.derived.view().get(ID).is_some());
+    assert!(f.derived.view().get(&sandbox()).is_some());
     f.scripted
         .answer(B, "GET", &read_path(), 404, error_body("not_found"));
     holds(&f, A, "nodea", 1);

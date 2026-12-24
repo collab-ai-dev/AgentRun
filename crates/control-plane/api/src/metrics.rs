@@ -154,6 +154,10 @@ pub struct ReplicaMetrics {
     /// Registered nodes whose incarnation this replica's configuration does not admit: it calls
     /// none of them.
     pub nodes_unadmitted: Gauge,
+    /// Sandboxes this replica's view of the directory holds.
+    pub directory_entries: Gauge,
+    /// Node incarnations those sandboxes name.
+    pub directory_owners: Gauge,
     /// Configured tenants whose policy the store has neither taken nor refused yet.
     pub policies_unpushed: Gauge,
     /// Configured tenants whose file states an older credential epoch than the store holds: their

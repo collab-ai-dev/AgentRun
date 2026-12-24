@@ -395,6 +395,7 @@ dependencies = [
  "ahash",
  "arc-swap",
  "parking_lot",
+ "proptest",
  "redis",
  "snafu",
  "tokio",

@@ -31,7 +31,7 @@ use parking_lot::Mutex;
 use crate::clock::Clock;
 use crate::derived::Derived;
 use crate::error::{ApiError, Result};
-use crate::metrics::{API_METRICS, ResolutionStep};
+use crate::metrics::{API_METRICS, REPLICA_METRICS, ResolutionStep};
 use crate::nodes::{NodeClient, NodeEntry, NodeTable};
 use crate::registry::{NodeRegistry, TagNode};
 use crate::store::{StoreClient, decode_reply, refusal_of};
@@ -273,9 +273,20 @@ impl OwnerResolution {
         }
     }
 
+    /// States what this replica's view of the directory holds.
+    pub fn note_directory(&self) {
+        let view = self.derived.view();
+        for (gauge, count) in [
+            (&REPLICA_METRICS.directory_entries, view.snapshot().len()),
+            (&REPLICA_METRICS.directory_owners, view.owners()),
+        ] {
+            gauge.set(i64::try_from(count).unwrap_or(i64::MAX));
+        }
+    }
+
     /// Drops a hint of `node` by the version of `record`, or every hint of `sandbox` at `version`.
     pub fn forget(&self, sandbox: &SandboxId, version: Version) {
-        self.derived.remove(&sandbox.to_string(), version);
+        self.derived.remove(sandbox, version);
     }
 
     /// Resolves the owner of `sandbox` for `caller`.
@@ -303,8 +314,7 @@ impl OwnerResolution {
                 "the node table is not loaded".to_owned(),
             ));
         }
-        let text = sandbox.to_string();
-        let (hint, step) = match self.derived.lookup(&text).await {
+        let (hint, step) = match self.derived.lookup(&sandbox).await {
             Hint::Local(entry) => (Some(entry), ResolutionStep::LocalView),
             Hint::Shared(entry) => (Some(entry), ResolutionStep::Directory),
             Hint::None => (None, ResolutionStep::TagNode),

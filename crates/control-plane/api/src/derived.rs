@@ -1,4 +1,4 @@
-//! The derived state a replica holds: Redis where `[redis]` is configured, the replica's memory
+//! The derived state a replica holds: Redis where `[redis]` is configured, its own view alone
 //! otherwise. Either way it is a weak dependency: a failed read falls through to the tag node.
 
 use std::future::Future;
@@ -7,14 +7,16 @@ use std::sync::Arc;
 use agentrun_cp_derived::backend::DeadlineWrite;
 use agentrun_cp_derived::redis::RedisBackend;
 use agentrun_cp_derived::{
-    Answer, DerivedBackend, DerivedState, Entry, MemoryBackend, QuotaAnswer, QuotaAsk, QuotaRound,
-    Version,
+    Answer, DerivedBackend, DerivedState, Entry, MemoryBackend, NoBackend, QuotaAnswer, QuotaAsk,
+    QuotaRound, Version,
 };
 
 /// The backend this replica's derived state runs over.
 #[derive(Clone, Debug)]
 pub enum AnyBackend {
-    /// The replica's memory.
+    /// None: the replica's own view is its directory.
+    Alone(NoBackend),
+    /// Memory that a test looks into.
     Memory(MemoryBackend),
     /// Redis, connected in the background.
     Redis(Arc<RedisBackend>),
@@ -24,6 +26,14 @@ pub enum AnyBackend {
 pub type Derived = DerivedState<AnyBackend>;
 
 impl DerivedBackend for AnyBackend {
+    fn is_shared(&self) -> bool {
+        match self {
+            AnyBackend::Alone(b) => b.is_shared(),
+            AnyBackend::Memory(b) => b.is_shared(),
+            AnyBackend::Redis(b) => b.is_shared(),
+        }
+    }
+
     fn publish(
         &self,
         key: &str,
@@ -34,6 +44,7 @@ impl DerivedBackend for AnyBackend {
         let (key, entry) = (key.to_owned(), entry.clone());
         async move {
             match &this {
+                AnyBackend::Alone(b) => b.publish(&key, &entry, ttl_secs).await,
                 AnyBackend::Memory(b) => b.publish(&key, &entry, ttl_secs).await,
                 AnyBackend::Redis(b) => b.publish(&key, &entry, ttl_secs).await,
             }
@@ -49,6 +60,7 @@ impl DerivedBackend for AnyBackend {
         let (key, version) = (key.to_owned(), version.clone());
         async move {
             match &this {
+                AnyBackend::Alone(b) => b.remove(&key, &version).await,
                 AnyBackend::Memory(b) => b.remove(&key, &version).await,
                 AnyBackend::Redis(b) => b.remove(&key, &version).await,
             }
@@ -64,6 +76,7 @@ impl DerivedBackend for AnyBackend {
         let (key, sandbox_id) = (key.to_owned(), sandbox_id.to_owned());
         async move {
             match &this {
+                AnyBackend::Alone(b) => b.read(&key, &sandbox_id).await,
                 AnyBackend::Memory(b) => b.read(&key, &sandbox_id).await,
                 AnyBackend::Redis(b) => b.read(&key, &sandbox_id).await,
             }
@@ -79,6 +92,7 @@ impl DerivedBackend for AnyBackend {
         let (key, write) = (key.to_owned(), write.clone());
         async move {
             match &this {
+                AnyBackend::Alone(b) => b.write_deadlines(&key, &write).await,
                 AnyBackend::Memory(b) => b.write_deadlines(&key, &write).await,
                 AnyBackend::Redis(b) => b.write_deadlines(&key, &write).await,
             }
@@ -93,6 +107,7 @@ impl DerivedBackend for AnyBackend {
         let key = key.to_owned();
         async move {
             match &this {
+                AnyBackend::Alone(b) => b.read_deadlines(&key).await,
                 AnyBackend::Memory(b) => b.read_deadlines(&key).await,
                 AnyBackend::Redis(b) => b.read_deadlines(&key).await,
             }
@@ -108,6 +123,7 @@ impl DerivedBackend for AnyBackend {
         let key = key.to_owned();
         async move {
             match &this {
+                AnyBackend::Alone(b) => b.quota_acquire(&key, ask).await,
                 AnyBackend::Memory(b) => b.quota_acquire(&key, ask).await,
                 AnyBackend::Redis(b) => b.quota_acquire(&key, ask).await,
             }
@@ -123,6 +139,7 @@ impl DerivedBackend for AnyBackend {
         let key = key.to_owned();
         async move {
             match &this {
+                AnyBackend::Alone(b) => b.quota_return(&key, charges).await,
                 AnyBackend::Memory(b) => b.quota_return(&key, charges).await,
                 AnyBackend::Redis(b) => b.quota_return(&key, charges).await,
             }
@@ -138,6 +155,7 @@ impl DerivedBackend for AnyBackend {
         let counts = counts.to_vec();
         async move {
             match &this {
+                AnyBackend::Alone(b) => b.quota_overwrite(&counts, round).await,
                 AnyBackend::Memory(b) => b.quota_overwrite(&counts, round).await,
                 AnyBackend::Redis(b) => b.quota_overwrite(&counts, round).await,
             }
@@ -148,6 +166,7 @@ impl DerivedBackend for AnyBackend {
         let this = self.clone();
         async move {
             match &this {
+                AnyBackend::Alone(b) => b.now_ms().await,
                 AnyBackend::Memory(b) => b.now_ms().await,
                 AnyBackend::Redis(b) => b.now_ms().await,
             }

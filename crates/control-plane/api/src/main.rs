@@ -21,7 +21,7 @@ use agentrun_cp_api::placement::{
 };
 use agentrun_cp_api::server::{ApiServer, FileSecrets, Parts};
 use agentrun_cp_api::transport::HttpTransport;
-use agentrun_cp_derived::{DerivedConfig, MemoryBackend};
+use agentrun_cp_derived::{DerivedConfig, NoBackend};
 use agentrun_cp_placement::client::TlsDialer;
 use agentrun_cp_placement::planner::PlannerSettings;
 use agentrun_cp_placement::worker::{
@@ -194,7 +194,7 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
                 .map_err(|e| format!("redis: {e}"))?,
             )
         }
-        None => AnyBackend::Memory(MemoryBackend::default()),
+        None => AnyBackend::Alone(NoBackend),
     };
     let domain =
         DomainId::parse(&config.placement.domain).map_err(|e| format!("placement.domain: {e}"))?;

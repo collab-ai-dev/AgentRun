@@ -146,7 +146,7 @@ store) stand above 0 while an operator has something to look at.
 
 | Rule | Mechanism |
 |---|---|
-| The node view is an immutable snapshot behind an atomic pointer; one writer builds the next | The node table in 256 shards (a change copies one shard and the pointer table); the directory a tree of 256 × 256 pointers to sorted leaves (a change copies the table and one leaf) |
+| The node view is an immutable snapshot behind an atomic pointer; one writer builds the next | The node table is built again when a node of it changed, never at a contact; the directory is a tree of 256 × 256 pointers to sorted leaves (a change copies the table and one leaf) |
 | A policy snapshot is replaced only by a strictly higher revision and never expires | Last-known-good holder |
 | The template catalog is read without a copy | Shared records under a read lock |
 | Concurrent owner lookups and template reads of one key make one call | Singleflight |
