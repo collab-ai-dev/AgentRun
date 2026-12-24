@@ -972,14 +972,8 @@ teardown() {
   if (( completed == 0 && ${ACC_FAILURES:-0} == 0 )); then
     acc_fail "acceptance ended before all requested steps completed"
   fi
-  unported=$(acc_unported_list)
-  [[ -n ${unported} ]] && acc_note "not yet ported: ${unported}"
-  if (( ${ACC_FAILURES:-0} > 0 )); then
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT paged-checkpoint acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "paged-checkpoint acceptance" "${report_dir}"
+  exit $?
 }
 
 # ---------------------------------------------------------------------------------------------

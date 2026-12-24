@@ -224,4 +224,4 @@ if (( nodes == 2 )); then
     acc_fail "no create in the long stop landed on ${names[other]}"
   fi
 fi
-(( ACC_FAILURES == 0 ))
+acc_verdict

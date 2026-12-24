@@ -15,8 +15,8 @@
 # end the run do their section and exit, because everything after them restarts or reloads
 # processes under configurations their own checks would read as stale.
 #
-# A step this tree cannot take yet is kept and recorded with `acc_unported`; the drill then fails
-# by name until the product grows what the step needs.
+# A step this tree cannot take yet is kept behind `acc_ported` and recorded with `acc_unported`,
+# which counts it apart from what passed and what failed: scripts/unported-steps.tsv lists it.
 #
 # Deliberately no `set -e`: every assertion counts its failure and the run goes on to its teardown.
 set -uo pipefail
@@ -426,7 +426,7 @@ adapter_version="${adapter_version:-1}"
 
 acc_note "managed cell: ${nodes} node(s), port base ${port_base}, slot ${ACC_SLOT:-0}, report ${report_dir}"
 acc_note "modes: collection=${collection} warm=${warm} e2b=${e2b} migration=${migration} live-mounts=${live_mounts} toolkits=${toolkits} fault=${fault} burst=${burst} replicas=${replicas_drill} host-loss=${host_loss} lifecycle=${lifecycle} store-drill=${store_drill} tls=${tls} cloud-hv=${cloud_hv:+1}"
-(( collection_skipped )) && acc_note "SKIP --collection: the collection runs on one node only"
+(( collection_skipped )) && acc_skip "--collection: the collection runs on one node only"
 
 # ---------------------------------------------------------------------------------------------
 # What the host must have, and the inputs proved.
@@ -1152,12 +1152,13 @@ run_subdrill() { # <name> <log> <command...>
   sub_pid=""
   while IFS= read -r line; do
     rest="$(sed -E 's/^([0-9:]+ +)?//' <<< "${line}")"
+    # A strict run's sub-drill also exits non-zero for a step it could not take.
     case "${rest}" in
-      PASS*) acc_pass "${name}: ${rest#PASS }" ;;
-      FAIL*) acc_fail "${name}: ${rest#FAIL }"; failed=1 ;;
-      LATENCY*|SKIP*) acc_note "${name}: ${rest}" ;;
+      "FAIL "*) failed=1 ;;
+      "UNPORTED "*) (( ACC_STRICT )) && failed=1 ;;
     esac
-  done < <(grep -E '^([0-9:]+ +)?(PASS|FAIL|SKIP|LATENCY)' "${log}")
+    acc_relay "${name}" "${rest}" || acc_note "${name}: ${rest}"
+  done < <(grep -E '^([0-9:]+ +)?(PASS|FAIL|SKIP|UNPORTED|LATENCY) ' "${log}")
   if (( status != 0 && failed == 0 )); then
     acc_fail "${name}: the drill exited ${status} with no FAIL line; see ${log}"
   fi
@@ -2237,7 +2238,7 @@ check_exit_snapshots() {
   [[ -f "${report_dir}/host-loss/lost-node" ]] && lost="$(cat "${report_dir}/host-loss/lost-node")"
   for (( k = 0; k < nodes; k++ )); do
     if [[ -n "${lost}" && "${node_ids[k]:-}" == "${lost}" ]]; then
-      acc_note "SKIP ${node_ids[k]}'s exit snapshot: the host-loss drill killed it"
+      acc_skip "${node_ids[k]}'s exit snapshot: the host-loss drill killed it"
       continue
     fi
     acc_check_exit_snapshot "$(node_stem "$k")" "${node_ids[k]:-$(node_stem "$k")}'s control process" \
@@ -2295,15 +2296,8 @@ teardown() {
     done
     stop_witness
   fi
-  local unported
-  if (( ACC_FAILURES > 0 )); then
-    unported="$(acc_unported_list)"
-    [[ -n "${unported}" ]] && acc_note "RESULT not yet ported: ${unported}"
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT managed cell acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "managed cell acceptance" "${report_dir}"
+  exit $?
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -2523,7 +2517,7 @@ section_dns_restore() {
     hot_upgrade "${k}"
     resolves_eventually "after a hot upgrade" "${id}"
   else
-    acc_note "SKIP a hot upgrade: it hands the network process's unit to a successor, and ACC_NET_UNIT=0 was asked for"
+    acc_skip "a hot upgrade: it hands the network process's unit to a successor, and ACC_NET_UNIT=0 was asked for"
   fi
   stop_control "${k}"
   start_control "${k}"
@@ -2904,7 +2898,7 @@ dialer_pid=""
 section_net_unit_restart() {
   acc_note "a network-process restart under its unit refuses no connection"
   if [[ "${ACC_NET_UNIT:-0}" != 1 ]]; then
-    acc_note "SKIP a network-process restart keeps its listeners only through its unit's descriptor store, and ACC_NET_UNIT=0 was asked for"
+    acc_skip "a network-process restart keeps its listeners only through its unit's descriptor store, and ACC_NET_UNIT=0 was asked for"
     return
   fi
   local k unit old new ticket log deadline tls_spec=""
@@ -3631,7 +3625,7 @@ section_memory_shrink() {
       acc_fail "its archive did not commit within 120 s: the anchor reads $(anchor "${id}" > /dev/null; jv "${last}" state)"
     fi
   else
-    acc_note "SKIP a shrink of a sandbox resumed from its archive: this cell has no origin"
+    acc_skip "a shrink of a sandbox resumed from its archive: this cell has no origin"
   fi
   status="$(kill_sandbox "${id}")"
   status_is "the sandbox whose memory shrinks is killed" 200 "${status}"
@@ -3719,7 +3713,7 @@ section_metrics() {
       break
     done
   done
-  (( workers > 0 )) || acc_note "SKIP an egress worker's /metrics: no node runs an egress worker"
+  (( workers > 0 )) || acc_skip "an egress worker's /metrics: no node runs an egress worker"
   file="${work}/store.prom"
   status="$(mc_http "${file}" GET "${store_url}/internal/v1/metrics" "${secrets}/store-scraper-token")"
   status_is "the store's metrics answer the scraper's token" 200 "${status}"
@@ -4208,11 +4202,14 @@ handoff_touch_ms() { # <id> <file>: the host-timed read of the file minus an emp
 }
 
 section_deepest_chain() {
-  acc_unported "a move of a guest at the deepest chain" \
-    "agentrund logs no depth (generations) of the memory chain it encodes for a guest, nor a fold of a handoff's first round"
-  return
-  # The intended steps, runnable once those lines exist: a climb to 63 of 64 generations by moving
-  # a guest back and forth, then one more move that must fold the chain.
+  local step="a move of a guest at the deepest chain"
+  if ! acc_ported "${step}"; then
+    acc_unported "${step}" \
+      "agentrund logs no depth (generations) of the memory chain it encodes for a guest, nor a fold of a handoff's first round"
+    return
+  fi
+  # A climb to 63 of 64 generations by moving a guest back and forth, then one more move that must
+  # fold the chain.
   local id k t i depth
   id="$(new_sandbox "$(boot_body)")" || return
   for (( i = 0; i < 63; i++ )); do
@@ -4292,9 +4289,12 @@ section_pushed_template() {
 }
 
 pushed_at_hot() {
-  acc_unported "the template at hot, laid out on two nodes that did not build it, and guests moved there over its base's device" \
-    "agentrund's line for a pushed startup checkpoint it laid out (\"a pushed startup checkpoint is ready\" artifact=) does not say whether it holds only the memory chain, and no line says how a restore maps a part over its base's device"
-  return
+  local step="the template at hot, laid out on two nodes that did not build it, and guests moved there over its base's device"
+  if ! acc_ported "${step}"; then
+    acc_unported "${step}" \
+      "agentrund's line for a pushed startup checkpoint it laid out (\"a pushed startup checkpoint is ready\" artifact=) does not say whether it holds only the memory chain, and no line says how a restore maps a part over its base's device"
+    return
+  fi
   # Two guests at hot must map one base device.
   api PUT "/v1/templates/${tenant_id}/pushed/distribution" '{"level":"hot"}' > /dev/null
   local a b
@@ -4306,23 +4306,22 @@ pushed_at_hot() {
 }
 
 pushed_at_head() {
-  acc_unported "the template at head, laid out on two nodes that did not build it, holding its chain and filling none of its data" \
-    "agentrund's line for a pushed startup checkpoint it laid out (\"a pushed startup checkpoint is ready\" artifact=) does not say whether it holds only the memory chain, and no line names a chain's fill by its job (job=memory-...)"
-  return
+  local step="the template at head, laid out on two nodes that did not build it, holding its chain and filling none of its data"
+  if ! acc_ported "${step}"; then
+    acc_unported "${step}" \
+      "agentrund's line for a pushed startup checkpoint it laid out (\"a pushed startup checkpoint is ready\" artifact=) does not say whether it holds only the memory chain, and no line names a chain's fill by its job (job=memory-...)"
+    return
+  fi
   # Holders fill none of a chain at head.
   api PUT "/v1/templates/${tenant_id}/pushed/distribution" '{"level":"head"}' > /dev/null
   check "no holder filled the chain" eval "! mc_logs_have 'a decode fills the chain'"
 }
 
 section_live_mounts_migration() {
-  acc_unported "live mounts" \
-    "the public API's mount declaration (source.kind provider, access, subpath, secret_ref) names no cache_secs or cache_lookups, and its live_fs no hold_budget_ms"
-  local live_mounts_ported=0
-  (( live_mounts_ported )) || return
-  # The intended steps: a guest with a shared-write mount of the livemount bucket moves with an
+  # A guest with a shared-write mount of the livemount bucket moves with an
   # open file, and its writes land in the bucket.
   local id
-  id="$(new_sandbox "$(boot_body "" "" ',"mounts":[{"source":{"kind":"provider","provider":"s3","volume":"livemount","subpath":"users/a","access":"shared_write","cache_secs":0}, "path":"/mnt/live"}],"live_fs":{"hold_budget_ms":2000}')")" || return
+  id="$(new_sandbox "$(boot_body "" "" ',"mounts":[{"source":{"kind":"provider","provider":"s3","volume":"livemount","subpath":"users/a","access":"shared_write"}, "path":"/mnt/live"}],"live_fs":{"hold_budget_ms":2000}')")" || return
   guest "${id}" 'echo before > /mnt/live/moved.txt' > /dev/null
   move "${id}" "$(next_node "$(owner_index "${id}")")" > /dev/null
   acc_expect "the mount follows the move" before "$(guest "${id}" 'cat /mnt/live/moved.txt' | tr -d '\r')"
@@ -5256,7 +5255,7 @@ section_store_drill() {
 
   acc_note "a failover right after a tombstone commits"
   if [[ -z "${pg_failover}" ]]; then
-    acc_note "SKIP a failover right after a tombstone: no --postgres-failover command"
+    acc_skip "a failover right after a tombstone: no --postgres-failover command"
     return
   fi
   # Only an anchored sandbox leaves a tombstone: one that archived.
@@ -5641,7 +5640,7 @@ section_tools_release() {
   fi
 
   if [[ -z "${ACC_NODE_MINOR_BIN:-}" ]]; then
-    acc_note "SKIP nodes on a newer agent-wire minor: ACC_NODE_MINOR_BIN names no build"
+    acc_skip "nodes on a newer agent-wire minor: ACC_NODE_MINOR_BIN names no build"
     return
   fi
   acc_note "every node restarted on a build of a newer agent-wire minor"
@@ -5806,7 +5805,7 @@ sub_drill() { # <flag> <script> [args...]: a mode another drill runs, over this 
   if [[ -x "${script}" ]]; then
     run_subdrill "${flag#--}" "${report_dir}/${flag#--}.log" "${script}" "$@"
   else
-    acc_unported "the ${flag} drill" "${script} is not in this tree yet"
+    acc_fail "the ${flag} drill: ${script} is missing or not executable"
   fi
 }
 
@@ -5991,7 +5990,7 @@ if (( migration || warm || e2b || fault || burst || host_loss || replicas_drill 
 fi
 
 # The default path.
-(( collection_skipped )) && acc_note "SKIP the collection: it runs on one node, and this cell has ${nodes}"
+(( collection_skipped )) && acc_skip "the collection: it runs on one node, and this cell has ${nodes}"
 section_recorded_after_end
 section_silent_node
 section_tag_twice

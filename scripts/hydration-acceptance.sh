@@ -773,14 +773,8 @@ teardown() {
   acc_scratch_destroy "${firecracker}"
   acc_cgroup_tree_destroy "${node_log}"
   acc_native_net_destroy "${node_log}"
-  unported=$(acc_unported_list)
-  [[ -n ${unported} ]] && acc_note "not yet ported: ${unported}"
-  if (( ${ACC_FAILURES:-0} > 0 )); then
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT hydration acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "hydration acceptance" "${report_dir}"
+  exit $?
 }
 
 # ---------------------------------------------------------------------------------------------

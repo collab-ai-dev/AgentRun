@@ -264,16 +264,16 @@ wait_quota() { # <value> <secs>: status 0 once the counter reads it; the last re
   done
 }
 
-# A kill, a retirement and a trim give no charge back before agentrun-admin's quota reconcile,
-# which a warm cell holds off so the counter moves only with the drill's creates: a section whose
-# creates the counter cannot take is recorded by name rather than run into refusals.
-room_for() { # <creates> <section>: status 1 (recorded) when the tenant's quota cannot take them
+# Every kill, retirement and trim gives its charge back at once, so the counter has room for each
+# section. A counter without room holds charges of sandboxes that are gone: the section fails, and
+# is left out rather than run into refusals that say nothing more.
+room_for() { # <creates> <section>: status 1 (a failure) when the tenant's quota cannot take them
   local used
   [[ "${quota_mode}" == approx ]] || return 0
   used="$(quota_used)"
   numeric "${used}" || return 0
   (( used + $1 <= quota_limit + quota_margin )) && return 0
-  acc_unported "$2" "the tenant's quota holds ${used} of ${quota_limit}, too few for the section's $1 creates: no kill, retirement or trim gives a charge back before agentrun-admin's quota reconcile, which a warm cell holds off"
+  acc_fail "$2: the tenant's quota holds ${used} of ${quota_limit}, too few for the section's $1 creates: charges of ended sandboxes did not come back"
   return 1
 }
 
@@ -348,7 +348,7 @@ wait_stock() { # <count> <secs>: status 0 once the nodes hold so much and build 
 stock_is_spread() { # <what>: over the scrape "stock"
   local k ready keys
   if (( nodes < 2 )); then
-    acc_note "SKIP $1: the cell has one node"
+    acc_skip "$1: the cell has one node"
     return
   fi
   read -r -a ready <<< "$(node_counts stock agentrun_warm_ready)"
@@ -897,7 +897,7 @@ section_toolkit() {
   acc_note "a take with a toolkit mount"
   local format=tar status kit state deadline id written names_listed seen
   if [[ -z "${CELL_TOOLKIT_SOURCE:-}" ]]; then
-    acc_note "SKIP a take with a toolkit mount: the cell names no toolkit source (CELL_TOOLKIT_SOURCE)"
+    acc_skip "a take with a toolkit mount: the cell names no toolkit source (CELL_TOOLKIT_SOURCE)"
     return
   fi
   [[ -n "${take_profile}" ]] || { acc_fail "a toolkit take: no profile holds stock to take"; return; }
@@ -950,7 +950,7 @@ section_toolkit() {
 
 section_retirement() {
   acc_note "retirement"
-  local id other held short left q0 status expected reported=0
+  local id other held short left q0 status expected
   end_all
   # A profile reads what its nodes last reported: for a beat after the last section's take it
   # still counts the sandbox taken, and would pass for whole.
@@ -981,14 +981,6 @@ section_retirement() {
     expected=$(( q0 - held ))
     if wait_quota "${expected}" 60; then
       acc_pass "deleting ${id} releases its charge of ${held} (quota ${q0} -> ${expected})"
-    elif [[ "${quota_now}" == "${q0}" ]] && (( held > 0 )); then
-      if (( reported )); then
-        acc_note "deleting ${id} (${held} held) leaves the quota at ${q0} too"
-      else
-        acc_unported "a retired profile's charge given back" \
-          "a retired sandbox's charge is given back only by agentrun-admin's quota reconcile, which a warm cell holds off for an hour (${id}: quota stays ${q0})"
-      fi
-      reported=1
     elif numeric "${quota_now}" && (( short > 0 && quota_now > q0 && quota_now <= q0 + short )); then
       # The profile was short of its count: a replacement the warm loop had decided on before
       # the delete was charged as the profile went, and is retired as stock no profile names.
@@ -1133,7 +1125,7 @@ section_network_profile() {
   if [[ -z "${CELL_DNS_WITNESS_V4:-}" || -z "${CELL_DNS_WITNESS_V6:-}" || -z "${CELL_DNS_WITNESS_PORT:-}" \
         || -z "${CELL_DNS_WITNESS_ANSWER:-}" || -z "${CELL_DNS_WITNESS_LOG:-}" \
         || -z "${CELL_DNS_WITNESS_ALLOWED_PORT:-}" || -z "${CELL_DNS_WITNESS_DENIED_PORT:-}" ]]; then
-    acc_note "SKIP a profile that names a network: the cell runs no DNS witness (CELL_DNS_WITNESS_*)"
+    acc_skip "a profile that names a network: the cell runs no DNS witness (CELL_DNS_WITNESS_*)"
     return
   fi
   lines_log="${CELL_DNS_WITNESS_LINES:-$(dirname "${CELL_DNS_WITNESS_LOG}")/dns-witness-lines.jsonl}"
@@ -1337,7 +1329,7 @@ section_mount_slots() {
   acc_note "mount slots"
   local source live seed seeded sessions0 sessions1 alice bob user id line types options deadline
   if [[ -z "${CELL_LIVEMOUNT_STORE:-}" || -z "${CELL_RCLONE_BIN:-}" ]]; then
-    acc_note "SKIP mount slots: the cell runs no live-mount store (CELL_LIVEMOUNT_STORE, CELL_RCLONE_BIN)"
+    acc_skip "mount slots: the cell runs no live-mount store (CELL_LIVEMOUNT_STORE, CELL_RCLONE_BIN)"
     return
   fi
   # Where a version declares slots every live mount binds one, so the read-only mount beside the
@@ -1470,7 +1462,4 @@ section_unhostable
 
 acc_note "not asserted: a domain forced to HIGH pressure (the controller's and the scheduler's own tests enumerate the response)"
 acc_note "not asserted: a take at SUSPECT or HIGH pressure (it needs a cell at its capacity, which a drill cannot reach without starving itself)"
-if unported="$(acc_unported_list)"; then
-  acc_note "not yet ported: ${unported}"
-fi
-(( ACC_FAILURES == 0 ))
+acc_verdict

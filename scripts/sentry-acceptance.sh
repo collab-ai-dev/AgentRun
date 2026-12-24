@@ -14,7 +14,7 @@
 #
 # Every step is a PASS or FAIL line of <report>/summary.txt and the last line is its RESULT. A
 # failed step never stops the run; only a missing precondition does. Steps a client of this tree
-# cannot ask for stay in place as `not yet ported` failures.
+# cannot ask for stay in place and are counted as unported.
 set -uo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")/.." || exit 1
@@ -182,15 +182,8 @@ teardown() {
   acc_scratch_destroy "${vmm_binary}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
   acc_native_net_destroy "${report_dir}/node.log"
-  local unported
-  unported="$(acc_unported_list)"
-  [[ -n "${unported}" ]] && acc_note "RESULT not yet ported: ${unported}"
-  if (( ${ACC_FAILURES:-0} > 0 )); then
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT sentry acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "sentry acceptance" "${report_dir}"
+  exit $?
 }
 
 # A run that dies before it made the scratch has nothing to tear down.

@@ -280,15 +280,8 @@ teardown() {
   acc_scratch_destroy "${firecracker}" ${cloud_hv:+"${cloud_hv}"}
   acc_cgroup_tree_destroy "${report_dir}/node.log"
   acc_native_net_destroy "${report_dir}/node.log" "${node_config}"
-  local unported
-  unported="$(acc_unported_list)"
-  [[ -n "${unported}" ]] && acc_note "not yet ported: ${unported}"
-  if (( ${ACC_FAILURES:-0} > 0 )); then
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT native egress acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "native egress acceptance" "${report_dir}"
+  exit $?
 }
 
 acc_scratch_create "${image}" "${mount_dir}" "${size}" \

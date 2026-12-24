@@ -144,12 +144,8 @@ teardown() {
   acc_scratch_destroy "${firecracker}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
   acc_native_net_destroy "${report_dir}/node.log"
-  if (( ACC_FAILURES > 0 )); then
-    acc_note "RESULT  ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT  oci-template acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "oci-template acceptance" "${report_dir}"
+  exit $?
 }
 
 acc_scratch_create "${image}" "${mount_dir}" "${size}"

@@ -10,7 +10,7 @@
 #          [--kernel-source-dir DIR] [--report-dir DIR] [--scratch-dir DIR] [--images DIR[,DIR...]]
 #          [--mount-root DIR] [--oci-cache DIR] [--ci-tmpdir DIR] [--exec-samples N]
 #          [--transfer-bytes N] [--handoff-stops SPEC]
-#          [--no-build] [--prepare-host]
+#          [--strict] [--base REPORT_DIR] [--no-build] [--prepare-host]
 #
 #   --tree DIR            the checkout whose binaries and drills are tested (default this one)
 #   --drills all|NAME,... the drills to run (default all); `ci` and `suites` name those items
@@ -54,8 +54,12 @@
 #                         its builds
 #   --exec-samples N      the exec level's samples in linux-kvm (AGENTRUN_EXEC_SAMPLES)
 #   --transfer-bytes N    accepted and not used here: this tree builds no guest transfer bench,
-#                         which linux-kvm reports as not yet ported
+#                         which linux-kvm counts as unported
 #   --handoff-stops SPEC  cell-migration's stop table (AGENTRUN_HANDOFF_STOPS)
+#   --strict              a step AgentRun cannot take yet (scripts/unported-steps.tsv) fails its item
+#                         too (ACC_STRICT=1): the run before a release
+#   --base REPORT_DIR     the report of an earlier run, of the commit this one is compared with: for
+#                         each item the steps are named that fail here and did not fail there
 #   --no-build            use the tree's release binaries as they are
 #   --prepare-host        make the host accounts and the /dev/userfaultfd grant first
 #                         (agentrund --setup-host); off by default
@@ -83,8 +87,10 @@
 # one from a solo run. This is a pass/fail gate.
 #
 # The report: summary.txt (a line per item, then the RESULT line), regression.tsv (a row per item:
-# name, PASS/FAIL/SKIP, seconds, the slot it ran in, its result), <drill>/ (each drill's own
-# report) and <item>.log. An item's result is the last RESULT line of its log. Exit 0 when no item
+# name, status, seconds, the slot it ran in, its steps failed, unported and skipped, its result),
+# <drill>/ (each drill's own report) and <item>.log. An item's result is the last RESULT line of its
+# log, and its status comes from that line's counts and its exit: FAIL, PARTIAL when nothing failed
+# and a step did not run because AgentRun lacks what it needs, PASS, or SKIP. Exit 0 when no item
 # failed, 1 when any did, 2 on a usage error.
 #
 # Deliberately no `set -e`: an item that fails never stops the run; only a precondition does.
@@ -196,6 +202,8 @@ kvm_slot=auto
 envd=""
 e2b_python="${AGENTRUN_E2B_PYTHON:-}"
 suites=0
+strict=0
+base_report=""
 probe_v4="${AGENTRUN_PROBE_V4:-}"
 probe_v6="${AGENTRUN_PROBE_V6:-}"
 dns_resolver="${AGENTRUN_DNS_RESOLVER:-}"
@@ -231,6 +239,8 @@ while (( $# > 0 )); do
     --envd) envd="${2:-}"; shift 2 || usage ;;
     --e2b-python) e2b_python="${2:-}"; shift 2 || usage ;;
     --suites) suites=1; shift ;;
+    --strict) strict=1; shift ;;
+    --base) base_report="${2:-}"; shift 2 || usage ;;
     --probe-v4) probe_v4="${2:-}"; shift 2 || usage ;;
     --probe-v6) probe_v6="${2:-}"; shift 2 || usage ;;
     --dns-resolver) dns_resolver="${2:-}"; shift 2 || usage ;;
@@ -325,6 +335,11 @@ stamp="$(printf '%(%Y%m%d-%H%M%S)T' -1)"
 [[ -n "${report_dir}" ]] || report_dir="${scratch_dir}/report"
 acc_report_init "${report_dir}"
 report_dir="${ACC_REPORT_DIR}"
+export ACC_STRICT="${strict}"
+if [[ -n "${base_report}" ]]; then
+  [[ -d "${base_report}" ]] || acc_die "--base names no directory: ${base_report}"
+  base_report="$(cd "${base_report}" && pwd)"
+fi
 acc_require_host flock git curl jq tar docker
 mkdir -p "${scratch_dir}/images" "${scratch_dir}/tmp" || acc_die "cannot make ${scratch_dir}"
 scratch_dir="$(cd "${scratch_dir}" && pwd)"
@@ -343,7 +358,7 @@ mkdir -p -m 0711 "${mount_root}" || acc_die "cannot make the mount root ${mount_
 chmod 0711 "${mount_root}"
 (( ${#mount_root} + 4 <= 37 )) || acc_die "--mount-root ${mount_root} is too long: a drill's mount must stay within 37 bytes"
 tsv="${report_dir}/regression.tsv"
-printf '# name\tstatus\tseconds\tslot\tresult\n' > "${tsv}"
+printf '# name\tstatus\tseconds\tslot\tfailed\tunported\tskipped\tresult\n' > "${tsv}"
 
 # What the items must not inherit: the deployment's own node. Each is exported empty rather than
 # unset, since an item sources the library again, and its profile fills only a value that is
@@ -364,7 +379,7 @@ acc_note "regression of ${tree} at ${commit}: ${#selected[@]} item(s), report in
 [[ -z "${busybox_set_aside}" ]] \
   || acc_note "NOTE AGENTRUN_BUSYBOX ${busybox_set_aside} is not used: --tools ${tools} was given without --busybox"
 [[ -z "${transfer_bytes}" ]] \
-  || acc_note "NOTE --transfer-bytes ${transfer_bytes} is not used here: this tree builds no guest transfer bench, which linux-kvm reports as not yet ported"
+  || acc_note "NOTE --transfer-bytes ${transfer_bytes} is not used here: this tree builds no guest transfer bench, which linux-kvm counts as unported"
 [[ -z "${kernel_source_dir}" || "${tree}" != "${self_tree}" ]] \
   || acc_note "NOTE --kernel-source-dir ${kernel_source_dir} is not used here: it serves a --tree whose kernel is not built yet, and the tree under test is this one"
 while IFS= read -r other; do
@@ -696,17 +711,21 @@ reg_missing() {
   return 1
 }
 
-# reg_record <item> <PASS|FAIL|SKIP> <seconds> <slot> <result>: a row and a summary line.
+# reg_record <item> <PASS|PARTIAL|FAIL|SKIP> <seconds> <slot> <result> [<failed> <unported>
+# <skipped>]: a row and a summary line; `-` where the item counts no steps.
 reg_record() {
-  local item="$1" status="$2" secs="$3" slot="$4" result="$5"
+  local item="$1" status="$2" secs="$3" slot="$4" result="$5" row
   result="${result//$'\t'/ }"
-  printf '%s\t%s\t%s\t%s\t%s\n' "${item}" "${status}" "${secs}" "${slot}" "${result}" > "${run}/rows/${item}"
+  printf -v row '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "${item}" "${status}" "${secs}" "${slot}" \
+    "${6:--}" "${7:--}" "${8:--}" "${result}"
+  printf '%s\n' "${row}" > "${run}/rows/${item}"
   (
     flock 8
-    printf '%s\t%s\t%s\t%s\t%s\n' "${item}" "${status}" "${secs}" "${slot}" "${result}" >> "${tsv}"
+    printf '%s\n' "${row}" >> "${tsv}"
     case "${status}" in
       PASS) acc_pass "${item} (${secs} s, slot ${slot}): ${result}" ;;
       FAIL) acc_fail "${item} (${secs} s, slot ${slot}): ${result}" ;;
+      PARTIAL) acc_note "PARTIAL ${item} (${secs} s, slot ${slot}): ${result}" ;;
       *) acc_note "SKIP ${item}: ${result}" ;;
     esac
   ) 8> "${run}/record.lock"
@@ -721,27 +740,19 @@ reg_slot_of() {
   echo "${slot:-auto}"
 }
 
-# reg_verdict <item> <status> <log>: the item's verdict and result into REG_STATUS and REG_RESULT.
+# reg_verdict <item> <status> <log>: the item's verdict and result into REG_STATUS and REG_RESULT,
+# its counts into ACC_RESULT_FAILED, ACC_RESULT_UNPORTED and ACC_RESULT_SKIPPED.
 reg_verdict() {
-  local item="$1" status="$2" log="$3" result unported other
-  result="$(grep -E '^([0-9:]+ +)?RESULT' "${log}" 2>/dev/null | tail -1 | sed -E 's/^([0-9:]+ +)?RESULT +//')"
-  [[ -n "${result}" ]] || result="no RESULT line (exit ${status})"
-  unported="$(grep -c 'not yet ported' "${log}" 2>/dev/null)"
+  local item="$1" status="$2" log="$3" other
+  acc_read_result "${log}" || ACC_RESULT="no RESULT line (exit ${status})"
+  REG_RESULT="${ACC_RESULT}"
+  REG_STATUS="$(acc_item_status "${status}")"
   if [[ -f "${run}/terminated" ]] && (( status != 0 )); then
-    REG_STATUS=FAIL
-    REG_RESULT="terminated: ${result}"
-  elif (( status == 0 )); then
-    REG_STATUS=PASS
-    REG_RESULT="${result}"
-    # A baseline measured beside someone else is not silently accepted.
-    if [[ "${item}" == linux-kvm* ]] && grep -q 'WARN not alone on this host at end' "${log}"; then
-      other="$(grep -m1 -oE 'WARN not alone on this host at end.*' "${log}" | sed -E 's/^WARN not alone on this host at end[:; ]*//')"
-      REG_RESULT="baseline missed beside another node at end (warning): ${other:-unnamed}"
-    fi
-  else
-    REG_STATUS=FAIL
-    REG_RESULT="${result}"
-    (( unported > 0 )) && REG_RESULT="not yet ported (${unported} step(s)): ${result}"
+    REG_RESULT="terminated: ${REG_RESULT}"
+  # A baseline measured beside someone else is not silently accepted.
+  elif (( status == 0 )) && [[ "${item}" == linux-kvm* ]] && grep -q 'WARN not alone on this host at end' "${log}"; then
+    other="$(grep -m1 -oE 'WARN not alone on this host at end.*' "${log}" | sed -E 's/^WARN not alone on this host at end[:; ]*//')"
+    REG_RESULT="baseline missed beside another node at end (warning): ${other:-unnamed}"
   fi
 }
 
@@ -791,7 +802,7 @@ reg_run_item() {
   local script
   script="$(reg_script "${item}")"
   if [[ ! -f "${tree}/${script}" ]]; then
-    reg_record "${item}" FAIL 0 "${slot}" "not yet ported: ${script} is not in this tree"
+    reg_record "${item}" FAIL 0 "${slot}" "${script} is not in this tree"
     return 0
   fi
   local missing
@@ -879,7 +890,8 @@ reg_run_item() {
   fi
   [[ "${slot}" == auto ]] && slot="$(reg_slot_of "${log}")"
   (( ! slots )) && [[ "${item}" != ci && "${item}" != suites ]] && slot=0
-  reg_record "${item}" "${REG_STATUS}" "${secs}" "${slot}" "${REG_RESULT}"
+  reg_record "${item}" "${REG_STATUS}" "${secs}" "${slot}" "${REG_RESULT}" \
+    "${ACC_RESULT_FAILED}" "${ACC_RESULT_UNPORTED}" "${ACC_RESULT_SKIPPED}"
 }
 
 # A run that is terminated records its items as such and sends SIGTERM to each drill it waits on;
@@ -967,9 +979,7 @@ if [[ " ${selected[*]} " == *" suites "* ]]; then
     reg_run_item suites -
   fi
 elif (( suites == 0 )) && [[ "${drills}" == all ]]; then
-  printf 'suites\tSKIP\t0\t-\tnot asked for (--suites)\n' > "${run}/rows/suites"
-  printf 'suites\tSKIP\t0\t-\tnot asked for (--suites)\n' >> "${tsv}"
-  acc_note "SKIP suites: not asked for (--suites)"
+  reg_record suites SKIP 0 - "not asked for (--suites)"
 fi
 
 # An item a termination kept from running is a failed one, not a missing row.
@@ -979,31 +989,41 @@ done
 
 # The verdict table, in the order of the list, and the RESULT line.
 {
-  printf '# name\tstatus\tseconds\tslot\tresult\n'
+  printf '# name\tstatus\tseconds\tslot\tfailed\tunported\tskipped\tresult\n'
   for item in "${REG_DRILLS[@]}" ci suites; do
     [[ -f "${run}/rows/${item}" ]] && cat "${run}/rows/${item}"
   done
 } > "${tsv}.tmp" && mv "${tsv}.tmp" "${tsv}"
 total=0
-failed=0
 skipped=0
-unported_items=()
-while IFS=$'\t' read -r name status _secs _slot result; do
+failed_items=()
+partial_items=()
+while IFS=$'\t' read -r name status _; do
   [[ "${name}" == "#"* ]] && continue
   total=$(( total + 1 ))
   case "${status}" in
-    FAIL) failed=$(( failed + 1 ))
-      [[ "${result}" == *"not yet ported"* ]] && unported_items+=("${name}") ;;
+    FAIL) failed_items+=("${name}") ;;
+    PARTIAL) partial_items+=("${name}") ;;
     SKIP) skipped=$(( skipped + 1 )) ;;
   esac
 done < "${tsv}"
+# What fails here and did not fail in the base is the regression; the counts are not.
+if [[ -n "${base_report}" ]]; then
+  for item in "${selected[@]}"; do
+    if [[ ! -f "${base_report}/${item}.log" ]]; then
+      acc_note "NOTE ${item}: not in the base, nothing to compare with"
+      continue
+    fi
+    while IFS= read -r step; do
+      acc_note "NEW FAILURE ${item}: ${step}"
+    done < <(acc_new_failures "${report_dir}/${item}.log" "${base_report}/${item}.log")
+  done
+fi
 rm -rf "${run}/pids"
 rmdir "${mount_root}" 2>/dev/null
-if (( failed > 0 )); then
-  ported=""
-  (( ${#unported_items[@]} > 0 )) && ported=" (not yet ported: ${unported_items[*]})"
-  acc_note "RESULT ${failed} of ${total} item(s) failed, ${skipped} skipped${ported}; report in ${report_dir}"
-  exit 1
-fi
-acc_note "RESULT regression passed: ${total} item(s), ${skipped} skipped; report in ${report_dir}"
-exit 0
+word=passed
+(( ${#failed_items[@]} > 0 )) && word=failed
+line="RESULT regression ${word}: ${total} item(s), ${#failed_items[@]} failed${failed_items[*]:+ (${failed_items[*]})}"
+line+=", ${#partial_items[@]} partial${partial_items[*]:+ (${partial_items[*]})}, ${skipped} skipped"
+acc_note "${line}; report in ${report_dir}"
+[[ "${word}" == passed ]]

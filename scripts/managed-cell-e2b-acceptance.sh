@@ -386,17 +386,17 @@ for family in 4 6; do
   target="${address}:80"
   [[ "${family}" == 6 ]] && target="[${address}]:80"
   if [[ -z "${address}" ]]; then
-    acc_note "SKIP egress over IPv${family}: ${reach_name} has no IPv${family} address"
+    acc_skip "egress over IPv${family}: ${reach_name} has no IPv${family} address"
   elif ! acc_reachable "${target}" 5; then
     # A family this host cannot reach is not the guest's to reach either.
-    acc_note "SKIP egress over IPv${family}: this host reaches no ${target} itself"
+    acc_skip "egress over IPv${family}: this host reaches no ${target} itself"
   elif [[ "${family}" == 4 ]]; then
     reach_v4="${target}"
   else
     reach_v6="${target}"
   fi
 done
-[[ -n "${CELL_E2B_VOLUME:-}" ]] || acc_note "SKIP a mounted volume: CELL_E2B_VOLUME names no provider volume"
+[[ -n "${CELL_E2B_VOLUME:-}" ]] || acc_skip "a mounted volume: CELL_E2B_VOLUME names no provider volume"
 
 directory_before="$(directory_count)" || directory_before=""
 errors_before="$(server_errors)"
@@ -414,7 +414,7 @@ if [[ -s "${dir}/conformance.tsv" ]]; then
     rows=$(( rows + 1 ))
     case "${verdict}" in
       ok) acc_pass "e2b ${case_name}${detail:+ (${detail})}" ;;
-      skip) acc_note "SKIP e2b ${case_name}: ${detail}" ;;
+      skip) acc_skip "e2b ${case_name}: ${detail}" ;;
       *) acc_fail "e2b ${case_name}: ${detail:-${verdict}}"; failed_rows=$(( failed_rows + 1 )) ;;
     esac
   done < "${dir}/conformance.tsv"
@@ -726,8 +726,4 @@ measured "${dir}/inline" "an inline policy's cost through the facade" \
 
 left="$(live "${drill_run}")"
 [[ "${left}" == 0 ]] || acc_note "the drill's measures left ${left} sandboxes; they are ended"
-if unported="$(acc_unported_list)"; then
-  acc_note "not yet ported: ${unported}"
-fi
-(( ACC_FAILURES == 0 )) && exit 0
-exit 1
+acc_verdict

@@ -32,6 +32,20 @@ The regression runner runs the drills in lanes, each drill in a slot of planes i
 process table serve every lane's starts; a depth a drill sets lower stays. A drill run alone keeps the shipped depths, so a figure from a lane
 is never compared with one from a run alone.
 
+Every step of a drill comes to one of four things, and the drill's last line counts each: `RESULT passed: 41 passed, 0 failed, 3 unported,
+1 skipped`.
+
+| Verdict | The step | The drill |
+|---|---|---|
+| `PASS` | Ran, and the product did what the step says | |
+| `FAIL` | Ran, and the product did not; or could not run and no list names it | Fails |
+| `UNPORTED` | Did not run: AgentRun lacks what it needs, and `scripts/unported-steps.tsv` names the step and the open issue | Passes; the regression runner reports it as `PARTIAL`. A strict run (`ACC_STRICT=1`, `scripts/regression.sh --strict`), the one before a release, fails |
+| `SKIP` | Did not run: this host or the options of the run leave it out | Passes |
+
+The list can only shrink. A listed step that passes fails its drill until its line is removed, and a line whose issue is closed, or whose step
+no drill names, fails `scripts/verify.py`. The steps that fail in a run and did not fail in the report of its base (`--base`) are the
+regression; the counts are not.
+
 ## Rules
 
 1. **A test may not assert a defect**: a test that pins wrong behavior is a bug, and a fix starts with a failing test of the right behavior.
@@ -51,6 +65,10 @@ its events printed until a failing run shows which order fails, and the fix star
 retried to pass: a range broker test that failed 5 runs of 15 on one host was a reader that lost a doubling of its window.
 
 8. A performance regression of a commit runs only after that commit's CI and privileged Linux suites passed.
+
+9. **A check states a value and its opposite**: before and after, with and without. A check that is only the absence of a log line, or that reads
+back what the same guest just wrote, passes on a broken product. The change that adds a drill step says which break of the product it was seen to
+fail on.
 
 ## Models
 

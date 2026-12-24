@@ -1972,14 +1972,8 @@ teardown() {
   for node in "${nodes[@]}"; do acc_cgroup_tree_destroy "${report_dir}/${node}.log"; done
   for node in "${nodes[@]}"; do acc_native_net_destroy "${report_dir}/${node}.log" "${report_dir}/config/${node}.toml"; done
 
-  if (( ACC_FAILURES > 0 )); then
-    unported=$(acc_unported_list)
-    [[ -z ${unported} ]] || acc_note "RESULT not yet ported: ${unported}"
-    acc_note "RESULT ${ACC_FAILURES} cell(s) or step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT every cell measured; table in ${report_dir}/populations.tsv"
-  exit 0
+  acc_result "origin populations" "${report_dir}/populations.tsv"
+  exit $?
 }
 
 # ================================================================================================

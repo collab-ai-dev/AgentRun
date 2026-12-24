@@ -14,7 +14,7 @@
 # publication with its memory, and the size of /dev/shm.
 #
 # Every step is a PASS or FAIL line of <report>/summary.txt; the last line is the RESULT. A step the
-# tree cannot take yet is kept and recorded as not yet ported. The exit status is 1 when any step
+# tree cannot take yet is kept and counted as unported. The exit status is 1 when any step
 # failed. A missing precondition ends the run at once.
 #
 # Deliberately no `set -e`: every assertion counts its failure and the run goes on to its teardown.
@@ -861,13 +861,8 @@ teardown() {
     acc_cgroup_tree_destroy "$(node_log "$k")"
     acc_native_net_destroy "$(node_log "$k")" "${report_dir}/config/$(node_stem "$k").toml"
   done
-  if (( ACC_FAILURES > 0 )); then
-    unported="$(acc_unported_list)" && acc_note "RESULT not yet ported: ${unported}"
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT managed-template acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "managed-template acceptance" "${report_dir}"
+  exit $?
 }
 
 on_signal() {

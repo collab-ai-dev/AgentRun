@@ -102,16 +102,8 @@ teardown() {
     fi
   fi
   acc_scratch_destroy "${cloud_hv}"
-  if (( ${ACC_FAILURES:-0} > 0 )); then
-    local unported
-    if unported="$(acc_unported_list)"; then
-      acc_note "RESULT not yet ported: ${unported}"
-    fi
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT cloudhv-driver acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "cloudhv-driver acceptance" "${report_dir}"
+  exit $?
 }
 
 # A run that dies before it made the scratch has nothing to tear down.

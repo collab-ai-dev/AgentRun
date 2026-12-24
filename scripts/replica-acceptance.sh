@@ -230,7 +230,4 @@ acc_expect "the file and the memory are the guest's own after the loss" "${want}
 
 status="$(http "${CELL_API_ENDPOINT}/v1/sandboxes/${id}" "${CELL_TENANT_TOKEN_FILE}" DELETE)"
 acc_expect "the replicated sandbox is ended" 200 "${status}"
-if unported="$(acc_unported_list)"; then
-  acc_note "not yet ported: ${unported}"
-fi
-(( ACC_FAILURES == 0 ))
+acc_verdict

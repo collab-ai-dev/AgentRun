@@ -67,7 +67,7 @@ register() { # <name>: publishes the cell's template image and registers it unde
 level=managed-template
 if ! "${CELL_BENCH_BIN}" --help 2>/dev/null | grep -q 'managed-template'; then
   level=template
-  acc_note "SKIP the managed-template level: this tree's bench has none; the template level runs through the cell"
+  acc_skip "the managed-template level: this tree's bench has none; the template level runs through the cell"
 fi
 
 burst() { # <series> [extra bench arguments...]
@@ -101,4 +101,4 @@ if (( origin_concurrency > 0 )); then
   register burst-origin || exit 1
   burst results --origin-template "${CELL_TENANT_ID}/burst-origin" --origin-concurrency "${origin_concurrency}"
 fi
-(( ACC_FAILURES == 0 ))
+acc_verdict

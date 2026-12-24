@@ -9,7 +9,7 @@
 #
 # Every step is a PASS or FAIL line of <report>/summary.txt and the last line is its RESULT. A
 # failed step never stops the run; only a missing precondition does. Three steps about a template
-# that declares the disk stay in place as `not yet ported` failures, and a fourth when the node's
+# that declares the disk stay in place and are counted as unported, and a fourth when the node's
 # perf lines time no scratch phase. Timings go to timings.txt, the node's perf lines to perf.log.
 set -uo pipefail
 export LC_ALL=C
@@ -132,15 +132,8 @@ teardown() {
   acc_scratch_destroy "${firecracker}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
   acc_native_net_destroy "${report_dir}/node.log"
-  local unported
-  unported="$(acc_unported_list)"
-  [[ -n "${unported}" ]] && acc_note "RESULT not yet ported: ${unported}"
-  if (( ${ACC_FAILURES:-0} > 0 )); then
-    acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
-    exit 1
-  fi
-  acc_note "RESULT scratch disk acceptance passed; report in ${report_dir}"
-  exit 0
+  acc_result "scratch disk acceptance" "${report_dir}"
+  exit $?
 }
 
 # A run that dies before it made the scratch has nothing to tear down.

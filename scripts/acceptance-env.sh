@@ -345,13 +345,7 @@ TOML
   net_uid="$(acc_toml_get "${node_config}" network.native net_uid 0)"
 } >&2
 
-if (( ${ACC_FAILURES:-0} > 0 )); then
-  if unported="$(acc_unported_list)"; then
-    acc_note "RESULT not yet ported: ${unported}" >&2
-  fi
-  acc_note "RESULT  ${ACC_FAILURES} step(s) failed; no exports" >&2
-  exit 1
-fi
+acc_result "the node file" >&2 || exit 1
 
 _acc_env_export() { printf 'export %s=%q\n' "$1" "$2"; }
 _acc_env_export AGENTRUN_CONFIG "${node_config}"

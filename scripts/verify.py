@@ -871,6 +871,70 @@ def gate_shell():
         raise GateFailure("; ".join(bad))
 
 
+# The drill steps that AgentRun cannot take yet: scripts/unported-steps.tsv, read by
+# scripts/drill-verdict.sh. A row names a drill, a step and the open issue that says what is missing.
+UNPORTED_CALL = re.compile(r'\bacc_unported "((?:[^"\\]|\\.)*)"')
+SHELL_VALUE = re.compile(r"\$\{(?:[^{}]|\{[^{}]*\})*\}|\$[A-Za-z0-9_@]+")
+
+
+def unported_rows(text):
+    return [line.split("\t") for line in text.splitlines() if line and not line.startswith("#")]
+
+
+def unported_problems(table, scripts, issues):
+    """What is wrong with the list: `scripts` maps a script's name to its text and `issues` an
+    issue's number to its status."""
+    bad = []
+    whole = "\n".join(scripts.values()).replace('\\"', '"')
+    listed = set()
+    for row in unported_rows(table):
+        if len(row) != 3:
+            bad.append(f"a row holds {len(row)} columns, not drill, step and issue: {row}")
+            continue
+        drill, step, issue = row
+        listed.add(step)
+        if drill != "any" and drill not in scripts:
+            bad.append(f"{step!r}: {drill} is no script")
+        if issues.get(issue) not in ("open", "in-progress"):
+            bad.append(f"{step!r}: issue {issue or '(none)'} is {issues.get(issue, 'absent')}, not open")
+        words = [part.strip() for part in step.split("*") if part.strip()]
+        if not words or any(part not in whole for part in words):
+            bad.append(f"{step!r}: no drill names this step")
+    for name, text in scripts.items():
+        for call in UNPORTED_CALL.findall(text):
+            step = SHELL_VALUE.sub("*", call.replace('\\"', '"'))
+            if re.search("[A-Za-z]", step) and step not in listed:
+                bad.append(f"{name}: {step!r} is not on the list")
+    return bad
+
+
+def issue_status():
+    status = {}
+    for path in text_files(["issues"]):
+        number = re.match(r"(\d{4})-.*\.md$", os.path.basename(path))
+        state = re.search(r"(?m)^status: *(\S+)", read(path))
+        if number and state:
+            status[number.group(1)] = state.group(1)
+    return status
+
+
+def gate_drill_steps():
+    script = {"drill": 'acc_unported "$1: a move is seen" "no counter"\n'}
+    row = "drill\t*: a move is seen\t0001\n"
+    if unported_problems(row, script, {"0001": "open"}):
+        raise GateFailure("the drill step check reports a sound list")
+    prove(unported_problems, (row, script, {"0001": "closed"}), "a listed step whose issue is closed")
+    prove(unported_problems, (row, script, {}), "a listed step without an issue")
+    prove(unported_problems, (row, {"drill": "true\n"}, {"0001": "open"}), "a listed step no drill names")
+    prove(unported_problems, ("", script, {"0001": "open"}), "a step missing from the list")
+    scripts = {os.path.basename(p)[:-3]: read(p) for p in text_files(["scripts"]) if p.endswith(".sh")}
+    scripts.pop("drill-verdict")
+    bad = unported_problems(read(os.path.join(ROOT, "scripts", "unported-steps.tsv")), scripts, issue_status())
+    if bad:
+        raise GateFailure("; ".join(bad))
+    run([sys.executable, os.path.join("scripts", "drill-verdict.test.py")], capture=True)
+
+
 # The script-side copies of the sentry's design lists: the same entries in the same order. Their
 # headers may differ (a copy names no design page). Spelled by concatenation, as DOC_PATTERNS is.
 SENTRY_DESIGN = os.path.join(ROOT, "do" + "cs", "sentry")
@@ -1680,6 +1744,7 @@ GATES = [
     ("upstream-series", gate_upstream_series),
     ("upstream-tests", gate_upstream_tests),
     ("shell", gate_shell),
+    ("drill-steps", gate_drill_steps),
     ("sentry-lists", gate_sentry_lists),
     ("view-matrix", gate_view_matrix),
     ("clippy", gate_clippy),

@@ -31,13 +31,15 @@ if [[ -f "${ACC_LIB_DIR}/acceptance-env.sh" ]]; then
   source "${ACC_LIB_DIR}/acceptance-env.sh"
 fi
 
+# acc_pass, acc_fail, acc_skip, acc_unported and the RESULT line.
+# shellcheck source=drill-verdict.sh
+source "${ACC_LIB_DIR}/drill-verdict.sh"
+
 # State of this run. Arrays are this shell's own; a nested drill claims or inherits by the
 # exported values below.
-: "${ACC_FAILURES:=0}"
 : "${ACC_SUMMARY:=/dev/null}"
 : "${ACC_OWN_NODE_IDS:=}"
 : "${ACC_OWN_CONFIGS:=}"
-ACC_UNPORTED=()
 ACC_SLOT_FDS=()
 ACC_CLAIM_FD=""
 ACC_BOUNDS=()
@@ -77,17 +79,6 @@ acc_note() {
   fi
 }
 
-# acc_pass <text>: a passed step.
-acc_pass() {
-  acc_note "PASS $*"
-}
-
-# acc_fail <text>: a failed step; the run goes on and its verdict is FAIL.
-acc_fail() {
-  ACC_FAILURES=$(( ${ACC_FAILURES:-0} + 1 ))
-  acc_note "FAIL $*"
-}
-
 # acc_die <text>: a precondition the run cannot continue without. Exits 1, which runs the
 # drill's EXIT trap (its teardown) when one is installed.
 acc_die() {
@@ -99,31 +90,13 @@ acc_die() {
   exit 1
 }
 
-# acc_unported <step> <why>: a step the run keeps but AgentRun cannot take yet. It fails by name,
-# naming what is missing, and the run goes on.
-acc_unported() {
-  local step="${1:-}" why="${2:-}"
-  ACC_UNPORTED+=("${step}")
-  acc_fail "not yet ported: ${step}: ${why}"
-}
-
-# acc_unported_list: the steps acc_unported met, as one line, for the RESULT; status 1 when none.
-acc_unported_list() {
-  (( ${#ACC_UNPORTED[@]} > 0 )) || return 1
-  local out="" step
-  for step in "${ACC_UNPORTED[@]}"; do
-    out+="${out:+; }${step}"
-  done
-  printf '%s\n' "${out}"
-}
-
 # acc_expect <description> <expected> <actual>: the comparison every assertion goes through,
 # string equality. A pass prints "<description> (<actual>)", a failure
 # "<description>: expected E, got A".
 acc_expect() {
   local description="$1" expected="$2" actual="${3:-}"
   if [[ "${actual}" == "${expected}" ]]; then
-    acc_pass "${description} (${actual})"
+    acc_pass "${description} (${actual})" "${description}"
     return 0
   fi
   acc_fail "${description}: expected ${expected}, got ${actual}"
@@ -2047,7 +2020,7 @@ acc_check_exit_snapshot() {
   local name="$1" what="$2" file="$3" dir="$4"
   shift 4
   if [[ " ${ACC_EXITING[*]-} " != *" ${name} "* ]]; then
-    acc_note "SKIP ${what}'s exit metrics snapshot: it did not run as the teardown began"
+    acc_skip "${what}'s exit metrics snapshot: it did not run as the teardown began"
     return 0
   fi
   if [[ ! -s "${file}" || ! "${file}" -nt "${ACC_RUN_DIR}/exit-mark" ]]; then
