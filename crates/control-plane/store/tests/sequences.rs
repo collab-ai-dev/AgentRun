@@ -14,6 +14,7 @@ use agentrun_cp_store::backend::{Row, Select, Tx, Value as Cell};
 use agentrun_cp_store::error::Result;
 use agentrun_cp_store::logic::{anchors, copies};
 use agentrun_cp_store::schema::Table;
+use agentrun_identity::TenantId;
 use agentrun_internal_api::models::{NodeInstanceKey, SandboxAnchor};
 use axum::http::Method;
 use serde_json::{Value, json};
@@ -163,7 +164,8 @@ struct World {
     rng: Lcg,
     /// The present incarnation of each node, and its tag.
     nodes: Vec<(NodeInstanceKey, &'static str)>,
-    sandboxes: Vec<String>,
+    /// A sandbox of each node, and the incarnation it was born on.
+    sandboxes: Vec<(String, NodeInstanceKey)>,
     /// Counts what must have a name of its own.
     n: u128,
     /// The operation of each sandbox's last resume.
@@ -186,9 +188,23 @@ impl World {
         for (node, tag) in &nodes {
             register(&h, node, tag).await;
         }
-        let sandboxes = nodes.iter().zip(1..).map(|((_, tag), n)| sandbox(tag, n));
+        let sandboxes = nodes
+            .iter()
+            .zip(1..)
+            .map(|((node, tag), n)| (sandbox(tag, n), node.clone()));
+        // A registration draws the ID, and what is picked at random stands in the order of names
+        // that hold it: a walk repeats only with an ID that is given.
+        let tenant = TenantId::from_value(77).unwrap().to_string();
+        let row = vec![
+            Cell::text(&tenant),
+            Cell::text("acme"),
+            Cell::Int(START_MS),
+            Cell::Int(0),
+        ];
+        h.write(|tx| tx.insert(&Row::new(Table::Tenants, row.clone())?))
+            .unwrap();
         World {
-            tenant: tenant(&h, "acme").await,
+            tenant,
             h,
             rng: Lcg(seed),
             sandboxes: sandboxes.collect(),
@@ -218,15 +234,29 @@ impl World {
 
     /// The node that holds a sandbox, else the one it was born on.
     fn holder(&self, now: &Stored, sandbox: usize) -> (NodeInstanceKey, u64) {
-        let anchor = now.anchors.get(&self.sandboxes[sandbox]);
+        let (id, born_on) = &self.sandboxes[sandbox];
+        let anchor = now.anchors.get(id);
         let tenancy = anchor.map_or(0, tenancy_of).max(0);
-        let owner = owner_of(anchor).unwrap_or(&self.nodes[sandbox].0);
+        let owner = owner_of(anchor).unwrap_or(born_on);
         (owner.clone(), u64::try_from(tenancy).unwrap())
+    }
+
+    /// Another sandbox of the same node takes the place of one that is gone.
+    fn replace(&mut self, sandbox: usize) {
+        let (node, tag) = self.nodes[sandbox].clone();
+        self.sandboxes[sandbox] = (support::sandbox(tag, self.next()), node);
     }
 
     async fn step(&mut self, now: &Stored) -> &'static str {
         let sandbox = usize::try_from(self.rng.below(3)).unwrap();
-        let id = self.sandboxes[sandbox].clone();
+        // What ran on a host is gone once the host boots again, and only an anchor may have it
+        // elsewhere. The node's next incarnation never speaks for it; the calls that the last one
+        // sent may still arrive.
+        let (id, born_on) = &self.sandboxes[sandbox];
+        if !now.anchors.contains_key(id) && *born_on != self.nodes[sandbox].0 {
+            self.replace(sandbox);
+        }
+        let id = self.sandboxes[sandbox].0.clone();
         let anchor = now.anchors.get(&id).cloned();
         let (owner, tenancy) = self.holder(now, sandbox);
         let at = format!("/internal/v1/anchors/{id}");
@@ -291,9 +321,7 @@ impl World {
                     "restore_spec": null, "expires_at": 0
                 });
                 self.send((Method::PUT, at, API, Some(delete))).await;
-                // Another sandbox takes its place.
-                let tag = self.nodes[sandbox].1;
-                self.sandboxes[sandbox] = support::sandbox(tag, self.next());
+                self.replace(sandbox);
                 "a delete"
             }
             8 => {
@@ -468,20 +496,27 @@ impl World {
     }
 }
 
+/// Walks 500 steps from `seed` and judges what is stored after each; `taken` counts the kinds.
+async fn walk(seed: u64, taken: &mut BTreeMap<&'static str, u32>) -> World {
+    let mut world = World::new(seed).await;
+    let mut seen = Seen::default();
+    let mut now = world.h.read(stored).unwrap();
+    for step in 0..500 {
+        let what = world.step(&now).await;
+        *taken.entry(what).or_default() += 1;
+        now = world.h.read(stored).unwrap();
+        seen.judge(&now, &format!("seed {seed}, step {step}, after {what}"));
+    }
+    world
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn whatever_the_order_of_the_calls_what_is_stored_holds_together() {
     let mut taken: BTreeMap<&str, u32> = BTreeMap::new();
     let mut deleted_copies = 0;
+    let mut first = None;
     for seed in 1..=6u64 {
-        let mut world = World::new(seed).await;
-        let mut seen = Seen::default();
-        let mut now = world.h.read(stored).unwrap();
-        for step in 0..500 {
-            let what = world.step(&now).await;
-            *taken.entry(what).or_default() += 1;
-            now = world.h.read(stored).unwrap();
-            seen.judge(&now, &format!("seed {seed}, step {step}, after {what}"));
-        }
+        let world = walk(seed, &mut taken).await;
         let gone = |tx: &mut dyn Tx| {
             let deleted =
                 agentrun_cp_store::backend::Cond::Eq("state", Cell::text(copies::DELETED));
@@ -492,8 +527,12 @@ async fn whatever_the_order_of_the_calls_what_is_stored_holds_together() {
             agentrun_cp_store::maintenance::integrity(world.h.store.database())
         });
         assert!(report.unwrap().problems.is_empty());
+        first.get_or_insert(world.sent);
     }
     // The walk came by every kind of step, and the collection took something.
     assert!(taken.values().all(|n| *n > 5), "{taken:?}");
     assert!(taken.len() == 17 && deleted_copies > 0, "{taken:?}");
+    // A failure names its seed, so the seed gives the same calls again.
+    let again = walk(1, &mut taken).await.sent;
+    assert!(first.unwrap() == again, "seed 1 walked another way");
 }
