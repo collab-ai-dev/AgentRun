@@ -13,7 +13,8 @@
 //! - `TicketIssue` is [`tickets`].
 //! - Every native operation, shared by the native routes and the E2B facade, is in [`service`];
 //!   the store-backed tenant resources in [`resources`].
-//! - The routers are [`routes`]; the facade's backend is [`facade`].
+//! - The routers are [`routes`], each behind the gate of its callers, and [`body`] reads what a
+//!   request sends once its gate has let it in; the facade's backend is [`facade`].
 //! - `ApiServer` (boot, readiness and `Reload`) is [`server`] and its background tasks [`tasks`];
 //!   the file it starts from while the store is away is [`boot`], and what it owes the store of its
 //!   configuration [`push`].
@@ -22,6 +23,7 @@
 
 pub mod answer;
 pub mod auth;
+pub mod body;
 pub mod boot;
 pub mod catalog;
 pub mod clock;

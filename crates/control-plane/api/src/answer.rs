@@ -9,12 +9,13 @@ use std::time::Duration;
 
 use agentrun_api::validate::Validated;
 use agentrun_error::{ErrorBody, ErrorExt, HttpStatus, OperationKind, PublicCode};
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::body::Received;
 use crate::error::{ApiError, Result};
 
 /// `Idempotency-Key`: a mutation's key.
@@ -163,8 +164,10 @@ pub fn respond(result: Result<Answer>, kind: OperationKind) -> Response {
 }
 
 /// Decodes a public request body through the generated model's schema check. An empty body is
-/// the empty object, for the routes whose body is optional.
-pub fn decode_public<T: Validated + DeserializeOwned>(bytes: &Bytes) -> Result<T> {
+/// the empty object, for the routes whose body is optional. The bytes end here: a call that waits
+/// afterwards holds none of them.
+pub fn decode_public<T: Validated + DeserializeOwned>(body: Received) -> Result<T> {
+    let bytes = body.bytes();
     let value: serde_json::Value = if bytes.iter().all(u8::is_ascii_whitespace) {
         serde_json::Value::Object(serde_json::Map::new())
     } else {
@@ -191,11 +194,11 @@ pub fn decode_public_value<T: Validated + DeserializeOwned>(value: serde_json::V
 }
 
 /// Decodes an internal request body through the generated model's boundary.
-pub fn decode_internal<T>(what: &'static str, bytes: &Bytes) -> Result<T>
+pub fn decode_internal<T>(what: &'static str, body: Received) -> Result<T>
 where
     T: agentrun_internal_api::validate::Validated + DeserializeOwned,
 {
-    agentrun_internal_api::boundary::from_slice(bytes).map_err(|source| ApiError::Decode {
+    agentrun_internal_api::boundary::from_slice(body.bytes()).map_err(|source| ApiError::Decode {
         what,
         source,
         location: snafu::location!(),

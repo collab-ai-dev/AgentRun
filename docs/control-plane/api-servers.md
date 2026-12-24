@@ -13,15 +13,33 @@ The API server has no roles: one binary serves every route on one listener, and 
 
 | Router | Credential | Routes |
 |---|---|---|
-| Public tenant API | Tenant bearer | `/v1/...` but the create |
-| Create | Tenant bearer | `POST /v1/sandboxes` |
+| Public tenant API | Tenant bearer | `/v1/...` |
 | E2B facade | Tenant E2B key | The facade's calls under its path prefix |
 | Node routes | Node identity | Registration, archive commit, handoff, abandon and fail, archive object index, peer discovery, network-policy content and catalog sync |
 | Metrics | Metrics scraper | `/internal/v1/metrics` |
 | Data plane | Data-plane service | The node table, owner resolution |
 | Warm controller | Warm controller | `/internal/v1/warm-stock:{resolve,create,list,kill}` |
-| Migration | Migrator | `/internal/v1/migrations`, `/internal/v1/evacuations` |
+| Migration | Migrator | `POST /internal/v1/migrations`, `/internal/v1/sandboxes/{id}:recover` |
+| Migration and evacuation | Migrator or operator | `/internal/v1/migrations/{id}` and its verbs, `/internal/v1/evacuations` |
 | Health | None | `/healthz`, `/readyz` |
+
+**The gate of a router.** Each router stands behind the gate of its credential, and a gate reads the request's head only. It
+proves the caller, and for a tenant it also checks the policy and the budget of the route's group. It then hands the caller and
+the body rules to the handler. A refused request (`401`, `403`, `429`) is answered with its body unread; over HTTP/1 the answer says
+`Connection: close`, since the rest of the body cannot be told from a next request. A public route takes its group and its body
+limit from one table, and a route without a row there serves nobody. A walk over both contracts in the tests calls every route
+without a credential and with each wrong one.
+
+**Request bodies.** A handler reads its body after the gate, whole, by three bounds:
+
+| Bound | Value | Past it |
+|---|---|---|
+| The route's limit | 64 KiB; 1 MiB for a create, a fork, an environment, a policy, a warm profile, a toolkit or a template's startup, and for the services' calls; 8 MiB for a template's registration and a node's calls | `413 invalid_request` |
+| The memory of all bodies | `api.body_memory_mib`; one tenant has at most a quarter of it, the nodes together another, the services another | `429 rate_limited` past the share, `503 capacity_unavailable` past the whole, with `Retry-After: 1` |
+| Time | 30 s, and 1 s more for each 64 KiB that arrived | `408 invalid_request` |
+
+The memory is taken as the body arrives, in steps of 64 KiB, and given back when the body is decoded. A create that waits for its
+sandbox holds none of it.
 
 **An identifier in a path.** The first act of a route is to parse each identifier its path holds into its typed form: no text of
 a request goes on. A sandbox, operation or template name that does not parse is absent (`404 not_found`), as another tenant's is;
@@ -158,7 +176,7 @@ tenant's budget divided by `placement.replicas`; `agentrun_api_rate_limit_reques
 
 | Section | Holds |
 |---|---|
-| `api` | `listen`, `transport` |
+| `api` | `listen`, `transport`, `body_memory_mib` |
 | `tls` | The replica's certificate, key and CA |
 | `classes` | Each class's disk and egress limits |
 | `api_server` | Replica ID, public and ingress endpoints, defaults for shape, lifecycle and network, timing bounds, boot snapshot settings |
@@ -175,6 +193,8 @@ Keys the sections above hold, with their defaults (design goals, not measured):
 
 - `api_server.replica_id`: required and not empty; `AGENTRUN_API_SERVER_REPLICA_ID` overrides it (the Kubernetes manifest sets
 the pod name). `public_endpoint` and `ingress_endpoint`: HTTP origins.
+
+- `api.body_memory_mib` 256 (32 to 65,536): the memory of the request bodies a replica reads at once.
 
 - Defaults of a create: `default_vcpus` 2, `default_mem_mib` 2,048, `default_disk_mib` 4,096, `default_runtime_profile` `default`.
 

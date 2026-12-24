@@ -82,25 +82,29 @@ async fn an_answer_carries_its_headers() {
 
 #[test]
 fn a_public_body_is_checked_against_its_schema() {
-    let ok: PatchSandboxRequest =
-        decode_public(&Bytes::from_static(b"{\"labels\":{\"a\":\"b\"}}")).unwrap();
+    let ok: PatchSandboxRequest = decode_public(Received::of(Bytes::from_static(
+        b"{\"labels\":{\"a\":\"b\"}}",
+    )))
+    .unwrap();
     assert_eq!(ok.labels.unwrap()["a"], "b");
-    let empty: PatchSandboxRequest = decode_public(&Bytes::new()).unwrap();
+    let empty: PatchSandboxRequest = decode_public(Received::of(Bytes::new())).unwrap();
     assert!(empty.labels.is_none());
     let unknown =
-        decode_public::<PatchSandboxRequest>(&Bytes::from_static(b"{\"nope\":1}")).unwrap_err();
+        decode_public::<PatchSandboxRequest>(Received::of(Bytes::from_static(b"{\"nope\":1}")))
+            .unwrap_err();
     assert_eq!(
         unknown.public_code(OperationKind::Other),
         PublicCode::InvalidRequest
     );
-    let not_json = decode_public::<PatchSandboxRequest>(&Bytes::from_static(b"{")).unwrap_err();
+    let not_json =
+        decode_public::<PatchSandboxRequest>(Received::of(Bytes::from_static(b"{"))).unwrap_err();
     assert_eq!(
         not_json.public_code(OperationKind::Other),
         PublicCode::InvalidRequest
     );
-    let bad = decode_public::<CreateSandboxRequest>(&Bytes::from_static(
+    let bad = decode_public::<CreateSandboxRequest>(Received::of(Bytes::from_static(
         b"{\"source\":{\"kind\":\"boot\",\"template\":\"\"}}",
-    ))
+    )))
     .unwrap_err();
     assert_eq!(
         bad.public_code(OperationKind::Create),

@@ -26,7 +26,7 @@ Every public error answers this body, on the cell's API servers and on a standal
 
 | Code | HTTP | Retryable | Meaning |
 |---|---|---|---|
-| `invalid_request` | 400 | no | The request does not parse or breaks a field rule |
+| `invalid_request` | 400; 405 for a method the path does not serve, 408 for a body that does not arrive in time, 413 for a body past its route's limit | no | The request does not parse or breaks a field rule |
 | `unsupported_combination` | 400 | no | Valid fields that cannot be combined, or a feature the target does not offer |
 | `unauthenticated` | 401 | no | No credential, or a credential that does not verify |
 | `forbidden` | 403 | no | A revoked tenant or a rotated credential epoch. Never a resource of another tenant. |

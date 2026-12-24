@@ -5,9 +5,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentrun_cp_e2b::{RateDecision, RateGroup, RateHeaders, RateVerdict};
+use agentrun_cp_e2b::{RateDecision, RateHeaders, RateVerdict};
 use agentrun_domain::IdempotencyKey;
-use agentrun_error::{OperationKind, PublicCode};
+use agentrun_error::{HttpStatus, OperationKind, PublicAnswer, PublicCode};
 use agentrun_internal_api::models::{InternalError, InternalErrorCode};
 use agentrun_metrics::Registry;
 use axum::Router;
@@ -20,6 +20,7 @@ use crate::answer::{
     error_response, respond,
 };
 use crate::auth::Auth;
+use crate::body::BodyMemory;
 use crate::error::{ApiError, Result};
 use crate::nodes::{NodeClient, NodeTable};
 use crate::placement::Placer;
@@ -28,6 +29,7 @@ use crate::resources::Resources;
 use crate::service::ApiService;
 use crate::store::StoreClient;
 
+pub mod gate;
 mod internal;
 mod public;
 pub mod query;
@@ -52,6 +54,8 @@ pub struct Shared {
     pub store: Arc<StoreClient>,
     /// The placement step, for readiness.
     pub placer: Arc<dyn Placer>,
+    /// The memory request bodies are read into.
+    pub bodies: Arc<BodyMemory>,
     /// The registry the metrics route encodes.
     pub registry: &'static Registry,
     /// The freshness window a node's beats must fit three times.
@@ -65,11 +69,12 @@ pub type State = Arc<Shared>;
 /// caller nests the E2B facade under its prefix.
 pub fn router(state: State) -> Router {
     Router::new()
-        .merge(public_router())
-        .merge(internal_router())
+        .merge(public_router(&state))
+        .merge(internal_router(&state))
         .route("/healthz", axum::routing::get(healthz))
         .route("/readyz", axum::routing::get(readyz))
         .fallback(fallback)
+        .method_not_allowed_fallback(method_not_allowed)
         .with_state(state)
 }
 
@@ -92,6 +97,19 @@ async fn readyz(axum::extract::State(state): axum::extract::State<State>) -> Res
 async fn fallback() -> Response {
     error_response(
         &ApiError::refused(PublicCode::NotFound, "no such route"),
+        OperationKind::Other,
+    )
+}
+
+/// A method a known path does not serve; the router adds the `Allow` header.
+async fn method_not_allowed(method: axum::http::Method) -> Response {
+    let answer = PublicAnswer {
+        code: PublicCode::InvalidRequest,
+        status: HttpStatus(405),
+        retryable: false,
+    };
+    error_response(
+        &ApiError::answer(answer, format!("{method} is not served here")),
         OperationKind::Other,
     )
 }
@@ -138,28 +156,12 @@ pub fn rate_limited(decision: RateDecision, kind: OperationKind) -> Option<Respo
     Some(response)
 }
 
-/// Runs a tenant's route: authenticate and authorize, check the rate of `group`, then run.
-pub async fn tenant_route<F>(
-    state: &Shared,
-    headers: &HeaderMap,
-    group: impl FnOnce(&TenantCaller) -> RateGroup,
-    kind: OperationKind,
-    run: F,
-) -> Response
+/// Runs a tenant's route behind its gate and answers its result.
+pub async fn tenant_route<F>(caller: TenantCaller, kind: OperationKind, run: F) -> Response
 where
     F: AsyncFnOnce(TenantCaller) -> Result<Answer>,
 {
-    let caller = match state.auth.tenant(headers) {
-        Ok(caller) => caller,
-        Err(error) => return error_response(&error, kind),
-    };
-    let decision = state.auth.check_rate(caller.tenant, group(&caller));
-    if let Some(refused) = rate_limited(decision, kind) {
-        return refused;
-    }
-    let mut response = respond(run(caller).await, kind);
-    insert_rate_headers(&mut response, decision.headers);
-    response
+    respond(run(caller).await, kind)
 }
 
 /// The internal error code of a public code; a code the internal enumeration lacks is

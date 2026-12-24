@@ -86,6 +86,14 @@ pub struct ApiSection {
     pub listen: SocketAddr,
     /// `loopback-cleartext`, `trusted-proxy`, `permissive` or `tls`.
     pub transport: String,
+    /// The memory request bodies are read into, all of them together; one tenant has at most a
+    /// quarter of it, and so have the nodes together.
+    #[serde(default = "d_body_memory_mib")]
+    pub body_memory_mib: usize,
+}
+
+fn d_body_memory_mib() -> usize {
+    256
 }
 
 /// `[tls]`: the replica's certificate, key and CA.
@@ -867,6 +875,13 @@ impl ServerConfig {
             s.list_concurrency as u64,
             1,
             1_024,
+        )?;
+        // A quarter of it holds the largest commit of a node.
+        bounded(
+            "api.body_memory_mib",
+            self.api.body_memory_mib as u64,
+            32,
+            65_536,
         )?;
         bounded("api_server.list_deadline_ms", s.list_deadline_ms, 1, 60_000)?;
         bounded(

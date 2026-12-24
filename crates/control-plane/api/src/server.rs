@@ -33,6 +33,7 @@ use axum::Router;
 use parking_lot::Mutex;
 
 use crate::auth::{Auth, Tables};
+use crate::body::BodyMemory;
 use crate::boot::{BootSnapshot, KeptSnapshot};
 use crate::catalog::Catalog;
 use crate::clock::Clock;
@@ -74,9 +75,6 @@ const REGISTER_PAUSES: (Duration, Duration) = (Duration::from_secs(5), Duration:
 
 /// Placement uses a node's facts for at most this long.
 pub const PLACEMENT_MAX_STALENESS_SECS: u64 = 15;
-
-/// The largest body a route reads; the network-policy sync's answer bound.
-pub const BODY_LIMIT: usize = 18 << 20;
 
 /// Where secrets come from.
 pub trait SecretSource: Send + Sync + std::fmt::Debug + 'static {
@@ -642,6 +640,7 @@ impl ApiServer {
             client,
             store,
             placer,
+            bodies: Arc::new(BodyMemory::new(config.api.body_memory_mib << 20)),
             registry: parts.registry,
             placement_max_staleness_secs: PLACEMENT_MAX_STALENESS_SECS,
         });
@@ -786,12 +785,10 @@ impl ApiServer {
                 agentrun_cp_e2b::router(backend, config.clone()),
             );
         }
-        router
-            .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
-            .layer(agentrun_telemetry::RequestLayer::new(
-                &API_REQUESTS,
-                &API_EVENTS,
-            ))
+        router.layer(agentrun_telemetry::RequestLayer::new(
+            &API_REQUESTS,
+            &API_EVENTS,
+        ))
     }
 
     /// Polls the policy snapshot with the held revision. Whether a newer one was installed.

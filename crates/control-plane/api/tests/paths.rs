@@ -15,6 +15,7 @@ use axum::extract::Request;
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use serde_json::{Value, json};
+use support::contract::{Operation, filled, operations, sample};
 use support::*;
 
 /// The calls a peer received, as `method path?query`.
@@ -254,120 +255,6 @@ async fn a_warm_profile_id_is_checked_before_anything_is_written() {
     assert_eq!(*calls.lock(), Vec::<String>::new());
 }
 
-/// One operation of the public contract that has path parameters.
-#[derive(Debug)]
-struct Operation {
-    id: String,
-    method: Method,
-    path: String,
-    /// Each path parameter with the schema it names.
-    parameters: Vec<(String, String)>,
-}
-
-/// The text after `key:` in a line of the contract, where the line holds it.
-fn value_of<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    line.trim()
-        .trim_start_matches("- ")
-        .strip_prefix(key)?
-        .strip_prefix(':')
-        .map(str::trim)
-}
-
-/// The last name of a `$ref`.
-fn reference(line: &str) -> Option<&str> {
-    let (_, rest) = line.split_once("#/components/")?;
-    rest.split_once('"')?.0.rsplit('/').next()
-}
-
-/// The operations with path parameters, read from the contract's text. The document is written in
-/// one fixed form, so its lines are enough.
-fn operations() -> Vec<Operation> {
-    let text = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../specs/openapi/public.yaml"
-    ))
-    .unwrap();
-    let lines: Vec<&str> = text.lines().collect();
-    // The shared parameters that stand in a path: component name, parameter name, schema.
-    let start = lines.iter().position(|l| *l == "  parameters:").unwrap();
-    let mut shared = Vec::new();
-    for (n, line) in lines.iter().enumerate().skip(start + 1) {
-        if !line.starts_with("    ") {
-            break;
-        }
-        let named = line
-            .strip_prefix("    ")
-            .and_then(|l| l.strip_suffix(':'))
-            .filter(|l| !l.starts_with(' '));
-        if let Some(name) = named
-            && value_of(lines[n + 2], "in") == Some("path")
-        {
-            shared.push((
-                name.to_owned(),
-                value_of(lines[n + 1], "name").unwrap().to_owned(),
-                reference(lines[n + 4]).unwrap().to_owned(),
-            ));
-        }
-    }
-    let mut found: Vec<Operation> = Vec::new();
-    let mut path = String::new();
-    for (n, line) in lines.iter().enumerate() {
-        if *line == "components:" {
-            break;
-        }
-        if let Some(at) = line.strip_prefix("  /").and_then(|l| l.strip_suffix(':')) {
-            path = format!("/{at}");
-            continue;
-        }
-        let method = match *line {
-            "    get:" => Method::GET,
-            "    put:" => Method::PUT,
-            "    post:" => Method::POST,
-            "    patch:" => Method::PATCH,
-            "    delete:" => Method::DELETE,
-            _ => {
-                let Some(operation) = found.last_mut().filter(|o| o.path == path) else {
-                    continue;
-                };
-                if value_of(line, "in") == Some("path") {
-                    operation.parameters.push((
-                        value_of(lines[n - 1], "name").unwrap().to_owned(),
-                        reference(lines[n + 2]).unwrap().to_owned(),
-                    ));
-                } else if line.contains("#/components/parameters/")
-                    && let Some(named) = reference(line)
-                    && let Some((_, name, schema)) = shared.iter().find(|(c, _, _)| c == named)
-                {
-                    operation.parameters.push((name.clone(), schema.clone()));
-                }
-                continue;
-            }
-        };
-        found.push(Operation {
-            id: value_of(lines[n + 1], "operationId").unwrap().to_owned(),
-            method,
-            path: path.clone(),
-            parameters: Vec::new(),
-        });
-    }
-    found.retain(|o| o.path.contains('{'));
-    found
-}
-
-/// A value of `schema` that parses. A new kind of path parameter is added here.
-fn sample(schema: &str, tenant: &str) -> String {
-    match schema {
-        "SandboxId" => format!("ar1-{tenant}-0190f0e87c1a7000800000000-node0001"),
-        "OperationId" => "0190f0e87c1a70008000000000000001".to_owned(),
-        "ArtifactId" => format!("art1-{tenant}-0190f0e87c1a80008000000000000001"),
-        "TenantId" => tenant.to_owned(),
-        "TemplateName" => "base".to_owned(),
-        "WarmProfileId" | "NetworkPolicyId" => "web".to_owned(),
-        "NetworkPolicyVersionName" => "v1".to_owned(),
-        other => panic!("no sample of a path parameter {other}"),
-    }
-}
-
 /// A body `operation` takes, so a refusal of the request is a refusal of its path. A new
 /// operation with a body is added here.
 fn sample_body(operation: &str, tenant: &str) -> Option<Value> {
@@ -410,26 +297,16 @@ fn sample_body(operation: &str, tenant: &str) -> Option<Value> {
     })
 }
 
-/// The operation's path, with `broken`'s suffix on the value of the parameter it names.
-fn filled(operation: &Operation, tenant: &str, broken: Option<(&str, &str)>) -> String {
-    let mut path = operation.path.clone();
-    for (name, schema) in &operation.parameters {
-        let suffix = broken.filter(|(at, _)| at == name).map_or("", |(_, s)| s);
-        path = path.replace(
-            &format!("{{{name}}}"),
-            &format!("{}{suffix}", sample(schema, tenant)),
-        );
-    }
-    assert!(!path.contains('{'), "{operation:?} has an unread parameter");
-    path
-}
-
 #[tokio::test]
 async fn every_path_parameter_of_the_contract_is_parsed_before_a_peer_is_asked() {
     let (cell, calls) = recorded_cell().await;
     // The other tenant has the default rates, which the walk stays under.
     let tenant = tenant_of(&cell, "globex");
-    let operations = operations();
+    let operations = operations("public");
+    let operations: Vec<Operation> = operations
+        .into_iter()
+        .filter(|o| o.path.contains('{'))
+        .collect();
     assert!(operations.len() > 40, "{} operations", operations.len());
     for operation in &operations {
         let body = sample_body(&operation.id, &tenant);

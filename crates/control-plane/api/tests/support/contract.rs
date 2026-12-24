@@ -1,0 +1,146 @@
+//! The HTTP contracts, read from their text: the operations, their path parameters and the
+//! credential each names.
+
+use axum::http::Method;
+
+/// One operation of a contract.
+#[derive(Clone, Debug)]
+pub struct Operation {
+    pub id: String,
+    pub method: Method,
+    pub path: String,
+    /// Each path parameter with the schema it names.
+    pub parameters: Vec<(String, String)>,
+    /// The credential it names, where it names its own.
+    pub credential: Option<String>,
+}
+
+/// The text after `key:` in a line of the contract, where the line holds it.
+fn value_of<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.trim()
+        .trim_start_matches("- ")
+        .strip_prefix(key)?
+        .strip_prefix(':')
+        .map(str::trim)
+}
+
+/// The last name of a `$ref`.
+fn reference(line: &str) -> Option<&str> {
+    let (_, rest) = line.split_once("#/components/")?;
+    rest.split_once('"')?.0.rsplit('/').next()
+}
+
+/// The operations of the `public` or the `internal` contract, read from its text. The document is
+/// written in one fixed form, so its lines are enough.
+pub fn operations(contract: &str) -> Vec<Operation> {
+    let text = std::fs::read_to_string(format!(
+        "{}/../../../specs/openapi/{contract}.yaml",
+        env!("CARGO_MANIFEST_DIR"),
+    ))
+    .unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    // The shared parameters that stand in a path: component name, parameter name, schema. The
+    // internal contract shares none.
+    let start = lines
+        .iter()
+        .position(|l| *l == "  parameters:")
+        .unwrap_or(lines.len());
+    let mut shared = Vec::new();
+    for (n, line) in lines.iter().enumerate().skip(start + 1) {
+        if !line.starts_with("    ") {
+            break;
+        }
+        let named = line
+            .strip_prefix("    ")
+            .and_then(|l| l.strip_suffix(':'))
+            .filter(|l| !l.starts_with(' '));
+        if let Some(name) = named
+            && value_of(lines[n + 2], "in") == Some("path")
+        {
+            shared.push((
+                name.to_owned(),
+                value_of(lines[n + 1], "name").unwrap().to_owned(),
+                reference(lines[n + 4]).unwrap_or("string").to_owned(),
+            ));
+        }
+    }
+    let mut found: Vec<Operation> = Vec::new();
+    let mut path = String::new();
+    for (n, line) in lines.iter().enumerate() {
+        if *line == "components:" {
+            break;
+        }
+        if let Some(at) = line.strip_prefix("  /").and_then(|l| l.strip_suffix(':')) {
+            path = format!("/{at}");
+            continue;
+        }
+        let method = match *line {
+            "    get:" => Method::GET,
+            "    put:" => Method::PUT,
+            "    post:" => Method::POST,
+            "    patch:" => Method::PATCH,
+            "    delete:" => Method::DELETE,
+            _ => {
+                let Some(operation) = found.last_mut().filter(|o| o.path == path) else {
+                    continue;
+                };
+                if let Some(named) = line
+                    .strip_prefix("        - {")
+                    .and_then(|l| l.strip_suffix(": []}"))
+                {
+                    operation.credential = Some(named.to_owned());
+                } else if value_of(line, "in") == Some("path") {
+                    operation.parameters.push((
+                        value_of(lines[n - 1], "name").unwrap().to_owned(),
+                        reference(lines[n + 2]).unwrap_or("string").to_owned(),
+                    ));
+                } else if line.contains("#/components/parameters/")
+                    && let Some(named) = reference(line)
+                    && let Some((_, name, schema)) = shared.iter().find(|(c, _, _)| c == named)
+                {
+                    operation.parameters.push((name.clone(), schema.clone()));
+                }
+                continue;
+            }
+        };
+        found.push(Operation {
+            id: value_of(lines[n + 1], "operationId").unwrap().to_owned(),
+            method,
+            path: path.clone(),
+            parameters: Vec::new(),
+            credential: None,
+        });
+    }
+    found
+}
+
+/// A value of `schema` that parses. A new kind of path parameter is added here.
+pub fn sample(schema: &str, tenant: &str) -> String {
+    match schema {
+        "SandboxId" => format!("ar1-{tenant}-0190f0e87c1a7000800000000-node0001"),
+        "OperationId" => "0190f0e87c1a70008000000000000001".to_owned(),
+        "ArtifactId" => format!("art1-{tenant}-0190f0e87c1a80008000000000000001"),
+        "TenantId" => tenant.to_owned(),
+        "TemplateName" => "base".to_owned(),
+        "WarmProfileId" | "NetworkPolicyId" => "web".to_owned(),
+        "NetworkPolicyVersionName" => "v1".to_owned(),
+        "NodeId" => "nodea".to_owned(),
+        "OriginId" => "o1".to_owned(),
+        "string" => "x".to_owned(),
+        other => panic!("no sample of a path parameter {other}"),
+    }
+}
+
+/// The operation's path, with `broken`'s suffix on the value of the parameter it names.
+pub fn filled(operation: &Operation, tenant: &str, broken: Option<(&str, &str)>) -> String {
+    let mut path = operation.path.clone();
+    for (name, schema) in &operation.parameters {
+        let suffix = broken.filter(|(at, _)| at == name).map_or("", |(_, s)| s);
+        path = path.replace(
+            &format!("{{{name}}}"),
+            &format!("{}{suffix}", sample(schema, tenant)),
+        );
+    }
+    assert!(!path.contains('{'), "{operation:?} has an unread parameter");
+    path
+}

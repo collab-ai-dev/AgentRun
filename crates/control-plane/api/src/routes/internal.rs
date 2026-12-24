@@ -9,30 +9,29 @@ use agentrun_internal_api::validate::Validated;
 use agentrun_metrics::TextEncoder;
 use agentrun_scheduling::NodeKey;
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{Path, State as Axum};
+use axum::extract::{Extension, Path, State as Axum};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use super::gate::{node_gate, role_gate};
 use super::{State, internal_respond, split_verb};
 use crate::answer::{Answer, decode_internal};
+use crate::body::Received;
 use crate::error::{ApiError, Result};
 use crate::keyring::Role;
 use crate::store::{decode_reply, encode, refusal_of};
 use agentrun_error::PublicCode;
 
-/// The internal router.
-pub fn internal_router() -> Router<State> {
-    Router::new()
-        .route("/internal/v1/metrics", get(metrics))
-        .route("/internal/v1/data-plane/nodes", get(data_plane_nodes))
-        .route(
-            "/internal/v1/data-plane/sandboxes/{sandbox_id}/owner",
-            get(data_plane_owner),
-        )
+/// The internal routes, one router for each set of callers: a route is admitted by the router it
+/// stands in, before its body is read. A route stands in one of them.
+pub fn internal_router(state: &State) -> Router<State> {
+    let roles = |roles: &'static [Role]| {
+        axum::middleware::from_fn_with_state((state.clone(), roles), role_gate)
+    };
+    let nodes = Router::new()
         .route("/internal/v1/nodes/register", post(register))
         .route("/internal/v1/archives:commit", post(archive_commit))
         .route("/internal/v1/archives:handoff", post(archive_handoff))
@@ -61,21 +60,47 @@ pub fn internal_router() -> Router<State> {
             "/internal/v1/nodes/network-policy-content:read",
             post(policy_content),
         )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            node_gate,
+        ));
+    let scraper = Router::new()
+        .route("/internal/v1/metrics", get(metrics))
+        .route_layer(roles(&[Role::MetricsScraper]));
+    let data_plane = Router::new()
+        .route("/internal/v1/data-plane/nodes", get(data_plane_nodes))
+        .route(
+            "/internal/v1/data-plane/sandboxes/{sandbox_id}/owner",
+            get(data_plane_owner),
+        )
+        .route_layer(roles(&[Role::DataPlane]));
+    let warm_controller = Router::new()
         .route("/internal/v1/warm-stock:resolve", post(warm_resolve))
         .route("/internal/v1/warm-stock:create", post(warm_create))
         .route("/internal/v1/warm-stock:list", post(warm_list))
         .route("/internal/v1/warm-stock:kill", post(warm_kill))
+        .route_layer(roles(&[Role::WarmController]));
+    let migrator = Router::new()
         .route("/internal/v1/migrations", post(start_migration))
+        .route("/internal/v1/sandboxes/{segment}", post(recover))
+        .route_layer(roles(&[Role::Migrator]));
+    let migrator_or_operator = Router::new()
         .route(
             "/internal/v1/migrations/{segment}",
             get(get_migration).post(migration_verb),
         )
-        .route("/internal/v1/sandboxes/{segment}", post(recover))
         .route("/internal/v1/evacuations", post(start_evacuation))
         .route(
             "/internal/v1/evacuations/{segment}",
             get(get_evacuation).post(cancel_evacuation),
         )
+        .route_layer(roles(&[Role::Migrator, Role::Operator]));
+    nodes
+        .merge(scraper)
+        .merge(data_plane)
+        .merge(warm_controller)
+        .merge(migrator)
+        .merge(migrator_or_operator)
 }
 
 fn not_offered(what: &str) -> ApiError {
@@ -85,10 +110,7 @@ fn not_offered(what: &str) -> ApiError {
     )
 }
 
-async fn metrics(Axum(s): Axum<State>, headers: HeaderMap) -> Response {
-    if let Err(error) = s.auth.role(&headers, &[Role::MetricsScraper]) {
-        return super::internal_error(&error);
-    }
+async fn metrics(Axum(s): Axum<State>) -> Response {
     s.auth.policies().note_age();
     let text = TextEncoder::encode_to_string(s.registry);
     (
@@ -102,30 +124,22 @@ async fn metrics(Axum(s): Axum<State>, headers: HeaderMap) -> Response {
         .into_response()
 }
 
-async fn data_plane_nodes(Axum(s): Axum<State>, headers: HeaderMap) -> Response {
-    internal_respond((|| {
-        s.auth.role(&headers, &[Role::DataPlane])?;
-        let view = s.nodes.view();
-        let mut nodes: Vec<internal::DataPlaneNode> = view
-            .nodes()
-            .map(|node| internal::DataPlaneNode {
-                node_tag: node.tag.to_string(),
-                data_plane_address: node.data_plane_address.clone(),
-            })
-            .collect();
-        nodes.sort_by(|a, b| a.node_tag.cmp(&b.node_tag));
-        Answer::ok(&internal::DataPlaneNodeTable { nodes })
-    })())
+async fn data_plane_nodes(Axum(s): Axum<State>) -> Response {
+    let view = s.nodes.view();
+    let mut nodes: Vec<internal::DataPlaneNode> = view
+        .nodes()
+        .map(|node| internal::DataPlaneNode {
+            node_tag: node.tag.to_string(),
+            data_plane_address: node.data_plane_address.clone(),
+        })
+        .collect();
+    nodes.sort_by(|a, b| a.node_tag.cmp(&b.node_tag));
+    internal_respond(Answer::ok(&internal::DataPlaneNodeTable { nodes }))
 }
 
-async fn data_plane_owner(
-    Axum(s): Axum<State>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
+async fn data_plane_owner(Axum(s): Axum<State>, Path(id): Path<String>) -> Response {
     internal_respond(
         async {
-            s.auth.role(&headers, &[Role::DataPlane])?;
             let sandbox = SandboxId::parse(&id)
                 .map_err(|_| ApiError::refused(PublicCode::NotFound, "no such sandbox"))?;
             Answer::ok(&s.service.data_plane_owner(sandbox).await?)
@@ -163,12 +177,14 @@ async fn relay<T: Validated + DeserializeOwned + Serialize>(
     Answer::json(reply.status, &model)
 }
 
-async fn register(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn register(
+    Axum(s): Axum<State>,
+    Extension(node): Extension<NodeId>,
+    body: Received,
+) -> Response {
     internal_respond(
         async {
-            let node = s.auth.node(&headers)?;
-            let request: internal::NodeRegistrationRequest =
-                decode_internal("registration", &body)?;
+            let request: internal::NodeRegistrationRequest = decode_internal("registration", body)?;
             if request.instance.node_id != node.as_str() {
                 return Err(ApiError::refused(
                     PublicCode::Forbidden,
@@ -237,11 +253,14 @@ async fn register(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Resp
     )
 }
 
-async fn archive_commit(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn archive_commit(
+    Axum(s): Axum<State>,
+    Extension(node): Extension<NodeId>,
+    body: Received,
+) -> Response {
     internal_respond(
         async {
-            let node = s.auth.node(&headers)?;
-            let commit: internal::ArchiveCommitRequest = decode_internal("archive commit", &body)?;
+            let commit: internal::ArchiveCommitRequest = decode_internal("archive commit", body)?;
             let wrapped = internal::StoreArchiveCommit {
                 caller: caller_of(&s, &node)?,
                 commit,
@@ -258,11 +277,14 @@ async fn archive_commit(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -
     )
 }
 
-async fn archive_handoff(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn archive_handoff(
+    Axum(s): Axum<State>,
+    Extension(node): Extension<NodeId>,
+    body: Received,
+) -> Response {
     internal_respond(
         async {
-            let node = s.auth.node(&headers)?;
-            let request: internal::HandoffCommitRequest = decode_internal("handoff commit", &body)?;
+            let request: internal::HandoffCommitRequest = decode_internal("handoff commit", body)?;
             let caller = caller_of(&s, &node)?;
             let answer = s.service.handoff_commit(caller, request).await?;
             Answer::ok(&answer)
@@ -271,11 +293,14 @@ async fn archive_handoff(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) 
     )
 }
 
-async fn archive_handoff_round(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn archive_handoff_round(
+    Axum(s): Axum<State>,
+    Extension(node): Extension<NodeId>,
+    body: Received,
+) -> Response {
     internal_respond(
         async {
-            let node = s.auth.node(&headers)?;
-            let request: internal::HandoffRoundRequest = decode_internal("handoff round", &body)?;
+            let request: internal::HandoffRoundRequest = decode_internal("handoff round", body)?;
             let caller = caller_of(&s, &node)?;
             let answer = s.service.handoff_round(caller, request).await?;
             Answer::ok(&answer)
@@ -284,12 +309,15 @@ async fn archive_handoff_round(Axum(s): Axum<State>, headers: HeaderMap, body: B
     )
 }
 
-async fn archive_abandon(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn archive_abandon(
+    Axum(s): Axum<State>,
+    Extension(node): Extension<NodeId>,
+    body: Received,
+) -> Response {
     internal_respond(
         async {
-            let node = s.auth.node(&headers)?;
             let abandon: internal::ArchiveAbandonRequest =
-                decode_internal("archive abandon", &body)?;
+                decode_internal("archive abandon", body)?;
             let wrapped = internal::StoreArchiveAbandon {
                 caller: caller_of(&s, &node)?,
                 abandon,
@@ -309,12 +337,15 @@ async fn archive_abandon(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) 
 /// A node tells an archived pause's operation why its archive did not commit: the operation,
 /// which must be the sandbox's pause, ends failed with the reason's error. An ended operation
 /// stays as it ended.
-async fn archive_fail(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn archive_fail(
+    Axum(s): Axum<State>,
+    Extension(node): Extension<NodeId>,
+    body: Received,
+) -> Response {
     internal_respond(
         async {
-            let node = s.auth.node(&headers)?;
             caller_of(&s, &node)?;
-            let request: internal::ArchiveFailRequest = decode_internal("archive failure", &body)?;
+            let request: internal::ArchiveFailRequest = decode_internal("archive failure", body)?;
             let sandbox = SandboxId::parse(&request.sandbox_id)
                 .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
             let view = s
@@ -409,11 +440,14 @@ fn archive_failure_error(request: &internal::ArchiveFailRequest) -> internal::In
     }
 }
 
-async fn replica_commit(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn replica_commit(
+    Axum(s): Axum<State>,
+    Extension(node): Extension<NodeId>,
+    body: Received,
+) -> Response {
     internal_respond(
         async {
-            let node = s.auth.node(&headers)?;
-            let commit: internal::ReplicaCommitRequest = decode_internal("replica commit", &body)?;
+            let commit: internal::ReplicaCommitRequest = decode_internal("replica commit", body)?;
             let wrapped = internal::StoreReplicaCommit {
                 caller: caller_of(&s, &node)?,
                 commit,
@@ -430,12 +464,15 @@ async fn replica_commit(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -
     )
 }
 
-async fn replica_release(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn replica_release(
+    Axum(s): Axum<State>,
+    Extension(node): Extension<NodeId>,
+    body: Received,
+) -> Response {
     internal_respond(
         async {
-            let node = s.auth.node(&headers)?;
             let release: internal::ReplicaReleaseRequest =
-                decode_internal("replica release", &body)?;
+                decode_internal("replica release", body)?;
             let wrapped = internal::StoreReplicaRelease {
                 caller: caller_of(&s, &node)?,
                 release,
@@ -454,13 +491,12 @@ async fn replica_release(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) 
 
 async fn artifact_verb(
     Axum(s): Axum<State>,
-    headers: HeaderMap,
+    Extension(node): Extension<NodeId>,
     Path(segment): Path<String>,
-    body: Bytes,
+    body: Received,
 ) -> Response {
     internal_respond(
         async {
-            let node = s.auth.node(&headers)?;
             let (artifact, verb) = split_verb(&segment)
                 .ok_or_else(|| ApiError::refused(PublicCode::NotFound, "no such route"))?;
             if verb != "index" {
@@ -468,7 +504,7 @@ async fn artifact_verb(
             }
             agentrun_identity::ArtifactId::parse(artifact)
                 .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
-            let index: internal::ArtifactIndexRequest = decode_internal("artifact index", &body)?;
+            let index: internal::ArtifactIndexRequest = decode_internal("artifact index", body)?;
             let wrapped = internal::StoreArtifactIndex {
                 caller: caller_of(&s, &node)?,
                 index,
@@ -506,13 +542,11 @@ fn is_object_name(name: &str) -> bool {
 /// store's copy rows answer each name's present copy, or none. Read-only.
 async fn copies_present(
     Axum(s): Axum<State>,
-    headers: HeaderMap,
     Path(origin_id): Path<String>,
-    body: Bytes,
+    body: Received,
 ) -> Response {
     internal_respond(
         async {
-            s.auth.node(&headers)?;
             if !matches!(
                 agentrun_internal_api::validate::validate(
                     "OriginId",
@@ -525,7 +559,7 @@ async fn copies_present(
                     format!("{origin_id:?} is not an origin ID"),
                 ));
             }
-            let request: internal::OriginCopiesRequest = decode_internal("copies lookup", &body)?;
+            let request: internal::OriginCopiesRequest = decode_internal("copies lookup", body)?;
             if let Some(name) = request.names.iter().find(|name| !is_object_name(name)) {
                 return Err(ApiError::refused(
                     PublicCode::InvalidRequest,
@@ -549,12 +583,10 @@ async fn copies_present(
 /// A node synchronizes one tenant scope: the store's catalog answer, wrapped with the tenant's
 /// authority as this replica's policy snapshot holds it (its credential epoch as the mandatory
 /// epoch, whether it is revoked, and its ceiling pinned).
-async fn policy_sync(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn policy_sync(Axum(s): Axum<State>, body: Received) -> Response {
     internal_respond(
         async {
-            s.auth.node(&headers)?;
-            let request: internal::NetworkPolicySyncRequest =
-                decode_internal("policy sync", &body)?;
+            let request: internal::NetworkPolicySyncRequest = decode_internal("policy sync", body)?;
             let tenant = agentrun_identity::TenantId::parse(&request.tenant_id)
                 .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
             let policy = s.auth.policies().get(tenant).ok_or_else(|| {
@@ -588,12 +620,11 @@ async fn policy_sync(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> R
     )
 }
 
-async fn policy_content(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn policy_content(Axum(s): Axum<State>, body: Received) -> Response {
     internal_respond(
         async {
-            s.auth.node(&headers)?;
             let request: internal::NetworkPolicyContentRequest =
-                decode_internal("policy content", &body)?;
+                decode_internal("policy content", body)?;
             agentrun_identity::TenantId::parse(&request.tenant_id)
                 .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
             let path = InternalPath::new("/internal/v1/tenants")
@@ -623,10 +654,13 @@ static HINT_TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 /// consumer endpoint is the one its incarnation registered. Each interest the caller posts is
 /// answered with the peers whose provider inventory, as this replica's facts last saw it, holds
 /// its digest.
-async fn ranges_discover(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn ranges_discover(
+    Axum(s): Axum<State>,
+    Extension(node): Extension<NodeId>,
+    body: Received,
+) -> Response {
     internal_respond((|| {
-        let node = s.auth.node(&headers)?;
-        let request: internal::RangeDiscoveryRequest = decode_internal("range discovery", &body)?;
+        let request: internal::RangeDiscoveryRequest = decode_internal("range discovery", body)?;
         let view = s.nodes.view();
         let caller = view.get(&node).and_then(|entry| entry.peer.clone());
         if caller.map(|peer| peer.endpoint_id) != Some(request.consumer_endpoint.clone()) {
@@ -717,11 +751,10 @@ fn warm_tenant(s: &State, tenant: &str) -> Result<crate::policy::TenantCaller> {
     })
 }
 
-async fn warm_resolve(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn warm_resolve(Axum(s): Axum<State>, body: Received) -> Response {
     internal_respond(
         async {
-            s.auth.role(&headers, &[Role::WarmController])?;
-            let request: internal::WarmResolveRequest = decode_internal("warm resolve", &body)?;
+            let request: internal::WarmResolveRequest = decode_internal("warm resolve", body)?;
             let caller = warm_tenant(&s, &request.tenant_id)?;
             let resolution = s
                 .service
@@ -734,11 +767,10 @@ async fn warm_resolve(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> 
     )
 }
 
-async fn warm_create(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn warm_create(Axum(s): Axum<State>, body: Received) -> Response {
     internal_respond(
         async {
-            s.auth.role(&headers, &[Role::WarmController])?;
-            let request: internal::WarmCreateRequest = decode_internal("warm create", &body)?;
+            let request: internal::WarmCreateRequest = decode_internal("warm create", body)?;
             let caller = warm_tenant(&s, &request.tenant_id)?;
             let sandbox = s
                 .service
@@ -761,11 +793,10 @@ async fn warm_create(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> R
     )
 }
 
-async fn warm_list(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn warm_list(Axum(s): Axum<State>, body: Received) -> Response {
     internal_respond(
         async {
-            s.auth.role(&headers, &[Role::WarmController])?;
-            let request: internal::WarmStockListRequest = decode_internal("warm list", &body)?;
+            let request: internal::WarmStockListRequest = decode_internal("warm list", body)?;
             let caller = warm_tenant(&s, &request.tenant_id)?;
             let list = s
                 .service
@@ -778,11 +809,10 @@ async fn warm_list(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Res
     )
 }
 
-async fn warm_kill(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn warm_kill(Axum(s): Axum<State>, body: Received) -> Response {
     internal_respond(
         async {
-            s.auth.role(&headers, &[Role::WarmController])?;
-            let request: internal::WarmStockKillRequest = decode_internal("warm kill", &body)?;
+            let request: internal::WarmStockKillRequest = decode_internal("warm kill", body)?;
             let caller = warm_tenant(&s, &request.tenant_id)?;
             let killed = s
                 .service
@@ -795,12 +825,11 @@ async fn warm_kill(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Res
     )
 }
 
-async fn start_migration(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn start_migration(Axum(s): Axum<State>, headers: HeaderMap, body: Received) -> Response {
     internal_respond(
         async {
             let answered: Result<Answer> = async {
-                s.auth.role(&headers, &[Role::Migrator])?;
-                let request: internal::MigrationRequest = decode_internal("migration", &body)?;
+                let request: internal::MigrationRequest = decode_internal("migration", body)?;
                 let key = headers
                     .get(crate::answer::IDEMPOTENCY_KEY)
                     .and_then(|value| value.to_str().ok())
@@ -833,14 +862,9 @@ fn migration_id(text: &str) -> Result<agentrun_identity::Uuid> {
         .map_err(|_| ApiError::refused(PublicCode::NotFound, "no such migration"))
 }
 
-async fn get_migration(
-    Axum(s): Axum<State>,
-    headers: HeaderMap,
-    Path(segment): Path<String>,
-) -> Response {
+async fn get_migration(Axum(s): Axum<State>, Path(segment): Path<String>) -> Response {
     internal_respond(
         async {
-            s.auth.role(&headers, &[Role::Migrator, Role::Operator])?;
             let view = s.service.migration(migration_id(&segment)?).await?;
             Answer::ok(&view)
         }
@@ -848,14 +872,9 @@ async fn get_migration(
     )
 }
 
-async fn migration_verb(
-    Axum(s): Axum<State>,
-    headers: HeaderMap,
-    Path(segment): Path<String>,
-) -> Response {
+async fn migration_verb(Axum(s): Axum<State>, Path(segment): Path<String>) -> Response {
     internal_respond(
         async {
-            s.auth.role(&headers, &[Role::Migrator, Role::Operator])?;
             let view = match split_verb(&segment) {
                 Some((id, "abort")) => s.service.abort_migration(migration_id(id)?).await?,
                 Some((id, "advance")) => s.service.advance_migration(migration_id(id)?).await?,
@@ -867,14 +886,9 @@ async fn migration_verb(
     )
 }
 
-async fn recover(
-    Axum(s): Axum<State>,
-    headers: HeaderMap,
-    Path(segment): Path<String>,
-) -> Response {
+async fn recover(Axum(s): Axum<State>, Path(segment): Path<String>) -> Response {
     internal_respond(
         async {
-            s.auth.role(&headers, &[Role::Migrator])?;
             let Some((id, "recover")) = split_verb(&segment) else {
                 return Err(ApiError::refused(PublicCode::NotFound, "no such route"));
             };
@@ -888,11 +902,10 @@ async fn recover(
     )
 }
 
-async fn start_evacuation(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+async fn start_evacuation(Axum(s): Axum<State>, body: Received) -> Response {
     internal_respond(
         async {
-            s.auth.role(&headers, &[Role::Operator, Role::Migrator])?;
-            let request: internal::EvacuationRequest = decode_internal("evacuation", &body)?;
+            let request: internal::EvacuationRequest = decode_internal("evacuation", body)?;
             let node = NodeId::parse(&request.node_id)
                 .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
             if s.service.migration_settings().is_none() {
@@ -943,14 +956,9 @@ async fn start_evacuation(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes)
     )
 }
 
-async fn get_evacuation(
-    Axum(s): Axum<State>,
-    headers: HeaderMap,
-    Path(segment): Path<String>,
-) -> Response {
+async fn get_evacuation(Axum(s): Axum<State>, Path(segment): Path<String>) -> Response {
     internal_respond(
         async {
-            s.auth.role(&headers, &[Role::Operator, Role::Migrator])?;
             NodeId::parse(&segment)
                 .map_err(|_| ApiError::refused(PublicCode::NotFound, "no such evacuation"))?;
             relay::<internal::Evacuation>(
@@ -965,14 +973,9 @@ async fn get_evacuation(
     )
 }
 
-async fn cancel_evacuation(
-    Axum(s): Axum<State>,
-    headers: HeaderMap,
-    Path(segment): Path<String>,
-) -> Response {
+async fn cancel_evacuation(Axum(s): Axum<State>, Path(segment): Path<String>) -> Response {
     internal_respond(
         async {
-            s.auth.role(&headers, &[Role::Operator, Role::Migrator])?;
             let Some((node, "cancel")) = split_verb(&segment) else {
                 return Err(ApiError::refused(PublicCode::NotFound, "no such route"));
             };
