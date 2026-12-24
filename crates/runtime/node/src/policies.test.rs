@@ -510,6 +510,30 @@ fn a_binding_is_named_by_its_effective_digest_and_resolves_to_its_composition() 
 }
 
 #[test]
+fn a_binding_of_an_epoch_the_tenant_has_left_is_refused() {
+    let egress = document("10.0.0.0/8");
+    let catalog = catalog_with(&egress, &document("192.168.0.0/16"));
+    let bind = |tenant: &TenantId, epoch: u64| {
+        let binding = internal::NetworkPolicyBinding {
+            mandatory_epoch: epoch,
+            ..Default::default()
+        };
+        let profile = internal::NetworkInspectionProfile::HttpTlsSni;
+        catalog.bind(tenant, &binding, None, profile, None)
+    };
+    let refused = bind(&tenant(), 2).unwrap_err();
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::Internal(InternalCode::NetworkUnavailable)
+    );
+    assert!(bind(&tenant(), 3).is_ok());
+    // The cell may know a newer epoch before the node does.
+    assert!(bind(&tenant(), 4).is_ok());
+    // A tenant the node has not synchronized has no epoch to compare with.
+    assert!(bind(&TenantId::parse("t0a1b2c4").unwrap(), 1).is_ok());
+}
+
+#[test]
 fn a_binding_the_tenant_s_scope_does_not_back_is_refused() {
     let egress = document("10.0.0.0/8");
     let grant = document("192.168.0.0/16");
@@ -529,6 +553,7 @@ fn a_binding_the_tenant_s_scope_does_not_back_is_refused() {
             reference: reference("absent", "v1"),
             content_digest: digest(&egress),
         }],
+        mandatory_epoch: 3,
         ..Default::default()
     };
     let refused = bind(&unknown, None).unwrap_err();
@@ -542,6 +567,7 @@ fn a_binding_the_tenant_s_scope_does_not_back_is_refused() {
             reference: reference("egress", "v1"),
             content_digest: digest(&grant),
         }],
+        mandatory_epoch: 3,
         ..Default::default()
     };
     assert!(bind(&other, None).is_err());
@@ -549,6 +575,7 @@ fn a_binding_the_tenant_s_scope_does_not_back_is_refused() {
     let inline = document("172.16.0.0/12");
     let named = internal::NetworkPolicyBinding {
         inline_digest: Some(digest(&egress)),
+        mandatory_epoch: 3,
         ..Default::default()
     };
     assert_eq!(
@@ -557,6 +584,7 @@ fn a_binding_the_tenant_s_scope_does_not_back_is_refused() {
     );
     let matching = internal::NetworkPolicyBinding {
         inline_digest: Some(digest(&inline)),
+        mandatory_epoch: 3,
         ..Default::default()
     };
     let bound = bind(&matching, Some(&inline)).unwrap();

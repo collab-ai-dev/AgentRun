@@ -62,6 +62,10 @@ from the parent's node from its first read ([artifacts/remote-reads.md](../artif
 6. A child is a `restoring` row with its own ID, a restore from the artifact, then `running`. A
 child is refused only by its cancel record.
 
+7. A child has the parent's network: its restrictions, grants, inline policy, DNS servers and mode. The tenant's epoch and
+ceiling are the ones that the fork's acceptance read, never the parent's. A plan that names no such authority ends the fork
+`invalid_request` before a node is asked.
+
 | Child event | Result |
 |---|---|
 | No node can take it at acceptance | The child is `rejected` and names no node. The fork is refused `capacity_unavailable` only when no child fits. |

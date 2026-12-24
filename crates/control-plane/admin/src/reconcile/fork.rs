@@ -23,12 +23,12 @@ use agentrun_identity::{InstanceId, NodeTag, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models::{
     ArtifactProgress, ArtifactProgressState, AuthorizedArtifactDescriptor, AuthorizedArtifactKind,
     InternalArtifactRecord, InternalError, InternalErrorCode, InternalOperationChild,
-    InternalOperationView, NodeArtifactReleaseRequest, NodeCancelCreateOutcome,
-    NodeCancelCreateRequest, NodeForkSourceSealed, NodeInstanceKey, NodeMaterializeOutcome,
-    NodeMaterializeRequest, NodeMaterializeResult, NodeNetworkInput, NodeNoticeBatch,
-    NodeNoticeKind, NodeNoticeRequest, NodeOperationDisposition, NodeRecord, NodeSandboxRecord,
-    OperationChildState, OperationPhase, OperationStatus, PeerHolder, ReadyArtifactDescriptor,
-    RequestedCompletion,
+    InternalOperationView, NetworkPolicyBinding, NodeArtifactReleaseRequest,
+    NodeCancelCreateOutcome, NodeCancelCreateRequest, NodeForkSourceSealed, NodeInstanceKey,
+    NodeMaterializeOutcome, NodeMaterializeRequest, NodeMaterializeResult, NodeNetworkAuthority,
+    NodeNetworkInput, NodeNoticeBatch, NodeNoticeKind, NodeNoticeRequest, NodeOperationDisposition,
+    NodeRecord, NodeSandboxRecord, OperationChildState, OperationPhase, OperationStatus,
+    PeerHolder, ReadyArtifactDescriptor, RequestedCompletion,
 };
 use tokio::task::JoinSet;
 
@@ -37,7 +37,7 @@ use crate::error::{CallResult, MalformedSnafu, Result};
 use crate::nodes::{NodeApi, NodeTarget};
 use crate::reconcile::prepare::{Build, judge as judge_build};
 use crate::reconcile::publication::{self, Published, seal_request};
-use crate::reconcile::{Lease, call, internal_error, milestone};
+use crate::reconcile::{Lease, call, fail_with, internal_error, milestone};
 use crate::registry::Registry;
 use crate::store::StoreApi;
 
@@ -294,10 +294,13 @@ pub fn snapshot_completion(
     }
 }
 
-/// The network a child starts under: the parent's effective network, with its inline policy.
+/// The network a child starts under: the parent's, with its inline policy, under the tenant's
+/// epoch and ceiling as the fork read them. The parent's own are as old as the parent, and a
+/// child that took them would carry a ceiling the operator has tightened since.
 pub fn child_network(
     parent: &NodeSandboxRecord,
     sealed: &NodeForkSourceSealed,
+    authority: &NodeNetworkAuthority,
 ) -> NodeNetworkInput {
     let n = &parent.effective_network;
     NodeNetworkInput {
@@ -305,7 +308,11 @@ pub fn child_network(
         required_capabilities: n.required_capabilities.clone(),
         adapter_profile_version: n.adapter_profile_version,
         inspection: n.inspection,
-        policy: n.policy.clone(),
+        policy: NetworkPolicyBinding {
+            mandatory_epoch: authority.mandatory_epoch,
+            ceiling: authority.ceiling.clone(),
+            ..n.policy.clone()
+        },
         inline: n
             .policy
             .inline_digest
@@ -399,6 +406,11 @@ fn materialize_request(
         }
     };
     let parent = &sources.parent;
+    let authority = view
+        .coordinator_plan
+        .as_ref()?
+        .fork_network_authority
+        .as_ref()?;
     Some(NodeMaterializeRequest {
         request_id: agentrun_identity::Uuid::now_v7(),
         expected_instance: expected,
@@ -412,7 +424,7 @@ fn materialize_request(
         class: parent.class,
         limits: parent.limits.clone(),
         effective_lifecycle: parent.effective_lifecycle.clone(),
-        network: child_network(parent, &sources.sealed),
+        network: child_network(parent, &sources.sealed, authority),
         labels: child
             .labels
             .clone()
@@ -450,6 +462,19 @@ pub async fn pass<P: Ports>(
         }
         .fail();
     };
+    if !view.children.is_empty()
+        && plan
+            .as_ref()
+            .is_none_or(|p| p.fork_network_authority.is_none())
+    {
+        // The parent's own epoch and ceiling are no stand-in: nothing starts under them.
+        let error = internal_error(
+            InternalErrorCode::InvalidRequest,
+            "the fork's plan names no network authority",
+            false,
+        );
+        return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+    }
     let accepted_at = plan.as_ref().map_or(0, |p| p.accepted_at);
     let deadline_ms = i64::try_from(accepted_at)
         .unwrap_or(i64::MAX)

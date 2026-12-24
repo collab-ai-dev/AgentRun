@@ -1,6 +1,7 @@
 use agentrun_internal_api::models::{
-    CoordinatorPlan, Disposition, NodeCancelCreateOutcome, NodeForkSourceRequest,
-    NodeForkSourceSealed, NodeOperationPhase, NodeSandboxRecord, OperationKind,
+    CoordinatorPlan, Disposition, NetworkPolicyDocument, NetworkPolicyPin, NetworkPolicyReference,
+    NodeCancelCreateOutcome, NodeForkSourceRequest, NodeForkSourceSealed, NodeNetworkRequirement,
+    NodeOperationPhase, NodeSandboxRecord, OperationKind,
 };
 
 use super::*;
@@ -192,6 +193,83 @@ fn a_snapshot_completes_once_ready_and_fails_with_its_source_or_publication() {
     assert_eq!(error.unwrap().code, InternalErrorCode::LifecycleConflict);
 }
 
+/// The authority of a tenant at `epoch` whose ceiling is at `version`.
+fn authority(epoch: u64, version: Option<u32>) -> NodeNetworkAuthority {
+    NodeNetworkAuthority {
+        mandatory_epoch: epoch,
+        ceiling: version.map(|version| pin("ceiling", version)),
+    }
+}
+
+fn pin(policy: &str, version: u32) -> NetworkPolicyPin {
+    NetworkPolicyPin {
+        reference: NetworkPolicyReference {
+            policy_id: policy.to_owned(),
+            version: format!("v{version}"),
+        },
+        content_digest: format!("sha256:{policy}-{version}"),
+    }
+}
+
+#[test]
+fn a_child_starts_under_the_ceiling_the_fork_read_and_the_rest_of_its_parent_s_network() {
+    let document: NetworkPolicyDocument = serde_json::from_value(serde_json::json!({
+        "allow": {"mode": "none"},
+        "deny": []
+    }))
+    .unwrap();
+    let mut parent = NodeSandboxRecord::default();
+    let network = &mut parent.effective_network;
+    network.adapter_profile_version = 3;
+    network.required_capabilities = vec![NodeNetworkRequirement::Dns];
+    network.dns = Some(
+        serde_json::from_value(serde_json::json!({"servers": [{"address": "192.0.2.53"}]}))
+            .unwrap(),
+    );
+    network.policy = NetworkPolicyBinding {
+        restrictions: vec![pin("own", 7)],
+        grants: Some(vec![pin("grant", 1)]),
+        inline_digest: Some("sha256:inline".to_owned()),
+        ..NetworkPolicyBinding::default()
+    };
+    let sealed = NodeForkSourceSealed {
+        network_policy_content: Some(document.clone()),
+        ..NodeForkSourceSealed::default()
+    };
+    for old in [authority(3, Some(1)), authority(3, None)] {
+        parent.effective_network.policy.mandatory_epoch = old.mandatory_epoch;
+        parent.effective_network.policy.ceiling = old.ceiling;
+        let child = child_network(&parent, &sealed, &authority(4, Some(2)));
+        assert_eq!(child.policy.mandatory_epoch, 4);
+        assert_eq!(child.policy.ceiling, Some(pin("ceiling", 2)));
+        assert_eq!(child.policy.restrictions, vec![pin("own", 7)]);
+        assert_eq!(child.policy.grants, Some(vec![pin("grant", 1)]));
+        assert_eq!(child.policy.inline_digest.as_deref(), Some("sha256:inline"));
+        assert_eq!(child.inline.as_ref(), Some(&document));
+        assert_eq!(child.adapter_profile_version, 3);
+        assert_eq!(
+            child.required_capabilities,
+            vec![NodeNetworkRequirement::Dns]
+        );
+        assert_eq!(child.dns, parent.effective_network.dns);
+    }
+}
+
+#[tokio::test]
+async fn a_fork_whose_plan_names_no_authority_ends_before_any_node_is_asked() {
+    let (rig, mut view, registry) = fork_rig(vec![child(0, vec![key("n1", 1)])]);
+    if let Some(plan) = &mut view.coordinator_plan {
+        plan.fork_network_authority = None;
+    }
+    let l = lease(&rig, &view).await;
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let nodes = rig.nodes.state.lock();
+    assert!(nodes.fork_sources.is_empty() && nodes.materialized.is_empty());
+    let done = rig.store.operation_view(view.operation_id);
+    assert_eq!(done.status, OperationStatus::Failed);
+    assert_eq!(done.error.unwrap().code, InternalErrorCode::InvalidRequest);
+}
+
 fn fork_rig(children: Vec<InternalOperationChild>) -> (Rig, InternalOperationView, Registry) {
     let rig = Rig::new();
     let mut view = operation(OperationKind::Fork, 11);
@@ -206,6 +284,7 @@ fn fork_rig(children: Vec<InternalOperationChild>) -> (Rig, InternalOperationVie
     view.coordinator_plan = Some(CoordinatorPlan {
         source_node: Some(key("n1", 1)),
         fork_source_request: Some(source),
+        fork_network_authority: Some(authority(4, Some(2))),
         accepted_at: T0 as u64,
         ..CoordinatorPlan::default()
     });
@@ -261,6 +340,9 @@ async fn a_fork_captures_its_parent_once_then_sends_its_children() {
         .map(|(_, r)| r.sandbox_id.clone())
         .collect();
     assert_ne!(ids[0], ids[1], "each slot has its own child ID");
+    assert!(nodes.materialized.iter().all(|(_, r)| {
+        r.network.policy.mandatory_epoch == 4 && r.network.policy.ceiling == Some(pin("ceiling", 2))
+    }));
     assert!(
         nodes
             .materialized

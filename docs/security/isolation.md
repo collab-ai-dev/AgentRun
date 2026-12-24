@@ -57,6 +57,16 @@ neighbour discovery).
 3. The deny set always holds the unspecified, loopback and link-local ranges (the metadata address among them), and the private ranges unless the operator opens a part by name
 ([node/network/enforcement.md](../node/network/enforcement.md#the-deny-set)).
 
+## How long a sandbox keeps a network ceiling
+
+An operator tightens a tenant's `network_ceiling` with a higher `auth_epoch`
+([contracts/api/admin.md](../contracts/api/admin.md#tenants)). Every later start takes the new ceiling: a create, a resume, a
+restore, a migration and each child of a fork. A node refuses a start that names an older epoch than the one it knows.
+
+A sandbox that runs already keeps the ceiling it started under until it is paused and resumed, or until a live policy update.
+Without either it keeps the old one to its TTL, or for as long as its caller extends it. Two actions close the gap at once:
+revoke the old ceiling's policy version, which closes every running binding of it, or end the tenant's running sandboxes.
+
 ## Credentials kept out of the guest
 
 | Credential | How |

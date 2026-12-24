@@ -977,7 +977,8 @@ impl PolicyCatalog {
     }
 
     /// Binds a managed start's network: its pins resolved to content the tenant's scope still
-    /// binds (refused as `network_unavailable` naming the first that does not), its inline
+    /// binds (refused as `network_unavailable` naming the first that does not) at the tenant's
+    /// epoch or a later one (an older one is refused the same way), its inline
     /// content checked against the digest the binding names, the composition checked against
     /// the profile, and the binding kept under its effective digest.
     pub fn bind(
@@ -991,10 +992,20 @@ impl PolicyCatalog {
         let profile = inspection(profile);
         let dns = self.servers_of(dns)?;
         let dns = dns.as_ref();
-        if self.scope(tenant).is_some_and(|scope| scope.revoked) {
-            return Err(PolicyError::unavailable(format!(
-                "the network authority of tenant {tenant} is revoked"
-            )));
+        if let Some(scope) = self.scope(tenant) {
+            if scope.revoked {
+                return Err(PolicyError::unavailable(format!(
+                    "the network authority of tenant {tenant} is revoked"
+                )));
+            }
+            // A tenant's ceiling changes only with its epoch, so an older epoch is an older
+            // ceiling. The cell reads the tenant's again when it asks again.
+            if binding.mandatory_epoch < scope.mandatory_epoch {
+                return Err(PolicyError::unavailable(format!(
+                    "the network names epoch {} of tenant {tenant}, which is at {}",
+                    binding.mandatory_epoch, scope.mandatory_epoch
+                )));
+            }
         }
         let mut restrictions = binding
             .restrictions

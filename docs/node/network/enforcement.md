@@ -634,7 +634,9 @@ explicit deny of every component, and the node's deny set, wins.**
 
 - The control plane resolves references into immutable content pins. The node validates the tenant's
 metadata independently of content availability; a cached object alone grants no authority. Tenant
-authority follows the tenant's `auth_epoch`, independent of the catalog cursor.
+authority follows the tenant's `auth_epoch`, independent of the catalog cursor. A start whose binding names an older epoch than
+the tenant's scope is refused `network_unavailable`: the ceiling changes only with the epoch, so an older epoch is an older
+ceiling.
 
 - The **effective digest** names the composition, the inspection profile, the node's deny set and the DNS servers: a pair
 of a policy and a server list has kernel chains of its own, and `d_<digest>` holds the deny set, so a change of the deny
