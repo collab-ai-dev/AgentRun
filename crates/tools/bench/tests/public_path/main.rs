@@ -4,15 +4,26 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-mod hop;
+#[path = "../../src/public_path/cell.rs"]
+mod cell;
 
+use cell::{Guest, Pki, PublicPath, ingress_example, placed};
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use hop::{ingress_example, public_path, target};
 use tokio::io::DuplexStream;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+async fn public_path(guest: Guest, tls: bool) -> PublicPath {
+    let here = tokio::runtime::Handle::current();
+    let pki = tls.then(|| Pki::new().unwrap());
+    placed(guest, pki.as_ref(), &here, &here).await.unwrap()
+}
+
+fn target(rest: &str) -> String {
+    cell::target(rest).unwrap()
+}
 
 /// A guest's WebSocket server: it takes the subprotocol `chat` when offered and echoes.
 fn echo_websocket(stream: DuplexStream) -> futures_util::future::BoxFuture<'static, ()> {
@@ -95,7 +106,7 @@ fn the_shipped_ingress_waits_longer_than_the_shipped_node() {
         shipped.clock_skew_secs = node.clock_skew_secs;
         shipped
     });
-    let ingress = ingress_example().head_bounds();
+    let ingress = ingress_example().unwrap().head_bounds();
     assert!(
         ingress.head > node.longest_head_wait(),
         "{ingress:?} against {:?}",

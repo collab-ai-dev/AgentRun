@@ -53,6 +53,8 @@ places (512 buckets of 8) per key set. The next request with the same token take
 against its own time, and then step 7. A token longer than 1,024 bytes, or not of the ticket shape, takes the full check without a
 digest, so a refusal costs no more than a check. The table keeps no token, only claims. A reload with another key set builds an empty
 table, so a ticket of a removed key is refused from the next request; a reload with the same keys keeps the table.
+A bucket's readers share its lock, and each place has a mark that a request sets; a full bucket gives up an expired ticket first, else the
+first place its hand meets without a mark, so a ticket in use stays while others come by once.
 Measured (M-23, M-101): the full check 41.1 to 41.2 us; a remembered ticket 823 to 1,125 ns; one ticket on 64 threads 10.5 us;
 a pool too large for the table costs at most 1 us more than the full check. A copy-on-write table lost: a hit took 430 ns at
 64 threads, but a miss 60 us against 42 us for the full check.

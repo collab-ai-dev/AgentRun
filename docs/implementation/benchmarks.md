@@ -200,8 +200,8 @@ source's runs, and AgentRun's own where a row names its commit.
 | Control store calls | The store router over loopback on a real disk, SQLite and PostgreSQL | M-1, M-22, tombstone retention |
 | Node store, node store burst | A commit beside readers; writer holds and waits | A shard a boot (M-42), the store build and background steps (M-52) |
 | Owner lookup (`agentrun-bench-owner-lookup`) | The proxy's caches: a cell where no sandbox moved, those that stayed, and the mix; 1 to 64 threads | Padded shards (M-17), no lock on an empty shard |
-| Ticket verify | The full check against a remembered ticket | M-23, M-101 |
-| TLS hop | Kept, resumed or full handshakes; HTTP/2 or HTTP/1.1 | Kept mutual-TLS connections (M-69) |
+| Ticket verify (`agentrun-bench-ticket-verify`) | The full check, a remembered ticket, one ticket on every thread, and more tickets than the table has places; 1 to 64 threads | The table (M-23, M-101); a shared lock and a use mark for each bucket |
+| Public path (`agentrun-bench-hop`) | The public ingress and owner ingress over loopback, each on a runtime of its own whose processor time is counted: requests, bulk data through 1 and 64 tunnels, and a dial in clear, resumed and with a full handshake | Kept mutual-TLS connections (M-69), the tunnels' copy |
 | Metrics | The registry's cost at 1 and 16 threads | The metrics layout |
 | Stock replay | The stock rule against an arrival-rate rule | The stock rule stays |
 | Template publish and start | Publication; a start from a snapshot or a boot; origin directory, S3 or external | Overlay roots, playback, the startup settle (M-60) |

@@ -41,6 +41,16 @@ path = "src/scheduling/main.rs"
 name = "agentrun-bench-owner-lookup"
 path = "src/public_path/owner_lookup.rs"
 
+# What one check of a data-plane ticket costs, by threads.
+[[bin]]
+name = "agentrun-bench-ticket-verify"
+path = "src/public_path/ticket_verify.rs"
+
+# What the public ingress and owner ingress cost, for a request, a tunnel and a dial.
+[[bin]]
+name = "agentrun-bench-hop"
+path = "src/public_path/hop.rs"
+
 [features]
 # The scheduling bench's `--virtual-time`: a paused clock, which only tokio's test utilities have.
 virtual-time = ["tokio/test-util"]
@@ -66,24 +76,40 @@ agentrun-launch.workspace = true
 agentrun-metrics.workspace = true
 agentrun-node.workspace = true
 agentrun-node-api.workspace = true
+# The public path's bench: the node's owner ingress, fed as its control process feeds it.
+agentrun-node-channel.workspace = true
+agentrun-node-config.workspace = true
+agentrun-owner-ingress.workspace = true
 # The cold-cell bench's placed creates: the node's placement service's generated client.
 agentrun-placement-wire.workspace = true
 agentrun-scheduling.workspace = true
 # The levels bench drives a node's public API.
 agentrun-sdk.workspace = true
+# The public path's benches issue and check the tickets of their requests, and give both hops an
+# identity.
+agentrun-ticket.workspace = true
+agentrun-tls.workspace = true
+# The public path's client, guest and owner speak HTTP themselves.
+bytes.workspace = true
 clap.workspace = true
 crc32c.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 # The placed creates' channel in clear over loopback: one pooled HTTP/2 client; the scheduling
 # bench's link carries the frames of a gRPC body.
 http.workspace = true
-hyper = { workspace = true, features = ["client", "http2"] }
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http2", "tokio"] }
 jiff.workspace = true
 lz4_flex.workspace = true
 parking_lot.workspace = true
 # The scheduling bench's mock nodes derive the class of a ticket from its encoded resources.
 prost.workspace = true
+# The certificate authority of the public path's bench.
+rcgen.workspace = true
+# The processor time of each hop's threads.
+rustix = { workspace = true, features = ["time"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -91,6 +117,7 @@ snafu.workspace = true
 # The levels bench's runtime and its bare metrics exchange; the cold cell's commands.
 tokio = { workspace = true, features = ["process"] }
 tokio-stream.workspace = true
+tokio-util.workspace = true
 # The placed creates' gRPC client and the service its channel implements.
 tonic.workspace = true
 tower.workspace = true
@@ -116,9 +143,6 @@ agentrun-cp-store.workspace = true
 # v05's engine cases run the copy-on-write engine in a child the harness kills.
 agentrun-cow.workspace = true
 agentrun-daemon.workspace = true
-# The public path's test: the public ingress and the node's owner ingress in one process.
-agentrun-owner-ingress.workspace = true
-agentrun-node-channel.workspace = true
 agentrun-fact-wire.workspace = true
 agentrun-guest-wire.workspace = true
 agentrun-identity.workspace = true
@@ -128,27 +152,20 @@ agentrun-metrics.workspace = true
 agentrun-mount-server = { workspace = true, features = ["test-support"] }
 agentrun-net.workspace = true
 agentrun-node.workspace = true
-agentrun-node-config.workspace = true
 agentrun-node-store = { workspace = true, features = ["test-support"] }
 agentrun-origin.workspace = true
 agentrun-placement-wire.workspace = true
 agentrun-publication.workspace = true
 agentrun-scheduling.workspace = true
-agentrun-ticket.workspace = true
-agentrun-tls.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 agentrun-vmm-driver.workspace = true
 agentrun-vmm-simulated.workspace = true
 axum.workspace = true
 # The burst's calls of a guest's services: one HTTP/1.1 request through a port stream, framed by
 # its length and bounded, never read to the guest's close.
-bytes.workspace = true
-futures-util.workspace = true
-http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
-rcgen.workspace = true
 # `fs`: the burst evicts the node's files from the page cache; `thread`: the isolation witness's
 # servers enter its network namespace.
 rustix = { workspace = true, features = ["fs", "process", "pty", "termios", "thread"] }
@@ -159,7 +176,6 @@ tar.workspace = true
 tempfile.workspace = true
 # `test-util`: the scheduling bench's cells in virtual time.
 tokio = { workspace = true, features = ["process", "fs", "test-util"] }
-tokio-util.workspace = true
 # The public path's WebSocket client and guest: the client checks the accept value.
 tokio-tungstenite.workspace = true
 # Scenario node-file lines merge over the harness's own tables.

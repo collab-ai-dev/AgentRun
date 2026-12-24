@@ -1334,10 +1334,16 @@ dependencies = [
 name = "agentrun-relay"
 version = "0.1.0"
 dependencies = [
+ "agentrun-identity",
+ "ahash",
  "bytes",
+ "crossbeam-utils",
  "http-body-util",
  "hyper",
+ "parking_lot",
  "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -1567,10 +1573,10 @@ dependencies = [
  "agentrun-identity",
  "ahash",
  "base64 0.22.1",
+ "crossbeam-utils",
  "ed25519-dalek",
  "hex",
  "hmac 0.12.1",
- "parking_lot",
  "serde_json",
  "sha2 0.10.9",
  "snafu",

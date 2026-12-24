@@ -33,11 +33,15 @@ use rcgen::{
 };
 use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
 use tokio::net::{TcpListener, UnixStream};
+use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 pub const ID: &str = "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6";
 pub const PORT: u16 = 8080;
 const FORWARDING_KEY: [u8; 32] = [9; 32];
+
+/// Why the path could not be set up.
+pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 /// What a guest port does with one connection, after the forwarder's `OK`.
 pub type Guest = fn(DuplexStream) -> futures_util::future::BoxFuture<'static, ()>;
@@ -63,6 +67,7 @@ impl GuestDial for GuestPorts {
 /// A control plane that knows one node.
 #[derive(Debug)]
 pub struct OneNode {
+    sandbox: SandboxId,
     origin: String,
 }
 
@@ -72,7 +77,7 @@ impl ControlPlane for OneNode {
     }
 
     async fn node_table(&self, _passed: &[usize]) -> Result<TableAnswer, ApiError> {
-        let node = DataPlaneNode::new(sandbox().tag().to_string(), self.origin.clone());
+        let node = DataPlaneNode::new(self.sandbox.tag().to_string(), self.origin.clone());
         Ok(TableAnswer {
             table: DataPlaneNodeTable::new(vec![node]),
             endpoint: 0,
@@ -92,66 +97,68 @@ impl ControlPlane for OneNode {
     }
 }
 
-pub fn sandbox() -> SandboxId {
-    SandboxId::parse(ID).unwrap()
+/// The sandbox of the path.
+pub fn sandbox() -> Result<SandboxId, Failure> {
+    Ok(SandboxId::parse(ID)?)
 }
 
-fn issuer() -> TicketIssuer {
-    TicketIssuer::new(KeyId::parse("k1").unwrap(), &[7; 32])
+fn issuer() -> Result<TicketIssuer, Failure> {
+    Ok(TicketIssuer::new(KeyId::parse("k1")?, &[7; 32]))
 }
 
-fn keys() -> KeySet {
-    KeySet::new([issuer().issuer_key()]).unwrap()
+fn keys() -> Result<KeySet, Failure> {
+    Ok(KeySet::new([issuer()?.issuer_key()])?)
 }
 
 /// The path of `rest` on the path origin, with a ticket for it.
-pub fn target(rest: &str) -> String {
-    let ticket = issuer()
-        .issue_ingress(sandbox(), PORT, Some(600), agentrun_dp_ingress::unix_now())
-        .unwrap()
+pub fn target(rest: &str) -> Result<String, Failure> {
+    let ticket = issuer()?
+        .issue_ingress(sandbox()?, PORT, Some(600), agentrun_dp_ingress::unix_now())?
         .into_token();
-    format!("/sandbox/{ID}/{PORT}{rest}?cap={ticket}")
+    Ok(format!("/sandbox/{ID}/{PORT}{rest}?cap={ticket}"))
 }
 
-struct Pki {
+/// The certificate authority of a cell.
+pub struct Pki {
     ca: String,
     issuer: Issuer<'static, KeyPair>,
 }
 
 impl Pki {
-    fn new() -> Self {
-        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    /// A new authority.
+    pub fn new() -> Result<Self, Failure> {
+        let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params
             .distinguished_name
             .push(DnType::CommonName, "cell CA");
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let key = KeyPair::generate().unwrap();
-        let ca = params.self_signed(&key).unwrap().pem();
-        Pki {
+        let key = KeyPair::generate()?;
+        let ca = params.self_signed(&key)?.pem();
+        Ok(Pki {
             ca,
             issuer: Issuer::new(params, key),
-        }
+        })
     }
 
-    fn identity(&self, name: &str) -> HopIdentity {
-        let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    /// The identity of the process `name`.
+    pub fn identity(&self, name: &str) -> Result<HopIdentity, Failure> {
+        let mut params = CertificateParams::new(vec!["localhost".to_owned()])?;
         params
             .subject_alt_names
-            .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
+            .push(SanType::IpAddress("127.0.0.1".parse()?));
         params.distinguished_name.push(DnType::CommonName, name);
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        let key = KeyPair::generate().unwrap();
-        let certificate = params.signed_by(&key, &self.issuer).unwrap();
-        HopIdentity::from_pem(
+        let key = KeyPair::generate()?;
+        let certificate = params.signed_by(&key, &self.issuer)?;
+        Ok(HopIdentity::from_pem(
             certificate.pem().as_bytes(),
             key.serialize_pem().as_bytes(),
             self.ca.as_bytes(),
-        )
-        .unwrap()
+        )?)
     }
 }
 
@@ -159,6 +166,9 @@ impl Pki {
 pub struct PublicPath {
     /// The public listener.
     pub address: SocketAddr,
+    /// The owner's data-plane origin.
+    #[allow(dead_code)]
+    pub owner: String,
     /// The control process's end of the network channel: the owner keeps its routes while it is
     /// open.
     _control: UnixStream,
@@ -166,16 +176,19 @@ pub struct PublicPath {
 
 /// The owner of a running sandbox: its state arrives over the network channel, as a control
 /// process sends it.
-async fn owner(guest: Guest, identity: Option<HopIdentity>) -> (SocketAddr, UnixStream) {
+async fn owner(
+    guest: Guest,
+    identity: Option<HopIdentity>,
+) -> Result<(SocketAddr, UnixStream), Failure> {
     let ingress = Arc::new(Ingress::new(
         IngressConfig::default(),
         Arc::new(RouteTable::new()),
         Arc::new(ControlLink::new()),
-        keys(),
+        keys()?,
         ForwardingKey::new(&FORWARDING_KEY),
         GuestPorts(guest),
     ));
-    let (mut control, net) = UnixStream::pair().unwrap();
+    let (mut control, net) = UnixStream::pair()?;
     let channel = Arc::new(ChannelServer::new(Arc::clone(&ingress), None));
     tokio::spawn(async move { channel.connection(net).await });
     let state = wire::ToNet {
@@ -199,15 +212,12 @@ async fn owner(guest: Guest, identity: Option<HopIdentity>) -> (SocketAddr, Unix
             retiring: vec![],
         })),
     };
-    control
-        .write_all(&encode_frame(&state).unwrap())
-        .await
-        .unwrap();
+    control.write_all(&encode_frame(&state)?).await?;
     while ingress.table().is_empty() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
     let transport = match identity {
         Some(identity) => ListenerTransport {
             transport: Transport::Tls,
@@ -221,26 +231,45 @@ async fn owner(guest: Guest, identity: Option<HopIdentity>) -> (SocketAddr, Unix
         transport,
         CancellationToken::new(),
     ));
-    (address, control)
+    Ok((address, control))
 }
 
 /// The public ingress's shipped example, with a key that verifies this test's tickets.
-pub fn ingress_example() -> agentrun_dp_ingress::IngressConfig {
+pub fn ingress_example() -> Result<agentrun_dp_ingress::IngressConfig, Failure> {
     let text = include_str!("../../../../../deploy/ingress.example.toml");
     let placeholder = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    let text = text.replace(placeholder, &issuer().issuer_key().public_key_text());
-    agentrun_dp_ingress::IngressConfig::parse(&text, Path::new("ingress.example.toml")).unwrap()
+    let text = text.replace(placeholder, &issuer()?.issuer_key().public_key_text());
+    Ok(agentrun_dp_ingress::IngressConfig::parse(
+        &text,
+        Path::new("ingress.example.toml"),
+    )?)
 }
 
-/// Both hops for a sandbox whose guest port is `guest`, over TLS or in clear.
-pub async fn public_path(guest: Guest, tls: bool) -> PublicPath {
-    let pki = tls.then(Pki::new);
-    let identity = |name| pki.as_ref().map(|pki| pki.identity(name));
-    let (owner, control) = owner(guest, identity("owner")).await;
-    let scheme = if tls { "https" } else { "http" };
+/// Both hops for a sandbox whose guest port is `guest`, over TLS or in clear, each hop on a runtime
+/// of its own choice.
+pub async fn placed(
+    guest: Guest,
+    pki: Option<&Pki>,
+    owner_on: &Handle,
+    ingress_on: &Handle,
+) -> Result<PublicPath, Failure> {
+    let identity = |name| pki.map(|pki| pki.identity(name)).transpose();
+    let (owner, control) = owner_on.spawn(owner(guest, identity("owner")?)).await??;
+    let origin = format!("{}://{owner}", if pki.is_some() { "https" } else { "http" });
+    let ingress = ingress_on.spawn(ingress(origin.clone(), identity("ingress")?));
+    Ok(PublicPath {
+        address: ingress.await??,
+        owner: origin,
+        _control: control,
+    })
+}
+
+async fn ingress(origin: String, identity: Option<HopIdentity>) -> Result<SocketAddr, Failure> {
+    let example = ingress_example()?;
     let owners = Arc::new(OwnerLookup::new(
         Arc::new(OneNode {
-            origin: format!("{scheme}://{owner}"),
+            sandbox: sandbox()?,
+            origin,
         }),
         LookupSettings {
             route_cache_entries: 1024,
@@ -249,29 +278,23 @@ pub async fn public_path(guest: Guest, tls: bool) -> PublicPath {
         },
         None,
     ));
-    owners.refresh().await.unwrap();
+    owners.refresh().await?;
     let ingress = Arc::new(PublicIngress::new(
         IngressSettings {
             scheme: ForwardedScheme::Https,
             sdk_domain: None,
-            head_bounds: ingress_example().head_bounds(),
+            head_bounds: example.head_bounds(),
             max_connections: 1024,
         },
-        OfflineVerifier::new(keys(), 30),
+        OfflineVerifier::new(keys()?, 30),
         ForwardingKey::new(&FORWARDING_KEY),
         TrustedProxies::default(),
         owners,
-        OwnerClients::new(
-            identity("ingress"),
-            ingress_example().owner_connect_timeout(),
-        ),
+        OwnerClients::new(identity, example.owner_connect_timeout()),
         Drain::new(),
     ));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
     tokio::spawn(agentrun_dp_ingress::serve(listener, ingress));
-    PublicPath {
-        address,
-        _control: control,
-    }
+    Ok(address)
 }

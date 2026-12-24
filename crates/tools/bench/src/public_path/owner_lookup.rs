@@ -25,6 +25,7 @@ use agentrun_internal_api::models::{
 use clap::Parser;
 
 mod record;
+mod steps;
 
 const NODES: u64 = 64;
 const SANDBOXES: u64 = 65_536;
@@ -34,7 +35,7 @@ const SANDBOXES: u64 = 65_536;
 #[command(name = "agentrun-bench-owner-lookup", version)]
 struct Flags {
     #[command(flatten)]
-    cells: record::Cells,
+    cells: steps::Cells,
 }
 
 /// The control plane's answers, from the numbers alone.
@@ -136,7 +137,7 @@ fn main() -> ExitCode {
         .copied()
         .collect();
     let mut failed = false;
-    let cells = record::cells(
+    let cells = steps::cells(
         &flags.cells,
         &["settled", "born", "moved"],
         |case, threads, time| {
@@ -149,7 +150,7 @@ fn main() -> ExitCode {
                 "born" => stayed.as_slice(),
                 _ => sandboxes.as_slice(),
             };
-            let ns = record::repeat(
+            let ns = steps::repeat(
                 threads,
                 time,
                 |thread| thread * 1_021,
