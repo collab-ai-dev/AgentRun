@@ -164,8 +164,9 @@ impl<D: Driver + 'static> Engine<D> {
         // owners hold back has the rest of it before retention drops its row.
         let retention_ms =
             i64::try_from(core.store.config().terminal_retention.as_millis()).unwrap_or(i64::MAX);
-        report.ended_reclaimed =
-            crate::entry::publish::reclaim_ended(core, now.saturating_sub(retention_ms / 2));
+        let half = now.saturating_sub(retention_ms / 2);
+        crate::entry::publish::end_untold(core, half);
+        report.ended_reclaimed = crate::entry::publish::reclaim_ended(core, half);
         match core.store.history_pass(now) {
             Ok(history) => report.history = Some(history),
             Err(error) => tracing::warn!(%error, "history retention failed"),

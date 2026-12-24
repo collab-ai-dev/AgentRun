@@ -679,6 +679,34 @@ pub(super) fn post_present_copies(c: &Call<'_>) -> Result<Reply> {
     c.read(|tx| copies::present(tx, origin_id, &request))
 }
 
+pub(super) fn post_missing_copies(c: &Call<'_>) -> Result<Reply> {
+    let origin_id = c.param("origin_id")?;
+    let request: models::OriginMissingCopies = c.body()?;
+    c.write(|tx| copies::lose(tx, origin_id, &request))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopiesQuery {
+    after: Option<String>,
+    before: i64,
+    limit: Option<i64>,
+}
+
+pub(super) fn get_copies(c: &Call<'_>) -> Result<Reply> {
+    let origin_id = c.param("origin_id")?;
+    let q: CopiesQuery = c.query()?;
+    let limit = page(q.limit)?;
+    c.read(|tx| copies::page(tx, origin_id, q.before, q.after.as_deref(), limit))
+}
+
+pub(super) fn get_lost_artifacts(c: &Call<'_>) -> Result<Reply> {
+    let origin_id = c.param("origin_id")?;
+    let q: PageQuery = c.query()?;
+    let limit = page(q.limit)?;
+    c.read(|tx| copies::lost_artifacts(tx, origin_id, q.after.as_deref(), limit))
+}
+
 pub(super) fn get_condemnations(c: &Call<'_>) -> Result<Reply> {
     let origin_id = c.param("origin_id")?;
     c.read(|tx| condemnations::list(tx, origin_id))

@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     Condemnation, CondemnationDecisionRequest, CondemnationList, CondemnationPurgeRequest,
-    CondemnationRecordRequest, NodeInstanceKey, NodeWatchBatch, NodeWatchEvent, ObjectReachAnswer,
-    ObjectReachQuery, ReapLease, ReapLeaseClaim,
+    CondemnationRecordRequest, LostArtifactPage, NodeInstanceKey, NodeWatchBatch, NodeWatchEvent,
+    ObjectReachAnswer, ObjectReachQuery, OriginCopyPage, OriginMissingAnswer, OriginMissingCopies,
+    ReapLease, ReapLeaseClaim,
 };
 use agentrun_internal_api::path::{InternalPath, InternalUrl};
 use agentrun_secret_file::Token;
@@ -29,6 +30,9 @@ pub const REACH_BATCH: usize = 1_000;
 
 /// The nodes one page of the registry asks for.
 const NODE_PAGE: usize = 256;
+
+/// The copies, or the artifacts, one page of an origin's asks for.
+const COPY_PAGE: usize = 1_000;
 
 /// The name of `origin`'s collection tenure.
 pub fn tenure_name(origin: &str) -> String {
@@ -66,6 +70,29 @@ pub trait ControlStore: Send + Sync + 'static {
         query: ObjectReachQuery,
     ) -> impl Future<Output = Result<ObjectReachAnswer, CallError>> + Send;
 
+    /// A page of the copies the origin must hold: those a record named before `before`, in Unix
+    /// milliseconds, in the order of their keys.
+    fn copies(
+        &self,
+        origin: &str,
+        before: i64,
+        after: Option<&str>,
+    ) -> impl Future<Output = Result<OriginCopyPage, CallError>> + Send;
+
+    /// Says that the origin does not hold these copies.
+    fn missing(
+        &self,
+        origin: &str,
+        request: OriginMissingCopies,
+    ) -> impl Future<Output = Result<OriginMissingAnswer, CallError>> + Send;
+
+    /// A page of the ready artifacts that may name a copy the origin lost.
+    fn lost_artifacts(
+        &self,
+        origin: &str,
+        after: Option<&str>,
+    ) -> impl Future<Output = Result<LostArtifactPage, CallError>> + Send;
+
     /// Records a condemnation under the tenure.
     fn record(
         &self,
@@ -94,6 +121,31 @@ pub trait ControlStore: Send + Sync + 'static {
 }
 
 impl<S: ControlStore> ControlStore for Arc<S> {
+    fn copies(
+        &self,
+        origin: &str,
+        before: i64,
+        after: Option<&str>,
+    ) -> impl Future<Output = Result<OriginCopyPage, CallError>> + Send {
+        (**self).copies(origin, before, after)
+    }
+
+    fn missing(
+        &self,
+        origin: &str,
+        request: OriginMissingCopies,
+    ) -> impl Future<Output = Result<OriginMissingAnswer, CallError>> + Send {
+        (**self).missing(origin, request)
+    }
+
+    fn lost_artifacts(
+        &self,
+        origin: &str,
+        after: Option<&str>,
+    ) -> impl Future<Output = Result<LostArtifactPage, CallError>> + Send {
+        (**self).lost_artifacts(origin, after)
+    }
+
     fn claim_tenure(
         &self,
         name: &str,
@@ -231,6 +283,70 @@ impl ControlStore for HttpStore {
                 ),
                 &self.token.get(),
                 Some(&query),
+            )
+            .await
+    }
+
+    async fn copies(
+        &self,
+        origin: &str,
+        before: i64,
+        after: Option<&str>,
+    ) -> Result<OriginCopyPage, CallError> {
+        let path = InternalPath::new("/internal/v1/origins")
+            .segment(origin)
+            .fixed("copies")
+            .query("before", before)
+            .query("limit", COPY_PAGE)
+            .query_opt("after", after);
+        self.caller
+            .call::<_, ()>(
+                "a read of an origin's copies",
+                Method::GET,
+                &self.url(&path),
+                &self.token.get(),
+                None,
+            )
+            .await
+    }
+
+    async fn missing(
+        &self,
+        origin: &str,
+        request: OriginMissingCopies,
+    ) -> Result<OriginMissingAnswer, CallError> {
+        self.caller
+            .call(
+                "a report of missing copies",
+                Method::POST,
+                &self.url(
+                    &InternalPath::new("/internal/v1/origins")
+                        .segment(origin)
+                        .fixed("missing-copies"),
+                ),
+                &self.token.get(),
+                Some(&request),
+            )
+            .await
+    }
+
+    async fn lost_artifacts(
+        &self,
+        origin: &str,
+        after: Option<&str>,
+    ) -> Result<LostArtifactPage, CallError> {
+        let path = InternalPath::new("/internal/v1/origins")
+            .segment(origin)
+            .fixed("lost-artifacts")
+            .query("limit", COPY_PAGE)
+            .query_opt("after", after);
+        self.caller
+            .call::<_, ()>(
+                "a read of the artifacts with lost copies",
+                Method::GET,
+                &self.url(&path),
+                &self.token.get(),
+                None,
             )
             .await
     }

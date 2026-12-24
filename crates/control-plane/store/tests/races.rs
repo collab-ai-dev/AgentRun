@@ -14,8 +14,8 @@ use agentrun_cp_store::StoreError;
 use agentrun_cp_store::backend::{Cond, Lock, Select, Tx};
 use agentrun_cp_store::error::{Refusal, Result};
 use agentrun_cp_store::logic::{
-    anchors, archives, artifacts, condemnations, network, nodes, operations, retention, templates,
-    tenants, tenures,
+    anchors, archives, artifacts, condemnations, copies, network, nodes, operations, retention,
+    templates, tenants, tenures,
 };
 use agentrun_cp_store::schema::Table;
 use agentrun_identity::Uuid;
@@ -23,8 +23,8 @@ use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     AnchorCommand, AnchorPruneRequest, ArchiveAbandonOutcome, ArchiveCommitOutcome,
     CondemnationRecordRequest, InternalError, InternalErrorCode, NetworkPolicyDocument, NodeRecord,
-    OperationFailureRequest, OperationLease, OperationLeaseRequest, OperationStatus,
-    ReapLeaseClaim, SandboxAnchor, StoreWarmProfileSet,
+    ObjectCopyRef, OperationFailureRequest, OperationLease, OperationLeaseRequest, OperationStatus,
+    OriginMissingCopies, ReapLeaseClaim, SandboxAnchor, StoreWarmProfileSet,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -435,6 +435,54 @@ fn an_origin_has_one_unfinished_condemnation_whoever_records_it() {
         let purge = typed(json!({"holder": "c1", "fence": fence, "deleted": false}));
         h.write(|tx| condemnations::purge(tx, "o1", id, &purge))
             .unwrap();
+    }
+}
+
+#[test]
+fn a_copy_is_bound_or_found_lost_and_two_reports_are_one_loss() {
+    let h = Harness::new();
+    for round in 0..ROUNDS {
+        // Two objects, named by the reports in the order that is not the one of the records.
+        let names = [digest(&format!("a-{round}")), digest(&format!("b-{round}"))];
+        let refs = |new: bool| -> Vec<ObjectCopyRef> {
+            let of = |name: &String| ObjectCopyRef {
+                name: name.clone(),
+                copy: copy(name),
+                new: Some(new),
+            };
+            names.iter().map(of).collect()
+        };
+        h.write(|tx| copies::bind(tx, "o1", &refs(true), None, "first"))
+            .unwrap();
+        let keys = names
+            .iter()
+            .rev()
+            .map(|name| format!("objects/{name}.{}", copy(name)));
+        let missing = OriginMissingCopies::new(keys.collect());
+        let answers = h.race(4, |i, tx| {
+            stagger(round, i);
+            if i % 2 == 0 {
+                copies::lose(tx, "o1", &missing).map(|a| a.lost)
+            } else {
+                copies::bind(tx, "o1", &refs(false), None, "second").map(|()| 0)
+            }
+        });
+        let mut lost: Vec<u64> = [&answers[0], &answers[2]]
+            .map(|a| *a.as_ref().unwrap())
+            .to_vec();
+        lost.sort_unstable();
+        assert_eq!(lost, [0, 2]);
+        for bound in [&answers[1], &answers[3]] {
+            assert!(
+                matches!(bound, Ok(0) | Err(StoreError::StaleCopies { .. })),
+                "{bound:?}"
+            );
+        }
+        let late = h.write(|tx| copies::bind(tx, "o1", &refs(false), None, "late"));
+        assert!(
+            matches!(late, Err(StoreError::StaleCopies { .. })),
+            "{late:?}"
+        );
     }
 }
 

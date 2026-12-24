@@ -1714,3 +1714,38 @@ fn an_ended_publications_files_are_reclaimed_before_retention_drops_its_row() {
     assert!(!content_file(&node, 1).exists());
     assert_eq!(engine.sweep().ended_reclaimed, 0, "reclaimed once");
 }
+
+#[test]
+fn an_ended_job_stays_as_long_as_the_settings_say() {
+    let node = FakeNode::with(crate::subsystems::TemplateHooks::default(), |settings| {
+        settings.terminal_retention = std::time::Duration::from_secs(60);
+    });
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    landed(&node, artifact, digest(7), &[digest(1)]);
+    node.clock.advance(30_001);
+    assert_eq!(engine.sweep().ended_reclaimed, 1);
+    assert!(engine.publication_status(artifact).unwrap().is_some());
+    node.clock.advance(30_000);
+    engine.sweep();
+    assert_eq!(engine.publication_status(artifact).unwrap(), None);
+}
+
+#[test]
+fn a_published_job_nobody_calls_ready_ends_by_itself() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    laid_job(&node, artifact, digest(7), &[digest(1)], true);
+    let phase = || engine.publication_status(artifact).unwrap().unwrap().phase;
+    let half = i64::try_from(engine.store().config().terminal_retention.as_millis()).unwrap() / 2;
+    node.clock.advance(half - 1);
+    engine.sweep();
+    assert_eq!(phase(), JobPhase::Published, "its commit may still name it");
+    node.clock.advance(2);
+    assert_eq!(engine.sweep().ended_reclaimed, 0, "it ended just now");
+    assert_eq!(phase(), JobPhase::Ready);
+    node.clock.advance(half + 1);
+    assert_eq!(engine.sweep().ended_reclaimed, 1);
+    assert!(!content_file(&node, 1).exists());
+}

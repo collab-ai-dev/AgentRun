@@ -960,6 +960,8 @@ pub struct NodesState {
     pub materialized: Vec<(String, NodeMaterializeRequest)>,
     pub publication: Option<NodePublicationStatus>,
     pub publications: Vec<(String, NodePublicationRequest)>,
+    /// The artifacts the node was told are ready.
+    pub readied: Vec<String>,
     pub toolkit_build: Option<CallResult<NodeToolkitBuild>>,
     /// Every toolkit build sent, by node.
     pub toolkit_sends: Vec<(String, NodeToolkitBuildRequest)>,
@@ -1248,8 +1250,12 @@ impl NodeApi for FakeNodes {
     ) -> CallResult<NodePublicationStatus> {
         self.answers(node)?;
         let mut s = self.state.lock();
-        s.publications
-            .push((artifact_id.to_owned(), request.clone()));
+        if request.ready == Some(true) {
+            s.readied.push(artifact_id.to_owned());
+        } else {
+            s.publications
+                .push((artifact_id.to_owned(), request.clone()));
+        }
         s.publication.clone().ok_or_else(unanswered)
     }
 

@@ -609,6 +609,8 @@ fn a_link_a_crash_left_owed_is_made_by_the_first_pass() {
     let engine = node.engine();
     assert!(engine.core.plan_flat(Some(chain)).is_none());
     fs::write(&document, held).unwrap();
+    // The job has ended meanwhile, as one whose artifact is ready does.
+    engine.publication_readied(artifact).unwrap();
     assert_eq!(engine.build_flat(&|| false).linked, 1);
     assert!(engine.core.plan_flat(Some(chain)).is_some());
 }

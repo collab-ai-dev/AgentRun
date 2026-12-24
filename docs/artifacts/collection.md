@@ -36,6 +36,7 @@ artifact's record names are exactly the `copies` of its root, so a reader that h
 |---|---|---|
 | `present` | Uploaded and named by a record | The ready transition, which inserts a `present` row for each copy its request names as new |
 | `condemned` | No record reaches it; an `enforce` condemnation took it (a key the origin lists and the store has no row for, an upload never made ready, gets its row from the condemnation that takes it) | The collector's condemnation, in a store transaction |
+| `lost` | The origin was found without it ([Copies the origin lost](#copies-the-origin-lost)). Nothing leaves the state | A node's report, or the collector's comparison |
 | `deleted` | A decision doomed it. Its delete is sent, or is about to be | The decision, in the store transaction that commits it and before the first delete |
 
 A publication of an object the origin already holds reuses a `present` copy: the ready transition,
@@ -48,6 +49,25 @@ reference. **A reference is never added to a `condemned` or `deleted` copy**: th
 rows in key order; so does a condemnation, and only then does it ask, in a new statement, what a record reaches. For each
 copy one of the two is first. Either the condemnation sees the committed record and puts the copy back, or the transition
 finds the copy condemned and is refused. No third order loses an object, whatever the isolation level.
+
+## Copies the origin lost
+
+A `present` row is what lets an upload be skipped, and the bytes can go without the store: a lifecycle rule of the bucket, a clean-up by hand,
+a bucket or a store that was put back to an earlier day. Two finders move such a row to `lost`, which no lookup answers and no transition binds, so the
+next publication that has the object uploads it. A wrong report costs one upload.
+
+- **A node** says so when the origin answered "not there" for a copy it asked by its exact key (`copies:missing`,
+[contracts/node-control.md](../contracts/node-control.md#node-to-cell-calls)): for an object of a restore, a root or a chain document, each copy once, those of
+one second in one call, and again only where the cell did not take it. The store takes the word for this and for no delete.
+
+- **The collector compares, once a day** and at its first round, in every mode: it walks the whole origin beside the store's `present` rows, both in the order of their
+keys and a page of each at a time. A row whose copy the walk did not meet is lost. Rows of the last hour are left out: their
+uploads may have ended after the walk passed them. An origin that lists nothing at all while rows name copies is refused as the wrong place, and marks nothing. A comparison that fails
+is done again by the next round.
+
+It names the first 100 lost copies in its log, and the artifacts that may name one: those that name an object of which a copy was found lost after they were ready
+(`GET /internal/v1/origins/{origin_id}/lost-artifacts`, `agentrun_collector_artifacts_with_lost_objects`). Nothing repairs those: a template version is
+published again, a checkpoint is published again by a node that still holds it.
 
 ## Roots and claims
 
@@ -130,7 +150,7 @@ claims and every reclaim of the node's own stores ([Node-side collection](#node-
 | `publication` | The copies a publication's root binds, its root, and the chains an encode wrote that a send still owes |
 | `custody`, `import` | What an import from a peer installed |
 | `read` | Everything a read of an origin asks for, while it runs: a fetch, a fill, a decode; a start's whole closure, from before its first read until its checkpoint is on record |
-| `file` | An object, a root or a decoded image among the files of the node's own stores |
+| `file` | An object, a root or a decoded image among the files of the node's own stores: what a node published stays claimed until the sweep takes its files, half of `lifecycle.terminal_retention_secs` after the publication's end |
 
 `agentrun_condemnation_claims_total{holder}` counts the claims by the first holder that names each. A case in the node's tests gives
 the node one of each and nothing else (test `every_holder_s_objects_are_claimed`).

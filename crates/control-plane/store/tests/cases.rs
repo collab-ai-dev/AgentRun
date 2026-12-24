@@ -5,6 +5,8 @@
 
 mod support;
 
+use agentrun_cp_store::backend::{Cond, Lock, Value as Cell};
+use agentrun_cp_store::schema::Table;
 use agentrun_internal_api::models::NodeInstanceKey;
 use serde_json::{Value, json};
 use support::*;
@@ -604,4 +606,82 @@ async fn a_parent_goes_once_its_last_child_went() {
     h.delete(&end(&child), API).await.expect(200);
     h.delete(&end(&parent), API).await.expect(200);
     assert_eq!(state_of(&h, &parent).await, "deleting");
+}
+
+/// Three nodes, and the handoffs of `count` sandboxes from the first to the second.
+async fn handed_off(h: &Harness, count: u128) -> Vec<String> {
+    let nodes = [node("node-a", 1), node("node-b", 2), node("node-c", 3)];
+    for (node, tag) in nodes.iter().zip(["tagaaaaa", "tagbbbbb", "tagccccc"]) {
+        register(h, node, tag).await;
+    }
+    let mut moved = Vec::new();
+    for n in 1..=count {
+        let sb = sandbox("tagaaaaa", n);
+        let create = create_migration(op(40 + n), &sb, &nodes[1]);
+        h.post(OPERATIONS, API, create).await.expect(201);
+        let commit = Commit::new(&sb, 0, n);
+        let mut body = handoff_body(&commit, &nodes[0], &nodes[1], op(40 + n));
+        body["request"]["handoff"]["restore_operation_id"] = json!(op(60 + n).to_string());
+        let answer = h.post("/internal/v1/archives/handoffs", API, body).await;
+        assert_eq!(answer.expect(200)["outcome"], "committed");
+        moved.push(sb);
+    }
+    moved
+}
+
+#[tokio::test]
+async fn a_damaged_recovery_is_refused_and_hides_no_other() {
+    let h = Harness::new();
+    let moved = handed_off(&h, 2).await;
+    h.write(|tx| {
+        let key = [Cell::text(&moved[0])];
+        let mut row = tx.get(Table::Handoffs, &key, Lock::Update)?.unwrap();
+        let mut body: Value = serde_json::from_str(row.text("body")?).unwrap();
+        body.as_object_mut().unwrap().remove("plan");
+        row.set("body", body.to_string())?;
+        tx.update(&row)
+    })
+    .unwrap();
+    let path = |sb: &str| format!("/internal/v1/handoffs/{sb}");
+    let read = h.get(&path(&moved[0]), API).await;
+    read.refused(500, "internal");
+    h.get(&path(&moved[1]), API).await.expect(200);
+    let page = h.get("/internal/v1/handoffs", ADMIN).await;
+    let listed = page.expect(200)["recoveries"].as_array().unwrap().clone();
+    let of: Vec<&Value> = listed.iter().map(|r| &r["sandbox_id"]).collect();
+    assert_eq!(of, [&json!(moved[1])]);
+}
+
+#[tokio::test]
+async fn a_recovery_goes_on_after_a_restart_of_the_store() {
+    let h = Harness::new();
+    let moved = handed_off(&h, 1).await;
+    let (at, anchor) = (
+        format!("/internal/v1/handoffs/{}", moved[0]),
+        format!("/internal/v1/anchors/{}", moved[0]),
+    );
+    let before = [h.get(&at, API).await.body, h.get(&anchor, API).await.body];
+    let h = h.restarted();
+    let after = [h.get(&at, API).await.body, h.get(&anchor, API).await.body];
+    assert_eq!(after, before);
+    let confirm = json!({
+        "owner": node_json(&node("node-b", 2)), "tenancy": "1", "operation_id": op(61).to_string(),
+        "mode": "paused", "execution_id": null, "activated_at_ms": START_MS, "after_commit_ms": 20
+    });
+    h.post(&format!("{at}:confirm"), API, confirm)
+        .await
+        .expect(200);
+    let anchor = h.get(&anchor, API).await;
+    assert_eq!(anchor.expect(200)["pending"], json!(null));
+}
+
+#[tokio::test]
+async fn an_archive_that_its_anchor_holds_owes_no_node_a_release() {
+    let h = Harness::new();
+    let a = node("node-a", 1);
+    register(&h, &a, "tagaaaaa").await;
+    let commit = Commit::new(&sandbox("tagaaaaa", 1), 0, 1);
+    h.post(COMMITS, API, commit.body(&a)).await.expect(200);
+    let owed = h.read(|tx| tx.count(Table::NodeNotices, &[] as &[Cond]));
+    assert_eq!(owed.unwrap(), 0);
 }

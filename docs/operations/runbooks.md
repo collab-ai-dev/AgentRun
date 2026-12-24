@@ -78,6 +78,9 @@ PostgreSQL's own replication and point-in-time recovery are the store's durabili
 ([decisions/open-questions.md](../decisions/open-questions.md#store-durability-after-a-lossy-restore)): keep the API servers in maintenance (no admission), drain every node,
 evacuate or end its sandboxes, and reopen admission only once every node's roster agrees with the anchors.
 
+The collector's first round after its start compares the store's copies with the origin's; restart it after a restore. `agentrun_collector_artifacts_with_lost_objects` above 0
+then names what has to be published again ([artifacts/collection.md](../artifacts/collection.md#copies-the-origin-lost)).
+
 Keep the collector in `dry_run` after a restore until the newest object the store knows is older than `min_object_age_secs`: an object uploaded after the copy has no record.
 
 A revocation of a network policy version that was made after the copy is known to the nodes only: each node keeps the highest state it ever saw of a version, and a sandbox

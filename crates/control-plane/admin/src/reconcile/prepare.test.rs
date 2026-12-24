@@ -194,6 +194,7 @@ async fn a_build_runs_through_seal_publication_and_record() {
         "the build is never sent twice"
     );
     assert_eq!(rig.nodes.state.lock().publications[0].1.fence, l.fence());
+    assert_eq!(rig.nodes.state.lock().readied, ["ck1"]);
 }
 
 /// The version was deleted while its checkpoint was built.

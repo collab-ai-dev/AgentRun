@@ -289,3 +289,41 @@ async fn a_root_or_a_document_no_holder_is_hinted_for_notes_an_interest_of_its_k
     assert_eq!(noted[1].artifact, Some(artifact()));
     assert_eq!(noted[1].tenant, Some(tenant));
 }
+
+/// Keeps what it is told.
+#[derive(Debug, Default)]
+struct Missed(parking_lot::Mutex<Vec<String>>);
+
+impl agentrun_remote_reads::MissingReport for Missed {
+    fn missing(&self, key: &str) {
+        self.0.lock().push(key.to_owned());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_the_origin_does_not_hold_is_told_and_one_that_cannot_be_asked_for_is_not() {
+    use agentrun_remote_reads::{FetchRequest, ObjectRef, Priority};
+
+    let dir = tempfile::tempdir().unwrap();
+    let missed = Arc::new(Missed::default());
+    let report: Arc<dyn agentrun_remote_reads::MissingReport> = missed.clone();
+    let durable = durable(dir.path()).reporting(Some(report.clone()));
+    let gone = PhysicalCopy::new(content(b"gone"), copy());
+    let read = durable.fetch_document(&gone.key(), soon()).await;
+    assert!(read.is_err());
+    assert_eq!(*missed.0.lock(), [gone.key()]);
+
+    let source = OriginSource::new(durable.origin().clone()).reporting(Some(report));
+    let ask = |object: ObjectRef| FetchRequest {
+        object,
+        offset: 0,
+        length: 4,
+        deadline: soon(),
+        priority: Priority::Foreground,
+    };
+    let name = ObjectRef::new(gone.name, 4);
+    assert!(source.fetch(ask(name)).await.is_err(), "it names no copy");
+    assert_eq!(missed.0.lock().len(), 1);
+    assert!(source.fetch(ask(name.with_copy(gone.copy))).await.is_err());
+    assert_eq!(*missed.0.lock(), [gone.key(), gone.key()]);
+}

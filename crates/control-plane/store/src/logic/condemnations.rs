@@ -386,7 +386,7 @@ pub fn record(
         let keys = taken(&candidates, |_| true);
         let rows = keys
             .iter()
-            .map(|(key, object)| copies::row(origin, key, reach_name(object), None, CONDEMNED))
+            .map(|(key, object)| copies::row(origin, key, reach_name(object), None, CONDEMNED, now))
             .collect::<Result<Vec<_>>>()?;
         tx.insert_all(Table::ArtifactCopies, &rows)?;
         lock_copies(tx, origin, &keys)?;

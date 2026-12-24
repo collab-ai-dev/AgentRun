@@ -451,6 +451,34 @@ async fn a_ready_the_store_refuses_for_good_fails_the_publication() {
 }
 
 #[tokio::test]
+async fn an_artifact_ready_already_is_ready_whatever_its_node_kept_of_it() {
+    let rig = Rig::new();
+    let view = publish_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    rig.nodes.state.lock().dispositions.insert(
+        view.operation_id,
+        disposition(Disposition::Applied, NodeOperationPhase::Applied, true),
+    );
+    // The node gave its files up after an earlier pass, so it names no copies now.
+    rig.nodes.state.lock().publication = Some(NodePublicationStatus {
+        copies: Some(Vec::new()),
+        ..published_status()
+    });
+    {
+        let mut s = rig.store.state.lock();
+        s.ready_conflict = Some("artifact ck1 is ready with other copies".to_owned());
+        s.ready_record.state = ArtifactState::Ready;
+        s.ready_record.operation_id = Some(published_status().operation_id);
+        s.ready_record.restore_format = Some(sealed().restore_format);
+        s.ready_record.cpu_template = Some("intel-v1".to_owned());
+    }
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let v = rig.store.operation_view(view.operation_id);
+    assert_eq!(v.status, OperationStatus::Completed, "{:?}", v.error);
+}
+
+#[tokio::test]
 async fn a_copy_a_collection_took_is_published_again() {
     let rig = Rig::new();
     let view = publish_op(&rig);

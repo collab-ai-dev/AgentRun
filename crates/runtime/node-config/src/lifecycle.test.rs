@@ -70,6 +70,8 @@ fn the_defaults_are_the_documented_ones_and_valid() {
 #[test]
 fn retention_and_the_orphan_guard_are_at_least_the_sweep() {
     let base = LifecycleSettings {
+        create_operation_lifetime_secs: 1,
+        publication_deadline_secs: 1,
         sweep_interval_secs: 100,
         terminal_retention_secs: 100,
         orphan_age_guard_secs: 100,
@@ -88,6 +90,23 @@ fn retention_and_the_orphan_guard_are_at_least_the_sweep() {
             "lifecycle.orphan_age_guard_secs"
         ]
     );
+}
+
+#[test]
+fn an_ended_operation_is_kept_for_as_long_as_it_is_asked_for() {
+    let of = |retention, create, publication| LifecycleSettings {
+        terminal_retention_secs: retention,
+        create_operation_lifetime_secs: create,
+        publication_deadline_secs: publication,
+        ..LifecycleSettings::default()
+    };
+    assert!(keys(|c| of(60, 60, 60).check(c)).is_empty());
+    for short in [of(59, 60, 1), of(59, 1, 60)] {
+        assert_eq!(
+            keys(|c| short.check(c)),
+            ["lifecycle.terminal_retention_secs"]
+        );
+    }
 }
 
 #[test]

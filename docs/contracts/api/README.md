@@ -109,7 +109,7 @@ request began.
 `lifecycle.terminal_retention_secs` (86,400) after it ends; the control store for a cluster operation, for
 `operations.retention_secs` (604,800; design goal, not measured). A key presented after its retention is a new operation.
 
-- Template and policy versions are also **content-idempotent**: a `PUT` of the same content answers `200` with the version that holds it.
+- Template and policy versions are also **content-idempotent**: a `PUT` of the same content answers `200` with the version that holds it. A template version published with the memory of its source is not such an answer: it is another version than its disk alone.
 
 ## Synchronous answers and operations
 

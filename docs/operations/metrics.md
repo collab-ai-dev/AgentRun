@@ -223,6 +223,7 @@ caches (`cache_*{cache}`, `sparse` or `hydration`) and the replica rounds.
 | `agentrun_collector_tenure_held`, `agentrun_collector_mode`, `agentrun_collector_rounds_total`, `_candidates_total`, `_doomed_total`, `_deleted_total`, `_tenure_lost_total` | The collector ([artifacts/collection.md](../artifacts/collection.md)) |
 | `agentrun_collector_condemnation_age_seconds`, `agentrun_collector_unanswered_nodes`, `agentrun_collector_last_purge_timestamp_seconds` | How long the condemnation that waits has waited (0: none waits), the admitted nodes that have not answered it, and the last purge. An [alert](runbooks.md#nothing-is-collected) goes with the first |
 | `agentrun_collector_unreached_bytes`, `agentrun_collector_unknown_keys`, `agentrun_collector_listing_seconds` | What the last walk over the origin found that no record reaches, up to a round's bound; the keys it met that no upload writes or whose upload time the origin did not say, which no collection deletes; and the time it took |
+| `agentrun_collector_lost_total`, `agentrun_collector_artifacts_with_lost_objects`, `agentrun_collector_compared_timestamp_seconds` | [Copies the origin lost](../artifacts/collection.md#copies-the-origin-lost): found by the comparison, the artifacts that may name one, and when the last whole comparison began. Above 0, either of the first two is a loss of data |
 
 The API server also counts its node watch (batches, events, failures, recoveries, snapshot reloads) and its policy refresh
 (successes, failures, recoveries) as log event counters.

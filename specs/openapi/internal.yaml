@@ -2961,6 +2961,73 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/OriginCopiesAnswer"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/origins/{origin_id}/missing-copies:
+    post:
+      operationId: postInternalOriginsOriginIdMissingCopies
+      summary: Record that the origin was found without these copies; no lookup answers them again
+      security:
+        - {internalBearer: []}
+      x-agentrun-extension: true
+      parameters:
+        - name: origin_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/OriginId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/OriginMissingCopies"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OriginMissingAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/origins/{origin_id}/copies:
+    get:
+      operationId: getInternalOriginsOriginIdCopies
+      summary: Read the copies the origin must hold, in key order (the collector's comparison with its listing)
+      security:
+        - {internalBearer: []}
+      x-agentrun-extension: true
+      parameters:
+        - name: origin_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/OriginId"}
+        - {name: after, in: query, required: false, schema: {$ref: "#/components/schemas/OriginCopyKey"}}
+        - {name: before, in: query, required: true, description: "Only copies a record named before this time, in Unix milliseconds", schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 1024}}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OriginCopyPage"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/origins/{origin_id}/lost-artifacts:
+    get:
+      operationId: getInternalOriginsOriginIdLostArtifacts
+      summary: Read the ready artifacts that name an object of which a copy is lost and none is present
+      security:
+        - {internalBearer: []}
+      x-agentrun-extension: true
+      parameters:
+        - name: origin_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/OriginId"}
+        - {name: after, in: query, required: false, schema: {$ref: "#/components/schemas/ArtifactId"}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 1024}}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/LostArtifactPage"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/origins/{origin_id}/condemnations:
     get:
       operationId: getInternalOriginsOriginIdCondemnations
@@ -3419,6 +3486,30 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/NodeNetworkPolicySyncResponse"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/origins/{origin_id}/copies:missing:
+    post:
+      operationId: postInternalOriginsOriginIdCopiesMissing
+      summary: Say that the origin answered "not there" for these copies, asked by their exact keys
+      security:
+        - {nodeIdentity: []}
+      x-agentrun-extension: true
+      parameters:
+        - name: origin_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/OriginId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/OriginMissingCopies"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OriginMissingAnswer"}
         default: {$ref: "#/components/responses/Error"}
   /internal/v1/origins/{origin_id}/copies:present:
     post:
@@ -6037,6 +6128,9 @@ components:
           maxItems: 4096
           description: Objects of the published artifact whose copy the store refused as condemned; the node stores a new copy of each and publishes the artifact again.
           items: {$ref: "#/components/schemas/OriginObjectName"}
+        ready:
+          type: boolean
+          description: The store holds the artifact as ready. A published job ends; what the node still keeps of it is a cache, given up under disk pressure or with the job's row. A node that has no such job answers 404.
     NodePublicationStatus:
       type: object
       additionalProperties: false
@@ -8840,6 +8934,62 @@ components:
           maxItems: 4096
           uniqueItems: true
           items: {type: string, minLength: 1}
+    OriginCopyKey:
+      type: string
+      minLength: 1
+      maxLength: 256
+      pattern: "^(objects|roots)/"
+      description: The key of a physical copy on the origin, `objects/<name>.<copy>` or `roots/sha256:<hex>.<copy>`
+    OriginMissingCopies:
+      type: object
+      additionalProperties: false
+      required: [keys]
+      properties:
+        keys:
+          type: array
+          minItems: 1
+          maxItems: 256
+          uniqueItems: true
+          items: {$ref: "#/components/schemas/OriginCopyKey"}
+    OriginMissingAnswer:
+      type: object
+      additionalProperties: false
+      required: [lost]
+      properties:
+        lost: {type: integer, format: int64, minimum: 0, description: How many of the copies were present until this call}
+    OriginCopyPage:
+      type: object
+      additionalProperties: false
+      required: [keys, next]
+      properties:
+        keys:
+          type: array
+          items: {$ref: "#/components/schemas/OriginCopyKey"}
+        next:
+          description: The key the next page starts after; none at the end
+          oneOf:
+            - {$ref: "#/components/schemas/OriginCopyKey"}
+            - {type: "null"}
+    LostArtifact:
+      type: object
+      additionalProperties: false
+      required: [artifact_id, tenant_id, objects]
+      properties:
+        artifact_id: {$ref: "#/components/schemas/ArtifactId"}
+        tenant_id: {$ref: "#/components/schemas/TenantId"}
+        objects: {type: integer, format: int64, minimum: 1, description: How many of its objects are lost}
+    LostArtifactPage:
+      type: object
+      additionalProperties: false
+      required: [artifacts, next]
+      properties:
+        artifacts:
+          type: array
+          items: {$ref: "#/components/schemas/LostArtifact"}
+        next:
+          oneOf:
+            - {$ref: "#/components/schemas/ArtifactId"}
+            - {type: "null"}
     OriginCopiesAnswer:
       type: object
       additionalProperties: false

@@ -2121,6 +2121,7 @@ async fn a_node_asks_which_names_have_a_present_copy_on_its_origin() {
             Value::Null,
             Value::text(state),
             Value::Null,
+            Value::Int(1),
         ];
         Row::new(Table::ArtifactCopies, row).unwrap()
     });

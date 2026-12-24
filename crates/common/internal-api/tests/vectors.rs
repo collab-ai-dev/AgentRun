@@ -99,6 +99,7 @@ models! {
     InternalArtifactListResponse
     KeptCopyAnswer
     KeptCopyQuery
+    LostArtifactPage
     MigrationFailureRequest
     MigrationRequest
     MigrationView
@@ -184,6 +185,9 @@ models! {
     OperationUpdateRequest
     OriginCopiesAnswer
     OriginCopiesRequest
+    OriginCopyPage
+    OriginMissingAnswer
+    OriginMissingCopies
     PushedToolkits
     RangeDiscoveryRequest
     RangeDiscoveryResponse

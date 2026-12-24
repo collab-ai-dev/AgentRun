@@ -21,6 +21,10 @@
 //!    again.
 //! 6. **Tell.** Tell every admitted node the latest purged condemnation, so it forgets its record.
 //!
+//! Once a day a round also walks the whole origin beside the copies the store holds `present`: one
+//! that is not there was lost, and the store stops answering it, so the next publication uploads
+//! its object again. A walk that fails says nothing.
+//!
 //! No elapsed time authorizes a delete: only a decision does, and the minimum age is a backstop.
 //! A `dry_run` round records its ledger and finishes it at once, telling no node and deleting
 //! nothing; an `observe` round runs the protocol, deletes nothing, and keeps its decided
@@ -29,12 +33,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use agentrun_internal_api::models::{
     Condemnation, CondemnationDecisionRequest, CondemnationMode, CondemnationPurgeRequest,
     CondemnationRecordRequest, CondemnationState, CondemnedObject, NodeCondemnation,
-    NodeInstanceKey, ObjectReachQuery, ReapLeaseClaim,
+    NodeInstanceKey, ObjectReachQuery, OriginMissingCopies, ReapLeaseClaim,
 };
 use agentrun_origin::{CopyDeletion, DeleteCandidate, FencedDelete, Origin, Stop, Tenancy};
 use parking_lot::Mutex;
@@ -44,11 +48,33 @@ use tokio::task::JoinSet;
 
 use crate::config::CollectionSettings;
 use crate::copies::{Walk, condemned_copies};
-use crate::error::{CallError, CollectorError, StoreSnafu, TenureLostSnafu};
+use crate::error::{CallError, CollectorError, EmptyOriginSnafu, StoreSnafu, TenureLostSnafu};
 use crate::metrics::{METRICS, RoundLabel, mode_value};
 use crate::nodes::NodeFleet;
 use crate::store::{AdmittedNode, ControlStore, REACH_BATCH, tenure_name};
 use crate::tenure::{Claimed, Clock, HeldTenure, StoreTenure, TenureKeeper, judge, unix_ms};
+
+/// How often a listing is compared with the store's copies.
+const COMPARE_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// How long before the listing a copy must have been committed to be missed in it: more than the
+/// clocks of the store and of this process may differ by.
+const COMPARE_MARGIN: Duration = Duration::from_secs(3600);
+/// The most copies one report names.
+const MISSING_BATCH: usize = 256;
+/// About the most copies one comparison holds before it tells them; the next round's goes on, since
+/// a lost copy is not asked for again.
+const MISSING_AT_ONCE: usize = 100_000;
+/// The most lost copies and artifacts a comparison names in the log.
+const NAMED: usize = 100;
+
+/// What a comparison of the store's copies with the origin's found.
+#[derive(Clone, Copy, Debug)]
+struct Compared {
+    /// The copies that were present until it.
+    lost: u64,
+    /// Whether it read every copy the store holds.
+    whole: bool,
+}
 
 /// How a round ended.
 #[derive(Clone, Debug, PartialEq)]
@@ -111,6 +137,8 @@ pub struct RoundReport {
     pub doomed: usize,
     /// The copies it deleted or found gone.
     pub deleted: usize,
+    /// The copies the store held present and the origin did not hold, where it compared them.
+    pub lost: Option<u64>,
     /// The purged condemnation it told the nodes to forget.
     pub told: Option<u64>,
     /// The nodes that did not take the telling.
@@ -128,6 +156,7 @@ impl RoundReport {
             candidates: 0,
             doomed: 0,
             deleted: 0,
+            lost: None,
             told: None,
             tell_failures: 0,
         }
@@ -159,6 +188,8 @@ pub struct Collector<S, N> {
     /// The key after which the next walk goes on; none at the first. A restart of the process
     /// starts it again, which costs a walk and nothing else.
     walked: Mutex<Option<String>>,
+    /// When the walk began that was last compared with the store's copies.
+    compared: Mutex<Option<SystemTime>>,
 }
 
 impl<S, N> std::fmt::Debug for Collector<S, N> {
@@ -191,6 +222,7 @@ impl<S: ControlStore, N: NodeFleet> Collector<S, N> {
             held: AtomicBool::new(false),
             answers: Mutex::default(),
             walked: Mutex::default(),
+            compared: Mutex::default(),
         }
     }
 
@@ -422,6 +454,7 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
         let condemnation = match current {
             Some(c) => c,
             None => {
+                self.compare().await;
                 let listed_at = self.collector.clock.now();
                 let found = self.walk(listed_at).await?;
                 let candidates = found.candidates;
@@ -503,6 +536,103 @@ impl<S: ControlStore, N: NodeFleet> Round<'_, S, N> {
             self.tell().await;
         }
         Ok(self.report)
+    }
+
+    /// Compares the store's copies with those the origin holds, once a day. It repairs what a later
+    /// publication would reuse, and no round waits for it: one that fails is done again by the
+    /// next round.
+    async fn compare(&mut self) {
+        let began = self.collector.clock.now();
+        let due = self.collector.compared.lock().is_none_or(|last| {
+            began
+                .duration_since(last)
+                .is_ok_and(|age| age >= COMPARE_EVERY)
+        });
+        if !due {
+            return;
+        }
+        match self.find_lost(began).await {
+            Ok(found) => {
+                if found.whole {
+                    *self.collector.compared.lock() = Some(began);
+                    METRICS
+                        .compared_timestamp_seconds
+                        .set(unix_ms(began) / 1000);
+                }
+                self.report.lost = Some(found.lost);
+            }
+            Err(error) => tracing::warn!(
+                origin = self.origin(),
+                error = %error,
+                "the store's copies were not compared with the origin's"
+            ),
+        }
+    }
+
+    /// Tells the store the copies it holds present that a walk begun at `began` did not meet, and
+    /// names what may lack them. Both sides come in the order of the keys, a page of each at once,
+    /// and nothing is told before the walk has ended without an error.
+    async fn find_lost(&self, began: SystemTime) -> Result<Compared, CollectorError> {
+        let store = &self.collector.store;
+        let failed = |e| self.failed("the comparison of the origin's copies", e);
+        let before = unix_ms(began.checked_sub(COMPARE_MARGIN).unwrap_or(began));
+        let mut walk = Walk::new(&self.collector.origin, None);
+        let mut met = walk.next_copy().await?;
+        let mut missing = Vec::new();
+        let mut after: Option<String> = None;
+        let whole = loop {
+            self.check_tenure()?;
+            let page = store.copies(self.origin(), before, after.as_deref()).await;
+            let page = page.map_err(failed)?;
+            if walk.copies() == 0 && !page.keys.is_empty() {
+                return EmptyOriginSnafu.fail();
+            }
+            for key in page.keys {
+                while met.as_ref().is_some_and(|copy| copy.key < key) {
+                    met = walk.next_copy().await?;
+                }
+                if met.as_ref().is_none_or(|copy| copy.key != key) {
+                    missing.push(key);
+                }
+            }
+            after = page.next;
+            if after.is_none() || missing.len() >= MISSING_AT_ONCE {
+                break after.is_none();
+            }
+        };
+        for copy in missing.iter().take(NAMED) {
+            tracing::error!(origin = self.origin(), %copy, "the origin lost a copy");
+        }
+        let mut lost = 0;
+        for batch in missing.chunks(MISSING_BATCH) {
+            let request = OriginMissingCopies::new(batch.to_vec());
+            let answer = store.missing(self.origin(), request).await;
+            let answer = answer.map_err(failed)?;
+            METRICS.lost_total.add(answer.lost);
+            lost += answer.lost;
+        }
+        let (mut broken, mut after) = (0, None);
+        loop {
+            let page = store.lost_artifacts(self.origin(), after.as_deref()).await;
+            let page = page.map_err(failed)?;
+            for artifact in page.artifacts.iter().take(NAMED.saturating_sub(broken)) {
+                tracing::error!(
+                    origin = self.origin(),
+                    artifact = %artifact.artifact_id,
+                    tenant = %artifact.tenant_id,
+                    objects = artifact.objects,
+                    "an artifact may name copies the origin lost"
+                );
+            }
+            broken += page.artifacts.len();
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        let broken = i64::try_from(broken).unwrap_or(i64::MAX);
+        METRICS.artifacts_with_lost_objects.set(broken);
+        Ok(Compared { lost, whole })
     }
 
     /// Gives up an unfinished condemnation without deleting.

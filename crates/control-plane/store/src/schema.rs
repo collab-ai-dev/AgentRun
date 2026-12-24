@@ -6,7 +6,7 @@
 //! text for every layout number ever used, so the change fails until [`LAYOUT`] moves to a new number.
 
 /// The layout number this build declares. A number is never used twice.
-pub const LAYOUT: i64 = 7;
+pub const LAYOUT: i64 = 8;
 
 /// The columns that hold the stamps of the feeds, with the rows a feed reads of each. Every one is
 /// the first of an index.
@@ -546,10 +546,16 @@ tables! {
             text_null("artifact_id"),
             text("state"),
             int_null("decided_at"),
+            int("created_at"),
         ],
         key: &["origin", "copy_key"],
         indexes: &[
             index("artifact_copies_object", &["object"]),
+            partial(
+                "artifact_copies_lost",
+                &["origin", "object"],
+                Partial::EqualsText("state", "lost"),
+            ),
             partial(
                 "artifact_copies_decided",
                 &["decided_at"],

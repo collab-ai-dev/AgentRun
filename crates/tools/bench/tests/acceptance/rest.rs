@@ -1284,6 +1284,46 @@ impl agentrun_cp_collector::ControlStore for StalledStore {
         self.inner.reached(origin, query)
     }
 
+    fn copies(
+        &self,
+        origin: &str,
+        before: i64,
+        after: Option<&str>,
+    ) -> impl std::future::Future<
+        Output = Result<
+            agentrun_internal_api::models::OriginCopyPage,
+            agentrun_cp_collector::CallError,
+        >,
+    > + Send {
+        self.inner.copies(origin, before, after)
+    }
+
+    fn missing(
+        &self,
+        origin: &str,
+        request: agentrun_internal_api::models::OriginMissingCopies,
+    ) -> impl std::future::Future<
+        Output = Result<
+            agentrun_internal_api::models::OriginMissingAnswer,
+            agentrun_cp_collector::CallError,
+        >,
+    > + Send {
+        self.inner.missing(origin, request)
+    }
+
+    fn lost_artifacts(
+        &self,
+        origin: &str,
+        after: Option<&str>,
+    ) -> impl std::future::Future<
+        Output = Result<
+            agentrun_internal_api::models::LostArtifactPage,
+            agentrun_cp_collector::CallError,
+        >,
+    > + Send {
+        self.inner.lost_artifacts(origin, after)
+    }
+
     fn record(
         &self,
         origin: &str,
@@ -1399,7 +1439,12 @@ fn delayed_collector_delete() -> Outcome {
     use agentrun_secret_file::{NodeTokens, Token};
     use std::sync::Arc;
 
-    let cell = cell(1, 1)?;
+    // The node keeps what it published for half a minute, not half a day.
+    let cell = Cell::new(&CellSetup {
+        node: "\n[lifecycle]\nsweep_interval_secs = 1\nterminal_retention_secs = 60\ncreate_operation_lifetime_secs = 60\npublication_deadline_secs = 60\n"
+            .to_owned(),
+        ..CellSetup::default()
+    })?;
     let client = cell.client(0)?;
     let settings = CollectionSettings {
         mode: Mode::Enforce,
@@ -1455,6 +1500,23 @@ fn delayed_collector_delete() -> Outcome {
         .ctx("delete the snapshot")?;
     // An API server may still answer a start from a record released a moment ago.
     cell.store.age_releases(Duration::from_secs(2 * 3_600))?;
+    // A node claims what its own stores hold, and with it the copies of that object. It keeps
+    // what the running sandbox stands on, and lets the rest of the ended publication go.
+    let store = cell.nodes[0].root.clone();
+    let let_go = || -> Vec<String> {
+        let held: std::collections::BTreeSet<String> = files_ending(&store, "")
+            .iter()
+            .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        let gone = released
+            .iter()
+            .filter(|key| !held.contains(&object_of(key)));
+        gone.cloned().collect()
+    };
+    crate::node::until("the node lets the publication's files go", SETTLE, || {
+        let_go().len() >= 2
+    })?;
+    let released = let_go();
 
     // C1 condemns and deletes one copy a batch; it stalls before its second batch.
     let stalled = Arc::new(StalledStore {
@@ -1472,14 +1534,18 @@ fn delayed_collector_delete() -> Outcome {
         nodes()?,
         Arc::new(SystemClock),
     ));
-    let running = {
+    let mut running = {
         let c1 = Arc::clone(&c1);
         cell.runtime.spawn(async move { c1.round().await })
     };
     cell.block_on(async {
-        tokio::time::timeout(SETTLE, stalled.stalled.notified())
-            .await
-            .map_err(|_| "C1 never reached its second batch".to_owned())
+        tokio::select! {
+            () = stalled.stalled.notified() => Ok(()),
+            ended = &mut running => Err(format!("C1's round ended before it stalled: {ended:?}")),
+            () = tokio::time::sleep(SETTLE) => {
+                Err("C1 never reached its second batch".to_owned())
+            }
+        }
     })?;
     let now = origin_copies(&cell);
     let gone: Vec<&String> = released.iter().filter(|k| !now.contains(*k)).collect();

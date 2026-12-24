@@ -46,7 +46,7 @@ pub struct Harness {
     pub store: Store,
     pub clock: Arc<ManualClock>,
     pub app: axum::Router,
-    _dir: Option<tempfile::TempDir>,
+    place: Place,
 }
 
 /// Runs `f` on a thread of its own, outside any async runtime: the synchronous PostgreSQL client
@@ -56,28 +56,35 @@ fn off_runtime<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     std::thread::scope(|scope| scope.spawn(f).join().unwrap())
 }
 
-/// The database of a harness, with the directory that holds it where it is a file.
-fn database(
-    clock: Arc<ManualClock>,
-    bounds: &CallBounds,
-    url: Option<String>,
-) -> (Database, Option<tempfile::TempDir>) {
-    if let Some(url) = url {
-        let schema = format!("agentrun_t_{}", uuid::Uuid::new_v4().simple());
-        let settings = PostgresSettings {
-            url,
-            transport: Transport::TrustedProxy,
-            schema,
-            call_threads: bounds.call_threads,
-            replicas: 1,
-            reserve_connections: 0,
-        };
-        let db = off_runtime(|| PostgresDatabase::open(settings).unwrap()).with_clock(clock);
-        return (Database::Postgres(Box::new(db)), None);
+/// Where the database of a harness is.
+enum Place {
+    /// `store.db` in a directory.
+    File(tempfile::TempDir),
+    /// A schema of the PostgreSQL database at a URL.
+    Schema { url: String, schema: String },
+}
+
+impl Place {
+    fn open(&self, clock: Arc<ManualClock>, bounds: &CallBounds) -> Database {
+        match self {
+            Place::File(dir) => {
+                let path = dir.path().join("store.db");
+                Database::Sqlite(SqliteDatabase::open(&path, clock).unwrap())
+            }
+            Place::Schema { url, schema } => {
+                let settings = PostgresSettings {
+                    url: url.clone(),
+                    transport: Transport::TrustedProxy,
+                    schema: schema.clone(),
+                    call_threads: bounds.call_threads,
+                    replicas: 1,
+                    reserve_connections: 0,
+                };
+                let db = off_runtime(|| PostgresDatabase::open(settings).unwrap());
+                Database::Postgres(Box::new(db.with_clock(clock)))
+            }
+        }
     }
-    let dir = tempfile::tempdir().unwrap();
-    let db = SqliteDatabase::open(&dir.path().join("store.db"), clock).unwrap();
-    (Database::Sqlite(db), Some(dir))
 }
 
 impl Harness {
@@ -91,9 +98,30 @@ impl Harness {
 
     /// A store in a fresh schema of the PostgreSQL database at `url`, else on a SQLite file.
     pub fn on(url: Option<String>, bounds: CallBounds) -> Self {
+        let place = match url {
+            Some(url) => Place::Schema {
+                url,
+                schema: format!("agentrun_t_{}", uuid::Uuid::new_v4().simple()),
+            },
+            None => Place::File(tempfile::tempdir().unwrap()),
+        };
         let clock = Arc::new(ManualClock::new(START_MS));
-        let (db, dir) = database(clock.clone(), &bounds, url);
-        let store = Store::new(db, bounds);
+        let harness = Self::at(place, clock, bounds);
+        // What an operator does first: a template version is pinned to an image of a release.
+        harness
+            .write(|tx| {
+                let stage = serde_json::from_value(json!({"images": [
+                    tools_image("x86_64", "plain", TOOLS), tools_image("x86_64", "envd", "envd")
+                ]}));
+                toolkits::stage(tx, TOOLS, &stage.unwrap())?;
+                toolkits::activate(tx, TOOLS).map(drop)
+            })
+            .unwrap();
+        harness
+    }
+
+    fn at(place: Place, clock: Arc<ManualClock>, bounds: CallBounds) -> Self {
+        let store = Store::new(place.open(clock.clone(), &bounds), bounds);
         REGISTRY.register_collection(&agentrun_cp_store::metrics::METRICS);
         let tokens = Tokens::new(
             API.to_owned(),
@@ -107,23 +135,25 @@ impl Harness {
             tokens: Arc::new(tokens),
             registry: &REGISTRY,
         });
-        let harness = Harness {
+        Harness {
             store,
             clock,
             app,
-            _dir: dir,
-        };
-        // What an operator does first: a template version is pinned to an image of a release.
-        harness
-            .write(|tx| {
-                let stage = serde_json::from_value(json!({"images": [
-                    tools_image("x86_64", "plain", TOOLS), tools_image("x86_64", "envd", "envd")
-                ]}));
-                toolkits::stage(tx, TOOLS, &stage.unwrap())?;
-                toolkits::activate(tx, TOOLS).map(drop)
-            })
-            .unwrap();
-        harness
+            place,
+        }
+    }
+
+    /// The same store after a restart of its process: closed, and opened where it was.
+    pub fn restarted(self) -> Self {
+        let Harness {
+            store,
+            clock,
+            app,
+            place,
+        } = self;
+        let bounds = store.bounds();
+        off_runtime(move || drop((app, store)));
+        Self::at(place, clock, bounds)
     }
 
     /// The time of the clock the test sets.
@@ -164,7 +194,7 @@ impl Harness {
     /// Whether the store runs one write call at a time, so that no two of a race are ever open
     /// together.
     pub fn race_is_serial(&self) -> bool {
-        self._dir.is_some()
+        matches!(self.place, Place::File(_))
     }
 
     fn blocking<T: Send>(
@@ -172,7 +202,7 @@ impl Harness {
         access: Access,
         body: &(dyn Fn(&mut dyn Tx) -> agentrun_cp_store::error::Result<T> + Sync),
     ) -> agentrun_cp_store::error::Result<T> {
-        if self._dir.is_some() {
+        if matches!(self.place, Place::File(_)) {
             return self.store.call_blocking(access, body);
         }
         off_runtime(|| self.store.call_blocking(access, body))

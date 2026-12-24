@@ -1624,6 +1624,8 @@ impl<D: Driver + 'static> Engine<D> {
             if class != FailureClass::Retryable {
                 // A job that waits for an operator, or ends, says why where the operator reads.
                 tracing::warn!(artifact = %moved.artifact_id, step = ?moved.record.step, %class, %reason, "a publication step failed");
+            } else {
+                tracing::info!(artifact = %moved.artifact_id, step = ?moved.record.step, %reason, "a publication step is tried again");
             }
             let record = &mut moved.record;
             record.reason = Some(reason);
@@ -1815,6 +1817,47 @@ pub(crate) fn landed_publications<D: Driver + 'static>(
     }
     landed_jobs.sort();
     Ok(landed_jobs)
+}
+
+/// Ends the published jobs nobody has touched since `before_ms`: the word that their artifact is
+/// ready was lost, or never came. An archive and a replica round end theirs themselves. Answers
+/// how many ended.
+pub(crate) fn end_untold<D: Driver + 'static>(core: &Core<D>, before_ms: i64) -> usize {
+    let rows = match core
+        .store
+        .node()
+        .read(|view| view.publication_intents_in(JobPhase::Published.as_str()))
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "the published jobs were not read");
+            return 0;
+        }
+    };
+    let mut ended = 0;
+    for row in rows.iter().filter(|row| row.updated_at_ms < before_ms) {
+        // One that does not read is reported by the schedule.
+        let Ok(mut job) = Job::of(row) else { continue };
+        if matches!(
+            job.record.kind,
+            PublicationKind::Archive | PublicationKind::Replica
+        ) {
+            continue;
+        }
+        job.phase = JobPhase::Ready;
+        job.ended_at_ms = Some(core.now_ms());
+        match swap(core, JobPhase::Published, &job) {
+            Ok(true) => {
+                tracing::info!(artifact = %job.artifact_id, "a published job ends: nobody said that its artifact is ready");
+                ended += 1;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(artifact = %job.artifact_id, %error, "a published job was not ended");
+            }
+        }
+    }
+    ended
 }
 
 /// Reclaims the files of every job that ended before `before_ms` and was not reclaimed, before
@@ -2226,12 +2269,14 @@ fn own_image<D: Driver + 'static>(
     if !matches!(
         job.record.kind,
         PublicationKind::Snapshot | PublicationKind::Fork | PublicationKind::Template
-    ) || !matches!(job.phase, JobPhase::Sending | JobPhase::Published)
-    {
+    ) || !matches!(
+        job.phase,
+        JobPhase::Sending | JobPhase::Published | JobPhase::Ready
+    ) {
         return None;
     }
     let directory = std::path::Path::new(&job.record.directory);
-    match &job.record.encode.memory {
+    let own = match &job.record.encode.memory {
         Some(agentrun_publication::MemoryPlan::Encode { image, .. }) => {
             let chain = job.record.encoded.as_ref()?.memory_chain?;
             Some((chain, directory.join(&image.image)))
@@ -2242,7 +2287,9 @@ fn own_image<D: Driver + 'static>(
             Some((*chain, directory.join(file)))
         }
         _ => None,
-    }
+    };
+    // A job that ended keeps no checkpoint: its image may be gone with the checkpoint's row.
+    own.filter(|(_, image)| job.phase != JobPhase::Ready || image.is_file())
 }
 
 /// Every chain a job encoded from its checkpoint's own image, with that image.
@@ -2251,7 +2298,7 @@ pub(crate) fn own_images<D: Driver + 'static>(
 ) -> Vec<(agentrun_identity::ChainIdentity, std::path::PathBuf)> {
     let read = core.store.node().read(|view| {
         let mut rows = Vec::new();
-        for phase in [JobPhase::Sending, JobPhase::Published] {
+        for phase in [JobPhase::Sending, JobPhase::Published, JobPhase::Ready] {
             rows.extend(view.publication_intents_in(phase.as_str())?);
         }
         Ok(rows)

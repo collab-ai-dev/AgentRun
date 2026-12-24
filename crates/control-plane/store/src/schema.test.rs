@@ -33,6 +33,10 @@ const LAYOUTS: &[(i64, &str)] = &[
         7,
         "e0ab31856cd8026d796fc8c1e3a8d1b297160d9f9b6b0a1c207a3898a5885d97",
     ),
+    (
+        8,
+        "7b77d15a7d68a9056fea6c2186256cc11df2a5ce8edd4557a717c8ac997252a2",
+    ),
 ];
 
 fn digest() -> String {

@@ -65,7 +65,11 @@ impl LifecycleSettings {
         check.at_least(
             "lifecycle.terminal_retention_secs",
             self.terminal_retention_secs,
-            self.sweep_interval_secs,
+            // A caller asks again under the same key for as long: a row gone by then would let the
+            // operation run twice.
+            self.sweep_interval_secs
+                .max(self.create_operation_lifetime_secs)
+                .max(self.publication_deadline_secs),
         );
         check.at_least(
             "lifecycle.orphan_age_guard_secs",

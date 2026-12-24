@@ -56,6 +56,10 @@ pub fn internal_router(state: &State) -> Router<State> {
             post(copies_present),
         )
         .route(
+            "/internal/v1/origins/{origin_id}/copies:missing",
+            post(copies_missing),
+        )
+        .route(
             "/internal/v1/nodes/network-policy-catalog:sync",
             post(policy_sync),
         )
@@ -627,6 +631,52 @@ fn is_object_name(name: &str) -> bool {
     }
 }
 
+/// Refuses a path segment that is no origin ID.
+fn check_origin(origin_id: &str) -> Result<()> {
+    let value = serde_json::Value::String(origin_id.to_owned());
+    match agentrun_internal_api::validate::validate("OriginId", &value) {
+        Some(Ok(())) => Ok(()),
+        _ => Err(ApiError::refused(
+            PublicCode::InvalidRequest,
+            format!("{origin_id:?} is not an origin ID"),
+        )),
+    }
+}
+
+/// A node says which copies the origin did not hold when it read them by their exact keys. The
+/// store stops answering them, so the next publication that has the object uploads it again.
+/// Nothing is deleted on a node's word.
+async fn copies_missing(
+    Axum(s): Axum<State>,
+    Extension(node): Extension<NodeId>,
+    Path(origin_id): Path<String>,
+    body: Received,
+) -> Response {
+    internal_respond(
+        async {
+            check_origin(&origin_id)?;
+            let request: internal::OriginMissingCopies = decode_internal("missing copies", body)?;
+            tracing::warn!(
+                %node,
+                origin = origin_id,
+                copies = request.keys.len(),
+                first = request.keys.first(),
+                "a node found the origin without copies"
+            );
+            relay::<internal::OriginMissingAnswer>(
+                &s,
+                Method::POST,
+                &InternalPath::new("/internal/v1/origins")
+                    .segment(&origin_id)
+                    .fixed("missing-copies"),
+                Some(encode("missing copies", &request)?),
+            )
+            .await
+        }
+        .await,
+    )
+}
+
 /// A publishing node asks which of its object names have a `present` copy on its origin: the
 /// store's copy rows answer each name's present copy, or none. Read-only.
 async fn copies_present(
@@ -636,18 +686,7 @@ async fn copies_present(
 ) -> Response {
     internal_respond(
         async {
-            if !matches!(
-                agentrun_internal_api::validate::validate(
-                    "OriginId",
-                    &serde_json::Value::String(origin_id.clone())
-                ),
-                Some(Ok(()))
-            ) {
-                return Err(ApiError::refused(
-                    PublicCode::InvalidRequest,
-                    format!("{origin_id:?} is not an origin ID"),
-                ));
-            }
+            check_origin(&origin_id)?;
             let request: internal::OriginCopiesRequest = decode_internal("copies lookup", body)?;
             if let Some(name) = request.names.iter().find(|name| !is_object_name(name)) {
                 return Err(ApiError::refused(

@@ -613,6 +613,10 @@ async fn a_publication_job_starts_answers_and_cancels_at_its_fence() {
     )
     .await;
     assert_eq!(joined.body["operation_id"], json!(operation));
+    // One that is not published has nothing to be ready.
+    let ready = json!({"operation_id": operation, "fence": 1, "ready": true});
+    let early = call(&router, "PUT", &path, Some(CONTROL), &[], Some(ready)).await;
+    assert_eq!(early.status, StatusCode::BAD_REQUEST, "{:#}", early.body);
     let read = call(&router, "GET", &path, Some(CONTROL), &[], None).await;
     assert_eq!(read.status, StatusCode::OK);
     valid::<internal::NodePublicationStatus>(&read.body);
@@ -654,6 +658,16 @@ async fn a_publication_job_starts_answers_and_cancels_at_its_fence() {
     )
     .await;
     assert_ne!(missing.status, StatusCode::OK, "no checkpoint, no job");
+    let untold = call(
+        &router,
+        "PUT",
+        &format!("/internal/v1/artifacts/{unknown}/publication"),
+        Some(CONTROL),
+        &[],
+        Some(json!({"operation_id": Uuid::now_v7(), "fence": 1, "ready": true})),
+    )
+    .await;
+    assert_eq!(untold.status, StatusCode::NOT_FOUND, "no job is made");
 }
 
 #[tokio::test(flavor = "multi_thread")]

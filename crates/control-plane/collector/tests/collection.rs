@@ -8,9 +8,10 @@ mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use agentrun_cp_collector::{AdmittedNode, Mode, RoundOutcome};
+use agentrun_cp_collector::{AdmittedNode, ControlStore, Mode, RoundOutcome};
 use agentrun_internal_api::models::{CondemnationMode, CondemnationState, NodeInstanceKey};
 use agentrun_origin::{CopyKey, DeleteOutcome};
 use support::*;
@@ -822,4 +823,99 @@ async fn random_walks_never_delete_a_live_or_claimed_copy() {
         deleted > 0,
         "the walks deleted copies while records and claims came and went"
     );
+}
+
+#[tokio::test]
+async fn what_the_origin_lost_is_uploaded_again_by_the_next_publication() {
+    let cell = Cell::new();
+    cell.add_node("node-a");
+    let mut copies = Vec::new();
+    for n in 1..=7 {
+        copies.push(cell.publish(name(n), DAY * 2).await.1);
+    }
+    cell.upload_roots().await;
+    // Every copy was committed long before the listing.
+    cell.clock.advance(DAY);
+    for lost in [&copies[1], &copies[5]] {
+        std::fs::remove_file(cell.path_of(lost)).unwrap();
+    }
+    let collector = cell.collector("c1", settings(Mode::Enforce));
+    let report = cell.round(&collector).await;
+    assert_eq!((report.lost, report.deleted), (Some(2), 0));
+    for (n, copy) in copies.iter().enumerate() {
+        let state = if [1, 5].contains(&n) {
+            CopyState::Lost
+        } else {
+            CopyState::Present
+        };
+        assert_eq!(cell.store.copy_state(copy), Some(state));
+    }
+    let broken = |after: Option<String>| {
+        let store = Arc::clone(&cell.store);
+        async move { store.lost_artifacts("o1", after.as_deref()).await.unwrap() }
+    };
+    let page = broken(None).await;
+    assert_eq!(page.artifacts.len(), 2);
+    assert_eq!(page.artifacts[0].objects, 1);
+    assert_eq!(page.next, None);
+
+    // The next record of the object has a copy that is there; an earlier one still lacks its own.
+    let (_, again) = cell.publish(name(2), Duration::ZERO).await;
+    assert_ne!(again, copies[1]);
+    assert!(cell.exists(&again));
+    assert_eq!(cell.store.present_copy(&name(2)), Some(again));
+    assert_eq!(broken(None).await.artifacts.len(), 2);
+
+    // It is compared once a day.
+    cell.upload_roots().await;
+    std::fs::remove_file(cell.path_of(&copies[0])).unwrap();
+    assert_eq!(cell.round(&collector).await.lost, None);
+    cell.clock.advance(DAY);
+    assert_eq!(cell.round(&collector).await.lost, Some(1));
+}
+
+#[tokio::test]
+async fn a_copy_committed_while_the_origin_is_listed_is_not_lost() {
+    let cell = Cell::new();
+    cell.add_node("node-a");
+    let (_, young) = cell.publish(name(1), Duration::ZERO).await;
+    cell.publish(name(2), Duration::ZERO).await;
+    // As a listing begun before the upload ended finds it.
+    std::fs::remove_file(cell.path_of(&young)).unwrap();
+    let collector = cell.collector("c1", settings(Mode::DryRun));
+    assert_eq!(cell.round(&collector).await.lost, Some(0));
+    assert_eq!(cell.store.copy_state(&young), Some(CopyState::Present));
+}
+
+#[tokio::test]
+async fn an_origin_that_lists_nothing_is_not_taken_for_one_that_lost_everything() {
+    let cell = Cell::new();
+    cell.add_node("node-a");
+    let (_, copy) = cell.publish(name(1), DAY * 2).await;
+    cell.clock.advance(DAY);
+    std::fs::remove_file(cell.path_of(&copy)).unwrap();
+    let collector = cell.collector("c1", settings(Mode::DryRun));
+    assert_eq!(cell.round(&collector).await.lost, None);
+    assert_eq!(cell.store.copy_state(&copy), Some(CopyState::Present));
+}
+
+#[tokio::test]
+async fn a_comparison_that_fails_on_the_way_marks_nothing_and_is_done_again() {
+    let cell = Cell::new();
+    cell.add_node("node-a");
+    let mut copies = Vec::new();
+    for n in 1..=7 {
+        copies.push(cell.publish(name(n), DAY * 2).await.1);
+    }
+    cell.upload_roots().await;
+    cell.clock.advance(DAY);
+    std::fs::remove_file(cell.path_of(&copies[0])).unwrap();
+    let collector = cell.collector("c1", settings(Mode::DryRun));
+    // The lost copy is on the first of five pages, and the last is not answered.
+    cell.store.copy_pages.store(4, Ordering::SeqCst);
+    assert_eq!(cell.round(&collector).await.lost, None);
+    assert_eq!(cell.store.copy_state(&copies[0]), Some(CopyState::Present));
+    cell.store.copy_pages.store(usize::MAX, Ordering::SeqCst);
+    assert_eq!(cell.round(&collector).await.lost, Some(1));
+    assert_eq!(cell.store.copy_state(&copies[0]), Some(CopyState::Lost));
 }

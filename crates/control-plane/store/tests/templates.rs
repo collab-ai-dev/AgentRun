@@ -5,7 +5,7 @@
 
 mod support;
 
-use agentrun_cp_store::backend::{Cond, Row, Select, Value as Cell};
+use agentrun_cp_store::backend::{Cond, Lock, Row, Select, Value as Cell};
 use agentrun_cp_store::logic::{templates, tenants};
 use agentrun_cp_store::schema::Table;
 use agentrun_internal_api::feed::FeedMark;
@@ -656,4 +656,219 @@ async fn a_profile_s_row_has_a_whole_record_or_none() {
     assert_eq!(artifacts[0]["artifact_id"], checkpoint);
     let hidden = row(format!("{other}/hidden"));
     assert!(hidden["record"].is_null(), "{hidden}");
+}
+
+async fn profile(h: &Harness, tenant: &str, name: &str, source: Value) {
+    let path = format!("/internal/v1/tenants/{tenant}/warm-profiles/{name}");
+    let body = json!({"source": source, "count": 1, "budget": 100});
+    h.put(&path, API, body).await.expect(200);
+}
+
+#[tokio::test]
+async fn a_cell_distributes_so_many_templates_and_says_when_more_changed_than_it_tells() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let named = |n: u128| format!("t{n:04}");
+    let start = h.read(|tx| templates::catalog(tx, None, 1)).unwrap();
+    let bodies: Vec<_> = (0..1_025)
+        .map(|n| registration(&t, &named(n), &template_artifact(&t, n), "o1"))
+        .map(|body| serde_json::from_value(body).unwrap())
+        .collect();
+    let register = |some: &[_]| {
+        h.write(|tx| {
+            for body in some {
+                templates::register(tx, body)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    };
+    // The names are written in a few transactions; a page of changes is cut between names all the
+    // same, since one that is cut says that it is not all.
+    for some in bodies.chunks(205) {
+        register(some);
+    }
+    let level = |n: u128| {
+        let read = |tx: &mut dyn agentrun_cp_store::backend::Tx| {
+            templates::read(tx, Some(&t), &t, &named(n), None, LATEST)
+        };
+        h.read(read).unwrap().distribution
+    };
+    use agentrun_internal_api::models::DistributionLevel::{Full, Hot};
+    assert_eq!([level(0), level(511)], [Some(Hot); 2]);
+    assert_eq!([level(512), level(1_024)], [None; 2]);
+
+    let full = async |n: u128| {
+        let path = format!("/internal/v1/templates/{t}/{}/distribution", named(n));
+        let ask =
+            json!({"reader": t, "distribution": "full", "flat_disk": false, "flat_memory": false});
+        h.put(&path, API, ask).await
+    };
+    full(512).await.expect(200);
+    h.write(|tx| {
+        let rest = tx.select(
+            &Select::from(Table::TemplateNames)
+                .when(Cond::IsNull("distribution_level"))
+                .asc("name"),
+        )?;
+        for mut row in rest.into_iter().take(511) {
+            row.set("distribution_level", "full")?;
+            tx.update(&row)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    // 1,024 are asked for. One more is refused, and one of them changes its level.
+    full(1_024).await.refused(503, "capacity_unavailable");
+    full(0).await.expect(200);
+    assert_eq!(level(0), Some(Full));
+
+    let since = |after: u64| {
+        let mark = FeedMark::new(start.epoch.clone(), after);
+        h.read(|tx| templates::changes(tx, &mark)).unwrap()
+    };
+    let all = since(start.generation);
+    assert_eq!((all.complete, all.entries.len()), (false, 1_024));
+    assert!(since(all.generation).complete);
+}
+
+#[tokio::test]
+async fn the_distributed_set_says_of_a_checkpoint_what_its_record_says() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let template = template_artifact(&t, 1);
+    registered(&h, registration(&t, "base", &template, "o1")).await;
+    let startup = prepared(&h, &t, &template, 41).await;
+    let set = async || {
+        let set = h.get("/internal/v1/templates/distributed", ADMIN).await;
+        set.expect(200)["templates"][0]["startups"].clone()
+    };
+    let path = format!("/internal/v1/artifacts/{startup}");
+    let record = h.get(&path, ADMIN).await.expect(200).clone();
+    let said = set().await;
+    assert_eq!(said.as_array().unwrap().len(), 1);
+    for field in [
+        "artifact_id",
+        "manifest_digest",
+        "compatibility_fingerprint",
+        "cpu_template",
+        "restore_format",
+        "agent_wire",
+        "boot_fingerprint",
+        "vcpus",
+        "mem_mib",
+        "disk_mib",
+        "ready_revision",
+    ] {
+        assert!(!record[field].is_null(), "{field}");
+        assert_eq!(said[0][field], record[field], "{field}");
+    }
+    assert_eq!(said[0]["object_url"], record["durable_locations"][0]);
+
+    // A record that does not say all of it names no checkpoint, and the image is held all the same.
+    for field in [
+        "compatibility_fingerprint",
+        "cpu_template",
+        "ready_revision",
+    ] {
+        let key = [Cell::text(&startup)];
+        let whole = h
+            .read(|tx| tx.get(Table::Artifacts, &key, Lock::None))
+            .unwrap()
+            .unwrap();
+        let mut damaged = whole.clone();
+        let mut body: Value = serde_json::from_str(whole.text("body").unwrap()).unwrap();
+        body["record"][field] = Value::Null;
+        damaged.set("body", body.to_string()).unwrap();
+        if field == "ready_revision" {
+            damaged.set("ready_revision", Cell::Null).unwrap();
+        }
+        h.write(|tx| tx.update(&damaged)).unwrap();
+        assert_eq!(set().await, json!([]), "{field}");
+        h.write(|tx| tx.update(&whole)).unwrap();
+    }
+    assert_eq!(set().await, said);
+}
+
+#[tokio::test]
+async fn a_profile_s_view_is_one_for_each_text_and_kind_and_goes_with_its_version() {
+    let h = Harness::new();
+    let (a, b) = (tenant(&h, "acme").await, tenant(&h, "other").await);
+    let web = format!("{a}/web");
+    for (n, checkpoint) in [(1, 51), (2, 52)] {
+        let template = template_artifact(&a, n);
+        registered(&h, registration(&a, "web", &template, "o1")).await;
+        prepared(&h, &a, &template, checkpoint).await;
+    }
+    let boot = |vcpus: u32| json!({"kind": "boot", "template": web, "vcpus": vcpus});
+    let restore = |text: &str| json!({"kind": "restore", "template": text});
+    profile(&h, &a, "p1", restore(&web)).await;
+    profile(&h, &a, "p2", boot(2)).await;
+    profile(&h, &a, "p3", boot(4)).await;
+    let pinned = json!({"kind": "boot", "template": format!("{web}@1")});
+    profile(&h, &a, "p4", pinned).await;
+    profile(&h, &b, "p5", restore(&web)).await;
+    let snapshot = || h.read(tenants::snapshot).unwrap();
+    let before = snapshot();
+    let mut views: Vec<_> = before
+        .warm_templates
+        .iter()
+        .map(|v| {
+            let version = v.record.as_ref().map(|r| r.version);
+            (
+                v.tenant_id.clone(),
+                v.template.clone(),
+                v.kind == LATEST,
+                version,
+            )
+        })
+        .collect();
+    views.sort();
+    let mut expected = vec![
+        (a.clone(), web.clone(), false, Some(2)),
+        (a.clone(), web.clone(), true, Some(2)),
+        (a.clone(), format!("{web}@1"), true, Some(1)),
+        // The other tenant may not read it.
+        (b.clone(), web.clone(), false, None),
+    ];
+    expected.sort();
+    assert_eq!(views, expected);
+
+    let path = format!("/internal/v1/templates/{a}/web?version=1");
+    h.delete(&path, API).await.expect(200);
+    let after = snapshot();
+    assert!(after.revision > before.revision);
+    let view = |s: &agentrun_internal_api::models::TenantPolicySnapshot| {
+        let of = s.warm_templates.iter().find(|v| v.template.ends_with("@1"));
+        of.unwrap().record.clone()
+    };
+    assert!(view(&before).is_some() && view(&after).is_none());
+}
+
+#[tokio::test]
+async fn a_restarted_store_answers_the_marks_it_answered() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let template = template_artifact(&t, 1);
+    registered(&h, registration(&t, "base", &template, "o1")).await;
+    prepared(&h, &t, &template, 61).await;
+    let source = json!({"kind": "restore", "template": format!("{t}/base")});
+    profile(&h, &t, "p", source).await;
+    let marks = |h: &Harness| {
+        let s = h.read(tenants::snapshot).unwrap();
+        (s.epoch, s.revision, s.template_generation)
+    };
+    let before = marks(&h);
+    let h = h.restarted();
+    assert_eq!(marks(&h), before);
+    // What was written last before a restart, and read by nobody, is told after it.
+    let second = template_artifact(&t, 2);
+    registered(&h, registration(&t, "base", &second, "o1")).await;
+    prepared(&h, &t, &second, 62).await;
+    let h = h.restarted();
+    let after = marks(&h);
+    assert_eq!(after.0, before.0);
+    assert!(after.1 > before.1 && after.2 > before.2);
+    let view = h.read(tenants::snapshot).unwrap().warm_templates;
+    assert_eq!(view[0].record.as_ref().unwrap().version, 2);
 }

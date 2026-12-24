@@ -2853,6 +2853,15 @@ async fn publication_start<D: Driver + 'static>(
         let stale = stale.transpose()?;
         let (status, shape) = shared
             .run(LaneKind::Mutations, move |engine| {
+                if request.ready == Some(true) {
+                    let known = engine.publication_status(artifact)?.is_some();
+                    return if known {
+                        Ok((engine.publication_readied(artifact)?, None))
+                    } else {
+                        let what = format!("a publication job of {artifact}");
+                        Err(NodeApiError::not_found(what))
+                    };
+                }
                 let mut status = engine.ensure_publication(order)?;
                 // A commit of the published root was refused: its send is owed again.
                 if let Some(stale) = stale

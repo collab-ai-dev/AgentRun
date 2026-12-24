@@ -58,6 +58,12 @@ pub struct CollectorMetrics {
     pub doomed_total: Counter,
     /// Copies deleted, or found already gone.
     pub deleted_total: Counter,
+    /// Copies the store holds present that a listing of the origin did not find.
+    pub lost_total: Counter,
+    /// Ready artifacts that may name a copy the origin lost, as the last comparison counted them.
+    pub artifacts_with_lost_objects: Gauge,
+    /// When a comparison of the store's copies with the origin last ended, in Unix seconds.
+    pub compared_timestamp_seconds: Gauge,
     /// Tenures lost to another holder or a higher fence.
     pub tenure_lost_total: Counter,
 }

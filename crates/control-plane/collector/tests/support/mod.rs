@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use agentrun_cp_collector::{
@@ -18,14 +18,15 @@ use agentrun_cp_store::backend::{Access, Cond, Database, Lock, Select, Tx, Value
 use agentrun_cp_store::logic::{artifacts, condemnations, copies, nodes, tenures};
 use agentrun_cp_store::schema::Table;
 use agentrun_cp_store::{CallBounds, Store, StoreError};
-use agentrun_identity::CopyId;
+use agentrun_identity::{CopyId, ObjectDigest};
 use agentrun_internal_api::models::{
     ArtifactManifest, Condemnation, CondemnationDecisionRequest, CondemnationList,
     CondemnationMode, CondemnationPurgeRequest, CondemnationRecordRequest, CondemnedObject,
-    NodeCondemnation, NodeCondemnationAck, NodeInstanceKey, NodeRecord, ObjectReachAnswer,
-    ObjectReachQuery, OriginCopiesRequest, ReapLease, ReapLeaseClaim,
+    LostArtifactPage, NodeCondemnation, NodeCondemnationAck, NodeInstanceKey, NodeRecord,
+    ObjectReachAnswer, ObjectReachQuery, OriginCopiesRequest, OriginCopyPage, OriginMissingAnswer,
+    OriginMissingCopies, ReapLease, ReapLeaseClaim,
 };
-use agentrun_origin::{CopyKey, DirectoryOrigin, ObjectName, Origin, PhysicalCopy};
+use agentrun_origin::{CopyKey, DirectoryOrigin, ObjectName, Origin, PhysicalCopy, RootCopy};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use serde_json::json;
@@ -80,6 +81,7 @@ fn refused(error: &StoreError) -> CallError {
 pub enum CopyState {
     Present,
     Condemned,
+    Lost,
     Deleted,
 }
 
@@ -87,6 +89,7 @@ pub enum CopyState {
 #[derive(Clone, Debug)]
 pub struct Record {
     pub copies: Vec<CopyKey>,
+    pub root: CopyKey,
     pub live: bool,
 }
 
@@ -109,6 +112,8 @@ pub struct CellStore {
     claims_by_holder: Mutex<BTreeMap<String, u32>>,
     admit_before_decide: Mutex<Vec<AdmittedNode>>,
     admit_after_decide: Mutex<Vec<AdmittedNode>>,
+    /// The pages of an origin's copies it answers before it fails.
+    pub copy_pages: AtomicUsize,
 }
 
 fn node_record(node: &AdmittedNode) -> NodeRecord {
@@ -163,6 +168,7 @@ impl CellStore {
             claims_by_holder: Mutex::default(),
             admit_before_decide: Mutex::default(),
             admit_after_decide: Mutex::default(),
+            copy_pages: AtomicUsize::new(usize::MAX),
         }
     }
 
@@ -248,6 +254,7 @@ impl CellStore {
                     copies::PRESENT => CopyState::Present,
                     copies::CONDEMNED => CopyState::Condemned,
                     copies::DELETED => CopyState::Deleted,
+                    copies::LOST => CopyState::Lost,
                     other => panic!("a copy is {other}"),
                 })
             })
@@ -267,6 +274,11 @@ impl CellStore {
             .filter(|r| r.live)
             .flat_map(|r| r.copies.iter().copied())
             .collect()
+    }
+
+    /// The root of every record.
+    pub fn roots(&self) -> Vec<CopyKey> {
+        self.records.lock().values().map(|r| r.root).collect()
     }
 
     /// The present copy of `name`, as the store answers a publication.
@@ -301,7 +313,10 @@ impl CellStore {
             "parent": null, "blobs": blobs
         }))
         .unwrap();
-        let root = ObjectName::parse(&format!("sha256:{n:064x}")).unwrap();
+        let root = RootCopy {
+            root: ObjectDigest::parse(&format!("sha256:{n:064x}")).unwrap(),
+            copy: CopyId::new_v7(),
+        };
         let entries: Vec<_> = named
             .iter()
             .map(|copy| {
@@ -322,7 +337,7 @@ impl CellStore {
         let ready = json!({
             "operation_id": operation, "manifest": manifest,
             "manifest_digest": artifacts::manifest_digest(&manifest).unwrap(),
-            "durable_locations": [format!("origin://{ORIGIN}/roots/{root}.{}", CopyId::new_v7())],
+            "durable_locations": [format!("origin://{ORIGIN}/{}", CopyKey::Root(root).key())],
             "memory_chain": null, "rootfs_chain": null,
             "object_digests": named.iter().map(|c| parts(c).0).collect::<Vec<_>>(),
             "object_count": named.len(), "copies": entries,
@@ -338,6 +353,7 @@ impl CellStore {
         })?;
         let record = Record {
             copies: named,
+            root: CopyKey::Root(root),
             live: true,
         };
         self.records.lock().insert(n, record);
@@ -375,6 +391,46 @@ impl CellStore {
 }
 
 impl ControlStore for CellStore {
+    async fn copies(
+        &self,
+        origin: &str,
+        before: i64,
+        after: Option<&str>,
+    ) -> Result<OriginCopyPage, CallError> {
+        let left = |pages: usize| pages.checked_sub(1);
+        if self
+            .copy_pages
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, left)
+            .is_err()
+        {
+            return Err(CallError::refused(
+                "a store call",
+                503,
+                "store_unavailable",
+                "injected",
+                true,
+            ));
+        }
+        // Three to a page, so that a comparison reads several.
+        self.answer(|tx| copies::page(tx, origin, before, after, 3))
+    }
+
+    async fn missing(
+        &self,
+        origin: &str,
+        request: OriginMissingCopies,
+    ) -> Result<OriginMissingAnswer, CallError> {
+        self.answer(|tx| copies::lose(tx, origin, &request))
+    }
+
+    async fn lost_artifacts(
+        &self,
+        origin: &str,
+        after: Option<&str>,
+    ) -> Result<LostArtifactPage, CallError> {
+        self.answer(|tx| copies::lost_artifacts(tx, origin, after, 2))
+    }
+
     async fn claim_tenure(
         &self,
         name: &str,
@@ -699,6 +755,17 @@ impl Cell {
             .unwrap();
         self.set_age(&copy, age);
         copy
+    }
+
+    /// Uploads the root of every record that has none on the origin, which [`Cell::publish`] leaves
+    /// out: what a comparison with the origin reads.
+    pub async fn upload_roots(&self) {
+        for root in self.store.roots() {
+            if !self.exists(&root) {
+                let bytes = Bytes::from_static(b"root");
+                self.origin.put(&root.key(), bytes).await.unwrap();
+            }
+        }
     }
 
     pub fn set_age(&self, copy: &CopyKey, age: Duration) {

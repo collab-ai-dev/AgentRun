@@ -2042,6 +2042,18 @@
    }
   },
   {
+   "path": "/internal/v1/origins/{origin_id}/copies:missing",
+   "method": "POST",
+   "summary": "Say that the origin answered \"not there\" for these copies, asked by their exact keys",
+   "credential": [
+    "nodeIdentity"
+   ],
+   "request": "OriginMissingCopies",
+   "answers": {
+    "200": "OriginMissingAnswer"
+   }
+  },
+  {
    "path": "/internal/v1/origins/{origin_id}/copies:present",
    "method": "POST",
    "credential": [
@@ -2076,6 +2088,42 @@
    "request": "KeptCopyQuery",
    "answers": {
     "200": "KeptCopyAnswer"
+   }
+  },
+  {
+   "path": "/internal/v1/origins/{origin_id}/missing-copies",
+   "method": "POST",
+   "summary": "Record that the origin was found without these copies; no lookup answers them again",
+   "credential": [
+    "internalBearer"
+   ],
+   "request": "OriginMissingCopies",
+   "answers": {
+    "200": "OriginMissingAnswer"
+   }
+  },
+  {
+   "path": "/internal/v1/origins/{origin_id}/copies",
+   "method": "GET",
+   "summary": "Read the copies the origin must hold, in key order (the collector's comparison with its listing)",
+   "credential": [
+    "internalBearer"
+   ],
+   "request": null,
+   "answers": {
+    "200": "OriginCopyPage"
+   }
+  },
+  {
+   "path": "/internal/v1/origins/{origin_id}/lost-artifacts",
+   "method": "GET",
+   "summary": "Read the ready artifacts that name an object of which a copy is lost and none is present",
+   "credential": [
+    "internalBearer"
+   ],
+   "request": null,
+   "answers": {
+    "200": "LostArtifactPage"
    }
   }
  ],
@@ -6477,6 +6525,55 @@
     }
    }
   },
+  "LostArtifact": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "artifact_id",
+    "tenant_id",
+    "objects"
+   ],
+   "properties": {
+    "artifact_id": {
+     "$ref": "#/$defs/ArtifactId"
+    },
+    "tenant_id": {
+     "$ref": "#/$defs/TenantId"
+    },
+    "objects": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1,
+     "description": "How many of its objects are lost"
+    }
+   }
+  },
+  "LostArtifactPage": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "artifacts",
+    "next"
+   ],
+   "properties": {
+    "artifacts": {
+     "type": "array",
+     "items": {
+      "$ref": "#/$defs/LostArtifact"
+     }
+    },
+    "next": {
+     "oneOf": [
+      {
+       "$ref": "#/$defs/ArtifactId"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   }
+  },
   "ManifestDigest": {
    "type": "string",
    "pattern": "^sha256:[0-9a-f]{64}$"
@@ -9527,6 +9624,10 @@
      "items": {
       "$ref": "#/$defs/OriginObjectName"
      }
+    },
+    "ready": {
+     "type": "boolean",
+     "description": "The store holds the artifact as ready. A published job ends; what the node still keeps of it is a cache, given up under disk pressure or with the job's row. A node that has no such job answers 404."
     }
    }
   },
@@ -12312,9 +12413,76 @@
     }
    }
   },
+  "OriginCopyKey": {
+   "type": "string",
+   "minLength": 1,
+   "maxLength": 256,
+   "pattern": "^(objects|roots)/",
+   "description": "The key of a physical copy on the origin, `objects/<name>.<copy>` or `roots/sha256:<hex>.<copy>`"
+  },
+  "OriginCopyPage": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "keys",
+    "next"
+   ],
+   "properties": {
+    "keys": {
+     "type": "array",
+     "items": {
+      "$ref": "#/$defs/OriginCopyKey"
+     }
+    },
+    "next": {
+     "description": "The key the next page starts after; none at the end",
+     "oneOf": [
+      {
+       "$ref": "#/$defs/OriginCopyKey"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   }
+  },
   "OriginId": {
    "type": "string",
    "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+  },
+  "OriginMissingAnswer": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "lost"
+   ],
+   "properties": {
+    "lost": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "description": "How many of the copies were present until this call"
+    }
+   }
+  },
+  "OriginMissingCopies": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "keys"
+   ],
+   "properties": {
+    "keys": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 256,
+     "uniqueItems": true,
+     "items": {
+      "$ref": "#/$defs/OriginCopyKey"
+     }
+    }
+   }
   },
   "OriginObjectKey": {
    "type": "string",

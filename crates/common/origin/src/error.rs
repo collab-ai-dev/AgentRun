@@ -245,6 +245,15 @@ impl OriginError {
         }
     }
 
+    /// Whether the origin said that it holds no object under the key it was asked. A bucket that is
+    /// not there, a proxy's page and an interval past the end are other answers.
+    pub fn is_no_such_key(&self) -> bool {
+        matches!(
+            self,
+            OriginError::Status { status: 404, code: Some(code), .. } if code == "NoSuchKey"
+        )
+    }
+
     /// The upload a stopped multipart put leaves to resume, if any.
     pub fn resumable_upload(&self) -> Option<&str> {
         match self {

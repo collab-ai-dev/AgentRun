@@ -106,6 +106,7 @@ pub async fn drive<P: Ports>(
         operation_id: lease.operation_id(),
         fence: lease.fence(),
         stale: None,
+        ready: None,
     };
     let status = ctx
         .nodes
@@ -122,6 +123,19 @@ pub async fn drive<P: Ports>(
                 // The same ready is refused again on every pass: the publication ends here
                 // rather than asking forever.
                 Err(e) if e.is_final() => {
+                    // A node that gave the files of a ready artifact up names no copies of it.
+                    match ctx.store.artifact(artifact_id).await {
+                        Ok(held)
+                            if held.state == ArtifactState::Ready
+                                && held.operation_id == Some(ready.operation_id) =>
+                        {
+                            return Ok(Published::Ready(Box::new(held), status.holder));
+                        }
+                        Err(read) if !read.is_final() => {
+                            return Err(call("read a refused artifact")(read));
+                        }
+                        _ => {}
+                    }
                     let reason = e
                         .body()
                         .map_or_else(|| e.to_string(), |body| body.message.clone());
@@ -147,6 +161,16 @@ pub async fn drive<P: Ports>(
                     _ => Published::Waiting(status.phase),
                 });
             };
+            // The node ends its job. Where it does not hear this, it does so by itself, later.
+            request.ready = Some(true);
+            let told = ctx.nodes.start_publication(node, artifact_id, &request);
+            if let Err(error) = told.await {
+                tracing::debug!(
+                    artifact_id,
+                    ?error,
+                    "a node was not told that an artifact it published is ready"
+                );
+            }
             Ok(Published::Ready(Box::new(record), status.holder.clone()))
         }
     }

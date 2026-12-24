@@ -36,7 +36,7 @@ directory, every per-VM socket path under the system directory within the `sun_p
 `snapshot.encode_threads` 1 to 64; `vmm.cloud_hv.guest_boot_timeout_secs` 1 to 3,600 (30); Cloud Hypervisor refused on a managed
 node unless its runtime profile accepts it, and only with `snapshot.mode` `full` or `anon`;
 `lifecycle.max_create_budget_secs`, `lifecycle.create_operation_lifetime_secs` and `lifecycle.publication_deadline_secs` 1 to
-86,400; `reclaim.steps` naming neither `fstrim` nor `stop_reclaim`, the startup steps not `fstrim`; `reclaim.trim_budget_ms` 1 to
+86,400, the last two at most `lifecycle.terminal_retention_secs`, since a caller repeats an operation under its key for that long; `reclaim.steps` naming neither `fstrim` nor `stop_reclaim`, the startup steps not `fstrim`; `reclaim.trim_budget_ms` 1 to
 2,000 (1,000); `cpu.templates` at most 32 distinct absolute files, refused on the simulated backend and, on
 Firecracker, without `vmm.firecracker.cpu_template_helper`; and the `[machine]` bounds. A check validates every shipped configuration
 against its binary ([operations/units-and-manifests.md](units-and-manifests.md)).

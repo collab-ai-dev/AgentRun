@@ -602,6 +602,20 @@ fn registered(
         );
     }
     let mut record = record_of(tx, name, &version)?;
+    if let Some(startup) = &request.startup
+        && !record
+            .startups
+            .iter()
+            .any(|held| held.artifact_id == startup.artifact_id)
+    {
+        return refuse(
+            Refusal::LifecycleConflict,
+            format!(
+                "artifact {} is registered with another checkpoint",
+                request.artifact_id
+            ),
+        );
+    }
     record.created = false;
     Ok(Some(record))
 }
@@ -702,6 +716,8 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         "published": published,
         "tools": (&tools.release, &tools.image.digest),
         "runtime": request.runtime,
+        // A version made with a guest's memory is no answer to a registration of its disk alone.
+        "with_memory": request.startup.is_some(),
     });
     let key = content_key(&identity.to_string());
     let same = Select::from(Table::Templates)

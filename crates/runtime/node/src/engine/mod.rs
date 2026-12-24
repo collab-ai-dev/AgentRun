@@ -339,12 +339,17 @@ impl<D: Driver> fmt::Debug for Engine<D> {
 }
 
 impl<D: Driver + 'static> Engine<D> {
-    /// Opens the node store with the engine's book over `settings`' ceiling.
+    /// Opens the node store with the engine's book over `settings`' ceiling. An ended row stays
+    /// as long as `settings` say.
     pub fn open_store(
         config: agentrun_node_store::StoreConfig,
         identity: agentrun_node_store::StoreIdentity,
         settings: &EngineSettings,
     ) -> Result<NodeStore> {
+        let config = agentrun_node_store::StoreConfig {
+            terminal_retention: settings.terminal_retention,
+            ..config
+        };
         NodeStore::open(
             config,
             identity,

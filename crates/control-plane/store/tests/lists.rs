@@ -21,6 +21,7 @@ fn copy(key: &str, state: &str) -> Row {
             Value::Null,
             state.into(),
             Value::Null,
+            Value::Int(1),
         ],
     )
     .unwrap()

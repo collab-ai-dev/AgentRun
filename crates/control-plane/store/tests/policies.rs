@@ -134,3 +134,37 @@ async fn a_ceiling_names_an_active_version() {
         .await
         .refused(400, "invalid_request");
 }
+
+#[tokio::test]
+async fn a_warm_profile_keeps_the_network_it_names() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let path = format!("/internal/v1/tenants/{t}/warm-profiles/p");
+    let set = async |network: Option<Value>| {
+        let mut body = json!({
+            "source": {"kind": "boot", "template": format!("{t}/a")}, "count": 1, "budget": 9
+        });
+        if let Some(network) = network {
+            body["network"] = network;
+        }
+        let stored = h.put(&path, API, body).await.expect(200)["network"].clone();
+        let snapshot = h.get("/internal/v1/tenants/policies/snapshot", API).await;
+        let snapshot = snapshot.expect(200);
+        assert_eq!(snapshot["warm_profiles"][0]["network"], stored);
+        (stored, snapshot["revision"].as_u64().unwrap())
+    };
+    let named = |server: &str| {
+        json!({
+            "egress_mode": "native", "adapter_profile_version": 1, "inspection": "packet",
+            "policy": {"restrictions": []}, "dns": {"servers": [{"address": server}]}
+        })
+    };
+    let (stored, first) = set(Some(named("192.0.2.1"))).await;
+    assert_eq!(stored["dns"]["servers"][0]["address"], "192.0.2.1");
+    assert_eq!(set(Some(named("192.0.2.1"))).await, (stored, first));
+    let (stored, second) = set(Some(named("192.0.2.2"))).await;
+    assert_eq!(stored["dns"]["servers"][0]["address"], "192.0.2.2");
+    let (stored, third) = set(None).await;
+    assert_eq!(stored, Value::Null);
+    assert!(first < second && second < third);
+}

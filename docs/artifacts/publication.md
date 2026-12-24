@@ -90,6 +90,8 @@ Before `send`, the node asks which of its object names have a `present` copy on 
 name's present copy or none) ([contracts/node-control.md](../contracts/node-control.md#node-to-cell-calls)). It uploads each name that has none as a new copy, and reuses the present copies of the rest.
 Copies from two concurrent publications of one name are both valid; the ready transition binds one,
 and the other, unreferenced, is collected ([artifacts/collection.md](collection.md#physical-copies)).
+An answered copy is neither uploaded nor looked at, so a row whose bytes are gone would give every later artifact the same hole: what the origin
+lost leaves `present` ([artifacts/collection.md](collection.md#copies-the-origin-lost)), and the next publication uploads it again.
 
 **A reader resolves an object's key from the root alone.** The root's `copies` names, for every object it references, the copy the publication
 stored or reused ([artifacts/formats.md](formats.md#publication-root)), and the ready transition binds exactly those copies. A restore that
@@ -234,7 +236,7 @@ or head names.
 
 | Event | Released |
 |---|---|
-| `ready` acknowledged | The job's row ends (kept `lifecycle.terminal_retention_secs`); the laid-out closure stays as the publication store's objects while referenced |
+| `ready` acknowledged: by the node's own commit, or by the admin worker's word (`ready` in the publication's request) once the store holds the artifact | The job's row ends (kept `lifecycle.terminal_retention_secs`); the laid-out closure stays as the publication store's objects while referenced. A published job that hears nothing for half that time ends by itself |
 | A kept copy goes | Its checkpoint directory and hold |
 | An origin holds the publication and disk pressure is high | Refetchable local copies ([node/disks/roots.md](../node/disks/roots.md#accounting-by-filesystem)) |
 | The artifact is released | Its record goes `deleting`; its origin node is asked to drop its row ([collection.md](collection.md#node-side-collection)); its copies go when the collector condemns and deletes them |

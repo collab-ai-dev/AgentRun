@@ -234,6 +234,14 @@ pub enum CollectorError {
         location: Location,
     },
 
+    #[snafu(display(
+        "the origin lists no copy and the store knows of some: this is another bucket or prefix, or all of it is gone"
+    ))]
+    EmptyOrigin {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the store call {step} failed"))]
     Store {
         step: &'static str,
@@ -259,7 +267,7 @@ impl ErrorExt for CollectorError {
             CollectorError::Origin { source, .. } => source.status_code(),
             CollectorError::Store { source, .. } => source.status_code(),
             CollectorError::TenureLost { .. } => StatusCode::Internal(InternalCode::Conflict),
-            CollectorError::OutOfOrder { .. } => {
+            CollectorError::OutOfOrder { .. } | CollectorError::EmptyOrigin { .. } => {
                 StatusCode::Internal(InternalCode::RemoteUnavailable)
             }
             CollectorError::ReadConfig { .. }

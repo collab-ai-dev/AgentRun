@@ -35,7 +35,7 @@ fn row(db: &Store, origin: &str, key: &str, object: &str, state: &str) {
         state.to_owned(),
     );
     db.call_blocking(Access::Write, &|tx| {
-        tx.insert(&super::row(&origin, &key, &object, None, &state)?)
+        tx.insert(&super::row(&origin, &key, &object, None, &state, 1)?)
     })
     .unwrap();
 }

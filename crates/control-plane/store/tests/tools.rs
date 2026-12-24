@@ -365,3 +365,56 @@ async fn a_registration_sent_again_answers_the_version_as_it_was_pinned() {
     assert_eq!(sent(2).await, (json!(2), json!(true), json!("r2")));
     assert_eq!(sent(3).await, (json!(2), json!(false), json!("r2")));
 }
+
+#[tokio::test]
+async fn a_version_registered_with_a_checkpoint_is_never_answered_as_another_of_its_disk() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let mut image = image("linux", "x86_64", "plain");
+    image["digest"] = json!(digest("drive"));
+    active(&h, "one", &[image], &[kernel("x86_64", None)]).await;
+    let disk = version(&t, 1, linux("x86_64"));
+    // The same disk under another artifact ID, and what is captured with it.
+    let of = |n: u128, startup: Option<&str>| {
+        let mut body = disk.clone();
+        body["artifact_id"] = json!(template_artifact(&t, n));
+        if let Some(startup) = startup {
+            let mut record = startup_record(&t, "base", startup)["startup"].clone();
+            record["tools_drive_digest"] = json!(digest("drive"));
+            body["startup"] = record;
+        }
+        body
+    };
+    let (a, b) = (
+        ready_startup(&h, &t, 11).await,
+        ready_startup(&h, &t, 12).await,
+    );
+    let register = async |body: Value| {
+        let reply = h.post(TEMPLATES, API, body).await;
+        let record = &reply.body;
+        let startups = record["startups"].as_array().cloned().unwrap_or_default();
+        let held = startups
+            .first()
+            .map(|s| s["artifact_id"].as_str().unwrap().to_owned());
+        (reply.status.as_u16(), record["version"].as_u64(), held)
+    };
+    assert_eq!(register(of(1, None)).await, (201, Some(1), None));
+    let with_a = of(2, Some(&a));
+    assert_eq!(register(with_a).await, (201, Some(2), Some(a.clone())));
+    let with_b = of(3, Some(&b));
+    let made = register(with_b.clone()).await;
+    assert_eq!(made, (201, Some(3), Some(b.clone())));
+    assert_eq!(register(with_b).await, (200, Some(3), Some(b)));
+    // Its ID with another checkpoint is another request, and the disk alone is version 1.
+    h.post(TEMPLATES, API, of(3, Some(&a)))
+        .await
+        .refused(409, "lifecycle_conflict");
+    assert_eq!(register(of(4, None)).await, (200, Some(1), None));
+
+    // With no plain version left, the disk alone is a new one and not a guest's memory.
+    h.delete(&format!("{TEMPLATES}/{t}/base?version=1"), API)
+        .await
+        .expect(200);
+    let (status, version, startup) = register(of(5, None)).await;
+    assert_eq!((status, startup), (201, None), "version {version:?}");
+}
