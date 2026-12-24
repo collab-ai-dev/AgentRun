@@ -17,7 +17,8 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
 use crate::create::Create;
-use crate::engine::{Outcome, Reason};
+use crate::delivered::Delivery;
+use crate::engine::{Reason, Sent, Unplaceable};
 
 /// The parts the callers are kept in: a table that grows stalls one part of it.
 const PARTS: usize = 64;
@@ -33,8 +34,24 @@ pub(crate) enum Left {
 
 #[derive(Debug)]
 struct Caller {
-    waiter: Option<oneshot::Sender<Outcome>>,
+    waiter: Option<oneshot::Sender<Delivery>>,
     left: bool,
+    /// The attempts that left for it, noted before each: what its answer names if the engine ends
+    /// before it could say.
+    sent: Vec<Sent>,
+    end: End,
+}
+
+/// What is known of a create's attempts, apart from its caller's answer.
+#[derive(Debug, Default)]
+enum End {
+    /// One may still make a sandbox, and nobody asked.
+    #[default]
+    Open,
+    /// One may still make a sandbox, and somebody waits to hear that none can.
+    Awaited(oneshot::Sender<()>),
+    /// What became of each is known.
+    Known,
 }
 
 /// What came in since the engine last took it.
@@ -91,7 +108,7 @@ impl Door {
     }
 
     /// Lets `create` in, or refuses it with nothing changed; the caller waits on the answer.
-    pub(crate) fn submit(&self, create: Create) -> Result<oneshot::Receiver<Outcome>, Reason> {
+    pub(crate) fn submit(&self, create: Create) -> Result<oneshot::Receiver<Delivery>, Reason> {
         let (operation, tenant) = (create.operation, create.tenant);
         let (sender, receiver) = oneshot::channel();
         {
@@ -115,6 +132,8 @@ impl Door {
                 Caller {
                     waiter: Some(sender),
                     left: false,
+                    sent: Vec::new(),
+                    end: End::Open,
                 },
             );
         }
@@ -136,6 +155,22 @@ impl Door {
         }
         self.desk.lock().came_in.left.push((operation, how));
         self.leaving.notify_one();
+    }
+
+    /// An attempt of `operation` is about to leave.
+    pub(crate) fn sending(&self, operation: OperationId, attempt: Sent) {
+        if let Some(caller) = self.part(operation).lock().get_mut(&operation) {
+            caller.sent.push(attempt);
+        }
+    }
+
+    /// The attempts that left for `operation`.
+    pub(crate) fn sent(&self, operation: OperationId) -> Vec<Sent> {
+        self.part(operation)
+            .lock()
+            .get(&operation)
+            .map(|caller| caller.sent.clone())
+            .unwrap_or_default()
     }
 
     /// Whether the caller of `operation` left: nothing more is sent for it.
@@ -177,16 +212,52 @@ impl Door {
         }
     }
 
-    /// Answers the caller of `operation`. The operation stays known until it is forgotten.
-    pub(crate) fn settle(&self, operation: OperationId, outcome: Outcome) {
+    /// Answers the caller of `operation`. The operation stays known until it is forgotten. A
+    /// sandbox whose caller is gone is a stray: the outcome says so as it is dropped, here or
+    /// unread in the caller's channel, and under no lock.
+    pub(crate) fn settle(&self, operation: OperationId, outcome: Delivery, ended: bool) {
         let waiter = self
             .part(operation)
             .lock()
             .get_mut(&operation)
-            .and_then(|caller| caller.waiter.take());
-        if let Some(waiter) = waiter {
-            let _ = waiter.send(outcome);
+            .and_then(|caller| {
+                caller.sent = Vec::new();
+                caller.waiter.take()
+            });
+        match waiter {
+            Some(waiter) => drop(waiter.send(outcome)),
+            None => drop(outcome),
         }
+        if ended {
+            self.ended(operation);
+        }
+    }
+
+    /// What became of every attempt of `operation` is known.
+    pub(crate) fn ended(&self, operation: OperationId) {
+        if let Some(caller) = self.part(operation).lock().get_mut(&operation)
+            && let End::Awaited(waiter) = std::mem::replace(&mut caller.end, End::Known)
+        {
+            let _ = waiter.send(());
+        }
+    }
+
+    /// Tells when what became of every attempt of `operation` is known; none where it is, or
+    /// where nothing is known of the operation. One party asks.
+    pub(crate) fn end_of(&self, operation: OperationId) -> Option<oneshot::Receiver<()>> {
+        let mut callers = self.part(operation).lock();
+        let caller = callers.get_mut(&operation)?;
+        if matches!(caller.end, End::Known) {
+            return None;
+        }
+        let (sender, receiver) = oneshot::channel();
+        caller.end = End::Awaited(sender);
+        Some(receiver)
+    }
+
+    /// Whether the engine ended: nothing is known here any more.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Forgets operations: their IDs name nothing any more.
@@ -196,12 +267,17 @@ impl Door {
         }
     }
 
-    /// The engine ended: nobody is let in any more, and whoever waits is told so.
+    /// The engine ended: nobody is let in any more, and whoever waits is told what left for it.
+    /// A node may be building any of that: such a create is not one to try again.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
         for part in &self.callers {
-            // Dropping a waiter tells its caller.
-            drop(std::mem::take(&mut *part.lock()));
+            let callers = std::mem::take(&mut *part.lock());
+            for caller in callers.into_values() {
+                if let Some(waiter) = caller.waiter {
+                    let _ = waiter.send(Err(Unplaceable::stopped(caller.sent)));
+                }
+            }
         }
     }
 }

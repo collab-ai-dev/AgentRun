@@ -65,7 +65,52 @@ impl Harness {
         self.engine.take_chosen(&mut ctx, UnixMs(now))
     }
 
-    fn result(&mut self, result: DispatchResult, now: u64) -> Vec<Effect> {
+    /// The sandbox an attempt of `op` names at `node`.
+    fn derived(&self, op: OperationId, node: &NodeKey) -> SandboxId {
+        let tag = self
+            .view
+            .inventory(node)
+            .map_or(sandbox().tag(), |inventory| inventory.tag);
+        SandboxId::create_attempt(tenant(0), op, node.incarnation, tag)
+    }
+
+    /// `reply` as the node at `node` gives it: [`sandbox`] stands for the one it was asked for.
+    fn own(&self, node: &NodeKey, reply: &mut wire::CreateReply) {
+        let operation = convert::reply_operation(reply).unwrap();
+        let Some(
+            wire::create_reply::Outcome::Ready(accepted)
+            | wire::create_reply::Outcome::Creating(accepted),
+        ) = &mut reply.outcome
+        else {
+            return;
+        };
+        if accepted.sandbox_id == sandbox().to_string() {
+            accepted.sandbox_id = self.derived(operation, node).to_string();
+        }
+    }
+
+    fn result(&mut self, mut result: DispatchResult, now: u64) -> Vec<Effect> {
+        match &mut result {
+            DispatchResult::Direct {
+                node,
+                outcome: CallOutcome::Answered(reply),
+                ..
+            }
+            | DispatchResult::Tickets {
+                outcome: TicketsOutcome::Committed { node, reply, .. },
+                ..
+            } => self.own(node, reply),
+            DispatchResult::Tickets {
+                outcome:
+                    TicketsOutcome::Redeemed {
+                        offer,
+                        outcome: CallOutcome::Answered(reply),
+                        ..
+                    },
+                ..
+            } => self.own(&offer.node, reply),
+            _ => {}
+        }
         let mut ctx = Context {
             view: &mut self.view,
             board: &self.board,
@@ -76,7 +121,16 @@ impl Harness {
         self.engine.take_chosen(&mut ctx, UnixMs(now))
     }
 
-    fn event(&mut self, event: NodeEvent, now: u64) -> Vec<Effect> {
+    fn event(&mut self, mut event: NodeEvent, now: u64) -> Vec<Effect> {
+        match &mut event {
+            NodeEvent::Settled { node, reply }
+            | NodeEvent::Query {
+                node,
+                answer: Ok(Some(reply)),
+                ..
+            } => self.own(node, reply),
+            _ => {}
+        }
         let mut ctx = Context {
             view: &mut self.view,
             board: &self.board,
@@ -105,6 +159,7 @@ impl Harness {
     }
 }
 
+/// Stands for the sandbox a node was asked for.
 fn sandbox() -> SandboxId {
     SandboxId::new(tenant(0), 7, NodeTag::parse("node0001").unwrap())
 }
@@ -268,7 +323,7 @@ fn a_create_is_placed_directly_and_its_charge_settles_with_the_report() {
         panic!("not placed: {effects:?}");
     };
     assert_eq!(placed.node, node);
-    assert_eq!(placed.sandbox, sandbox());
+    assert_eq!(placed.sandbox, harness.derived(op, &placed.node));
     assert_eq!(harness.engine.state(op), Some(OperationState::Ready));
     assert_eq!(
         harness.engine.fairness().charge_phase(op),
@@ -494,7 +549,9 @@ fn a_stock_build_waits_for_no_room_where_a_caller_s_create_does() {
     let ended: Vec<OperationId> = effects
         .iter()
         .filter_map(|effect| match effect {
-            Effect::Settle { operation, outcome } => {
+            Effect::Settle {
+                operation, outcome, ..
+            } => {
                 assert_eq!(outcome.as_ref().unwrap_err().reason, DECLINED);
                 Some(*operation)
             }
@@ -636,7 +693,7 @@ fn a_ticket_names_the_stock_that_may_serve_its_create_and_an_offer_of_it_is_take
     let Some(Ok(placed)) = settled(&effects) else {
         panic!("not placed: {effects:?}");
     };
-    assert!(placed.from_stock);
+    assert_eq!(placed.born, Born::Stock);
     assert_eq!(placed.sandbox, idle());
     assert_eq!(placed.node, node);
     assert_eq!(harness.engine.state(op), Some(OperationState::Ready));
@@ -722,7 +779,7 @@ fn a_take_whose_answer_never_came_is_asked_about_and_its_ambiguous_end_names_the
         panic!("placed: {effects:?}");
     };
     assert_eq!(why.reason, Reason::Unplaced(Unplaced::OutcomeAmbiguous));
-    assert_eq!(why.taken, [idle()]);
+    assert_eq!(why.sandboxes, [idle()]);
     assert_eq!(why.attempts, [node]);
 }
 
@@ -1025,6 +1082,109 @@ fn an_unknown_outcome_is_asked_about_and_settled_by_the_answer() {
     );
     assert!(matches!(settled(&effects), Some(Ok(_))));
     assert_eq!(harness.engine.state(op), Some(OperationState::Ready));
+}
+
+/// `reply` with `sandbox` in place of the one it names.
+fn naming(mut reply: wire::CreateReply, sandbox: SandboxId) -> wire::CreateReply {
+    if let Some(
+        wire::create_reply::Outcome::Ready(accepted)
+        | wire::create_reply::Outcome::Creating(accepted),
+    ) = &mut reply.outcome
+    {
+        accepted.sandbox_id = sandbox.to_string();
+    }
+    reply
+}
+
+#[test]
+fn a_node_that_names_another_sandbox_places_nothing_and_has_none_killed() {
+    let op = operation(1);
+    let tag = NodeTag::parse("node0001").unwrap();
+    let older = SandboxId::new(tenant(0), 99, tag);
+    let foreign = SandboxId::new(tenant(1), 99, tag);
+    for named in [older, foreign] {
+        for ready in [true, false] {
+            let mut harness = Harness::new(2);
+            harness.engine.submit(request(1, 64), UnixMs(0)).unwrap();
+            let (_, dispatch, node, _) = try_create(&harness.round(10));
+            let answered_before = PLACEMENT_METRICS.foreign_answers_total.get(());
+            let reply = naming(accepted(op, ready, 3), named);
+            let mut effects = harness.result(answered(op, dispatch, node.clone(), reply), 20);
+            assert_eq!(
+                harness.engine.state(op),
+                Some(OperationState::Indeterminate)
+            );
+            // Asked again, the node repeats itself: that is no answer either.
+            for (at, ready) in [(1_100, true), (2_200, false)] {
+                effects.extend(harness.round(at));
+                let answer = Ok(Some(naming(accepted(op, ready, 3), named)));
+                let event = NodeEvent::Query {
+                    node: node.clone(),
+                    operation: op,
+                    answer,
+                };
+                effects.extend(harness.event(event, at));
+            }
+            assert!(settled(&effects).is_none(), "{effects:?}");
+            let killed = |effect: &Effect| matches!(effect, Effect::Stray { .. });
+            assert!(!effects.iter().any(killed), "{effects:?}");
+            assert!(PLACEMENT_METRICS.foreign_answers_total.get(()) >= answered_before + 3);
+
+            // Its end names the sandbox the attempt derived, never the one the node named.
+            harness.engine.expire(op, UnixMs(3_000));
+            let effects = harness.round(3_000);
+            let Some(Err(why)) = settled(&effects) else {
+                panic!("not refused: {effects:?}");
+            };
+            assert_eq!(why.reason, Reason::Unplaced(Unplaced::OutcomeAmbiguous));
+            assert_eq!(why.sandboxes, [harness.derived(op, &node)]);
+            assert!(why.unnamed.is_empty());
+        }
+    }
+}
+
+#[test]
+fn an_offer_of_stock_hands_over_the_sandbox_it_named_and_no_other() {
+    let mut harness = lone_ticketing();
+    let op = operation(1);
+    harness
+        .engine
+        .submit(takes_stock(1, "k1"), UnixMs(0))
+        .unwrap();
+    let (dispatch, tickets, _) = tickets_of(&harness.round(10));
+    let node = tickets[0].parts().node.clone();
+    let other = SandboxId::new(tenant(0), 78, idle().tag());
+    let reply = CallOutcome::Answered(naming(accepted(op, true, 5), other));
+    let effects = harness.result(took(op, dispatch, &node, reply), 20);
+    assert!(settled(&effects).is_none(), "{effects:?}");
+    assert_eq!(
+        harness.engine.state(op),
+        Some(OperationState::Indeterminate)
+    );
+}
+
+#[test]
+fn a_late_answer_of_a_forgotten_create_is_a_stray_only_where_the_id_is_the_operation_s() {
+    let mut harness = Harness::new(1);
+    let op = operation(9);
+    let node = harness.view.attached().next().unwrap().clone();
+    let settled = |reply| NodeEvent::Settled {
+        node: node.clone(),
+        reply,
+    };
+    let own = harness.derived(op, &node);
+    let effects = harness.event(settled(accepted(op, true, 3)), 10);
+    let strays = |effects: &[Effect]| -> Vec<SandboxId> {
+        let sandbox = |effect: &Effect| match effect {
+            Effect::Stray { sandbox, .. } => Some(*sandbox),
+            _ => None,
+        };
+        effects.iter().filter_map(sandbox).collect()
+    };
+    assert_eq!(strays(&effects), [own]);
+    let other = SandboxId::new(own.tenant(), 99, own.tag());
+    let effects = harness.event(settled(naming(accepted(op, true, 3), other)), 20);
+    assert!(strays(&effects).is_empty(), "{effects:?}");
 }
 
 #[test]
@@ -1664,9 +1824,8 @@ fn only_a_create_that_left_no_sandbox_gives_its_quota_charge_back() {
         (ambiguous, false, false),
     ] {
         let why = Unplaceable {
-            reason,
             attempts: attempted.then(|| node.clone()).into_iter().collect(),
-            taken: Vec::new(),
+            ..Unplaceable::before_any_attempt(reason)
         };
         assert_eq!(why.leaves_no_sandbox(), left_none, "{why:?}");
     }
@@ -2108,6 +2267,8 @@ fn a_create_on_a_node_that_left_goes_on_and_leaves_no_charge() {
                     harness.reports(&node, 100 + now, 0, now, false);
                     placed.insert(op);
                 }
+                // What became of the one at the node that left.
+                Effect::Ended { operation: op } => assert!(placed.contains(&op)),
                 other => panic!("{other:?}"),
             }
         }
@@ -3343,6 +3504,50 @@ fn a_create_back_in_the_queue_wakes_a_round_only_where_something_changed() {
     harness.event(says(&node, op, None), 60);
     assert_eq!(harness.engine.state(op), Some(OperationState::Queued));
     assert!(harness.engine.take_wake());
+}
+
+/// Whether an answered create is told to have no attempt left in doubt: with its answer, or later.
+fn all_ended(effects: &[Effect], op: OperationId) -> Option<bool> {
+    effects.iter().rev().find_map(|effect| match effect {
+        Effect::Settle {
+            operation, ended, ..
+        } if *operation == op => Some(*ended),
+        Effect::Ended { operation } if *operation == op => Some(true),
+        _ => None,
+    })
+}
+
+/// Whoever holds something for a create hears when nothing it sent is in doubt any more: with its
+/// answer where nothing is, else once each attempt's end is known, and once.
+#[test]
+fn the_end_of_the_last_attempt_in_doubt_is_told_once() {
+    // Cancelled in the queue; placed; refused for good.
+    let mut harness = Harness::new(2);
+    harness.engine.submit(request(1, 64), UnixMs(0)).unwrap();
+    harness.engine.cancel(operation(1), UnixMs(1));
+    let effects = harness.engine.take_effects();
+    assert_eq!(all_ended(&effects, operation(1)), Some(true));
+    let (op, dispatch, node) = harness.sends(2, 10);
+    let effects = harness.result(answered(op, dispatch, node, accepted(op, true, 1)), 20);
+    assert_eq!(all_ended(&effects, op), Some(true));
+
+    // Its caller leaves while the call is out: told when the node said what became of it, the
+    // late sandbox being a stray to kill.
+    for says_what in [
+        accepted(operation(3), true, 1),
+        host_fault(operation(3)),
+        rejected(operation(3), RejectionCode::CapacityUnavailable),
+    ] {
+        let mut harness = Harness::new(2);
+        let (op, dispatch, node) = harness.sends(3, 10);
+        harness.engine.cancel(op, UnixMs(20));
+        let effects = harness.engine.take_effects();
+        assert_eq!(all_ended(&effects, op), Some(false));
+        assert_eq!(all_ended(&harness.round(30), op), None);
+        let effects = harness.result(answered(op, dispatch, node, says_what), 40);
+        assert_eq!(all_ended(&effects, op), Some(true));
+        assert_eq!(all_ended(&harness.round(50), op), None);
+    }
 }
 
 /// An operation that ended in doubt keeps its attempt; what its node says later ends the charge

@@ -52,6 +52,8 @@ fn another_tenant_s_sandbox_is_absent() {
         refused.public_code(OperationKind::Other),
         PublicCode::NotFound
     );
+    // Nor does a create sign one for it, whatever its node answered.
+    assert!(issuer().first(other, sandbox()).is_err());
 }
 
 #[test]
@@ -111,7 +113,7 @@ fn an_ingress_ticket_names_its_url_and_port() {
 
 #[test]
 fn the_first_ticket_of_a_create() {
-    let first = issuer().first(sandbox());
+    let first = issuer().first(tenant(), sandbox()).unwrap();
     assert!(first.token.starts_with("atk1."));
     assert_eq!(first.expires_at_ms, NOW_MS + 300_000);
 }

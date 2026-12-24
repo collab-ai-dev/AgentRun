@@ -26,6 +26,10 @@
 //! disposition, at 250 ms, 1 s and the later of 3 s and its budget and 1 s, with at most 64
 //! searches at once; a sandbox the node says it took is killed as a stray of the operation.
 //!
+//! What a node hands over passes the [fence](crate::fence): a sandbox that is not the caller's, or
+//! not of that node, is left alone, and one that is of no use is killed. Either way the create
+//! goes on under an operation of its own, and no other node is asked for the take's.
+//!
 //! A take seeds its own replacement at once, on a task of its own under an operation derived from
 //! the take's, so a burst of creates is not left with what the warm controller builds a round or
 //! two later. What the nodes last reported may not show a take or a refill of the last 5 s, so
@@ -39,16 +43,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentrun_api::models as public;
-use agentrun_cp_placement::engine::StockTake;
+use agentrun_cp_placement::delivered::Delivered;
+use agentrun_cp_placement::engine::{Born, Placed, StockTake};
 use agentrun_cp_placement::metrics::{PLACEMENT_METRICS, Take};
 use agentrun_cp_placement::takes::{Reservation, TakeAnswer};
+use agentrun_cp_placement::worker::Strays;
 use agentrun_domain::{GuestNetworkShape, SandboxClass, SandboxLimits, Size, StartDigest};
 use agentrun_domain::{WarmKey, WarmScope};
 use agentrun_error::PublicCode;
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::path::InternalPath;
-use agentrun_scheduling::{NodeKey, StockKey, VirtRequirement, WarmKeyText};
+use agentrun_scheduling::{AdmissionGeneration, NodeKey, StockKey, VirtRequirement, WarmKeyText};
 use ahash::AHashMap;
 use http::Method;
 use parking_lot::Mutex;
@@ -57,6 +63,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use super::{CreateBoundary, Start, invalid};
 use crate::answer::same_shape;
 use crate::error::{ApiError, Result};
+use crate::fence::{self, Asked};
+use crate::metrics::NodeAnswerLabel;
 use crate::nodes::NodeClient;
 use crate::placement::Placer;
 use crate::policy::{PolicyHolder, TenantCaller};
@@ -118,8 +126,8 @@ pub(crate) enum TakeEnd {
     Taken(Box<public::Sandbox>),
     /// No node took one: nothing runs of the take.
     NotTaken,
-    /// A node was sent the take and did not answer: it may hold a sandbox of the take's
-    /// operation, which a search looks for and kills.
+    /// A node was sent the take and did not answer, or its answer cannot be used: it may hold a
+    /// sandbox of the take's operation, which is looked for and killed.
     Unanswered,
     /// A node forbids the caller what it asks: so would every node, of the create too.
     Forbidden(ApiError),
@@ -155,8 +163,16 @@ impl TakePlan {
 
 /// What a node answered to a take sent to it.
 enum Handed {
-    /// Its answer.
-    Answer(Box<crate::nodes::NodeAnswer<internal::NodeTakeResponse>>),
+    /// A sandbox of the caller's and of the node's, which is killed there unless it is accepted,
+    /// and its record.
+    Taken(Delivered, Box<internal::NodeSandboxRecord>),
+    /// It has none to give.
+    NoneTaken(
+        internal::NodeTakeOutcome,
+        Option<Box<internal::InternalError>>,
+    ),
+    /// It handed over a sandbox that is not the caller's, or not its own.
+    Foreign,
     /// It refused, or the take never reached it: it took nothing.
     Refused,
     /// The take's time was over before it was sent: it took nothing.
@@ -207,6 +223,7 @@ pub(crate) async fn settle_lost_take(
     nodes: &crate::nodes::NodeTable,
     client: &NodeClient,
     node: &crate::nodes::NodeEntry,
+    tenant: TenantId,
     operation: OperationId,
     looks: [Duration; 3],
 ) -> LostTake {
@@ -243,12 +260,23 @@ pub(crate) async fn settle_lost_take(
         else {
             return LostTake::NotTaken;
         };
+        let asked = Asked {
+            tenant,
+            operation,
+            born: Born::Stock,
+            node,
+        };
+        if let Err(field) = fence::own(&asked, sandbox) {
+            let sandbox = sandbox.to_string();
+            fence::refused(&asked, NodeAnswerLabel::Foreign, field, &sandbox);
+            return LostTake::NotTaken;
+        }
         let key = agentrun_scheduling::NodeKey::new(
             node.node_id.clone(),
             agentrun_identity::InstanceId::from_uuid(node.instance),
         );
         tracing::info!(%operation, %sandbox, "a take's answer never came; the sandbox it took is killed");
-        crate::placement::StrayReaper::kill(
+        let killed = crate::placement::StrayReaper::kill(
             nodes,
             client,
             &key,
@@ -257,7 +285,11 @@ pub(crate) async fn settle_lost_take(
             Duration::from_millis(200),
         )
         .await;
-        return LostTake::Killed(sandbox);
+        return if killed.is_over() {
+            LostTake::Killed(sandbox)
+        } else {
+            LostTake::Unsettled
+        };
     }
     tracing::warn!(%operation, node = %node.node_id, "a lost take was not found settled; its sandbox is left to its TTL");
     LostTake::Unsettled
@@ -365,7 +397,7 @@ const FROZEN_SUFFIX: &str = ":frozen";
 
 /// What a create's warm stock reads: the replica's policy snapshot (the profiles), the node
 /// client a take, a listing and a kill go through, and the replica's own takes and refills.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WarmParts {
     /// The policy snapshot.
     pub policies: Arc<PolicyHolder>,
@@ -373,6 +405,16 @@ pub struct WarmParts {
     pub client: Arc<NodeClient>,
     /// The takes this replica made and the refills they started.
     pub refills: Arc<Refills>,
+    /// Who kills a sandbox a take was given and nobody accepted.
+    pub strays: Arc<dyn Strays>,
+}
+
+impl std::fmt::Debug for WarmParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WarmParts")
+            .field("refills", &self.refills)
+            .finish_non_exhaustive()
+    }
 }
 
 /// How a create runs: an ordinary create, or a build of stock under the warm controller's
@@ -1213,7 +1255,8 @@ impl CreateBoundary {
         plan: &TakePlan,
         wait: Duration,
     ) -> Option<TakeEnd> {
-        let client = self.warm.as_ref()?.client.clone();
+        let warm = self.warm.as_ref()?;
+        let client = Arc::clone(&warm.client);
         let keys = &plan.keys;
         let operation = OperationId::from_uuid(plan.take.operation_id);
         let deadline = tokio::time::Instant::now() + take_wait(wait, plan.hook);
@@ -1259,7 +1302,9 @@ impl CreateBoundary {
                 nodes: Arc::clone(&self.nodes),
                 client: Arc::clone(&client),
                 placer: Arc::clone(&self.placer),
+                strays: Arc::clone(&warm.strays),
                 node: Arc::clone(&node),
+                tenant: caller.tenant,
                 operation,
                 reserved,
                 take: internal::NodeTakeRequest {
@@ -1272,8 +1317,13 @@ impl CreateBoundary {
                 },
                 deadline,
             };
-            let answer = match handed_over(ask).await {
-                Handed::Answer(answer) => answer,
+            let (taken, record) = match handed_over(ask).await {
+                Handed::Taken(taken, record) => (taken, record),
+                Handed::NoneTaken(outcome, error) => {
+                    tracing::debug!(node = %node.node_id, ?outcome, ?error,
+                        "a take's node took no stock");
+                    continue;
+                }
                 Handed::Refused => {
                     tracing::debug!(node = %node.node_id, "a take's node refused it");
                     continue;
@@ -1282,39 +1332,35 @@ impl CreateBoundary {
                 Handed::Forbidden(error) => return Some(TakeEnd::Forbidden(error)),
                 // Asked of another node, or of this one's other stock, the take could end with
                 // two sandboxes of one operation.
-                Handed::Unanswered => {
-                    tracing::debug!(node = %node.node_id, "a take's node did not answer");
+                Handed::Unanswered | Handed::Foreign => {
+                    tracing::debug!(node = %node.node_id, "a take's node gave no answer to use");
                     return Some(TakeEnd::Unanswered);
                 }
             };
-            let outcome = answer.body.outcome;
-            let refused = answer.body.error.clone();
-            let Some(record) = answer
-                .body
-                .sandbox
-                .filter(|_| outcome == internal::NodeTakeOutcome::Taken)
-            else {
-                tracing::debug!(node = %node.node_id, ?outcome, error = ?refused,
-                    "a take's node took no stock");
-                continue;
+            let sandbox = taken.sandbox;
+            let asked = Asked {
+                tenant: caller.tenant,
+                operation,
+                born: Born::Stock,
+                node: &node,
             };
-            if record.tenant_id != caller.tenant.as_str() {
-                continue;
-            }
-            self.owner.publish(&node, &record);
-            self.seed_refill(caller, profile, keys, tier.text, reported, operation);
-            let Ok(mut sandbox) = crate::convert::record(&record, Some(&node.data_plane_address))
-            else {
-                continue;
-            };
-            let Ok(id) = SandboxId::parse(&record.sandbox_id) else {
-                continue;
-            };
-            let ticket = self.tickets.first(id);
-            sandbox.served_from = Some(public::ServedFrom::Warm);
-            sandbox.connect_ticket = Some(ticket.token);
-            sandbox.ticket_expires_at = Some(ticket.expires_at_ms);
-            return Some(TakeEnd::Taken(Box::new(sandbox)));
+            // Dropped before it is accepted, the sandbox is killed at its node.
+            return Some(
+                match self.answered(caller, &asked, sandbox, &record, public::ServedFrom::Warm) {
+                    Ok(answer) => {
+                        taken.accept();
+                        self.seed_refill(caller, profile, keys, tier.text, reported, operation);
+                        TakeEnd::Taken(Box::new(answer))
+                    }
+                    Err(error)
+                        if error.public_code(agentrun_error::OperationKind::Create)
+                            == PublicCode::Forbidden =>
+                    {
+                        TakeEnd::Forbidden(error.with_sandbox_ids(vec![sandbox]))
+                    }
+                    Err(_) => TakeEnd::Unanswered,
+                },
+            );
         }
         None
     }
@@ -1418,7 +1464,9 @@ struct Ask {
     nodes: Arc<crate::nodes::NodeTable>,
     client: Arc<NodeClient>,
     placer: Arc<dyn Placer>,
+    strays: Arc<dyn Strays>,
     node: Arc<crate::nodes::NodeEntry>,
+    tenant: TenantId,
     operation: OperationId,
     reserved: Reservation,
     /// The take; each sending says for how long.
@@ -1449,7 +1497,7 @@ fn said(answer: &Result<crate::nodes::NodeAnswer<internal::NodeTakeResponse>>) -
 
 /// Sends a take to its node on a task of its own, so the take outlives its caller: a take is never
 /// cancelled at its node, since from its exchange the sandbox is the caller's. Where the caller
-/// left before the answer came, nobody receives it, and the sandbox the take took is killed.
+/// left, before the answer came or before it read it, the sandbox the take took is killed.
 /// Where no answer came (a transport error or a timeout, not a refusal), the take is looked for
 /// at its node, and a sandbox it took is killed.
 async fn handed_over(ask: Ask) -> Handed {
@@ -1459,7 +1507,9 @@ async fn handed_over(ask: Ask) -> Handed {
             nodes,
             client,
             placer,
+            strays,
             node,
+            tenant,
             operation,
             reserved,
             mut take,
@@ -1509,7 +1559,15 @@ async fn handed_over(ask: Ask) -> Handed {
             Err(error) if error.is_unreachable() && !error.never_began() => {
                 // The caller hears of no answer at once; the take is settled meanwhile.
                 drop(answer);
-                settle_lost_take(&nodes, &client, &node, operation, lost_looks(budget)).await;
+                settle_lost_take(
+                    &nodes,
+                    &client,
+                    &node,
+                    tenant,
+                    operation,
+                    lost_looks(budget),
+                )
+                .await;
                 return;
             }
             // A refusal, or a take that never left: the node took nothing.
@@ -1527,34 +1585,57 @@ async fn handed_over(ask: Ask) -> Handed {
                 return;
             }
         };
-        let Err(Handed::Answer(unreceived)) = answer.send(Handed::Answer(Box::new(taken))) else {
-            return;
-        };
-        // The caller went away: what the take took is a stray of its operation.
-        let Some(sandbox) = unreceived
-            .body
-            .sandbox
-            .filter(|_| unreceived.body.outcome == internal::NodeTakeOutcome::Taken)
-            .and_then(|record| SandboxId::parse(&record.sandbox_id).ok())
-        else {
-            return;
-        };
-        let key = agentrun_scheduling::NodeKey::new(
-            node.node_id.clone(),
-            agentrun_identity::InstanceId::from_uuid(node.instance),
-        );
-        tracing::info!(%operation, %sandbox, "a take's caller went away; the sandbox it took is killed");
-        crate::placement::StrayReaper::kill(
-            &nodes,
-            &client,
-            &key,
-            operation,
-            sandbox,
-            Duration::from_millis(200),
-        )
-        .await;
+        // What nobody receives is dropped, and killed as it is.
+        drop(answer.send(handed(&strays, &node, tenant, operation, taken.body)));
     });
     received.await.unwrap_or(Handed::Unanswered)
+}
+
+/// What `node` handed over with its answer to the take of `operation`.
+fn handed(
+    strays: &Arc<dyn Strays>,
+    node: &crate::nodes::NodeEntry,
+    tenant: TenantId,
+    operation: OperationId,
+    answer: internal::NodeTakeResponse,
+) -> Handed {
+    let record = answer
+        .sandbox
+        .filter(|_| answer.outcome == internal::NodeTakeOutcome::Taken);
+    let Some(record) = record else {
+        return Handed::NoneTaken(answer.outcome, answer.error.map(Box::new));
+    };
+    let asked = Asked {
+        tenant,
+        operation,
+        born: Born::Stock,
+        node,
+    };
+    let sandbox = SandboxId::parse(&record.sandbox_id)
+        .map_err(|_| "sandbox_id")
+        .and_then(|sandbox| fence::own(&asked, sandbox).map(|()| sandbox));
+    let sandbox = match sandbox {
+        Ok(sandbox) => sandbox,
+        Err(field) => {
+            fence::refused(&asked, NodeAnswerLabel::Foreign, field, &record.sandbox_id);
+            return Handed::Foreign;
+        }
+    };
+    let placed = Placed {
+        operation,
+        node: NodeKey::new(
+            node.node_id.clone(),
+            agentrun_identity::InstanceId::from_uuid(node.instance),
+        ),
+        sandbox,
+        record: Vec::new(),
+        generation: AdmissionGeneration::FIRST,
+        born: Born::Stock,
+    };
+    Handed::Taken(
+        Delivered::new(placed, Some(Arc::clone(strays))),
+        Box::new(record),
+    )
 }
 
 fn kill_outcome(outcome: internal::NodeWarmKillOutcome) -> internal::WarmStockKillOutcome {

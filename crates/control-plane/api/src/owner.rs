@@ -163,7 +163,8 @@ pub fn entry_of(node: &NodeEntry, record: &NodeSandboxRecord) -> Option<Entry> {
         sandbox_id: record.sandbox_id.clone(),
         data_plane_address: node.data_plane_address.clone(),
         state,
-        warm: record.warm_key.as_ref().map(|_| Warm::Taken),
+        // A node's row names its stock key until a take hands it over.
+        warm: record.warm_key.as_ref().map(|_| Warm::Idle),
         version: Version {
             tenancy: record.tenancy.parse().ok()?,
             owner: Owner {

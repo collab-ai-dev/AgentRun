@@ -6,9 +6,9 @@
 //! travel in the start), resolves the template and the network selection, computes the node budget
 //! (`timeout` less the time spent less the return margin), and hands the placement step the
 //! encoded start. A ready sandbox is published to the directory and answered `201` with its first
-//! connect ticket; a failed create names every attempt it dispatched (`sandbox_ids`, from the
-//! placement step's attempt ledger), and an attempt whose outcome is unknown makes it
-//! `create_outcome_ambiguous`. A tenant with an approximate quota acquires its charge before the
+//! connect ticket, once the node's answer passed the [fence](crate::fence); a failed create names
+//! every attempt it dispatched (`sandbox_ids`, from the placement step's attempt ledger), and an
+//! attempt whose outcome is unknown makes it `create_outcome_ambiguous`. A tenant with an approximate quota acquires its charge before the
 //! create is queued ([`QuotaGate`]).
 //!
 //! An ordinary create writes nothing to the control store.
@@ -18,7 +18,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_api::models as public;
-use agentrun_cp_placement::engine::{CreateKind, PlaceRequest, Reason};
+use agentrun_cp_placement::delivered::Delivered;
+use agentrun_cp_placement::engine::{Born, CreateKind, PlaceRequest, Reason, Unplaceable};
 use agentrun_cp_placement::nodes::NodeList;
 use agentrun_domain::{Budget, ReturnMargin, TemplatePin};
 use agentrun_error::{Condition, PublicCode};
@@ -26,22 +27,25 @@ use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::path::InternalPath;
 use agentrun_scheduling::{
-    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, NodeKey, PlacementConstraints,
-    ResourceMeaning, ResourceVector, RestoreFormat, SANDBOX, TemplateDistance, UnixMs, Unplaced,
-    VCPU, standard_catalog,
+    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, PlacementConstraints, ResourceMeaning,
+    ResourceVector, RestoreFormat, SANDBOX, TemplateDistance, UnixMs, Unplaced, VCPU,
+    standard_catalog,
 };
 
 use crate::answer::same_shape;
+use crate::auth::Auth;
 use crate::catalog::Catalog;
 use crate::clock::Clock;
 use crate::config::{ClassLimits, class_rank};
 use crate::convert;
 use crate::error::{ApiError, Result};
+use crate::fence::{self, Asked};
+use crate::metrics::NodeAnswerLabel;
 use crate::nodes::NodeTable;
 use crate::owner::OwnerResolution;
 use crate::placement::Placer;
 use crate::policy::TenantCaller;
-use crate::quota::QuotaGate;
+use crate::quota::{Charged, QuotaGate};
 use crate::tickets::TicketIssue;
 
 #[path = "warm.rs"]
@@ -301,6 +305,9 @@ pub struct CreateSettings {
     pub resizable_vcpus_max: u32,
     /// Each class's limits per vCPU.
     pub classes: BTreeMap<String, ClassLimits>,
+    /// How far a node's clock may be from this replica's: how long past its budget a create may
+    /// still start at a node.
+    pub clock_skew_allowance: Duration,
 }
 
 /// The deployment's default network: native egress, adapter profile 1, `http_tls_sni`
@@ -350,6 +357,9 @@ pub struct CreateBoundary {
     tickets: Arc<TicketIssue>,
     clock: Arc<dyn Clock>,
     meanings: BTreeMap<String, ResourceMeaning>,
+    /// What a caller's credential is looked at against once more before its answer; none looks
+    /// no more.
+    auth: Option<Arc<Auth>>,
     /// The warm profiles and the node client a take reads and sends; none takes nothing.
     warm: Option<warm::WarmParts>,
 }
@@ -385,8 +395,16 @@ impl CreateBoundary {
             tickets,
             clock,
             meanings,
+            auth: None,
             warm: None,
         })
+    }
+
+    /// The boundary that looks at a caller's credential once more, in `auth`, before it answers a
+    /// ticket: a revocation that came while the create ran holds.
+    pub fn with_auth(mut self, auth: Arc<Auth>) -> Self {
+        self.auth = Some(auth);
+        self
     }
 
     /// The placement step.
@@ -587,33 +605,44 @@ impl CreateBoundary {
             workload: encoded,
             kind,
         };
-        let charge = self.quota.acquire(caller.tenant, &caller.policy).await?;
+        let runs_for = place.not_after.0.saturating_sub(self.clock.unix_ms());
+        let charge = Charged::new(
+            Arc::clone(&self.quota),
+            Arc::clone(&self.placer),
+            operation,
+            tokio::time::Instant::now()
+                + Duration::from_millis(runs_for)
+                + self.settings.clock_skew_allowance,
+            self.quota.acquire(caller.tenant, &caller.policy).await?,
+        );
         let wait = Duration::from_millis(timeout_ms.saturating_sub(spent_ms));
         let why = match self.placer.place(place, wait).await {
             // Stock is not a public sandbox: its build answers the ID it built.
-            Ok(placed) if mode.warm.is_some() => return Ok(Created::Stock(placed.sandbox)),
-            Ok(placed) if placed.from_stock => {
+            Ok(placed) if mode.warm.is_some() => {
+                let stock = self.stock_built(caller.tenant, placed)?;
+                charge.keep();
+                return Ok(Created::Stock(stock));
+            }
+            Ok(placed) if placed.born == Born::Stock => {
                 // The build of the stock holds its quota.
-                self.quota.release(charge).await;
+                charge.give_back().await;
+                let sandbox = self.ready(caller, placed, public::ServedFrom::Warm)?;
                 if let Some((profile, plan)) = &plan {
                     self.offer_taken(caller, profile, plan, operation);
                 }
-                return self
-                    .ready(placed, public::ServedFrom::Warm)
-                    .map(|sandbox| Created::Sandbox(Box::new(sandbox)));
+                return Ok(Created::Sandbox(Box::new(sandbox)));
             }
             Ok(placed) => {
-                return self
-                    .ready(placed, start.served_from)
-                    .map(|sandbox| Created::Sandbox(Box::new(sandbox)));
+                let sandbox = self.ready(caller, placed, start.served_from)?;
+                charge.keep();
+                return Ok(Created::Sandbox(Box::new(sandbox)));
             }
             Err(why) => why,
         };
         if why.leaves_no_sandbox() {
-            self.quota.release(charge).await;
+            charge.give_back().await;
         }
-        let mut attempts = self.attempt_ids(caller.tenant, operation, &why.attempts);
-        attempts.extend(&why.taken);
+        let attempts = self.attempt_ids(caller.tenant, operation, &why);
         tracing::info!(%operation, reason = ?why.reason, attempts = why.attempts.len(), "a create was not placed");
         Err(refusal(&why.reason).with_sandbox_ids(attempts))
     }
@@ -1433,54 +1462,154 @@ impl CreateBoundary {
         Ok((vector, meanings))
     }
 
+    /// The sandboxes the attempts of a failed create name. The engine knows them, but for a node
+    /// it knows no tag of; a tag is its node's for good, so any incarnation in the table tells it.
     fn attempt_ids(
         &self,
         tenant: TenantId,
         operation: OperationId,
-        nodes: &[NodeKey],
+        why: &Unplaceable,
     ) -> Vec<SandboxId> {
         let view = self.nodes.view();
-        nodes
-            .iter()
-            .filter_map(|key| {
-                let entry = view.get(&key.node_id)?;
-                Some(SandboxId::create_attempt(
+        let mut sandboxes = why.sandboxes.clone();
+        for key in &why.unnamed {
+            match view.get(&key.node_id) {
+                Some(entry) => sandboxes.push(SandboxId::create_attempt(
                     tenant,
                     operation,
                     key.incarnation,
                     entry.tag,
-                ))
-            })
-            .collect()
+                )),
+                None => {
+                    tracing::warn!(%operation, node = %key, "an attempt's sandbox is not named: nobody knows its node's tag");
+                }
+            }
+        }
+        sandboxes
     }
 
+    /// The answer of a placed sandbox. The sandbox is the caller's once its whole answer is built:
+    /// until then, whatever ends this ends the sandbox at its node, and the error names it.
     fn ready(
         &self,
-        placed: agentrun_cp_placement::engine::Placed,
+        caller: &TenantCaller,
+        placed: Delivered,
         served_from: public::ServedFrom,
     ) -> Result<public::Sandbox> {
-        let record: internal::NodeSandboxRecord =
-            agentrun_internal_api::boundary::from_slice(&placed.record).map_err(|error| {
-                ApiError::Unreachable {
-                    peer: crate::error::Peer::Node(placed.node.node_id.to_string()),
-                    sent: true,
-                    reason: format!("the ready record does not decode: {error}"),
-                    location: snafu::location!(),
-                }
-            })?;
+        let sandbox = placed.sandbox;
         let view = self.nodes.view();
-        let node = view.get(&placed.node.node_id).cloned();
-        let address = node.as_ref().map(|n| n.data_plane_address.clone());
-        if let Some(node) = &node {
-            self.owner.publish(node, &record);
+        let Some(node) = view.incarnation(
+            placed.node.node_id.as_str(),
+            &placed.node.incarnation.uuid(),
+        ) else {
+            tracing::warn!(node = %placed.node, operation = %placed.operation, %sandbox, "a create's node left the cell as it answered");
+            let named = (sandbox.tenant() == caller.tenant).then_some(sandbox);
+            return Err(unusable().with_sandbox_ids(named.into_iter().collect()));
+        };
+        let asked = Asked {
+            tenant: caller.tenant,
+            operation: placed.operation,
+            born: placed.born,
+            node,
+        };
+        if let Err(field) = fence::own(&asked, sandbox) {
+            fence::refused(
+                &asked,
+                NodeAnswerLabel::Foreign,
+                field,
+                &sandbox.to_string(),
+            );
+            let named = (placed.born != Born::Stock).then(|| asked.derived());
+            // Not this create's to end: a node must not have a sandbox killed by naming it.
+            placed.accept();
+            return Err(unusable().with_sandbox_ids(named.into_iter().collect()));
         }
-        let mut sandbox = convert::record(&record, address.as_deref())?;
-        let ticket = self.tickets.first(placed.sandbox);
-        sandbox.served_from = Some(served_from);
-        sandbox.connect_ticket = Some(ticket.token);
-        sandbox.ticket_expires_at = Some(ticket.expires_at_ms);
-        Ok(sandbox)
+        let answer = agentrun_internal_api::boundary::from_slice::<internal::NodeSandboxRecord>(
+            &placed.record,
+        )
+        .map_err(|error| {
+            tracing::warn!(%error, "a ready record does not decode");
+            fence::refused(
+                &asked,
+                NodeAnswerLabel::Unfit,
+                "record",
+                &sandbox.to_string(),
+            );
+            unusable()
+        })
+        .and_then(|record| self.answered(caller, &asked, sandbox, &record, served_from));
+        match answer {
+            Ok(answer) => {
+                placed.accept();
+                Ok(answer)
+            }
+            Err(error) => Err(error.with_sandbox_ids(vec![sandbox])),
+        }
     }
+
+    /// The public answer of `sandbox`, which is `caller`'s own, from the record its node gave: the
+    /// record is fit, the credential still holds, and the answer is complete before the directory
+    /// hears of the sandbox.
+    fn answered(
+        &self,
+        caller: &TenantCaller,
+        asked: &Asked<'_>,
+        sandbox: SandboxId,
+        record: &internal::NodeSandboxRecord,
+        served_from: public::ServedFrom,
+    ) -> Result<public::Sandbox> {
+        let unfit = |field| {
+            fence::refused(asked, NodeAnswerLabel::Unfit, field, &sandbox.to_string());
+            unusable()
+        };
+        fence::fit(asked, sandbox, record).map_err(unfit)?;
+        if let Some(auth) = &self.auth {
+            auth.tenant_of(caller.tenant, caller.epoch)?;
+        }
+        let mut answer =
+            convert::record(record, Some(&asked.node.data_plane_address)).map_err(|error| {
+                tracing::warn!(%error, "a node's record does not convert");
+                unfit("record")
+            })?;
+        let ticket = self.tickets.first(caller.tenant, sandbox)?;
+        answer.served_from = Some(served_from);
+        answer.connect_ticket = Some(ticket.token);
+        answer.ticket_expires_at = Some(ticket.expires_at_ms);
+        self.owner.publish(asked.node, record);
+        Ok(answer)
+    }
+
+    /// The sandbox of stock a build placed. Its record says nothing more here: a take may have
+    /// had it already.
+    fn stock_built(&self, tenant: TenantId, placed: Delivered) -> Result<SandboxId> {
+        let view = self.nodes.view();
+        if let Some(node) = view.incarnation(
+            placed.node.node_id.as_str(),
+            &placed.node.incarnation.uuid(),
+        ) {
+            let asked = Asked {
+                tenant,
+                operation: placed.operation,
+                born: Born::Build,
+                node,
+            };
+            if let Err(field) = fence::own(&asked, placed.sandbox) {
+                let sandbox = placed.sandbox.to_string();
+                fence::refused(&asked, NodeAnswerLabel::Foreign, field, &sandbox);
+                return Err(unusable().with_sandbox_ids(vec![asked.derived()]));
+            }
+        }
+        Ok(placed.sandbox)
+    }
+}
+
+/// The answer to a create whose node answered what cannot be used: the sandbox may exist, and the
+/// caller is told its ID.
+fn unusable() -> ApiError {
+    ApiError::refused(
+        PublicCode::CreateOutcomeAmbiguous,
+        "the node's answer to the create cannot be used, and its sandbox is being ended; delete the listed sandbox_ids or wait",
+    )
 }
 
 /// What a create made: a sandbox the caller is answered, or a sandbox of warm stock, which no

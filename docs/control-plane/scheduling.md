@@ -395,7 +395,7 @@ The engine asks `QueryOperation` when an answer was lost, when the node attaches
 attempt, at most 64 a round. It sends `CancelCreate` with a backoff from 200 ms to 2 s until answered, and at the latest 5 s after the node can no longer begin the create (the deadline plus
 the skew); then the cancel **lapses** and the tenant's room comes back. A cancel the node may have missed is sent again at once when
 its node attaches or speaks again after a silence. A ready answer for an attempt the operation went on
-without is a stray sandbox to kill, and its kill ends the attempt. A replica kills at most 256 strays at once and keeps 4,096 waiting; past them the oldest is left to its time to live, with a warning.
+without is a stray sandbox to kill, and its kill ends the attempt. A replica kills at most 1,024 strays at once and keeps 4,096 waiting; past them the oldest is left to its time to live, with a warning.
 
 An operation that ended keeps its tenant, deadline, request and attempts for ten minutes, and not its start: a workload of up to 64 KiB is dropped with the create's end.
 

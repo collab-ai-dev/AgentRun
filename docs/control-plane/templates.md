@@ -313,7 +313,7 @@ application restart uses the caller's remaining budget).
 7. Send `TakeWarm` with the create's operation ID to the best node that reported within its freshness (traffic served first, fewest recent faults,
 lowest pressure; a key many nodes hold is sampled); on `no_warm` or a refusal ask the next, twice at most.
 
-8. On success, check the handover (tenant, node tag, served from warm, running), publish the directory entry `taken`, seed a refill, and answer
+8. On success, pass the handover through the [fence](../lifecycle/create.md#the-fence-between-a-nodes-answer-and-the-caller), publish the directory entry, seed a refill, and answer
 `served_from: warm`. Where no node took a sandbox, go on as an ordinary create under the same operation.
 
 A take a node refuses as `forbidden` ends the create with that answer: nothing is placed. A take sent and not answered ends there: no other node and no other tier is asked. The create goes on under **an operation of its own**, and the

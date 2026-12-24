@@ -143,8 +143,27 @@ pub struct Placed {
     pub record: Vec<u8>,
     /// The admission that placed it.
     pub generation: AdmissionGeneration,
-    /// It was idle stock, which an offer named and a take handed over.
-    pub from_stock: bool,
+    /// How it came to be.
+    pub born: Born,
+}
+
+/// How a placed sandbox came to be: which of its facts a caller can check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Born {
+    /// The attempt started it: it carries the ID the attempt derives.
+    Attempt,
+    /// It was idle stock, which an offer named and a take handed over: it carries the ID of the
+    /// operation that built it.
+    Stock,
+    /// The operation built it as stock for later takes; it carries the ID the attempt derives.
+    Build,
+}
+
+/// An attempt that left: its node, and the sandbox it names there where that is known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Sent {
+    pub(crate) node: NodeKey,
+    pub(crate) sandbox: Option<SandboxId>,
 }
 
 /// Why a create was not placed.
@@ -182,17 +201,19 @@ pub enum Reason {
 }
 
 /// A create that was not placed: why, and the attempt ledger, every node an attempt of it was
-/// dispatched to, in dispatch order. A caller names each attempt's sandbox from it, so a failed
-/// create (an ambiguous one above all) lists every sandbox it may have left.
+/// dispatched to, in dispatch order, and the sandbox each attempt names. A failed create (an
+/// ambiguous one above all) lists them, so its caller can end what it may have left.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unplaceable {
     /// Why it was not placed.
     pub reason: Reason,
     /// The nodes its attempts went to, each once, in dispatch order.
     pub attempts: Vec<NodeKey>,
-    /// The sandboxes of idle stock its takes asked for and may have left it: they carry an ID of
-    /// their own, not one a create derives at its node.
-    pub taken: Vec<SandboxId>,
+    /// The sandboxes its attempts name: the one each start derives at its node, also of a node
+    /// that left since, and the idle one a take asked for and may have been given.
+    pub sandboxes: Vec<SandboxId>,
+    /// The nodes whose attempts name a sandbox the engine cannot tell: it knows no tag of them.
+    pub unnamed: Vec<NodeKey>,
 }
 
 impl Unplaceable {
@@ -201,7 +222,33 @@ impl Unplaceable {
         Unplaceable {
             reason,
             attempts: Vec::new(),
-            taken: Vec::new(),
+            sandboxes: Vec::new(),
+            unnamed: Vec::new(),
+        }
+    }
+
+    /// A create the engine stopped before it could end, whose attempts went where `sent` says.
+    /// One that sent nothing may be tried again at once.
+    pub(crate) fn stopped(sent: Vec<Sent>) -> Self {
+        let mut why = Self::before_any_attempt(Reason::Unplaced(if sent.is_empty() {
+            Unplaced::NoCapacity
+        } else {
+            Unplaced::OutcomeAmbiguous
+        }));
+        for Sent { node, sandbox } in sent {
+            why.name(&node, sandbox);
+            why.attempts.push(node);
+        }
+        why
+    }
+
+    /// Names the sandbox of an attempt at `node`.
+    fn name(&mut self, node: &NodeKey, sandbox: Option<SandboxId>) {
+        match sandbox {
+            Some(sandbox) if !self.sandboxes.contains(&sandbox) => self.sandboxes.push(sandbox),
+            Some(_) => {}
+            None if !self.unnamed.contains(node) => self.unnamed.push(node.clone()),
+            None => {}
         }
     }
 
@@ -375,6 +422,13 @@ pub enum Effect {
         operation: OperationId,
         /// The answer.
         outcome: Outcome,
+        /// What became of every attempt is known.
+        ended: bool,
+    },
+    /// What became of every attempt of an answered operation is known now.
+    Ended {
+        /// The operation.
+        operation: OperationId,
     },
 }
 
@@ -686,6 +740,36 @@ fn attempt_sandbox(view: &NodeView, request: &Create, node: &NodeKey) -> Option<
             inventory.tag,
         )
     })
+}
+
+/// Whether `sandbox` is the one the attempt of `operation` at `node` asked for: the idle sandbox an
+/// offer named, else the ID both sides derive from the operation and the node's incarnation. Where
+/// the attempt knows no tag of its node, the tag is read from the answer: the ID is of this
+/// operation all the same, and whether the tag is the node's is the caller's to check.
+fn names_its_own(
+    op: Option<&Operation>,
+    operation: OperationId,
+    node: &NodeKey,
+    sandbox: SandboxId,
+) -> bool {
+    let expected = op
+        .and_then(|op| op.attempt(node))
+        .and_then(|attempt| attempt.sandbox);
+    expected.unwrap_or_else(|| {
+        SandboxId::create_attempt(
+            op.map_or(sandbox.tenant(), |op| op.request.tenant),
+            operation,
+            node.incarnation,
+            sandbox.tag(),
+        )
+    }) == sandbox
+}
+
+/// A node answered a create with a sandbox it was not asked for. Nothing is done to that sandbox:
+/// it may be another tenant's, and a node must not have a sandbox killed by naming it.
+fn foreign_answer(operation: OperationId, node: &NodeKey, sandbox: SandboxId) {
+    PLACEMENT_METRICS.foreign_answers_total.inc();
+    tracing::error!(%node, %operation, %sandbox, "a node answered a create with a sandbox it was not asked for");
 }
 
 /// Whether the membership replaced `node`'s incarnation: it names the node at another one, so
@@ -1088,17 +1172,16 @@ impl PlacementEngine {
         let Some(op) = self.operations.get(&operation) else {
             return;
         };
-        let outcome = outcome.map_err(|reason| Unplaceable {
-            reason,
-            attempts: op.ledger(),
-            taken: op
-                .attempts
-                .iter()
-                .filter(|attempt| {
-                    attempt.takes_stock && attempt.knowledge != AttemptKnowledge::Refused
-                })
-                .filter_map(|attempt| attempt.sandbox)
-                .collect(),
+        let outcome = outcome.map_err(|reason| {
+            let mut why = Unplaceable::before_any_attempt(reason);
+            why.attempts = op.ledger();
+            for attempt in &op.attempts {
+                // Stock a take was refused is somebody else's to take.
+                if !attempt.takes_stock || attempt.knowledge != AttemptKnowledge::Refused {
+                    why.name(&attempt.node, attempt.sandbox);
+                }
+            }
+            why
         });
         // Each create's end, where the cell reads it: which node, or why none, after how many
         // attempts.
@@ -1122,7 +1205,12 @@ impl PlacementEngine {
                 );
             }
         }
-        self.effects.push(Effect::Settle { operation, outcome });
+        let ended = !op.in_doubt();
+        self.effects.push(Effect::Settle {
+            operation,
+            outcome,
+            ended,
+        });
         // It is sent no more, and its record stays for a while: the large part of it goes now.
         if let Some(op) = self.operations.get_mut(&operation) {
             match Arc::get_mut(&mut op.request) {
@@ -1146,9 +1234,14 @@ impl PlacementEngine {
         let ends_at = op.request.not_after.plus(skew);
         let attempt = op.attempt_mut(node)?;
         let was = attempt.filed(ends_at);
+        let had_ended = attempt.ended;
         let result = change(attempt);
         let is = attempt.filed(ends_at);
+        let ends = attempt.ended && !had_ended;
         self.track.refile(operation, node, &was, &is);
+        if ends && op.caller_answered() && !op.in_doubt() {
+            self.effects.push(Effect::Ended { operation });
+        }
         Some(result)
     }
 
@@ -1970,12 +2063,16 @@ impl PlacementEngine {
     ) {
         let Some(op) = self.operations.get(&operation) else {
             if let NodeReply::Ready(accepted) = reply {
-                self.stray(
-                    operation,
-                    node,
-                    accepted.sandbox,
-                    StrayReason::UnknownOperation,
-                );
+                if names_its_own(None, operation, node, accepted.sandbox) {
+                    self.stray(
+                        operation,
+                        node,
+                        accepted.sandbox,
+                        StrayReason::UnknownOperation,
+                    );
+                } else {
+                    foreign_answer(operation, node, accepted.sandbox);
+                }
             }
             return;
         };
@@ -1983,6 +2080,26 @@ impl PlacementEngine {
         let subjects = create.subjects();
         let owns_charge = op.owns_charge(node);
         let placed_here = op.placed.as_ref() == Some(node);
+        // The caller's ticket and every kill follow the sandbox a node names, so a node is
+        // believed only about the one sandbox it was asked for.
+        let reply = match reply {
+            NodeReply::Ready(accepted) | NodeReply::Creating(accepted)
+                if !names_its_own(Some(op), operation, node, accepted.sandbox) =>
+            {
+                foreign_answer(operation, node, accepted.sandbox);
+                ctx.board.weigh(
+                    node,
+                    Answer::Failed {
+                        class: FailureClass::HostFault,
+                    },
+                    subjects,
+                    0,
+                    now,
+                );
+                NodeReply::Indeterminate
+            }
+            reply => reply,
+        };
         let takes_stock = op.attempt(node).is_some_and(|attempt| attempt.takes_stock);
         if placed_here && !matches!(reply, NodeReply::Ready(_)) {
             // The caller has this attempt's ready sandbox: a stale answer changes nothing.
@@ -2049,7 +2166,11 @@ impl PlacementEngine {
                         sandbox: accepted.sandbox,
                         record: accepted.record,
                         generation,
-                        from_stock: takes_stock,
+                        born: match create.kind {
+                            _ if takes_stock => Born::Stock,
+                            CreateKind::Create { .. } => Born::Attempt,
+                            CreateKind::Build { .. } => Born::Build,
+                        },
                     }),
                     now,
                 );
@@ -2377,6 +2498,10 @@ impl PlacementEngine {
                 let Some(op) = self.operations.get(&operation) else {
                     return;
                 };
+                if !names_its_own(Some(op), operation, node, accepted.sandbox) {
+                    foreign_answer(operation, node, accepted.sandbox);
+                    return;
+                }
                 if !op.waits_on(node) {
                     if op.placed.as_ref() != Some(node) {
                         self.went_on_accepted(operation, node, accepted, true, ctx, now);

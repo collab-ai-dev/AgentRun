@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use agentrun_cp_derived::{DerivedConfig, MemoryBackend};
 use agentrun_error::OperationKind;
 
@@ -99,4 +101,117 @@ async fn without_the_derived_state_a_local_bucket_admits_and_refills() {
     );
     // Nothing was charged to the counter while it did not answer.
     assert_eq!(memory.quota("cp:quota:tenant01"), None);
+}
+
+/// A placement step whose creates end when a test says so.
+#[derive(Debug, Default)]
+struct Ends {
+    ended: tokio::sync::Notify,
+    /// Nobody will ever know.
+    unknown: bool,
+}
+
+impl Placer for Ends {
+    fn place(
+        &self,
+        _request: agentrun_cp_placement::engine::PlaceRequest,
+        _wait: Duration,
+    ) -> crate::transport::BoxFuture<'_, agentrun_cp_placement::delivered::Delivery> {
+        unreachable!("nothing is placed")
+    }
+
+    fn ended(&self, _operation: OperationId) -> crate::transport::BoxFuture<'_, bool> {
+        Box::pin(async {
+            if !self.unknown {
+                self.ended.notified().await;
+            }
+            !self.unknown
+        })
+    }
+
+    fn is_ready(&self) -> bool {
+        true
+    }
+
+    fn set_terms(&self, _: TenantId, _: agentrun_scheduling::TenantTerms) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A charge of a create that no node may start 31 s from now on, and what counts it.
+async fn charged(ends: Ends) -> (MemoryBackend, Arc<QuotaGate>, Arc<Ends>, Charged) {
+    let (memory, _, gate) = gate();
+    let (gate, ends) = (Arc::new(gate), Arc::new(ends));
+    let terms = approx(9, 0, RedisDegradeMode::FailClosed);
+    let charged = Charged::new(
+        Arc::clone(&gate),
+        Arc::clone(&ends) as Arc<dyn Placer>,
+        OperationId::new_create(),
+        tokio::time::Instant::now() + Duration::from_secs(31),
+        gate.acquire(tenant(), &terms).await.unwrap(),
+    );
+    (memory, gate, ends, charged)
+}
+
+fn used(memory: &MemoryBackend) -> u64 {
+    memory.quota("cp:quota:tenant01").unwrap().used
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_placed_create_keeps_its_charge_and_one_that_left_nothing_gives_it_back() {
+    let (memory, _, _, charged) = charged(Ends::default()).await;
+    charged.keep();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(used(&memory), 1);
+
+    let (memory, gate, _, charged) = self::charged(Ends::default()).await;
+    charged.give_back().await;
+    assert_eq!(used(&memory), 0);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(
+        (used(&memory), gate.waiting.load(Ordering::Relaxed)),
+        (0, 0)
+    );
+}
+
+/// A create nobody waits for, or whose end is in doubt, gives its charge back once nothing it
+/// sent can have a sandbox: when that is known, else when no node may start it any more.
+#[tokio::test(start_paused = true)]
+async fn a_charge_let_go_waits_for_the_end_of_its_create() {
+    let (memory, gate, ends, charged) = charged(Ends::default()).await;
+    drop(charged);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        (used(&memory), gate.waiting.load(Ordering::Relaxed)),
+        (1, 1)
+    );
+    ends.ended.notify_one();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(
+        (used(&memory), gate.waiting.load(Ordering::Relaxed)),
+        (0, 0)
+    );
+
+    for unknown in [false, true] {
+        let ends = Ends {
+            unknown,
+            ..Ends::default()
+        };
+        let (memory, _, _, charged) = self::charged(ends).await;
+        drop(charged);
+        tokio::time::sleep(Duration::from_millis(30_999)).await;
+        assert_eq!(used(&memory), 1);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert_eq!(used(&memory), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_charges_that_wait_are_bounded() {
+    let (memory, gate, _, charged) = charged(Ends::default()).await;
+    gate.waiting.store(CHARGES_WAITING, Ordering::Relaxed);
+    drop(charged);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(used(&memory), 1, "left to the reconcile");
+    assert_eq!(gate.waiting.load(Ordering::Relaxed), CHARGES_WAITING);
 }

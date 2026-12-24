@@ -13,6 +13,7 @@
 //! - [`engine`]: the operation table, turns and rounds, and what each answer does; no I/O.
 //! - [`wait`] and [`redeem`]: the wait of one dispatch on its tickets, and what redeems the offer
 //!   it takes; no I/O.
+//! - [`delivered`]: a placed sandbox on its way to its caller, killed where none accepts it.
 //! - [`worker`]: the supervisor, node channels, dispatch tasks and the create's placement step.
 
 #![forbid(unsafe_code)]
@@ -25,6 +26,7 @@ pub mod choice;
 pub mod claims;
 pub mod client;
 pub mod create;
+pub mod delivered;
 mod door;
 pub mod engine;
 mod error;

@@ -190,7 +190,8 @@ async fn a_worker_whose_engine_ended_is_not_ready_and_takes_no_create() {
     engine.abort();
     assert!(engine.await.unwrap_err().is_cancelled());
     assert!(!worker.is_ready());
-    assert!(waiter.await.is_err(), "whoever waited is told");
+    let told = waiter.await.expect("whoever waited is told").unwrap_err();
+    assert!(told.leaves_no_sandbox(), "nothing was sent for it");
     let refused = worker.place(create(SystemClock.now())).await.unwrap_err();
     assert_eq!(
         refused.reason,

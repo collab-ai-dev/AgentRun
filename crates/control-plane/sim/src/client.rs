@@ -10,7 +10,7 @@ use agentrun_cp_admin::CallError;
 use agentrun_cp_admin::CallResult;
 use agentrun_cp_derived::Acquire;
 use agentrun_cp_placement::engine::{
-    CreateKind, Outcome, PlaceRequest, Reason, StockTake, Unplaceable,
+    Born, CreateKind, Outcome, PlaceRequest, Reason, StockTake, Unplaceable,
 };
 use agentrun_cp_placement::takes::{Reservation, TakeAnswer};
 use agentrun_domain::{Budget, ReturnMargin, Size, TtlSecs};
@@ -589,11 +589,14 @@ impl Simulation {
         };
         let (tenant, t, charge) = (record.tenant, record.tenant_index, record.charge);
         if record.timed_out {
-            // The caller was answered at its timeout; a stray the engine finds is killed by it.
+            // The caller was answered at its timeout: what was placed since is nobody's.
+            if let Ok(placed) = outcome {
+                self.stray(&placed.node, operation, placed.sandbox);
+            }
             return;
         }
         match outcome {
-            Ok(placed) if placed.from_stock => {
+            Ok(placed) if placed.born == Born::Stock => {
                 // The build of the stock holds its quota.
                 self.stats.taken_by_offer += 1;
                 self.release(t, charge);
@@ -625,8 +628,8 @@ impl Simulation {
                 );
             }
             Err(why) => {
-                let mut sandboxes = self.attempt_ids(tenant, operation, &why.attempts);
-                sandboxes.extend(&why.taken);
+                let mut sandboxes = why.sandboxes.clone();
+                sandboxes.extend(self.attempt_ids(tenant, operation, &why.unnamed));
                 for node in &why.attempts {
                     let known = self
                         .creates

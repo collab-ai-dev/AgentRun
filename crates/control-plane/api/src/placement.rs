@@ -10,18 +10,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_cp_placement::client::{Keyring, NodeDialer, NodeTarget};
-use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Reason, Unplaceable};
+use agentrun_cp_placement::delivered::Delivery;
+use agentrun_cp_placement::engine::{PlaceRequest, Reason, Unplaceable};
 use agentrun_cp_placement::nodes::NodeList;
 use agentrun_cp_placement::planner::{Children, Start, StartAnswer};
 use agentrun_cp_placement::takes::{Reservation, StockCount, TakeAnswer};
 use agentrun_cp_placement::view::RangeInventory;
 use agentrun_cp_placement::worker::{Membership, PlacementWorker, Strays};
+use agentrun_error::PublicCode;
 use agentrun_identity::{InstanceId, OperationId, SandboxId, TenantId};
+use agentrun_internal_api::models::{
+    InternalErrorCode, NodeKillRequest, NodeSandboxLifecycle, NodeSandboxRecord,
+};
 use agentrun_internal_api::path::InternalPath;
 use agentrun_scheduling::{NodeKey, StockKey, TenantTerms};
 use parking_lot::Mutex;
 
 use crate::error::{ApiError, Result};
+use crate::metrics::{API_METRICS, StrayEndLabel};
 use crate::nodes::{NodeClient, NodeTable};
 use crate::transport::BoxFuture;
 
@@ -29,8 +35,17 @@ use crate::transport::BoxFuture;
 pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
     /// Queues a create and answers the placed sandbox, or why it was not placed with every node
     /// an attempt of it went to. Past `wait` the create ends, and the answer says whether an
-    /// attempt may have left a sandbox. Dropping the future cancels the operation.
-    fn place(&self, request: PlaceRequest, wait: Duration) -> BoxFuture<'_, Outcome>;
+    /// attempt may have left a sandbox. Dropping the future cancels the operation, and a placed
+    /// sandbox the caller does not accept is killed at its node.
+    fn place(&self, request: PlaceRequest, wait: Duration) -> BoxFuture<'_, Delivery>;
+
+    /// Waits until what became of everything sent for `operation`, whose create was answered or
+    /// abandoned, is known: from then on it has no sandbox but one it handed over and a stray it
+    /// reported. `false` where nobody will know.
+    fn ended(&self, operation: OperationId) -> BoxFuture<'_, bool> {
+        let _ = operation;
+        Box::pin(async { true })
+    }
 
     /// Whether the engine can run a round: it turned lately and one admitted node is live.
     fn is_ready(&self) -> bool;
@@ -139,9 +154,13 @@ impl<D: NodeDialer> WorkerPlacer<D> {
 }
 
 impl<D: NodeDialer> Placer for WorkerPlacer<D> {
-    fn place(&self, request: PlaceRequest, wait: Duration) -> BoxFuture<'_, Outcome> {
+    fn place(&self, request: PlaceRequest, wait: Duration) -> BoxFuture<'_, Delivery> {
         // The worker's answer carries its attempt ledger: a failed create names each attempt.
         Box::pin(self.worker.place_within(request, wait))
+    }
+
+    fn ended(&self, operation: OperationId) -> BoxFuture<'_, bool> {
+        Box::pin(self.worker.ended(operation))
     }
 
     fn is_ready(&self) -> bool {
@@ -218,7 +237,7 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
 pub struct NoPlacement;
 
 impl Placer for NoPlacement {
-    fn place(&self, _request: PlaceRequest, _wait: Duration) -> BoxFuture<'_, Outcome> {
+    fn place(&self, _request: PlaceRequest, _wait: Duration) -> BoxFuture<'_, Delivery> {
         Box::pin(async {
             Err(Unplaceable::before_any_attempt(Reason::Unplaced(
                 agentrun_scheduling::Unplaced::NoCapacity,
@@ -237,9 +256,9 @@ impl Placer for NoPlacement {
 
 /// The stray reaper: a ready sandbox an operation went on without (its caller left, or another
 /// attempt answered first) is killed at its node. A kill is asked again with a backoff until the
-/// node answers, and given up where the incarnation is no longer admitted, since its runs died
-/// with it. A bounded number of kills runs at once, the oldest strays first; past a bounded
-/// backlog the oldest is left to its TTL.
+/// node says that the run ended or that it holds none, and given up where the incarnation is no
+/// longer admitted, since its runs died with it. A bounded number of kills runs at once, the
+/// oldest strays first; past a bounded backlog the oldest is left to its TTL.
 #[derive(Debug)]
 pub struct StrayReaper {
     nodes: Arc<NodeTable>,
@@ -248,11 +267,34 @@ pub struct StrayReaper {
     backlog: Arc<Mutex<Backlog>>,
 }
 
-/// How many times a stray's kill is asked before it is left to its TTL.
-pub const STRAY_KILL_ATTEMPTS: u32 = 8;
+/// How many times a stray's kill is asked before it is left to its TTL: with the wait doubling to
+/// [`STRAY_KILL_BACKOFF_MAX`], most of a minute, which a node that starts again needs.
+pub const STRAY_KILL_ATTEMPTS: u32 = 10;
+
+/// The longest wait before a kill is asked again.
+pub const STRAY_KILL_BACKOFF_MAX: Duration = Duration::from_secs(10);
 
 /// The kills that run at once: a node that answers none holds its own strays and few others'.
-const KILLS_AT_ONCE: usize = 256;
+const KILLS_AT_ONCE: usize = 1_024;
+
+/// How the kill of a sandbox ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Killed {
+    /// The node ended its run.
+    Ended,
+    /// The node holds no run of it, or the incarnation that did is gone.
+    NotHeld,
+    /// The node did not say that it ended: what it last refused with, or none where it never
+    /// answered.
+    GaveUp(Option<InternalErrorCode>),
+}
+
+impl Killed {
+    /// Whether the sandbox runs no more.
+    pub fn is_over(self) -> bool {
+        !matches!(self, Killed::GaveUp(_))
+    }
+}
 
 /// The strays that wait for a kill.
 const STRAYS_WAITING: usize = 4_096;
@@ -306,8 +348,12 @@ impl StrayReaper {
         })
     }
 
-    /// Kills `sandbox` at `node`: answered once the node answers the kill, or once the incarnation
-    /// is gone; `false` where every attempt went unanswered.
+    /// Kills `sandbox` at `node`, and answers how that ended. Only what the node itself says ends
+    /// it: any other answer, a proxy's included, and none, has it asked again.
+    ///
+    /// A repeat after silence carries the operation of the kill before, which may have landed. One
+    /// after a refusal is a new operation: a node that could not stop the VM keeps that kill as
+    /// failed, and would answer its repeats from the record and not try again.
     pub async fn kill(
         nodes: &NodeTable,
         client: &NodeClient,
@@ -315,71 +361,122 @@ impl StrayReaper {
         operation: OperationId,
         sandbox: SandboxId,
         backoff: Duration,
-    ) -> bool {
+    ) -> Killed {
+        let end = Self::kill_until_over(nodes, client, node, operation, sandbox, backoff).await;
+        let label = match end {
+            Killed::Ended => StrayEndLabel::Ended,
+            Killed::NotHeld => StrayEndLabel::NotHeld,
+            Killed::GaveUp(_) => StrayEndLabel::GaveUp,
+        };
+        API_METRICS.strays_total.with(label).inc();
+        match end {
+            Killed::GaveUp(refusal) => {
+                tracing::warn!(%node, %operation, %sandbox, ?refusal, "a stray sandbox is not killed: it runs until its TTL");
+            }
+            _ => {
+                tracing::info!(%node, %operation, %sandbox, ?end, "a stray sandbox is over");
+            }
+        }
+        end
+    }
+
+    async fn kill_until_over(
+        nodes: &NodeTable,
+        client: &NodeClient,
+        node: &NodeKey,
+        operation: OperationId,
+        sandbox: SandboxId,
+        backoff: Duration,
+    ) -> Killed {
         let instance = node.incarnation.uuid();
-        let Ok(key) = agentrun_domain::IdempotencyKey::parse(&format!("stray-{operation}")) else {
-            return false;
-        };
-        let empty = serde_json::Map::new();
-        let Ok((_, mutation)) = crate::service::mutation(
-            sandbox.tenant(),
-            &sandbox,
-            agentrun_identity::DigestRoute::SandboxesKill,
-            &empty,
-            &key,
-        ) else {
-            return false;
-        };
-        let Ok(body) = crate::store::encode(
-            "kill",
-            &agentrun_internal_api::models::NodeKillRequest {
-                mutation,
-                run: None,
-            },
-        ) else {
-            return false;
-        };
         let path = InternalPath::new("/internal/v1/sandboxes")
             .segment(sandbox)
             .verb("kill");
         let mut wait = backoff;
-        for _ in 0..STRAY_KILL_ATTEMPTS {
+        let mut refusal = None;
+        let mut round = 0;
+        for attempt in 0..STRAY_KILL_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(STRAY_KILL_BACKOFF_MAX);
+            }
             let Some(entry) = nodes
                 .view()
                 .incarnation(node.node_id.as_str(), &instance)
                 .cloned()
             else {
-                tracing::info!(%node, %sandbox, "a stray's incarnation is gone; its run ended with it");
-                return true;
+                return Killed::NotHeld;
             };
-            match client
-                .send(
+            let body = match stray_kill(operation, sandbox, round) {
+                Ok(body) => body,
+                Err(error) => {
+                    tracing::error!(%error, "a stray's kill does not encode");
+                    return Killed::GaveUp(None);
+                }
+            };
+            let answer = client
+                .verb::<NodeSandboxRecord>(
                     &entry,
                     http::Method::POST,
                     &path,
-                    Some(body.clone()),
+                    Some(body),
                     crate::nodes::VM_WORK,
                 )
-                .await
-            {
-                // An answer ends the reap: the kill landed, the run had ended already, or the
-                // node refuses for good.
-                Ok(reply) if !reply.status.is_server_error() => {
-                    tracing::info!(%node, %operation, %sandbox, status = %reply.status, "a stray sandbox is killed");
-                    return true;
+                .await;
+            match answer {
+                Ok(answer)
+                    if matches!(
+                        answer.body.state,
+                        NodeSandboxLifecycle::TerminalLocal | NodeSandboxLifecycle::Killing
+                    ) =>
+                {
+                    return Killed::Ended;
                 }
-                Ok(reply) => {
-                    tracing::warn!(%node, %sandbox, status = %reply.status, "a stray's kill is refused for now");
+                Ok(answer) => {
+                    tracing::warn!(%node, %sandbox, state = ?answer.body.state, "a stray's kill left it running");
+                    round += 1;
                 }
+                Err(ApiError::Answered { code, .. }) => match code {
+                    InternalErrorCode::NotFound | InternalErrorCode::Gone => {
+                        return Killed::NotHeld;
+                    }
+                    // Its control token was changed: the next attempt presents the one the
+                    // admissions name by then. The node journaled nothing.
+                    InternalErrorCode::Unauthenticated | InternalErrorCode::Forbidden => {
+                        refusal = Some(code);
+                    }
+                    code => {
+                        tracing::warn!(%node, %sandbox, %code, "a stray's kill is refused");
+                        refusal = Some(code);
+                        round += 1;
+                    }
+                },
                 Err(error) => {
                     tracing::warn!(%node, %sandbox, %error, "a stray's kill went unanswered");
                 }
             }
-            tokio::time::sleep(wait).await;
-            wait = (wait * 2).min(Duration::from_secs(2));
         }
-        false
+        Killed::GaveUp(refusal)
     }
+}
+
+/// The body of the kill `round` of the stray `sandbox` that `operation` left.
+fn stray_kill(operation: OperationId, sandbox: SandboxId, round: u32) -> Result<Vec<u8>> {
+    let key = format!("stray-{operation}-{round}");
+    let key = agentrun_domain::IdempotencyKey::parse(&key)
+        .map_err(|error| ApiError::refused(PublicCode::Internal, error.to_string()))?;
+    let (_, mutation) = crate::service::mutation(
+        sandbox.tenant(),
+        &sandbox,
+        agentrun_identity::DigestRoute::SandboxesKill,
+        &serde_json::Map::new(),
+        &key,
+    )?;
+    let kill = NodeKillRequest {
+        mutation,
+        run: None,
+    };
+    crate::store::encode("kill", &kill)
 }
 
 impl Strays for StrayReaper {
@@ -396,6 +493,7 @@ impl Strays for StrayReaper {
             sandbox,
         }) = left
         {
+            API_METRICS.strays_total.with(StrayEndLabel::Dropped).inc();
             tracing::warn!(%node, %operation, %sandbox, "too many strays wait: this one is left to its TTL");
         }
         if !start {

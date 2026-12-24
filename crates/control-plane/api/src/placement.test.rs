@@ -107,48 +107,151 @@ fn stray_sandbox(operation: OperationId) -> SandboxId {
     )
 }
 
-#[tokio::test]
-async fn a_stray_is_killed_at_its_node_under_its_operation() {
-    let transport = Arc::new(Scripted::default());
-    let (table, client) = reaped(&transport);
-    let operation = OperationId::new_create();
-    let sandbox = stray_sandbox(operation);
-    let path = format!("/internal/v1/sandboxes/{sandbox}:kill");
-    let origin = "https://node-a.test:8443";
-    transport.answer(origin, "POST", &path, 200, serde_json::json!({}));
-    let killed = StrayReaper::kill(
-        &table,
-        &client,
-        &key("nodea", 1),
-        operation,
-        sandbox,
-        std::time::Duration::from_millis(1),
+const ORIGIN: &str = "https://node-a.test:8443";
+
+/// What the node of [`reaped`] is asked for `sandbox`, and answers.
+struct Kills {
+    transport: Arc<Scripted>,
+    table: Arc<NodeTable>,
+    client: Arc<NodeClient>,
+    operation: OperationId,
+    sandbox: SandboxId,
+    path: String,
+}
+
+impl Kills {
+    fn new() -> Self {
+        let transport = Arc::new(Scripted::default());
+        let (table, client) = reaped(&transport);
+        let operation = OperationId::new_create();
+        let sandbox = stray_sandbox(operation);
+        Kills {
+            transport,
+            table,
+            client,
+            operation,
+            sandbox,
+            path: format!("/internal/v1/sandboxes/{sandbox}:kill"),
+        }
+    }
+
+    fn ended(&self) -> Reply {
+        let instance = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1));
+        let mut record = crate::testkit::record(&self.sandbox.to_string(), "nodea", instance);
+        record.state = NodeSandboxLifecycle::TerminalLocal;
+        Reply::Answer(200, serde_json::to_value(record).unwrap())
+    }
+
+    /// Answers the kills with `replies`, one each, and says how the kill ended and which
+    /// operation each call carried.
+    async fn kill(&self, replies: impl IntoIterator<Item = Reply>) -> (Killed, Vec<String>) {
+        for reply in replies {
+            match reply {
+                Reply::Answer(status, body) => {
+                    self.transport
+                        .answer_once(ORIGIN, "POST", &self.path, status, body);
+                }
+                Reply::Silence => self.transport.lose_once(ORIGIN, "POST", &self.path),
+            }
+        }
+        let killed = StrayReaper::kill(
+            &self.table,
+            &self.client,
+            &key("nodea", 1),
+            self.operation,
+            self.sandbox,
+            std::time::Duration::from_millis(1),
+        )
+        .await;
+        let asked = self.transport.bodies(ORIGIN, "POST", &self.path);
+        let operation = |body: &serde_json::Value| {
+            let operation = &body["mutation"]["operation_id"];
+            operation.as_str().unwrap().to_owned()
+        };
+        (killed, asked.iter().map(operation).collect())
+    }
+}
+
+enum Reply {
+    Answer(u16, serde_json::Value),
+    Silence,
+}
+
+fn refused(status: u16, code: &str) -> Reply {
+    Reply::Answer(
+        status,
+        serde_json::json!({"code": code, "message": code, "retryable": false,
+            "request_id": agentrun_identity::Uuid::from_bytes([1; 16])}),
     )
-    .await;
-    assert!(killed);
-    assert_eq!(transport.count(origin, "POST", &path), 1);
-    let body = transport.last_body(origin, "POST", &path).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stray_is_killed_at_its_node_once() {
+    let kills = Kills::new();
+    let (killed, asked) = kills.kill([kills.ended()]).await;
+    assert_eq!((killed, asked.len()), (Killed::Ended, 1));
+    let body = kills.transport.last_body(ORIGIN, "POST", &kills.path);
+    let body = body.unwrap();
     assert_eq!(body["mutation"]["tenant_id"], "t0a1b2c3");
     assert!(body["run"].is_null());
+}
 
-    // A node that answers no one is asked again, then the stray is left to its TTL.
-    let unanswered = stray_sandbox(OperationId::new_create());
-    let path = format!("/internal/v1/sandboxes/{unanswered}:kill");
-    transport.answer(origin, "POST", &path, 503, serde_json::json!({}));
-    let killed = StrayReaper::kill(
-        &table,
-        &client,
-        &key("nodea", 1),
-        operation,
-        unanswered,
-        std::time::Duration::from_millis(1),
-    )
-    .await;
-    assert!(!killed);
-    assert_eq!(
-        transport.count(origin, "POST", &path),
-        STRAY_KILL_ATTEMPTS as usize
-    );
+/// Only an answer of the node ends the reap: a refusal is no kill, and a proxy's 404 no answer.
+#[tokio::test(start_paused = true)]
+async fn a_refused_kill_is_asked_again() {
+    for refusal in [
+        refused(409, "lifecycle_conflict"),
+        refused(429, "capacity_unavailable"),
+        refused(503, "owner_unavailable"),
+        refused(401, "unauthenticated"),
+        Reply::Answer(404, serde_json::json!("no route")),
+        Reply::Answer(200, serde_json::json!({})),
+        Reply::Silence,
+    ] {
+        let kills = Kills::new();
+        let (killed, asked) = kills.kill([refusal, kills.ended()]).await;
+        assert_eq!((killed, asked.len()), (Killed::Ended, 2));
+    }
+    for (status, code) in [(404, "not_found"), (410, "gone")] {
+        let kills = Kills::new();
+        let (killed, asked) = kills.kill([refused(status, code)]).await;
+        assert_eq!((killed, asked.len()), (Killed::NotHeld, 1));
+    }
+}
+
+/// A node keeps a kill whose VM would not stop as failed, and answers its repeats from that: the
+/// next is a kill of its own. Where nothing was heard it is the same one, which may have landed.
+#[tokio::test(start_paused = true)]
+async fn a_failed_kill_is_asked_anew_and_an_unheard_one_repeated() {
+    let kills = Kills::new();
+    let replies = [
+        Reply::Silence,
+        refused(500, "internal"),
+        Reply::Silence,
+        refused(403, "forbidden"),
+        kills.ended(),
+    ];
+    let (killed, asked) = kills.kill(replies).await;
+    assert_eq!(killed, Killed::Ended);
+    assert_eq!(asked[0], asked[1], "nothing was heard of the first");
+    assert_ne!(asked[1], asked[2], "the node said that it failed");
+    assert_eq!(asked[2], asked[3]);
+    assert_eq!(asked[3], asked[4], "the node read no kill");
+}
+
+/// A node that never ends it is asked a bounded number of times, over most of a minute.
+#[tokio::test(start_paused = true)]
+async fn a_stray_no_node_ends_is_given_up_after_its_time() {
+    let kills = Kills::new();
+    let started = tokio::time::Instant::now();
+    let tried = || refused(503, "owner_unavailable");
+    let replies = (0..STRAY_KILL_ATTEMPTS).map(|_| tried());
+    let (killed, asked) = kills.kill(replies).await;
+    let given_up = Killed::GaveUp(Some(InternalErrorCode::OwnerUnavailable));
+    assert_eq!(killed, given_up);
+    assert!(!killed.is_over());
+    assert_eq!(asked.len(), STRAY_KILL_ATTEMPTS as usize);
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
 }
 
 #[tokio::test]
@@ -166,10 +269,14 @@ async fn a_stray_of_a_gone_incarnation_is_not_asked() {
         std::time::Duration::from_millis(1),
     )
     .await;
-    assert!(killed, "its runs died with its incarnation");
+    assert_eq!(
+        killed,
+        Killed::NotHeld,
+        "its runs died with its incarnation"
+    );
     assert_eq!(
         transport.count(
-            "https://node-a.test:8443",
+            ORIGIN,
             "POST",
             &format!("/internal/v1/sandboxes/{sandbox}:kill")
         ),

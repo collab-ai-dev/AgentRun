@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_cp_placement::client::{CallOutcome, NodeClient};
-use agentrun_cp_placement::engine::{CreateKind, PlaceRequest, Reason, StockTake};
+use agentrun_cp_placement::engine::{Born, CreateKind, PlaceRequest, Reason, StockTake};
 use agentrun_cp_placement::worker::{PlacementWorker, WorkerConfig, WorkerParts};
 use agentrun_identity::{OperationId, SchedulerInstanceId, Uuid};
 use agentrun_placement_wire::placement::v1 as wire;
@@ -308,7 +308,7 @@ async fn an_offer_of_idle_stock_is_redeemed_by_one_take_of_the_sandbox_it_names(
         }),
     };
     let placed = cell.worker.place(request).await.unwrap();
-    assert!(placed.from_stock);
+    assert_eq!(placed.born, Born::Stock);
     assert_eq!(placed.sandbox, support::idle_stock());
     let mut takes = Vec::new();
     for node in &cell.nodes {
@@ -392,6 +392,75 @@ async fn a_caller_that_leaves_cancels_and_a_late_sandbox_is_a_stray() {
     let (node, op, _) = cell.strays.strays.lock()[0].clone();
     assert_eq!(node, cell.nodes[0].key());
     assert_eq!(op, operation(1));
+}
+
+#[tokio::test]
+async fn a_placed_sandbox_its_caller_does_not_accept_is_a_stray_and_an_accepted_one_is_none() {
+    let cell = cell(&[("node-a", 0)], settings()).await;
+    cell.worker.place(request(1, 16)).await.unwrap().accept();
+    let unused = cell.worker.place(request(2, 16)).await.unwrap();
+    assert!(cell.strays.strays.lock().is_empty());
+    let expected = (unused.node.clone(), operation(2), unused.sandbox);
+    drop(unused);
+    assert_eq!(*cell.strays.strays.lock(), [expected]);
+}
+
+#[tokio::test]
+async fn callers_that_leave_at_any_moment_leave_no_sandbox_nobody_ends() {
+    let mut settings = settings();
+    settings.round_interval_ms = 1;
+    let cell = Arc::new(cell(&[("node-a", 0)], settings).await);
+    cell.nodes[0].on_create(OnCreate::Slow(Duration::from_millis(4)));
+    let mut callers = Vec::new();
+    for n in 1..=200u8 {
+        let cell = Arc::clone(&cell);
+        // The node answers at about the time the caller leaves.
+        let stays = Duration::from_micros(u64::from(n) * 60);
+        callers.push(async move {
+            let place = cell.worker.place(request(n, 1));
+            let placed = tokio::time::timeout(stays, place).await;
+            placed.is_ok_and(|placed| {
+                let placed = placed.unwrap();
+                placed.accept();
+                true
+            })
+        });
+    }
+    let mut accepted = std::collections::BTreeSet::new();
+    for (n, caller) in callers.into_iter().enumerate() {
+        if caller.await {
+            accepted.insert(operation(u8::try_from(n + 1).unwrap()));
+        }
+    }
+    assert!(accepted.len() < 200, "nobody left");
+    // Each sandbox the node was asked for is a caller's, or a stray, or was cancelled there.
+    eventually(|| {
+        let strays = cell.strays.strays.lock();
+        let cancels = cell.nodes[0].seen(|seen| {
+            let cancels = seen.cancels.iter().map(|cancel| &cancel.operation_id);
+            cancels.cloned().collect::<std::collections::BTreeSet<_>>()
+        });
+        let asked = cell.nodes[0].seen(|seen| {
+            let asked = seen.try_creates.iter().map(|create| &create.operation_id);
+            asked.cloned().collect::<Vec<_>>()
+        });
+        asked.iter().all(|op| {
+            accepted.iter().any(|taken| taken.to_string() == *op)
+                || cancels.contains(op)
+                || strays.iter().any(|(_, stray, _)| stray.to_string() == *op)
+        })
+    })
+    .await;
+    {
+        let strays = cell.strays.strays.lock();
+        assert!(strays.iter().all(|(_, op, _)| !accepted.contains(op)));
+    }
+    // Whoever holds something for a create is told that nothing of it is in doubt any more.
+    for n in 1..=200 {
+        let end = cell.worker.ended(operation(n));
+        let end = tokio::time::timeout(Duration::from_secs(10), end).await;
+        assert_eq!(end, Ok(true));
+    }
 }
 
 #[tokio::test]

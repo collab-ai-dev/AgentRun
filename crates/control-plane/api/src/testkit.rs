@@ -127,6 +127,30 @@ pub(crate) fn record(
     }
 }
 
+/// The sandboxes nobody accepted, each to be killed at its node.
+#[derive(Debug, Default)]
+pub(crate) struct Killed(
+    parking_lot::Mutex<Vec<(agentrun_identity::OperationId, agentrun_identity::SandboxId)>>,
+);
+
+impl Killed {
+    /// The sandboxes, in the order they were left.
+    pub(crate) fn sandboxes(&self) -> Vec<agentrun_identity::SandboxId> {
+        self.0.lock().iter().map(|(_, sandbox)| *sandbox).collect()
+    }
+}
+
+impl agentrun_cp_placement::worker::Strays for Killed {
+    fn stray(
+        &self,
+        _node: &agentrun_scheduling::NodeKey,
+        operation: agentrun_identity::OperationId,
+        sandbox: agentrun_identity::SandboxId,
+    ) {
+        self.0.lock().push((operation, sandbox));
+    }
+}
+
 /// A call's origin, method and path.
 type CallKey = (String, String, String);
 
@@ -170,6 +194,8 @@ pub(crate) struct Scripted {
     calls: parking_lot::Mutex<Vec<Call>>,
     delay: parking_lot::Mutex<Option<std::time::Duration>>,
     lost: parking_lot::Mutex<std::collections::HashSet<CallKey>>,
+    /// What the next calls meet, one each, before the answer that stands.
+    once: parking_lot::Mutex<HashMap<CallKey, std::collections::VecDeque<Option<ScriptedAnswer>>>>,
 }
 
 impl Scripted {
@@ -232,6 +258,33 @@ impl Scripted {
         );
     }
 
+    /// Answers one call of `method path` at `origin`, after those already told of.
+    pub(crate) fn answer_once(
+        &self,
+        origin: &str,
+        method: &str,
+        path: &str,
+        status: u16,
+        body: serde_json::Value,
+    ) {
+        let answer = (
+            http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::OK),
+            serde_json::to_vec(&body).unwrap_or_default(),
+            Vec::new(),
+        );
+        self.next(origin, method, path, Some(answer));
+    }
+
+    /// Loses the answer of one call of `method path` at `origin`, after those already told of.
+    pub(crate) fn lose_once(&self, origin: &str, method: &str, path: &str) {
+        self.next(origin, method, path, None);
+    }
+
+    fn next(&self, origin: &str, method: &str, path: &str, answer: Option<ScriptedAnswer>) {
+        let key = (origin.to_owned(), method.to_owned(), path.to_owned());
+        self.once.lock().entry(key).or_default().push_back(answer);
+    }
+
     /// Makes every call wait this long before it answers.
     pub(crate) fn delay(&self, wait: std::time::Duration) {
         *self.delay.lock() = Some(wait);
@@ -251,6 +304,17 @@ impl Scripted {
             .iter()
             .filter(|(o, m, p, _)| o == origin && m == method && p == path)
             .count()
+    }
+
+    /// The bodies of the calls of `method path` at `origin`, in order.
+    pub(crate) fn bodies(&self, origin: &str, method: &str, path: &str) -> Vec<serde_json::Value> {
+        self.calls
+            .lock()
+            .iter()
+            .filter(|(o, m, p, _)| o == origin && m == method && p == path)
+            .filter_map(|(_, _, _, body)| body.as_ref())
+            .filter_map(|body| serde_json::from_slice(body).ok())
+            .collect()
     }
 
     /// The body of the last call of `method path` at `origin`.
@@ -291,11 +355,19 @@ impl crate::transport::PeerTransport for Scripted {
                 key.2.clone(),
                 request.body.clone(),
             ));
-            if self.lost.lock().contains(&key) {
+            let next = self
+                .once
+                .lock()
+                .get_mut(&key)
+                .and_then(std::collections::VecDeque::pop_front);
+            if self.lost.lock().contains(&key) || matches!(next, Some(None)) {
                 return Err(crate::transport::NoAnswer::Lost("reset".to_owned()));
             }
             // The answer is what the peer held as the call reached it, however late it arrives.
-            let answer = self.answers.lock().get(&key).cloned();
+            let answer = match next.flatten() {
+                Some(answer) => Some(answer),
+                None => self.answers.lock().get(&key).cloned(),
+            };
             let delay = *self.delay.lock();
             if let Some(wait) = delay {
                 if wait >= request.deadline {

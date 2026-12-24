@@ -72,14 +72,55 @@ attempt it dispatched in its error (`sandbox_ids`), and a delete of each is safe
 unknown makes the error `create_outcome_ambiguous`, which is not retryable: the caller deletes the
 listed IDs or waits for them.
 
+### The fence between a node's answer and the caller
+
+A node's answer becomes a signed ticket, a directory entry, or a kill that carries the control
+plane's authority. A node can be compromised, can be an old incarnation, or can answer another
+question, so each of the three depends on what the API server asked, not on what it was told.
+
+| The sandbox | Test of its ID |
+|---|---|
+| Started by the attempt, or built as stock | Equal to the ID that the operation and the node's incarnation derive, with the node's bound tag |
+| Handed over from warm stock (a take, or an offer of stock) | Its tenant part is the caller's, its tag part the answering node's; for an offer it is the sandbox the offer named |
+
+Then the record is read: this ID, this tenant, this node and incarnation, `running`, tenancy 0, a
+sequence above 0, an execution ID, and no stock key (one that still names its key was not taken).
+Last, the credential is looked at once more, so a revocation that came while the create ran holds.
+
+| Verdict | When | What the API server does |
+|---|---|---|
+| Good | Every test passes | Builds the whole answer, signs the ticket, publishes the entry, and only then accepts the sandbox |
+| Unfit | The ID passes, a later test does not | Kills the sandbox at that node. The error names it; a revoked credential is `403 forbidden` |
+| Foreign | The ID does not pass | Nothing at all: no ticket, no entry, no kill. It counts as a fault of the node, whose attempt stays unknown |
+
+A placed sandbox that is unfit or foreign ends the create `create_outcome_ambiguous`. A take ends
+there: no other node is asked under its operation, and the create goes on under one of its own.
+
 ### Charge
 
-The quota charge of the create stays while any attempt is unknown. The API server releases it
+The quota charge of the create stays while any attempt is unknown. The API server gives it back
 once every attempt is answered, or once the attempt's budget plus `clock_skew_allowance_ms` has
-passed. A ready attempt that no caller receives (an answer lost, a caller gone) is killed at its
-node by the API server's stray reaper. A ready answer lost after the API server answered cannot be
-detected: the sandbox lives until its TTL. A replica that dies takes its stray reaper with it: an attempt it dispatched
-that becomes ready lives until its TTL, unless its caller deletes the IDs it was given. This is the same stated limit.
+passed. It does so in the background for a create whose caller left or whose end was in doubt, for
+at most 4,096 creates at once; past that, the charge waits for the reconcile
+([control-plane/workers.md](../control-plane/workers.md)), as it does where a replica dies.
+
+### Strays
+
+A ready attempt that no caller receives (an answer lost, a caller gone) is killed at its node by
+the API server's stray reaper: a placed sandbox carries that duty with it until the caller's
+complete answer is built. A placement engine that stops answers each waiting create from the
+attempts that left for it: ambiguous, with their IDs, or retryable where none left.
+
+The reaper asks the node until the node itself says that the run ended or that it holds none, ten
+times over most of a minute, 1,024 strays at once and 4,096 more in line. A refusal is no kill, and
+neither is an answer that is not the node's. A repeat after silence is the same operation, since
+the kill may have landed; one after a refusal is a new operation, since a node keeps a kill whose
+VM would not stop as failed and answers its repeats from that record.
+
+A ready answer lost after the API server answered cannot be detected: the sandbox lives until its
+TTL. A replica that dies takes its stray reaper with it: an attempt it dispatched that becomes
+ready lives until its TTL, unless its caller deletes the IDs it was given. This is the same stated
+limit.
 
 ### Cancel and lateness
 

@@ -18,13 +18,15 @@ use agentrun_cp_api::transport::{BoxFuture, RouterTransport};
 use agentrun_cp_derived::MemoryBackend;
 use agentrun_cp_placement::board::FaultBoard;
 use agentrun_cp_placement::claims::InFlightClaims;
-use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Placed, Reason, Unplaceable};
+use agentrun_cp_placement::delivered::{Delivered, Delivery};
+use agentrun_cp_placement::engine::{Born, PlaceRequest, Placed, Reason, Unplaceable};
 use agentrun_cp_placement::planner::{Children, Planner, PlannerSettings, Start, StartAnswer};
+use agentrun_cp_placement::worker::Strays;
 use agentrun_cp_store::backend::Database;
 use agentrun_cp_store::backend::sqlite::SqliteDatabase;
 use agentrun_cp_store::http::{AppState, Tokens};
 use agentrun_cp_store::{CallBounds, Store};
-use agentrun_identity::{InstanceId, NodeId, NodeTag, SandboxId, TenantId};
+use agentrun_identity::{InstanceId, NodeId, NodeTag, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_metrics::Registry;
 use agentrun_scheduling::{
@@ -115,6 +117,11 @@ impl FakeNode {
                 *self.instance.as_bytes(),
             )),
         )
+    }
+
+    /// The node's tag.
+    pub fn key_tag(&self) -> NodeTag {
+        NodeTag::parse(&self.tag).unwrap()
     }
 
     /// The attempt sandbox ID of `operation` on this node.
@@ -671,6 +678,21 @@ pub enum Script {
     Stock { on: usize },
     /// Not placed after attempts on `attempts` (indexes of the cell's nodes).
     Fail { attempts: Vec<usize>, why: Reason },
+    /// What the test makes of the request.
+    Answer(Box<Answering>),
+}
+
+/// How a test answers a request.
+pub type Answering = dyn FnOnce(&PlaceRequest) -> Result<Placed, Unplaceable> + Send;
+
+/// The placed sandboxes no create accepted, each to be killed at its node.
+#[derive(Default)]
+pub struct Killed(pub Mutex<Vec<(NodeKey, SandboxId)>>);
+
+impl Strays for Killed {
+    fn stray(&self, node: &NodeKey, _operation: OperationId, sandbox: SandboxId) {
+        self.0.lock().push((node.clone(), sandbox));
+    }
 }
 
 /// A scripted placement step.
@@ -689,6 +711,8 @@ pub struct FakePlacer {
     claims: InFlightClaims,
     /// Each start that was sent, and what its node's answer said.
     pub starts: Mutex<Vec<(NodeKey, Option<StartAnswer>)>>,
+    /// The sandboxes it placed and no create accepted.
+    pub killed: Arc<Killed>,
 }
 
 impl std::fmt::Debug for FakePlacer {
@@ -763,7 +787,7 @@ pub fn stated(node: &FakeNode, disk_mib: u64) -> Arc<NodeSnapshot> {
 }
 
 impl Placer for FakePlacer {
-    fn place(&self, request: PlaceRequest, _wait: std::time::Duration) -> BoxFuture<'_, Outcome> {
+    fn place(&self, request: PlaceRequest, _wait: std::time::Duration) -> BoxFuture<'_, Delivery> {
         Box::pin(async move {
             self.requests.lock().push(request.clone());
             let script = self
@@ -771,9 +795,12 @@ impl Placer for FakePlacer {
                 .lock()
                 .pop_front()
                 .unwrap_or(Script::Ready { on: 0 });
-            match script {
+            let placed = match script {
                 Script::Ready { on } | Script::Stock { on } => {
-                    let from_stock = matches!(script, Script::Stock { .. });
+                    let born = match script {
+                        Script::Stock { .. } => Born::Stock,
+                        _ => Born::Attempt,
+                    };
                     let node = &self.nodes[on];
                     let sandbox = node.attempt(request.tenant, request.operation);
                     let record = node.record(&sandbox);
@@ -784,15 +811,22 @@ impl Placer for FakePlacer {
                         sandbox,
                         record: serde_json::to_vec(&record).unwrap(),
                         generation: AdmissionGeneration::FIRST,
-                        from_stock,
+                        born,
                     })
                 }
                 Script::Fail { attempts, why } => Err(Unplaceable {
                     reason: why,
                     attempts: attempts.iter().map(|i| self.nodes[*i].key()).collect(),
-                    taken: Vec::new(),
+                    sandboxes: attempts
+                        .iter()
+                        .map(|i| self.nodes[*i].attempt(request.tenant, request.operation))
+                        .collect(),
+                    unnamed: Vec::new(),
                 }),
-            }
+                Script::Answer(answer) => answer(&request),
+            };
+            let strays = Arc::clone(&self.killed) as Arc<dyn Strays>;
+            placed.map(|placed| Delivered::new(placed, Some(strays)))
         })
     }
 
@@ -1024,6 +1058,7 @@ impl Cell {
             board: FaultBoard::new(),
             claims: InFlightClaims::new(),
             starts: Mutex::new(Vec::new()),
+            killed: Arc::default(),
         });
         let config = ServerConfig::parse(&config_text(dir.path(), extra_tenant)).unwrap();
         let server = Self::boot(config, &transport, &secrets, &placer)

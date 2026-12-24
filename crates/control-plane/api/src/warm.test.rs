@@ -236,7 +236,7 @@ mod lost {
 
     use super::super::{Ask, Handed, LostTake, handed_over, lost_looks, settle_lost_take};
     use crate::nodes::{NodeAdmissions, NodeClient, NodeEntry, NodeTable};
-    use crate::testkit::Scripted;
+    use crate::testkit::{Killed, Scripted};
 
     const ORIGIN: &str = "https://node-a.test:8443";
     const LOOKS: [Duration; 3] = [
@@ -281,9 +281,13 @@ mod lost {
         (table, client, entry)
     }
 
+    fn tenant() -> TenantId {
+        TenantId::parse(crate::testkit::TENANT).unwrap()
+    }
+
     fn taken(operation: OperationId) -> SandboxId {
         SandboxId::create_attempt(
-            TenantId::parse(crate::testkit::TENANT).unwrap(),
+            tenant(),
             operation,
             InstanceId::from_uuid(instance()),
             NodeTag::parse("node0001").unwrap(),
@@ -367,9 +371,12 @@ mod lost {
             disposition(operation, "applied", Some(sandbox)),
         );
         let kill = format!("/internal/v1/sandboxes/{sandbox}:kill");
-        transport.answer(ORIGIN, "POST", &kill, 200, serde_json::json!({}));
+        let mut ended = crate::testkit::record(&sandbox.to_string(), "nodea", instance());
+        ended.state = internal::NodeSandboxLifecycle::TerminalLocal;
+        let ended = serde_json::to_value(ended).unwrap();
+        transport.answer(ORIGIN, "POST", &kill, 200, ended);
 
-        let found = settle_lost_take(&table, &client, &entry, operation, LOOKS).await;
+        let found = settle_lost_take(&table, &client, &entry, tenant(), operation, LOOKS).await;
         assert_eq!(found, LostTake::Killed(sandbox));
         assert_eq!(transport.count(ORIGIN, "GET", &path), 1);
         assert_eq!(
@@ -392,7 +399,7 @@ mod lost {
             200,
             disposition(operation, "not_applied", None),
         );
-        let found = settle_lost_take(&table, &client, &entry, operation, LOOKS).await;
+        let found = settle_lost_take(&table, &client, &entry, tenant(), operation, LOOKS).await;
         assert_eq!(found, LostTake::NotTaken);
         assert_eq!(
             transport.count(ORIGIN, "GET", &path),
@@ -413,7 +420,9 @@ mod lost {
                 nodes: Arc::clone(&table),
                 client: Arc::clone(&client),
                 placer: Arc::new(crate::placement::NoPlacement),
+                strays: Arc::new(Killed::default()),
                 node: Arc::clone(&entry),
+                tenant: tenant(),
                 operation,
                 reserved: reserved(operation),
                 take: internal::NodeTakeRequest::default(),
@@ -431,6 +440,80 @@ mod lost {
     }
 
     #[tokio::test]
+    async fn a_lost_take_of_a_sandbox_that_is_not_the_node_s_kills_nothing() {
+        let transport = Arc::new(Scripted::default());
+        let (table, client, entry) = node(&transport);
+        let operation = OperationId::new_create();
+        let other = SandboxId::new(
+            TenantId::parse("tenant02").unwrap(),
+            1,
+            NodeTag::parse("node0001").unwrap(),
+        );
+        let path = disposition_path(operation);
+        transport.answer(
+            ORIGIN,
+            "GET",
+            &path,
+            200,
+            disposition(operation, "applied", Some(other)),
+        );
+        let kill = format!("/internal/v1/sandboxes/{other}:kill");
+        let found = settle_lost_take(&table, &client, &entry, tenant(), operation, LOOKS).await;
+        assert_eq!(found, LostTake::NotTaken);
+        assert_eq!(transport.count(ORIGIN, "POST", &kill), 0);
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_a_take_was_given_is_killed_unless_its_caller_accepts_it() {
+        const TAKE: &str = "/internal/v1/warm:take";
+        let transport = Arc::new(Scripted::default());
+        let (table, client, entry) = node(&transport);
+        let sandbox = taken(OperationId::new_create());
+        let record = crate::testkit::record(&sandbox.to_string(), "nodea", instance());
+        let body = serde_json::json!({"outcome": "taken", "sandbox": record, "error": null});
+        transport.answer(ORIGIN, "POST", TAKE, 200, body);
+        let killed = Arc::new(Killed::default());
+        let ask = || {
+            let operation = OperationId::new_create();
+            handed_over(Ask {
+                nodes: Arc::clone(&table),
+                client: Arc::clone(&client),
+                placer: Arc::new(crate::placement::NoPlacement),
+                strays: killed.clone(),
+                node: Arc::clone(&entry),
+                tenant: tenant(),
+                operation,
+                reserved: reserved(operation),
+                take: internal::NodeTakeRequest::default(),
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            })
+        };
+        // Accepted, it is the caller's.
+        let Handed::Taken(delivered, _) = ask().await else {
+            panic!("taken");
+        };
+        delivered.accept();
+        assert!(killed.sandboxes().is_empty());
+        // Read and not accepted.
+        drop(ask().await);
+        assert_eq!(killed.sandboxes(), [sandbox]);
+        // Its caller left at any point, before the answer or after it and before it was read.
+        transport.delay(Duration::from_millis(3));
+        for wait in 0..8 {
+            let caller = tokio::spawn(ask());
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            let read = caller.is_finished();
+            caller.abort();
+            if let Ok(handed) = caller.await {
+                assert!(read || matches!(handed, Handed::Taken(..)));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let asked = transport.count(ORIGIN, "POST", TAKE);
+        assert_eq!(killed.sandboxes().len(), asked - 1, "all but the accepted");
+    }
+
+    #[tokio::test]
     async fn a_lost_take_not_found_yet_is_asked_again_and_a_refused_one_not_at_all() {
         let transport = Arc::new(Scripted::default());
         let (table, client, entry) = node(&transport);
@@ -438,7 +521,7 @@ mod lost {
         let operation = OperationId::new_create();
         let path = disposition_path(operation);
         transport.refuse(ORIGIN, "GET", &path, 404, "not_found", false);
-        let found = settle_lost_take(&table, &client, &entry, operation, LOOKS).await;
+        let found = settle_lost_take(&table, &client, &entry, tenant(), operation, LOOKS).await;
         assert_eq!(found, LostTake::Unsettled);
         assert_eq!(transport.count(ORIGIN, "GET", &path), 3);
 
@@ -456,7 +539,9 @@ mod lost {
             nodes: Arc::clone(&table),
             client: Arc::clone(&client),
             placer: Arc::new(crate::placement::NoPlacement),
+            strays: Arc::new(Killed::default()),
             node: Arc::clone(&entry),
+            tenant: tenant(),
             operation: refused,
             reserved: reserved(refused),
             take: internal::NodeTakeRequest::default(),
@@ -482,7 +567,8 @@ mod restore {
     use agentrun_api::models as public;
     use agentrun_cp_derived::{DerivedConfig, MemoryBackend, QuotaCounter};
     use agentrun_cp_placement::board::FaultBoard;
-    use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Placed};
+    use agentrun_cp_placement::delivered::{Delivered, Delivery};
+    use agentrun_cp_placement::engine::{Born, PlaceRequest, Placed};
     use agentrun_cp_placement::takes::{Reservation, StockCount, TakeAnswer, TakeBoard};
     use agentrun_cp_placement::view::Pulse;
     use agentrun_domain::{
@@ -500,6 +586,7 @@ mod restore {
     use serde_json::json;
 
     use super::super::{Refills, StockCounts, WarmParts, frozen_of, wanted_stock};
+    use crate::auth::{Auth, Tables};
     use crate::catalog::Catalog;
     use crate::clock::ManualClock;
     use crate::config::ClassLimits;
@@ -510,8 +597,9 @@ mod restore {
     use crate::placement::Placer;
     use crate::policy::{PolicyHolder, TenantCaller};
     use crate::quota::QuotaGate;
+    use crate::rate::TenantRate;
     use crate::store::StoreClient;
-    use crate::testkit::{Scripted, TENANT, node_record, policy, record, snapshot};
+    use crate::testkit::{Killed, Scripted, TENANT, node_record, policy, record, snapshot};
     use crate::tickets::TicketIssue;
     use crate::transport::BoxFuture;
 
@@ -565,6 +653,8 @@ mod restore {
         offered: Mutex<Option<SandboxId>>,
         /// What the nodes answered the takes, each with how many placements came before it.
         answers: Mutex<Vec<(NodeKey, TakeAnswer, usize)>>,
+        /// The sandboxes nobody accepted.
+        killed: Arc<Killed>,
     }
 
     impl Recorder {
@@ -600,7 +690,7 @@ mod restore {
             &self,
             request: PlaceRequest,
             _wait: std::time::Duration,
-        ) -> BoxFuture<'_, Outcome> {
+        ) -> BoxFuture<'_, Delivery> {
             Box::pin(async move {
                 self.placed.lock().push(request.clone());
                 let node = node_key();
@@ -608,28 +698,35 @@ mod restore {
                     && let Some(sandbox) = self.offered.lock().take()
                 {
                     let record = record(&sandbox.to_string(), "nodea", instance());
-                    return Ok(Placed {
+                    let placed = Placed {
                         operation: request.operation,
                         node,
                         sandbox,
                         record: serde_json::to_vec(&record).unwrap(),
                         generation: AdmissionGeneration::FIRST,
-                        from_stock: true,
-                    });
+                        born: Born::Stock,
+                    };
+                    return Ok(Delivered::new(placed, Some(self.killed.clone())));
                 }
-                Ok(Placed {
+                let sandbox = SandboxId::create_attempt(
+                    request.tenant,
+                    request.operation,
+                    node.incarnation,
+                    NodeTag::parse("node0001").unwrap(),
+                );
+                let record = record(&sandbox.to_string(), "nodea", instance());
+                let placed = Placed {
                     operation: request.operation,
-                    sandbox: SandboxId::create_attempt(
-                        request.tenant,
-                        request.operation,
-                        node.incarnation,
-                        NodeTag::parse("node0001").unwrap(),
-                    ),
+                    sandbox,
                     node,
-                    record: Vec::new(),
+                    record: serde_json::to_vec(&record).unwrap(),
                     generation: AdmissionGeneration::FIRST,
-                    from_stock: false,
-                })
+                    born: match request.build_key() {
+                        Some(_) => Born::Build,
+                        None => Born::Attempt,
+                    },
+                };
+                Ok(Delivered::new(placed, Some(self.killed.clone())))
             })
         }
 
@@ -673,6 +770,7 @@ mod restore {
         boundary: Arc<CreateBoundary>,
         transport: Arc<Scripted>,
         placer: Arc<Recorder>,
+        auth: Arc<Auth>,
         caller: TenantCaller,
     }
 
@@ -766,11 +864,17 @@ mod restore {
                     ..ClassLimits::default()
                 },
             )]),
+            clock_skew_allowance: Duration::from_secs(1),
         };
         let policies = Arc::new(PolicyHolder::new());
         let mut held = snapshot(1, vec![policy(TENANT, 1, false)]);
         held.warm_profiles = profiles;
         policies.install(held);
+        let auth = Arc::new(Auth::new(
+            Tables::default(),
+            Arc::clone(&policies),
+            Arc::new(TenantRate::new(Arc::new(clock.clone()))),
+        ));
         let boundary = CreateBoundary::new(
             settings,
             placer.clone() as Arc<dyn Placer>,
@@ -782,15 +886,18 @@ mod restore {
             Arc::new(clock),
         )
         .unwrap()
+        .with_auth(Arc::clone(&auth))
         .with_warm(WarmParts {
             policies,
             client,
             refills: Arc::default(),
+            strays: placer.killed.clone(),
         });
         Fixture {
             boundary: Arc::new(boundary),
             transport,
             placer,
+            auth,
             caller: TenantCaller {
                 tenant: TenantId::parse(TENANT).unwrap(),
                 epoch: 1,
@@ -1463,8 +1570,20 @@ mod restore {
                 InstanceId::from_uuid(instance_of(n)),
                 NodeTag::parse(&format!("node{:04}", n + 1)).unwrap(),
             );
+            self.hands_over_a(n, taken, |_| {});
+            taken
+        }
+
+        /// The node `n` hands over `taken` to every take, in a record that `change` changed.
+        fn hands_over_a(
+            &self,
+            n: usize,
+            taken: SandboxId,
+            change: impl FnOnce(&mut internal::NodeSandboxRecord),
+        ) {
             let node = node_key_of(n);
-            let record = record(&taken.to_string(), node.node_id.as_str(), instance_of(n));
+            let mut record = record(&taken.to_string(), node.node_id.as_str(), instance_of(n));
+            change(&mut record);
             self.transport.answer(
                 &origin_of(n),
                 "POST",
@@ -1472,7 +1591,6 @@ mod restore {
                 200,
                 json!({"outcome": "taken", "sandbox": record, "error": null}),
             );
-            taken
         }
 
         fn has_none(&self, n: usize) {
@@ -1483,6 +1601,85 @@ mod restore {
                 200,
                 json!({"outcome": "no_warm", "sandbox": null, "error": null}),
             );
+        }
+    }
+
+    /// The create went on as one of its own after a take whose answer it did not use: one node
+    /// was asked for stock, once, and no replacement is built.
+    async fn goes_on_alone(fixture: &Fixture) -> SandboxId {
+        let served = fixture.create().await.unwrap();
+        assert_eq!(served.served_from, Some(public::ServedFrom::Snapshot));
+        let take = fixture.transport.last_body(NODE, "POST", TAKE).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let placed = fixture.placer.placed.lock().clone();
+        assert_eq!(placed.len(), 1, "the create alone");
+        assert_ne!(
+            take["operation_id"],
+            json!(placed[0].operation.uuid()),
+            "an operation of its own"
+        );
+        assert_eq!(fixture.transport.count(NODE, "POST", TAKE), 1);
+        SandboxId::parse(&served.sandbox_id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_take_answered_with_a_sandbox_of_another_leaves_it_alone() {
+        let tag = |tag: &str| NodeTag::parse(tag).unwrap();
+        let other = TenantId::parse("tenant02").unwrap();
+        for foreign in [
+            SandboxId::new(other, 1, tag("node0001")),
+            SandboxId::new(TenantId::parse(TENANT).unwrap(), 1, tag("node0002")),
+        ] {
+            let fixture = stocked();
+            // Its record claims to be the caller's.
+            fixture.hands_over_a(0, foreign, |_| {});
+            let created = goes_on_alone(&fixture).await;
+            assert_ne!(created, foreign);
+            assert_eq!(fixture.placer.killed.sandboxes(), []);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_taken_sandbox_whose_record_is_of_no_use_is_killed_and_the_create_goes_on() {
+        type Change = fn(&mut internal::NodeSandboxRecord);
+        let changes: [Change; 4] = [
+            |r| r.state = internal::NodeSandboxLifecycle::PausedLocalReady,
+            |r| r.warm_key = Some("k1".to_owned()),
+            |r| r.tenant_id = "tenant02".to_owned(),
+            |r| r.execution_id = None,
+        ];
+        for change in changes {
+            let fixture = stocked();
+            let taken = idle_sandbox(&fixture);
+            fixture.hands_over_a(0, taken, change);
+            let created = goes_on_alone(&fixture).await;
+            assert_ne!(created, taken);
+            assert_eq!(fixture.placer.killed.sandboxes(), [taken], "killed once");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tenant_revoked_while_its_create_ran_gets_no_ticket() {
+        // Of a take, and of a placed create.
+        for stock in [true, false] {
+            let fixture = stocked();
+            let taken = stock.then(|| fixture.hands_over(0));
+            if !stock {
+                fixture
+                    .transport
+                    .refuse(NODE, "POST", TAKE, 409, "no_warm", false);
+            }
+            let mut tables = Tables::default();
+            tables.revoked.insert(fixture.caller.tenant);
+            fixture.auth.install(tables);
+            let error = fixture.create().await.unwrap_err();
+            assert_eq!(
+                error.public_code(OperationKind::Create),
+                PublicCode::Forbidden
+            );
+            let killed = fixture.placer.killed.sandboxes();
+            assert_eq!(killed.len(), 1);
+            assert!(taken.is_none_or(|taken| killed == [taken]));
         }
     }
 
@@ -1724,9 +1921,11 @@ mod restore {
         );
         let kill = |sandbox: &str| format!("/internal/v1/sandboxes/{sandbox}:kill");
         let killed = kill(&taken.to_string());
+        let mut ended = record(&taken.to_string(), "nodea", instance());
+        ended.state = internal::NodeSandboxLifecycle::TerminalLocal;
         fixture
             .transport
-            .answer(NODE, "POST", &killed, 200, json!({}));
+            .answer(NODE, "POST", &killed, 200, json!(ended));
         for _ in 0..400 {
             if fixture.transport.count(NODE, "POST", &killed) > 0 {
                 break;

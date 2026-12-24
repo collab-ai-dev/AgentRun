@@ -163,12 +163,18 @@ impl FakeNode {
         self.state.channel.lock().take();
     }
 
-    fn sandbox(&self) -> SandboxId {
-        SandboxId::new(tenant(), 42, NodeTag::parse("node0001").unwrap())
+    /// The sandbox an attempt of `operation` names at this node.
+    pub fn sandbox(&self, operation: &str) -> SandboxId {
+        SandboxId::create_attempt(
+            tenant(),
+            OperationId::parse(operation).unwrap(),
+            self.state.key.incarnation,
+            NodeTag::parse("node0001").unwrap(),
+        )
     }
 
     pub fn ready(&self, operation: &str) -> wire::CreateReply {
-        accepted(operation, true, &self.sandbox())
+        accepted(operation, true, &self.sandbox(operation))
     }
 
     fn next(&self) -> u64 {
@@ -462,8 +468,7 @@ impl NodePlacement for FakeNode {
                             }
                             OnTicket::Commit(delay) => {
                                 tokio::time::sleep(delay).await;
-                                let sandbox = idle_stock();
-                                let reply = accepted(&ticket.operation_id, true, &sandbox);
+                                let reply = node.ready(&ticket.operation_id);
                                 node.push(wire::node_frame::Payload::TicketCommitted(reply))
                                     .await;
                             }
@@ -524,7 +529,7 @@ impl NodePlacement for FakeNode {
                     node.push(wire::node_frame::Payload::CreateSettled(reply))
                         .await;
                 });
-                accepted(&operation, false, &self.sandbox())
+                accepted(&operation, false, &self.sandbox(&operation))
             }
             OnCreate::CreatingThenFail(delay, class) => {
                 let node = self.clone();
@@ -545,7 +550,7 @@ impl NodePlacement for FakeNode {
                         .await;
                 });
                 // The node's report already shows the create when it fails.
-                accepted_at(&operation, false, &self.sandbox(), 1)
+                accepted_at(&operation, false, &self.sandbox(&operation), 1)
             }
             OnCreate::Reject(code) => wire::CreateReply {
                 operation_id: operation.clone(),

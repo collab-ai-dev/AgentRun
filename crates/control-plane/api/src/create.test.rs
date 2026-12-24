@@ -1,6 +1,6 @@
 use agentrun_cp_placement::engine::Reason;
 use agentrun_error::{HttpStatus, OperationKind, PublicCode};
-use agentrun_scheduling::{FailureClass, NodeErrorCode, RejectionCode, Unplaced};
+use agentrun_scheduling::{FailureClass, NodeErrorCode, NodeKey, RejectionCode, Unplaced};
 
 use super::*;
 

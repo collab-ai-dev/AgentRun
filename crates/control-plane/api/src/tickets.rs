@@ -79,13 +79,14 @@ impl TicketIssue {
         self.issuer.issuer_key()
     }
 
-    /// The first `connect` ticket of a sandbox a create or a take made.
-    pub fn first(&self, sandbox: SandboxId) -> FirstTicket {
+    /// The first `connect` ticket of a sandbox a create or a take of `caller` made.
+    pub fn first(&self, caller: TenantId, sandbox: SandboxId) -> Result<FirstTicket> {
+        check_tenant(caller, &sandbox)?;
         let ticket = self.issuer.issue_connect(sandbox, self.now_secs());
-        FirstTicket {
+        Ok(FirstTicket {
             expires_at_ms: expires_ms(&ticket),
             token: ticket.into_token(),
-        }
+        })
     }
 
     /// `POST /v1/sandboxes/{id}/connect`: a renewed `connect` ticket; it names no endpoint.

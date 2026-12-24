@@ -1,3 +1,4 @@
+use agentrun_identity::SandboxId;
 use agentrun_scheduling::{PlacementConstraints, ResourceVector, UnixMs};
 
 use super::*;
@@ -23,8 +24,21 @@ fn create(n: u8, tenant: usize) -> Create {
     Create::new(request, UnixMs(0)).unwrap()
 }
 
-fn cancelled() -> Outcome {
+fn cancelled() -> Delivery {
     Err(Reason::Cancelled.into())
+}
+
+fn node(n: usize) -> agentrun_scheduling::NodeKey {
+    testkit::key(&format!("node-{n}"), 1)
+}
+
+fn sandbox(n: u128) -> SandboxId {
+    let tag = agentrun_identity::NodeTag::parse("node0001").unwrap();
+    SandboxId::new(testkit::tenant(0), n, tag)
+}
+
+fn why(waits: &mut oneshot::Receiver<Delivery>) -> Unplaceable {
+    waits.try_recv().unwrap().unwrap_err()
 }
 
 #[test]
@@ -33,8 +47,8 @@ fn a_second_submission_is_refused_and_leaves_the_first_ones_caller() {
     let mut first = door.submit(create(1, 0)).unwrap();
     assert_eq!(door.submit(create(1, 1)).unwrap_err(), Reason::Duplicate);
     assert_eq!(door.take().creates.len(), 1);
-    door.settle(operation(1), cancelled());
-    assert_eq!(first.try_recv().unwrap(), cancelled());
+    door.settle(operation(1), cancelled(), true);
+    assert_eq!(why(&mut first).reason, Reason::Cancelled);
     // Its ID names the operation until the engine forgets it.
     assert_eq!(door.submit(create(1, 0)).unwrap_err(), Reason::Duplicate);
     door.forget(&[operation(1)]);
@@ -108,8 +122,28 @@ fn a_caller_that_leaves_is_told_after_its_create() {
     assert_eq!(came_in.creates.len(), 1);
     assert_eq!(came_in.left, vec![(operation(1), Left::Expired)]);
     // One whose time ended still waits to hear what its create left.
-    door.settle(operation(1), cancelled());
-    assert_eq!(waits.try_recv().unwrap(), cancelled());
+    door.settle(operation(1), cancelled(), true);
+    assert_eq!(why(&mut waits).reason, Reason::Cancelled);
+}
+
+#[test]
+fn the_end_of_a_create_s_attempts_is_told_to_whoever_asks() {
+    let door = Door::new();
+    let _waits = door.submit(create(1, 0)).unwrap();
+    // Asked before its answer, which leaves an attempt in doubt.
+    let mut end = door.end_of(operation(1)).unwrap();
+    door.settle(operation(1), cancelled(), false);
+    assert!(end.try_recv().is_err());
+    door.ended(operation(1));
+    assert_eq!(end.try_recv(), Ok(()));
+    // Known, or nothing known of it: nobody has to wait.
+    assert!(door.end_of(operation(1)).is_none());
+    assert!(door.end_of(operation(9)).is_none());
+    // An engine that ends tells nobody.
+    let _waits = door.submit(create(2, 0)).unwrap();
+    let mut end = door.end_of(operation(2)).unwrap();
+    door.close();
+    assert_eq!(end.try_recv(), Err(oneshot::error::TryRecvError::Closed));
 }
 
 #[test]
@@ -117,13 +151,35 @@ fn a_closed_door_lets_nobody_in_and_tells_whoever_waits() {
     let door = Door::new();
     let mut waits = door.submit(create(1, 0)).unwrap();
     door.close();
-    assert!(matches!(
-        waits.try_recv(),
-        Err(oneshot::error::TryRecvError::Closed)
-    ));
+    // Nothing was sent for it: another replica may take it at once.
+    let ended = why(&mut waits);
+    assert_eq!(ended, Reason::Unplaced(Unplaced::NoCapacity).into());
+    assert!(ended.leaves_no_sandbox());
     assert_eq!(
         door.submit(create(2, 0)).unwrap_err(),
         Reason::Unplaced(Unplaced::NoCapacity)
     );
     assert!(door.has_left(operation(1)));
+}
+
+#[test]
+fn a_closed_door_names_what_left_for_whoever_waits() {
+    let door = Door::new();
+    let mut waits = door.submit(create(1, 0)).unwrap();
+    let sandbox = sandbox(7);
+    let sent = |n, sandbox| Sent {
+        node: node(n),
+        sandbox,
+    };
+    door.sending(operation(1), sent(0, Some(sandbox)));
+    door.sending(operation(1), sent(1, None));
+    door.sending(operation(9), sent(2, None));
+    assert_eq!(door.sent(operation(1)).len(), 2);
+    door.close();
+    let ended = why(&mut waits);
+    assert_eq!(ended.reason, Reason::Unplaced(Unplaced::OutcomeAmbiguous));
+    assert_eq!(ended.attempts, [node(0), node(1)]);
+    assert_eq!(ended.sandboxes, [sandbox]);
+    assert_eq!(ended.unnamed, [node(1)]);
+    assert!(!ended.leaves_no_sandbox());
 }

@@ -110,7 +110,10 @@ impl Simulation {
     fn carry_out(&mut self, r: usize, effect: Effect) {
         let generation = self.replicas[r].generation;
         match effect {
-            Effect::Settle { operation, outcome } => self.settled(operation, outcome),
+            Effect::Settle {
+                operation, outcome, ..
+            } => self.settled(operation, outcome),
+            Effect::Ended { .. } => {}
             Effect::Dispatch(order) => self.violate(
                 ViolationKind::Engine,
                 format!("replica {r}: nobody chose for {}", order.operation()),
@@ -192,7 +195,7 @@ impl Simulation {
     }
 
     /// A ready sandbox the operation went on without: killed at the node that holds it.
-    fn stray(
+    pub(crate) fn stray(
         &mut self,
         node: &NodeKey,
         operation: OperationId,

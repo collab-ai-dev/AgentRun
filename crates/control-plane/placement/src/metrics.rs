@@ -418,6 +418,10 @@ pub struct PlacementMetrics {
     pub attempts_passed_over_total: Counter<PassedOver, { PassedOver::CARDINALITY }>,
     /// Sandboxes nobody asked for any more, by why.
     pub strays_total: Counter<StrayReason, { StrayReason::CARDINALITY }>,
+    /// Placed sandboxes whose caller was gone before it had its answer: each is a stray.
+    pub undelivered_total: Counter,
+    /// Answers of nodes that named a sandbox they were not asked for.
+    pub foreign_answers_total: Counter,
     /// The local charges held; zero in a cell at rest.
     pub charges: Gauge<Charge, { Charge::CARDINALITY }>,
     /// The operations held.

@@ -30,6 +30,7 @@ pub mod discovery;
 mod error;
 pub mod events;
 pub mod facade;
+pub mod fence;
 pub mod keyring;
 pub mod metrics;
 pub mod migration;

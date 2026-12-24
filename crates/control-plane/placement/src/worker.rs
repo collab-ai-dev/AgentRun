@@ -38,9 +38,10 @@ use crate::choice::{Choice, Order};
 use crate::claims::InFlightClaims;
 use crate::client::{CallOutcome, Keyring, NodeClient, NodeDialer, NodeTarget, dial_error};
 use crate::create::Create;
+use crate::delivered::{Delivered, Delivery};
 use crate::door::{Door, Left};
 use crate::engine::{
-    Context, DispatchResult, Effect, NodeEvent, Outcome, PlaceRequest, PlacementEngine, Reason,
+    Context, DispatchResult, Effect, NodeEvent, PlaceRequest, PlacementEngine, Reason, Sent,
     TicketsOutcome, Unplaceable, Unsent,
 };
 use crate::error::{ChannelEndedSnafu, Result, SchedulingSnafu, TimeoutSnafu};
@@ -530,34 +531,55 @@ impl<D: NodeDialer> PlacementWorker<D> {
 
     /// The create boundary's placement step: queues the create, and answers the placed sandbox
     /// or why it was not placed. A caller that stops waiting cancels the operation.
-    pub async fn place(&self, request: PlaceRequest) -> Outcome {
+    ///
+    /// A placed sandbox is the caller's once it accepts it: one it drops is killed at its node.
+    pub async fn place(&self, request: PlaceRequest) -> Delivery {
+        let operation = request.operation;
         let (waiter, guard) = self.submit(request)?;
         let outcome = waiter.await;
         guard.answered();
-        outcome.unwrap_or_else(|_| stopped())
+        outcome.unwrap_or_else(|_| self.unsaid(operation))
     }
 
     /// [`PlacementWorker::place`] for at most `wait`. Past it the answer says what the create may
     /// have left: with an attempt whose end is not known it is ambiguous, and names the attempt.
-    pub async fn place_within(&self, request: PlaceRequest, wait: Duration) -> Outcome {
+    pub async fn place_within(&self, request: PlaceRequest, wait: Duration) -> Delivery {
+        let operation = request.operation;
         let deadline = tokio::time::Instant::now() + wait;
         let (mut waiter, guard) = self.submit(request)?;
         if let Ok(outcome) = tokio::time::timeout_at(deadline, &mut waiter).await {
             guard.answered();
-            return outcome.unwrap_or_else(|_| stopped());
+            return outcome.unwrap_or_else(|_| self.unsaid(operation));
         }
         guard.expire();
         match tokio::time::timeout(LAST_WORD, waiter).await {
-            Ok(outcome) => outcome.unwrap_or_else(|_| stopped()),
-            // The engine did not get to say: a sandbox may exist.
-            Err(_) => stopped(),
+            Ok(outcome) => outcome.unwrap_or_else(|_| self.unsaid(operation)),
+            Err(_) => self.unsaid(operation),
         }
+    }
+
+    /// Waits until what became of every attempt of an answered or abandoned `operation` is
+    /// known: from then on, it has no sandbox but one that was handed to its caller or is a stray
+    /// to kill. `false` where the engine ended first, so nobody will know.
+    pub async fn ended(&self, operation: OperationId) -> bool {
+        match self.shared.door.end_of(operation) {
+            Some(end) => end.await.is_ok(),
+            None => !self.shared.door.is_closed(),
+        }
+    }
+
+    /// The answer to a caller whose engine did not say how its create ended: a sandbox may exist,
+    /// and the attempts that left name it.
+    fn unsaid(&self, operation: OperationId) -> Delivery {
+        let mut why = Unplaceable::stopped(self.shared.door.sent(operation));
+        why.reason = Reason::Unplaced(agentrun_scheduling::Unplaced::OutcomeAmbiguous);
+        Err(why)
     }
 
     fn submit(
         &self,
         request: PlaceRequest,
-    ) -> std::result::Result<(oneshot::Receiver<Outcome>, Leaves<D>), Unplaceable> {
+    ) -> std::result::Result<(oneshot::Receiver<Delivery>, Leaves<D>), Unplaceable> {
         let operation = request.operation;
         // Checked and digested here, on the caller's task, before any lock.
         let waiter = Create::new(request, self.shared.clock.now())
@@ -572,13 +594,6 @@ impl<D: NodeDialer> PlacementWorker<D> {
             },
         ))
     }
-}
-
-/// The answer to a caller whose engine stopped, or did not say in time how its create ended.
-fn stopped() -> Outcome {
-    Err(Unplaceable::before_any_attempt(Reason::Unplaced(
-        agentrun_scheduling::Unplaced::OutcomeAmbiguous,
-    )))
 }
 
 /// Tells the door when a caller stops waiting, however it stops.
@@ -1204,6 +1219,10 @@ async fn dispatch<D: NodeDialer>(shared: Arc<Shared<D>>, order: Order) {
                 end.with(Turned::Result(Box::new(unsent)));
                 return;
             };
+            if let DispatchResult::Sending { node, sandbox, .. } = &told {
+                let (node, sandbox) = (node.clone(), *sandbox);
+                shared.door.sending(operation, Sent { node, sandbox });
+            }
             end.first(
                 Turned::Result(Box::new(told)),
                 Turned::Result(Box::new(DispatchResult::Direct {
@@ -1276,7 +1295,15 @@ async fn dispatch<D: NodeDialer>(shared: Arc<Shared<D>>, order: Order) {
 
 fn carry_out<D: NodeDialer>(shared: &Arc<Shared<D>>, effect: Effect) {
     match effect {
-        Effect::Settle { operation, outcome } => shared.door.settle(operation, outcome),
+        Effect::Settle {
+            operation,
+            outcome,
+            ended,
+        } => {
+            let outcome = outcome.map(|placed| Delivered::new(placed, shared.strays.clone()));
+            shared.door.settle(operation, outcome, ended);
+        }
+        Effect::Ended { operation } => shared.door.ended(operation),
         Effect::Dispatch(order) => {
             tokio::spawn(dispatch(Arc::clone(shared), *order));
         }
@@ -1516,7 +1543,14 @@ impl<D: NodeDialer> TicketDispatch<D> {
         let Some(client) = client_of(&self.shared, &offer.node) else {
             return CallOutcome::NotSent;
         };
-        // The engine knows of the attempt before the call leaves.
+        // The engine knows of the attempt before the call leaves, and so does the door.
+        self.shared.door.sending(
+            self.operation,
+            Sent {
+                node: offer.node.clone(),
+                sandbox: offer.warm_sandbox,
+            },
+        );
         let _ = self
             .shared
             .results

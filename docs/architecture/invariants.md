@@ -35,6 +35,7 @@ denser design is reversed through [decisions/register.md](../decisions/register.
 | ID-10 | Only a node's control API, by a decoded answer, or the anchor can make a sandbox absent; a data-plane `not_here` is a hint. | A live sandbox turned into `404` | check | Resolution test with a guest-forged `421` |
 | ID-11 | Owner ingress marks its `not_here` with a header that it strips from every guest response. | A guest forging `not_here` | check | Ingress test |
 | ID-12 | Tenancy and execution are internal; no public request takes either. | A caller acting on a run the sandbox left | construction (contract) | Contract check of every request schema |
+| ID-13 | A ticket is signed, a directory entry published and a kill sent for a sandbox a node answered only when its ID passes the fence: the caller's tenant, the answering node's bound tag, and for a sandbox the attempt started the ID that the operation and the node's incarnation derive. | A compromised node handing a tenant the key to another tenant's sandbox, or ending a sandbox by naming it | check (placement engine, create boundary, ticket issue) | Property test: random node answers never pass; create tests with a foreign tenant, a foreign tag and another sandbox of the tenant |
 
 ## Terminal state and liveness
 
@@ -154,7 +155,7 @@ These rules come from the copy-on-write review of sandbox-lab and hold for every
 | A node partitioned from the control plane | T-2, T-3, R-4, R-7, S-5 |
 | An API server dies between the resume write and the restore | ID-6, R-2, R-5 |
 | A replica's directory or Redis is stale | ID-7, ID-8, ID-10 |
-| A compromised node lies about what it holds | ID-3, ID-9, P-2 |
+| A compromised node lies about what it holds | ID-3, ID-9, ID-13, P-2 |
 | The admin worker loses its tenure during a reap | T-3, S-3 |
 | A process restarts mid-create or mid-restore | N-1, N-2, N-3, C-5 |
 | A collector stalls past its lease | S-3, A-2 |

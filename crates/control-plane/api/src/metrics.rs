@@ -56,6 +56,30 @@ pub enum ResolutionStep {
     Unresolved,
 }
 
+/// Why a node's answer to a create or a take was not used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "verdict")]
+pub enum NodeAnswerLabel {
+    /// It names a sandbox the node was not asked for: nothing is done to it.
+    Foreign,
+    /// The sandbox is the caller's and its record is of no use: it is killed.
+    Unfit,
+}
+
+/// How the kill of a stray sandbox ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "end")]
+pub enum StrayEndLabel {
+    /// The kill ended its run.
+    Ended,
+    /// Its node holds no run of it any more.
+    NotHeld,
+    /// Its node did not end it in all the time it is asked: it runs until its TTL.
+    GaveUp,
+    /// Too many strays waited: nobody asked its node.
+    Dropped,
+}
+
 /// The API server's families.
 #[derive(Collection)]
 #[metrics(prefix = "agentrun_api_")]
@@ -64,6 +88,12 @@ pub struct ApiMetrics {
     pub rate_limit_requests_total: Counter<RateLabels, { RateLabels::CARDINALITY }>,
     /// Owner resolutions, by the step that answered.
     pub owner_resolutions_total: Counter<ResolutionStep, { ResolutionStep::CARDINALITY }>,
+    /// Nodes' answers to a create or a take that were not used, by why.
+    pub node_answers_refused_total: Counter<NodeAnswerLabel, { NodeAnswerLabel::CARDINALITY }>,
+    /// Stray sandboxes this replica was to kill, by how that ended.
+    pub strays_total: Counter<StrayEndLabel, { StrayEndLabel::CARDINALITY }>,
+    /// Quota charges of ended creates left to the reconcile, since too many waited.
+    pub quota_charges_left_total: Counter,
 }
 
 /// The process's API server families.

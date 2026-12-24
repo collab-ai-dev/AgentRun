@@ -5,8 +5,12 @@
 
 mod support;
 
-use agentrun_cp_placement::engine::Reason;
-use agentrun_scheduling::Unplaced;
+use std::sync::Arc;
+
+use agentrun_cp_placement::engine::{Born, Placed, Reason, Unplaceable};
+use agentrun_identity::{InstanceId, NodeId, SandboxId, TenantId, Uuid};
+use agentrun_internal_api::models::{NodeSandboxLifecycle, NodeSandboxRecord};
+use agentrun_scheduling::{AdmissionGeneration, NodeKey, Unplaced};
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
 use support::*;
@@ -193,6 +197,139 @@ async fn an_ambiguous_create_names_every_attempt() {
         .map(|n| n.attempt(cell.tenant(), operation).to_string())
         .collect();
     assert_eq!(reply.body["sandbox_ids"], json!(ids));
+}
+
+/// A ready answer of node `on` to `request`, for `sandbox`, or for the one the node derives.
+fn ready(
+    cell: &Cell,
+    on: usize,
+    sandbox: impl FnOnce(SandboxId) -> SandboxId + Send + 'static,
+    record: impl FnOnce(&mut NodeSandboxRecord) + Send + 'static,
+) -> Script {
+    let node = Arc::clone(&cell.nodes[on]);
+    Script::Answer(Box::new(move |request| {
+        let sandbox = sandbox(node.attempt(request.tenant, request.operation));
+        let mut answer = node.record(&sandbox);
+        record(&mut answer);
+        Ok(Placed {
+            operation: request.operation,
+            node: node.key(),
+            sandbox,
+            record: serde_json::to_vec(&answer).unwrap(),
+            generation: AdmissionGeneration::FIRST,
+            born: Born::Attempt,
+        })
+    }))
+}
+
+async fn boot(cell: &Cell) -> Reply {
+    cell.call(
+        Method::POST,
+        "/v1/sandboxes",
+        Some(TENANT_TOKEN),
+        Some(json!({"source": {"kind": "boot", "template": "base"}})),
+    )
+    .await
+}
+
+/// The sandbox the last create derives at node `on`.
+fn derived(cell: &Cell, on: usize) -> SandboxId {
+    let operation = cell.placer.requests.lock().last().unwrap().operation;
+    cell.nodes[on].attempt(cell.tenant(), operation)
+}
+
+/// What a node names that the create did not ask it for is not the create's: it gets no ticket,
+/// no directory entry and no kill, and the answer names what the create did ask for.
+#[tokio::test]
+async fn a_node_s_answer_with_another_sandbox_is_not_given_to_the_caller() {
+    let cell = Cell::new().await;
+    let node = Arc::clone(&cell.nodes[0]);
+    // A live sandbox of another tenant, one of the caller's own, and one of another node's tag.
+    let other = SandboxId::new(TenantId::parse("tenant99").unwrap(), 1, node.key_tag());
+    let older = SandboxId::new(cell.tenant(), 1, node.key_tag());
+    let elsewhere = SandboxId::new(cell.tenant(), 1, cell.nodes[1].key_tag());
+    for foreign in [other, older, elsewhere] {
+        cell.placer.push(ready(&cell, 0, move |_| foreign, |_| {}));
+        let reply = boot(&cell).await;
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(reply.body["code"], "create_outcome_ambiguous");
+        assert_eq!(reply.body["retryable"], false);
+        let asked = derived(&cell, 0).to_string();
+        assert_eq!(reply.body["sandbox_ids"], json!([asked]));
+        assert!(
+            !reply.body.to_string().contains(&foreign.to_string()),
+            "{}",
+            reply.body
+        );
+        assert!(cell.placer.killed.0.lock().is_empty(), "nothing is killed");
+    }
+}
+
+/// A sandbox that is the create's and of no use to its caller is named and killed, once.
+#[tokio::test]
+async fn a_created_sandbox_whose_record_is_of_no_use_is_named_and_killed() {
+    let cell = Cell::new().await;
+    type Change = fn(&mut NodeSandboxRecord);
+    let changes: [Change; 3] = [
+        |r| r.state = NodeSandboxLifecycle::PausedLocalReady,
+        |r| r.owner.node_id = "nodeb".to_owned(),
+        |r| r.tenancy = "4".to_owned(),
+    ];
+    for change in changes {
+        cell.placer.push(ready(&cell, 0, |own| own, change));
+        let reply = boot(&cell).await;
+        assert_eq!(reply.body["code"], "create_outcome_ambiguous");
+        let sandbox = derived(&cell, 0);
+        assert_eq!(reply.body["sandbox_ids"], json!([sandbox.to_string()]));
+        let killed = std::mem::take(&mut *cell.placer.killed.0.lock());
+        assert_eq!(killed, [(cell.nodes[0].key(), sandbox)]);
+    }
+    // One whose record is not a record.
+    let node = Arc::clone(&cell.nodes[0]);
+    cell.placer.push(Script::Answer(Box::new(move |request| {
+        Ok(Placed {
+            operation: request.operation,
+            node: node.key(),
+            sandbox: node.attempt(request.tenant, request.operation),
+            record: b"{".to_vec(),
+            generation: AdmissionGeneration::FIRST,
+            born: Born::Attempt,
+        })
+    })));
+    let reply = boot(&cell).await;
+    assert_eq!(reply.body["code"], "create_outcome_ambiguous");
+    let sandbox = derived(&cell, 0);
+    assert_eq!(reply.body["sandbox_ids"], json!([sandbox.to_string()]));
+    let killed = std::mem::take(&mut *cell.placer.killed.0.lock());
+    assert_eq!(killed, [(cell.nodes[0].key(), sandbox)]);
+    // Accepted, a sandbox is the caller's.
+    assert_eq!(boot(&cell).await.status, StatusCode::CREATED);
+    assert!(cell.placer.killed.0.lock().is_empty());
+}
+
+/// An attempt is named though the incarnation it was sent to left the cell since: the node's tag
+/// is its own for good, and one the replica knows no tag of is not made up.
+#[tokio::test]
+async fn an_attempt_at_a_node_that_left_is_named() {
+    let cell = Cell::new().await;
+    let earlier = InstanceId::from_uuid(Uuid::from_bytes([7; 16]));
+    let gone = NodeKey::new(NodeId::parse("nodea").unwrap(), earlier);
+    let unknown = NodeKey::new(NodeId::parse("nodez").unwrap(), earlier);
+    let unnamed = vec![gone, unknown];
+    cell.placer.push(Script::Answer(Box::new(move |_| {
+        Err(Unplaceable {
+            reason: Reason::Unplaced(Unplaced::OutcomeAmbiguous),
+            attempts: unnamed.clone(),
+            sandboxes: Vec::new(),
+            unnamed,
+        })
+    })));
+    let reply = boot(&cell).await;
+    assert_eq!(reply.body["code"], "create_outcome_ambiguous");
+    let operation = cell.placer.requests.lock()[0].operation;
+    let named =
+        SandboxId::create_attempt(cell.tenant(), operation, earlier, cell.nodes[0].key_tag());
+    assert_eq!(reply.body["sandbox_ids"], json!([named.to_string()]));
 }
 
 #[tokio::test]

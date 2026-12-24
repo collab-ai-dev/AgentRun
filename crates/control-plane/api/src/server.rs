@@ -602,10 +602,15 @@ impl ApiServer {
                 Arc::clone(&tickets),
                 Arc::clone(&parts.clock),
             )?
+            .with_auth(Arc::clone(&auth))
             .with_warm(crate::create::warm::WarmParts {
                 policies: Arc::clone(&policies),
                 client: Arc::clone(&client),
                 refills: Arc::default(),
+                strays: Arc::new(crate::placement::StrayReaper::new(
+                    Arc::clone(&nodes),
+                    Arc::clone(&client),
+                )?),
             }),
         );
         let service = Arc::new(
@@ -1002,6 +1007,7 @@ fn create_settings(config: &ServerConfig) -> Result<CreateSettings> {
             .iter()
             .map(|(name, class)| (name.clone(), class.limits.clone()))
             .collect(),
+        clock_skew_allowance: Duration::from_millis(config.placement.clock_skew_allowance_ms),
     })
 }
 
