@@ -4,7 +4,6 @@
 
 mod support;
 
-use agentrun_internal_api::models::NodeInstanceKey;
 use axum::http::Method;
 use serde_json::{Value, json};
 use support::*;
@@ -1444,17 +1443,6 @@ async fn notices_are_owed_once_and_forgotten_when_answered() {
 
 // ---- artifacts
 
-fn stage(artifact_id: &str, operation: agentrun_identity::Uuid, kind: &str) -> Value {
-    json!({
-        "artifact_id": artifact_id,
-        "tenant_id": TENANT,
-        "created_by": "api",
-        "kind": kind,
-        "parent_id": null,
-        "operation_id": operation.to_string()
-    })
-}
-
 fn artifact_id(n: u128) -> String {
     format!(
         "art1-{TENANT}-{}",
@@ -1462,38 +1450,6 @@ fn artifact_id(n: u128) -> String {
             0x0190_0000_0000_8000_8000_0000_0000_0000 + n
         ))
     )
-}
-
-fn seal(operation: agentrun_identity::Uuid, origin: &NodeInstanceKey) -> Value {
-    json!({
-        "operation_id": operation.to_string(),
-        "compatibility_fingerprint": "fp",
-        "cpu_template": "t1",
-        "restore_format": {"family": "firecracker", "revision": 1},
-        "agent_wire": "1.0",
-        "memory_base": null,
-        "boot_fingerprint": digest("boot"),
-        "origin": node_json(origin)
-    })
-}
-
-fn ready(id: &str, operation: agentrun_identity::Uuid, seed: &str) -> Value {
-    let (manifest, manifest_digest) = manifest(id, "snapshot", seed);
-    let objects = [digest(seed), digest(&format!("obj-{seed}"))];
-    json!({
-        "operation_id": operation.to_string(),
-        "manifest": manifest,
-        "manifest_digest": manifest_digest,
-        "durable_locations": [location("o1", &format!("root-{seed}"))],
-        "memory_chain": null,
-        "rootfs_chain": null,
-        "copies": copies(&objects),
-        "object_digests": objects,
-        "object_count": 2,
-        "vcpus": 1,
-        "mem_mib": 512,
-        "disk_mib": 1024
-    })
 }
 
 #[tokio::test]
@@ -2131,53 +2087,6 @@ async fn a_startup_checkpoint_is_recorded_on_its_version_per_class() {
     )
     .await
     .refused(409, "lifecycle_conflict");
-}
-
-/// A ready startup checkpoint of `owner`, staged under operation `n`.
-async fn ready_startup(h: &Harness, owner: &str, n: u128) -> String {
-    let a = node("node-a", 1);
-    let startup = format!(
-        "art1-{owner}-{}",
-        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
-            0x0190_0000_0000_7000_8000_0000_0000_0f00 + n
-        ))
-    );
-    let mut staged = stage(&startup, op(n), "snapshot");
-    staged["tenant_id"] = json!(owner);
-    h.post("/internal/v1/artifacts", ADMIN, staged)
-        .await
-        .expect(201);
-    h.post(
-        &format!("/internal/v1/artifacts/{startup}:seal"),
-        ADMIN,
-        seal(op(n), &a),
-    )
-    .await
-    .expect(200);
-    h.post(
-        &format!("/internal/v1/artifacts/{startup}:ready"),
-        ADMIN,
-        ready(&startup, op(n), &format!("startup-{n}")),
-    )
-    .await
-    .expect(200);
-    startup
-}
-
-fn startup_record(owner: &str, template: &str, startup: &str) -> Value {
-    json!({
-        "owner": owner,
-        "template": template,
-        "startup": {
-            "artifact_id": startup,
-            "vcpus": 1,
-            "mem_mib": 512,
-            "network": {"egress_mode": "native", "adapter_profile_version": 1},
-            "class": {"restore_format": {"family": "firecracker", "revision": 1}, "cpu_template": "t1"},
-            "built_at": START_MS,
-            "producer": "start"
-        }
-    })
 }
 
 #[tokio::test]

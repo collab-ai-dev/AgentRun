@@ -1,10 +1,12 @@
 //! Templates: registration of versions and their tools pins, reads under the access rule, startup
 //! checkpoints per node class, distribution, deletes, and the template catalog with its marks.
 //!
-//! Every write that can change a name's catalog entry marks the name with its transaction's stamp,
-//! in the same transaction.
+//! A name's row carries what its reads turn on: the artifact of its latest version, that of the
+//! highest version with a startup checkpoint, its distribution, and the stamp of the last write
+//! that changed any of it. So a read opens one version, however many the name has, and a page of
+//! names costs the statements of one name. Every write of a name takes its row first.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use agentrun_internal_api::models::{
     ArtifactKind, ArtifactState, DistributionLevel, InternalArtifactRecord, NodeBackend, NodeClass,
@@ -78,34 +80,129 @@ fn startup_holder(owner: &str, name: &str, version: i64, class: &str) -> String 
     format!("template-startup:{owner}/{name}@{version}:{class}")
 }
 
-/// Marks a name with this transaction's stamp.
-pub fn mark(tx: &mut dyn Tx, owner: &str, name: &str) -> Result<()> {
-    let stamp = tx.stamp()?;
-    let key = [Value::text(owner), Value::text(name)];
-    let row = Row::new(
-        Table::TemplateCatalogMarks,
-        vec![key[0].clone(), key[1].clone(), Value::Int(stamp)],
-    )?;
-    if tx
-        .get(Table::TemplateCatalogMarks, &key, Lock::Update)?
-        .is_some()
-    {
-        tx.update(&row)?;
-    } else {
-        tx.insert(&row)?;
+/// A name's row.
+#[derive(Clone, Debug)]
+struct Name {
+    row: Row,
+    owner: String,
+    name: String,
+}
+
+impl Name {
+    fn of(row: Row) -> Result<Name> {
+        Ok(Name {
+            owner: row.text("owner")?.to_owned(),
+            name: row.text("name")?.to_owned(),
+            row,
+        })
+    }
+
+    fn load(tx: &mut dyn Tx, owner: &str, name: &str, lock: Lock) -> Result<Option<Name>> {
+        tx.get(
+            Table::TemplateNames,
+            &[Value::text(owner), Value::text(name)],
+            lock,
+        )?
+        .map(Name::of)
+        .transpose()
+    }
+
+    /// The artifact of the version a read of `kind` resolves to, for a reader of every version.
+    fn resolved(&self, kind: WarmTemplateKind) -> Result<Option<&str>> {
+        match kind {
+            WarmTemplateKind::Latest => self.row.text("latest").map(Some),
+            WarmTemplateKind::ReadySnapshot => self.row.opt_text("ready"),
+        }
+    }
+
+    fn level(&self) -> Result<Option<DistributionLevel>> {
+        self.row
+            .opt_text("distribution_level")?
+            .map(level_of)
+            .transpose()
+    }
+
+    /// The filter of the rows of a table that are this name's.
+    fn rows(&self) -> Vec<Cond> {
+        vec![
+            Cond::Eq("owner", Value::text(&self.owner)),
+            Cond::Eq("name", Value::text(&self.name)),
+        ]
+    }
+
+    /// Writes the row under this transaction's stamp: what the name's reads answer has changed.
+    fn save(&mut self, tx: &mut dyn Tx) -> Result<()> {
+        self.row.set("stamp", tx.stamp()?)?;
+        tx.update(&self.row).map(drop)
+    }
+}
+
+/// The names of whose versions `checkpoint` is a startup checkpoint.
+fn started_from(tx: &mut dyn Tx, checkpoint: &str) -> Result<BTreeSet<(String, String)>> {
+    tx.select(
+        &Select::from(Table::TemplateStartups)
+            .when(Cond::Eq("artifact_id", Value::text(checkpoint))),
+    )?
+    .iter()
+    .map(|row| Ok((row.text("owner")?.to_owned(), row.text("name")?.to_owned())))
+    .collect()
+}
+
+/// Takes the names that start from `checkpoint`, for a write that may let it go: a name's row
+/// comes before the artifact's in every transaction.
+pub fn lock_names_started_from(tx: &mut dyn Tx, checkpoint: &str) -> Result<()> {
+    for (owner, name) in started_from(tx, checkpoint)? {
+        Name::load(tx, &owner, &name, Lock::Update)?;
     }
     Ok(())
 }
 
-/// The template generation: the highest catalog mark at or below the horizon.
+/// Forgets a checkpoint that is being let go: no version starts from it any more, and each name
+/// that had such a version is marked, so whoever keeps a read of it reads again. A version whose
+/// checkpoint a restore of the name resolves to holds it, so `ready` never names such a version.
+pub fn forget_startup(tx: &mut dyn Tx, checkpoint: &str) -> Result<()> {
+    let names = started_from(tx, checkpoint)?;
+    if names.is_empty() {
+        return Ok(());
+    }
+    tx.delete_where(
+        Table::TemplateStartups,
+        &[Cond::Eq("artifact_id", Value::text(checkpoint))],
+    )?;
+    for (owner, name) in names {
+        if let Some(mut name) = Name::load(tx, &owner, &name, Lock::Update)? {
+            name.save(tx)?;
+        }
+    }
+    Ok(())
+}
+
+/// The template generation: the highest stamp of a name at or below the horizon.
 pub fn generation(tx: &mut dyn Tx, horizon: i64) -> Result<i64> {
     Ok(tx
         .max(
-            Table::TemplateCatalogMarks,
+            Table::TemplateNames,
             "stamp",
             &[Cond::Le("stamp", Value::Int(horizon))],
         )?
         .unwrap_or(0))
+}
+
+/// The stamp of a name's last write: a feed whose generation is at least this carries it.
+pub fn mark(tx: &mut dyn Tx, owner: &str, name: &str) -> Result<Option<i64>> {
+    Name::load(tx, owner, name, Lock::None)?
+        .map(|name| name.row.int("stamp"))
+        .transpose()
+}
+
+/// This transaction's stamp, where it changed a name.
+pub fn marked(tx: &mut dyn Tx) -> Result<Option<i64>> {
+    let stamp = tx.stamp()?;
+    let names = tx.count(
+        Table::TemplateNames,
+        &[Cond::Eq("stamp", Value::Int(stamp))],
+    )?;
+    Ok((names > 0).then_some(stamp))
 }
 
 /// Splits `owner/name[@N]`.
@@ -117,141 +214,165 @@ fn parse_reference(reference: &str) -> Option<(&str, &str, Option<i64>)> {
     }
 }
 
-/// The catalog mark of the name a template reference names, at or below the horizon.
+/// The stamp of the name a template reference names, at or below the horizon.
 pub fn mark_of_reference(tx: &mut dyn Tx, reference: &str, horizon: i64) -> Result<Option<i64>> {
     let Some((owner, name, _)) = parse_reference(reference) else {
         return Ok(None);
     };
-    let row = tx.get(
-        Table::TemplateCatalogMarks,
-        &[Value::text(owner), Value::text(name)],
-        Lock::None,
-    )?;
-    Ok(row
-        .map(|r| r.int("stamp"))
-        .transpose()?
-        .filter(|s| *s <= horizon))
+    Ok(mark(tx, owner, name)?.filter(|stamp| *stamp <= horizon))
 }
 
+/// One version, as its row holds it.
+#[derive(Clone, Debug)]
 struct Version {
     version: i64,
     body: VersionBody,
 }
 
-fn versions_of(tx: &mut dyn Tx, owner: &str, name: &str, lock: Lock) -> Result<Vec<Version>> {
-    tx.select(
-        &Select::from(Table::Templates)
-            .when(Cond::Eq("owner", Value::text(owner)))
-            .when(Cond::Eq("name", Value::text(name)))
-            .asc("version")
-            .lock(lock),
-    )?
-    .iter()
-    .map(|row| {
+impl Version {
+    fn of(row: &Row) -> Result<Version> {
         Ok(Version {
             version: row.int("version")?,
             body: from_json("template", row.text("body")?)?,
         })
-    })
-    .collect()
+    }
+
+    fn artifact(&self) -> &str {
+        &self.body.record.artifact_id
+    }
+}
+
+/// One version by its number; `None` for one its owner deleted.
+fn version_of(tx: &mut dyn Tx, owner: &str, name: &str, version: i64) -> Result<Option<Version>> {
+    let key = [Value::text(owner), Value::text(name), Value::Int(version)];
+    match tx.get(Table::Templates, &key, Lock::None)? {
+        Some(row) if row.opt_int("deleted_at")?.is_none() => Version::of(&row).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// The versions of these artifacts, by artifact.
+fn versions_of(tx: &mut dyn Tx, artifacts: Vec<Value>) -> Result<HashMap<String, Version>> {
+    if artifacts.is_empty() {
+        return Ok(HashMap::new());
+    }
+    tx.select(&Select::from(Table::Templates).when(Cond::In("artifact_id", artifacts)))?
+        .iter()
+        .map(|row| Ok((row.text("artifact_id")?.to_owned(), Version::of(row)?)))
+        .collect()
 }
 
 fn readable(body: &VersionBody, reader: &str) -> bool {
     body.record.owner == reader || body.published || body.grants.iter().any(|g| g == reader)
 }
 
-fn artifact_ready(tx: &mut dyn Tx, artifact_id: &str) -> Result<bool> {
-    Ok(tx
-        .get(Table::Artifacts, &[Value::text(artifact_id)], Lock::None)?
-        .map(|r| r.text("state").map(|s| s == "ready"))
-        .transpose()?
-        .unwrap_or(false))
-}
-
-/// The version's record as a read answers it: its name's distribution and its startups.
-fn complete(tx: &mut dyn Tx, v: &Version) -> Result<StoreTemplateRecord> {
-    let mut record = v.body.record.clone();
-    let owner = record.owner.clone();
-    let name = record.name.clone();
-    if let Some(row) = tx.get(
-        Table::TemplateNames,
-        &[Value::text(&owner), Value::text(&name)],
-        Lock::None,
-    )? {
-        record.distribution = row
-            .opt_text("distribution_level")?
-            .map(level_of)
-            .transpose()?;
-        record.flat_disk = row.int("flat_disk")? != 0;
-        record.flat_memory = row.int("flat_memory")? != 0;
-    }
-    let startups = tx.select(
-        &Select::from(Table::TemplateStartups)
-            .when(Cond::Eq("owner", Value::text(&owner)))
-            .when(Cond::Eq("name", Value::text(&name)))
-            .when(Cond::Eq("version", Value::Int(v.version)))
-            .asc("node_class"),
-    )?;
-    record.startups = Vec::new();
-    record.startup_artifacts = Vec::new();
-    for row in startups {
-        let startup: TemplateStartup = from_json("template startup", row.text("body")?)?;
-        if let Some(a) = artifacts::load(tx, &startup.artifact_id, Lock::None, false)? {
-            record.startup_artifacts.push(a.record);
-        }
-        record.startups.push(startup);
-    }
-    Ok(record)
-}
-
-fn has_ready_startup(tx: &mut dyn Tx, owner: &str, name: &str, version: i64) -> Result<bool> {
-    let rows = tx.select(
-        &Select::from(Table::TemplateStartups)
-            .when(Cond::Eq("owner", Value::text(owner)))
-            .when(Cond::Eq("name", Value::text(name)))
-            .when(Cond::Eq("version", Value::Int(version))),
-    )?;
-    for row in rows {
-        if artifact_ready(tx, row.text("artifact_id")?)? {
-            return Ok(true);
+/// The records of versions as a read answers them, each with its name's distribution and its
+/// startups, in the order given. Three statements, however many versions.
+fn records(tx: &mut dyn Tx, versions: &[(&Name, &Version)]) -> Result<Vec<StoreTemplateRecord>> {
+    let templates: BTreeSet<Value> = versions
+        .iter()
+        .map(|(_, v)| Value::text(v.artifact()))
+        .collect();
+    let mut startups: HashMap<String, Vec<TemplateStartup>> = HashMap::new();
+    if !templates.is_empty() {
+        let rows = tx.select(
+            &Select::from(Table::TemplateStartups)
+                .when(Cond::In("template", templates.into_iter().collect()))
+                .asc("template")
+                .asc("node_class"),
+        )?;
+        for row in &rows {
+            startups
+                .entry(row.text("template")?.to_owned())
+                .or_default()
+                .push(from_json("template startup", row.text("body")?)?);
         }
     }
-    Ok(false)
+    let checkpoints: BTreeSet<Value> = startups
+        .values()
+        .flatten()
+        .map(|s| Value::text(&s.artifact_id))
+        .collect();
+    let checkpoints = artifacts::records(tx, checkpoints.into_iter().collect())?;
+    versions
+        .iter()
+        .map(|(name, v)| {
+            let mut record = v.body.record.clone();
+            record.distribution = name.level()?;
+            record.flat_disk = name.row.int("flat_disk")? != 0;
+            record.flat_memory = name.row.int("flat_memory")? != 0;
+            record.startups = startups.get(v.artifact()).cloned().unwrap_or_default();
+            record.startup_artifacts = record
+                .startups
+                .iter()
+                .filter_map(|s| checkpoints.get(&s.artifact_id).cloned())
+                .collect();
+            Ok(record)
+        })
+        .collect()
 }
 
-/// The latest version a reader may read, and the highest version with a ready startup
-/// checkpoint the reader may read.
-fn resolve(
+fn record_of(tx: &mut dyn Tx, name: &Name, version: &Version) -> Result<StoreTemplateRecord> {
+    match records(tx, &[(name, version)])?.pop() {
+        Some(record) => Ok(record),
+        None => crate::error::invariant("template", "a version answers no record"),
+    }
+}
+
+fn has_startup(tx: &mut dyn Tx, version: &Version) -> Result<bool> {
+    let of = [Cond::Eq("template", Value::text(version.artifact()))];
+    Ok(tx.count(Table::TemplateStartups, &of)? > 0)
+}
+
+/// The latest version `reader` may read, or the highest one it may read that has a startup
+/// checkpoint. The name's row names the version for its owner and for a reader of every version;
+/// only another tenant that may not read that one costs a look for an older.
+fn newest(
     tx: &mut dyn Tx,
+    name: &Name,
     reader: Option<&str>,
-    owner: &str,
-    name: &str,
-) -> Result<(Option<Version>, Option<Version>)> {
-    let versions = versions_of(tx, owner, name, Lock::None)?;
-    let mut latest = None;
-    let mut snapshot = None;
-    for v in versions.into_iter().rev() {
-        if reader.is_some_and(|r| !readable(&v.body, r)) {
-            continue;
-        }
-        if !artifact_ready(tx, &v.body.record.artifact_id)? {
-            continue;
-        }
-        let ready = snapshot.is_none() && has_ready_startup(tx, owner, name, v.version)?;
-        if latest.is_none() {
-            latest = Some(Version {
-                version: v.version,
-                body: v.body.clone(),
-            });
-        }
-        if ready {
-            snapshot = Some(v);
-        }
-        if latest.is_some() && snapshot.is_some() {
-            break;
-        }
+    kind: WarmTemplateKind,
+) -> Result<Option<Version>> {
+    let Some(artifact) = name.resolved(kind)? else {
+        return Ok(None);
+    };
+    let Some(newest) = versions_of(tx, vec![Value::text(artifact)])?.remove(artifact) else {
+        return crate::error::invariant("template name", "it names a version that is not there");
+    };
+    let Some(reader) = reader.filter(|r| !readable(&newest.body, r)) else {
+        return Ok(Some(newest));
+    };
+    let (table, artifact, live) = match kind {
+        WarmTemplateKind::Latest => (
+            Table::Templates,
+            "artifact_id",
+            Some(Cond::IsNull("deleted_at")),
+        ),
+        WarmTemplateKind::ReadySnapshot => (Table::TemplateStartups, "template", None),
+    };
+    let mut highest = None;
+    for audience in audiences(artifact, reader) {
+        let filter: Vec<Cond> = name
+            .rows()
+            .into_iter()
+            .chain(live.clone())
+            .chain(audience)
+            .collect();
+        highest = highest.max(tx.max(table, "version", &filter)?);
     }
-    Ok((latest, snapshot))
+    match highest {
+        Some(version) => version_of(tx, &name.owner, &name.name, version),
+        None => Ok(None),
+    }
+}
+
+/// What makes a version readable to a tenant that does not own it: it is published, or its
+/// artifact is granted to the tenant.
+fn audiences(artifact: &'static str, reader: &str) -> [Vec<Cond>; 2] {
+    [
+        artifacts::published(artifact),
+        vec![artifacts::granted(artifact, reader)],
+    ]
 }
 
 /// One tenant's read of a template a warm profile names; `None` where the read answers none.
@@ -264,25 +385,7 @@ pub fn warm_read(
     let Some((owner, name, version)) = parse_reference(reference) else {
         return Ok(None);
     };
-    if let Some(n) = version {
-        let found = versions_of(tx, owner, name, Lock::None)?
-            .into_iter()
-            .find(|v| v.version == n);
-        let Some(v) = found else { return Ok(None) };
-        if !readable(&v.body, tenant) || !artifact_ready(tx, &v.body.record.artifact_id)? {
-            return Ok(None);
-        }
-        if kind == WarmTemplateKind::ReadySnapshot && !has_ready_startup(tx, owner, name, n)? {
-            return Ok(None);
-        }
-        return complete(tx, &v).map(Some);
-    }
-    let (latest, snapshot) = resolve(tx, Some(tenant), owner, name)?;
-    let chosen = match kind {
-        WarmTemplateKind::Latest => latest,
-        WarmTemplateKind::ReadySnapshot => snapshot,
-    };
-    chosen.map(|v| complete(tx, &v)).transpose()
+    find(tx, Some(tenant), owner, name, version, kind)
 }
 
 fn sharing_allows(tx: &mut dyn Tx, owner: &str, published: bool, grants: &[String]) -> Result<()> {
@@ -462,8 +565,7 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         );
     }
     // The template name, then the tools release (shared).
-    let name_key = [Value::text(owner), Value::text(name)];
-    let name_row = tx.get(Table::TemplateNames, &name_key, Lock::Update)?;
+    let held = Name::load(tx, owner, name, Lock::Update)?;
     if tx
         .get(Table::Tenants, &[Value::text(owner)], Lock::Share)?
         .is_none()
@@ -490,23 +592,21 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         "runtime": request.runtime.iter().collect::<std::collections::BTreeMap<_, _>>(),
     });
     let key = content_key(&identity.to_string());
-    let versions = versions_of(tx, owner, name, Lock::Update)?;
-    let rows = tx.select(
+    let same = tx.select(
         &Select::from(Table::Templates)
             .when(Cond::Eq("owner", Value::text(owner)))
             .when(Cond::Eq("name", Value::text(name)))
-            .when(Cond::Eq("content_key", Value::text(&key))),
+            .when(Cond::Eq("content_key", Value::text(&key)))
+            .when(Cond::IsNull("deleted_at"))
+            .limit(1),
     )?;
-    if let Some(row) = rows.first() {
-        let version = row.int("version")?;
-        if let Some(v) = versions.iter().find(|v| v.version == version) {
-            let mut record = complete(tx, v)?;
-            record.created = false;
-            return Ok(Registered {
-                record,
-                created: false,
-            });
-        }
+    if let (Some(row), Some(held)) = (same.first(), &held) {
+        let mut record = record_of(tx, held, &Version::of(row)?)?;
+        record.created = false;
+        return Ok(Registered {
+            record,
+            created: false,
+        });
     }
     let names: BTreeSet<String> = request.object_digests.iter().cloned().collect();
     check_objects(request)?;
@@ -516,7 +616,10 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
             format!("object {name} belongs only to artifacts the owner may not read"),
         );
     }
-    let version = versions.last().map_or(1, |v| v.version + 1);
+    let version = match &held {
+        Some(held) => held.row.int("last_version")? + 1,
+        None => 1,
+    };
     if version > i64::from(u32::MAX) {
         return refuse(Refusal::LifecycleConflict, "the name's versions are spent");
     }
@@ -622,30 +725,44 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
             Value::text(&request.artifact_id),
             Value::opt_text(body.record.tools.as_ref().map(|t| t.release.clone())),
             Value::text(&key),
+            Value::Null,
             Value::text(to_json("template", &body)?),
         ],
     )?)?;
-    if name_row.is_none() {
-        let distributed = tx.count(Table::TemplateNames, &[Cond::NotNull("distribution_level")])?;
-        let level = (distributed < DISTRIBUTED_DEFAULT_BELOW).then_some("hot");
-        tx.insert(&Row::new(
-            Table::TemplateNames,
-            vec![
-                name_key[0].clone(),
-                name_key[1].clone(),
-                Value::opt_text(level),
-                Value::Int(0),
-                Value::Int(0),
-            ],
-        )?)?;
-    }
+    let mut named = match held {
+        Some(mut held) => {
+            held.row.set("last_version", version)?;
+            held.row.set("latest", request.artifact_id.as_str())?;
+            held
+        }
+        None => {
+            let distributed =
+                tx.count(Table::TemplateNames, &[Cond::NotNull("distribution_level")])?;
+            let level = (distributed < DISTRIBUTED_DEFAULT_BELOW).then_some("hot");
+            let row = Row::new(
+                Table::TemplateNames,
+                vec![
+                    Value::text(owner),
+                    Value::text(name),
+                    Value::opt_text(level),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(version),
+                    Value::text(&request.artifact_id),
+                    Value::Null,
+                    Value::Int(stamp),
+                ],
+            )?;
+            tx.insert(&row)?;
+            Name::of(row)?
+        }
+    };
+    let version = Version { version, body };
     if let Some(startup) = &request.startup {
-        put_startup(tx, owner, name, version, startup)?;
-        hold_startups(tx, owner, name)?;
+        put_startup(tx, &mut named, &version, startup)?;
     }
-    mark(tx, owner, name)?;
-    let v = Version { version, body };
-    let mut record = complete(tx, &v)?;
+    named.save(tx)?;
+    let mut record = record_of(tx, &named, &version)?;
     record.created = true;
     Ok(Registered {
         record,
@@ -653,11 +770,13 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
     })
 }
 
+/// Records `startup` as the checkpoint its node class starts `version` from, in place of the one
+/// the class had, and settles which of the name's checkpoints its versions hold. The caller has
+/// taken the name's row, and saves it.
 fn put_startup(
     tx: &mut dyn Tx,
-    owner: &str,
-    name: &str,
-    version: i64,
+    name: &mut Name,
+    version: &Version,
     startup: &TemplateStartup,
 ) -> Result<()> {
     let Some(artifact) = artifacts::load(tx, &startup.artifact_id, Lock::Share, false)? else {
@@ -666,7 +785,7 @@ fn put_startup(
             format!("no startup checkpoint {}", startup.artifact_id),
         );
     };
-    if artifact.record.tenant_id != owner || artifact.record.kind != ArtifactKind::Snapshot {
+    if artifact.record.tenant_id != name.owner || artifact.record.kind != ArtifactKind::Snapshot {
         return refuse(
             Refusal::InvalidRequest,
             "a startup checkpoint is a snapshot of the template's owner",
@@ -679,43 +798,20 @@ fn put_startup(
         );
     }
     let class = class_key(&startup.class)?;
-    let key = [
-        Value::text(owner),
-        Value::text(name),
-        Value::Int(version),
-        Value::text(&class),
-    ];
-    let existing = tx.get(Table::TemplateStartups, &key, Lock::Update)?;
-    if existing.is_none() {
-        let held = tx.count(
-            Table::TemplateStartups,
-            &[
-                Cond::Eq("owner", Value::text(owner)),
-                Cond::Eq("name", Value::text(name)),
-                Cond::Eq("version", Value::Int(version)),
-            ],
-        )?;
-        if held >= STARTUPS_MAX as i64 {
-            return refuse(
-                Refusal::LifecycleConflict,
-                format!("a version holds at most {STARTUPS_MAX} startup checkpoints"),
-            );
+    let of_version = [Cond::Eq("template", Value::text(version.artifact()))];
+    let rows = tx.select(&Select::from(Table::TemplateStartups).when(of_version[0].clone()))?;
+    let mut existing = None;
+    for row in &rows {
+        if row.text("node_class")? == class {
+            existing = Some(row.text("artifact_id")?.to_owned());
         }
     }
-    let holder = startup_holder(owner, name, version, &class);
-    if let Some(old) = &existing {
-        let old_artifact = old.text("artifact_id")?.to_owned();
-        if old_artifact != startup.artifact_id {
-            artifacts::drop_ref(tx, &old_artifact, &holder)?;
-            artifacts::release_if_unreferenced(tx, &old_artifact)?;
-        }
+    if existing.is_none() && rows.len() >= STARTUPS_MAX {
+        return refuse(
+            Refusal::LifecycleConflict,
+            format!("a version holds at most {STARTUPS_MAX} startup checkpoints"),
+        );
     }
-    artifacts::add_ref(
-        tx,
-        &startup.artifact_id,
-        &holder,
-        artifacts::refs::TEMPLATE_STARTUP,
-    )?;
     let made_by = match startup.producer {
         agentrun_internal_api::models::TemplateStartupProducer::Source => "source_capture",
         agentrun_internal_api::models::TemplateStartupProducer::Start => "boot",
@@ -723,12 +819,12 @@ fn put_startup(
     let row = Row::new(
         Table::TemplateStartups,
         vec![
-            key[0].clone(),
-            key[1].clone(),
-            key[2].clone(),
-            key[3].clone(),
+            Value::text(&name.owner),
+            Value::text(&name.name),
+            Value::Int(version.version),
+            Value::text(&class),
+            Value::text(version.artifact()),
             Value::text(&startup.artifact_id),
-            Value::text("ready"),
             Value::text(made_by),
             Value::text(to_json("template startup", startup)?),
         ],
@@ -738,30 +834,55 @@ fn put_startup(
     } else {
         tx.insert(&row)?;
     }
+    settle_ready(tx, name)?;
+    // The row names the new checkpoint before the old one goes, or the release of the old one
+    // would take the row with it.
+    if let Some(old) = existing.filter(|old| *old != startup.artifact_id) {
+        let holder = startup_holder(&name.owner, &name.name, version.version, &class);
+        artifacts::drop_ref(tx, &old, &holder)?;
+        artifacts::release_if_unreferenced(tx, &old)?;
+    }
     Ok(())
 }
 
-/// Holds the startup checkpoints a restore of the name resolves to, those of its highest version
-/// with a ready one, and lets go of every other version's. A checkpoint let go stays ready: a
-/// restore that pins its version still takes it, and it is its owner's to delete.
-fn hold_startups(tx: &mut dyn Tx, owner: &str, name: &str) -> Result<()> {
-    let resolved = resolve(tx, None, owner, name)?.1.map(|v| v.version);
-    let rows = tx.select(
-        &Select::from(Table::TemplateStartups)
-            .when(Cond::Eq("owner", Value::text(owner)))
-            .when(Cond::Eq("name", Value::text(name))),
-    )?;
-    for row in &rows {
-        let version = row.int("version")?;
-        let artifact = row.text("artifact_id")?;
-        let holder = startup_holder(owner, name, version, row.text("node_class")?);
-        if resolved != Some(version) {
-            artifacts::drop_ref(tx, artifact, &holder)?;
-        } else if artifact_ready(tx, artifact)? {
-            artifacts::add_ref(tx, artifact, &holder, artifacts::refs::TEMPLATE_STARTUP)?;
+/// Names the highest version with a startup checkpoint, which a restore of the name resolves to:
+/// it holds its checkpoints, and the version that was named before lets go of its own. A checkpoint
+/// let go stays ready: a restore that pins its version still takes it, and it is its owner's to
+/// delete.
+fn settle_ready(tx: &mut dyn Tx, name: &mut Name) -> Result<()> {
+    let mut select = Select::from(Table::TemplateStartups)
+        .desc("version")
+        .limit(1);
+    select.filter = name.rows();
+    let Some(highest) = tx.select(&select)?.first().cloned() else {
+        return Ok(());
+    };
+    let highest = highest.text("template")?.to_owned();
+    let before = name.resolved(WarmTemplateKind::ReadySnapshot)?;
+    let let_go = before.filter(|b| *b != highest).map(str::to_owned);
+    for (template, hold) in
+        std::iter::once((&highest, true)).chain(let_go.iter().map(|t| (t, false)))
+    {
+        let rows = tx.select(
+            &Select::from(Table::TemplateStartups)
+                .when(Cond::Eq("template", Value::text(template))),
+        )?;
+        for row in &rows {
+            let checkpoint = row.text("artifact_id")?;
+            let holder = startup_holder(
+                &name.owner,
+                &name.name,
+                row.int("version")?,
+                row.text("node_class")?,
+            );
+            if hold {
+                artifacts::add_ref(tx, checkpoint, &holder, artifacts::refs::TEMPLATE_STARTUP)?;
+            } else {
+                artifacts::drop_ref(tx, checkpoint, &holder)?;
+            }
         }
     }
-    Ok(())
+    name.row.set("ready", highest.as_str())
 }
 
 /// Records a template version's startup checkpoint for one node class; a later checkpoint of the
@@ -770,66 +891,75 @@ pub fn record_startup(
     tx: &mut dyn Tx,
     request: &StoreTemplateStartupRecord,
 ) -> Result<StoreTemplateRecord> {
-    let rows = tx.select(
-        &Select::from(Table::Templates)
-            .when(Cond::Eq("artifact_id", Value::text(&request.template)))
-            .lock(Lock::Share),
-    )?;
-    let Some(row) = rows.first() else {
-        return refuse(
+    let missing = || {
+        refuse(
             Refusal::NotFound,
             format!("no template version of {}", request.template),
-        );
+        )
     };
-    let owner = row.text("owner")?.to_owned();
-    let name = row.text("name")?.to_owned();
-    let version = row.int("version")?;
-    if owner != request.owner {
-        return refuse(
-            Refusal::NotFound,
-            format!("no template version of {}", request.template),
-        );
+    let found = |tx: &mut dyn Tx| {
+        versions_of(tx, vec![Value::text(&request.template)])
+            .map(|mut found| found.remove(&request.template))
+    };
+    let Some(version) = found(tx)? else {
+        return missing();
+    };
+    let of = &version.body.record;
+    if of.owner != request.owner {
+        return missing();
     }
-    tx.get(
-        Table::TemplateNames,
-        &[Value::text(&owner), Value::text(&name)],
-        Lock::Update,
-    )?;
-    put_startup(tx, &owner, &name, version, &request.startup)?;
-    hold_startups(tx, &owner, &name)?;
-    mark(tx, &owner, &name)?;
-    let body: VersionBody = from_json("template", row.text("body")?)?;
-    complete(tx, &Version { version, body })
+    let Some(mut name) = Name::load(tx, &of.owner, &of.name, Lock::Update)? else {
+        return missing();
+    };
+    // The name's row is what a delete of a version takes: the version is read again behind it.
+    let Some(version) = version_of(tx, &name.owner, &name.name, version.version)? else {
+        return missing();
+    };
+    put_startup(tx, &mut name, &version, &request.startup)?;
+    name.save(tx)?;
+    record_of(tx, &name, &version)
 }
 
-/// One version of a template as a reader may see it: the version named, else the latest.
+/// The version of a template a reader's read answers, or none: the version named, else the latest
+/// or the highest one with a startup checkpoint, as `kind` says.
+fn find(
+    tx: &mut dyn Tx,
+    reader: Option<&str>,
+    owner: &str,
+    name: &str,
+    version: Option<i64>,
+    kind: WarmTemplateKind,
+) -> Result<Option<StoreTemplateRecord>> {
+    let Some(name) = Name::load(tx, owner, name, Lock::None)? else {
+        return Ok(None);
+    };
+    let found = match version {
+        None => newest(tx, &name, reader, kind)?,
+        Some(version) => version_of(tx, &name.owner, &name.name, version)?
+            .filter(|v| reader.is_none_or(|r| readable(&v.body, r))),
+    };
+    let Some(found) = found else {
+        return Ok(None);
+    };
+    if version.is_some() && kind == WarmTemplateKind::ReadySnapshot && !has_startup(tx, &found)? {
+        return Ok(None);
+    }
+    record_of(tx, &name, &found).map(Some)
+}
+
+/// One version of a template as a reader may see it: the version named, else the latest, or the
+/// highest with a startup checkpoint.
 pub fn read(
     tx: &mut dyn Tx,
     reader: Option<&str>,
     owner: &str,
     name: &str,
     version: Option<i64>,
+    kind: WarmTemplateKind,
 ) -> Result<StoreTemplateRecord> {
-    let missing = || refuse(Refusal::NotFound, format!("no template {owner}/{name}"));
-    match version {
-        Some(n) => {
-            let found = versions_of(tx, owner, name, Lock::None)?
-                .into_iter()
-                .find(|v| v.version == n);
-            let Some(v) = found else { return missing() };
-            if reader.is_some_and(|r| !readable(&v.body, r)) {
-                return missing();
-            }
-            // A deleted version keeps its row for its number alone.
-            if !artifact_ready(tx, &v.body.record.artifact_id)? {
-                return missing();
-            }
-            complete(tx, &v)
-        }
-        None => match resolve(tx, reader, owner, name)?.0 {
-            Some(v) => complete(tx, &v),
-            None => missing(),
-        },
+    match find(tx, reader, owner, name, version, kind)? {
+        Some(record) => Ok(record),
+        None => refuse(Refusal::NotFound, format!("no template {owner}/{name}")),
     }
 }
 
@@ -842,29 +972,44 @@ pub fn versions(
     after: Option<i64>,
     limit: i64,
 ) -> Result<StoreTemplatePage> {
-    let mut out = Vec::new();
-    let mut next = None;
-    for v in versions_of(tx, owner, name, Lock::None)? {
-        if after.is_some_and(|a| v.version <= a) {
-            continue;
+    let Some(name) = Name::load(tx, owner, name, Lock::None)? else {
+        return Ok(StoreTemplatePage {
+            templates: Vec::new(),
+            next: None,
+        });
+    };
+    let audiences = match reader.filter(|r| *r != name.owner) {
+        Some(reader) => audiences("artifact_id", reader).to_vec(),
+        None => vec![Vec::new()],
+    };
+    // A version may be published and granted at once: the pages of the two merge by number.
+    let mut page = BTreeMap::new();
+    for audience in audiences {
+        let mut select = Select::from(Table::Templates)
+            .asc("version")
+            .limit(limit + 1);
+        select.filter = name.rows();
+        select
+            .filter
+            .push(Cond::Gt("version", Value::Int(after.unwrap_or(0))));
+        select.filter.push(Cond::IsNull("deleted_at"));
+        select.filter.extend(audience);
+        for row in tx.select(&select)? {
+            page.insert(row.int("version")?, Version::of(&row)?);
         }
-        if reader.is_some_and(|r| !readable(&v.body, r)) {
-            continue;
-        }
-        // A deleted version keeps its row for its number alone.
-        if !artifact_ready(tx, &v.body.record.artifact_id)? {
-            continue;
-        }
-        if out.len() as i64 >= limit {
-            next = out
-                .last()
-                .map(|r: &StoreTemplateRecord| r.version.to_string());
-            break;
-        }
-        out.push(complete(tx, &v)?);
     }
+    let more = page.len() as i64 > limit;
+    let page: Vec<(&Name, &Version)> = page
+        .values()
+        .take(usize::try_from(limit).unwrap_or(0))
+        .map(|v| (&name, v))
+        .collect();
+    let next = page
+        .last()
+        .filter(|_| more)
+        .map(|(_, v)| v.version.to_string());
     Ok(StoreTemplatePage {
-        templates: out,
+        templates: records(tx, &page)?,
         next,
     })
 }
@@ -883,50 +1028,105 @@ pub fn list(
     if let Some(after) = after {
         select = select.when(Cond::Gt("name", Value::text(after)));
     }
-    let rows = tx.select(&select)?;
-    let mut out = Vec::new();
-    let mut next = None;
-    for row in &rows {
-        if out.len() as i64 >= limit {
-            next = out.last().map(|r: &StoreTemplateRecord| r.name.clone());
-            break;
-        }
-        let name = row.text("name")?.to_owned();
-        if let Some(v) = versions_of(tx, owner, &name, Lock::None)?.pop() {
-            out.push(complete(tx, &v)?);
+    let (names, more) = names(tx, &select, limit)?;
+    let versions = resolved(tx, &names, &[WarmTemplateKind::Latest])?;
+    let page = latest_of(&names, &versions)?;
+    Ok(StoreTemplatePage {
+        templates: records(tx, &page)?,
+        next: names.last().filter(|_| more).map(|n| n.name.clone()),
+    })
+}
+
+/// The names a select of at most `limit` and one more finds, and whether there was one more.
+fn names(tx: &mut dyn Tx, select: &Select, limit: i64) -> Result<(Vec<Name>, bool)> {
+    let limit = usize::try_from(limit).unwrap_or(0);
+    let rows = tx.select(select)?;
+    let more = rows.len() > limit;
+    let names = rows
+        .into_iter()
+        .take(limit)
+        .map(Name::of)
+        .collect::<Result<_>>()?;
+    Ok((names, more))
+}
+
+/// The versions the reads of these kinds resolve to, of each of these names, by artifact.
+fn resolved(
+    tx: &mut dyn Tx,
+    names: &[Name],
+    kinds: &[WarmTemplateKind],
+) -> Result<HashMap<String, Version>> {
+    let mut wanted = BTreeSet::new();
+    for name in names {
+        for kind in kinds {
+            wanted.extend(name.resolved(*kind)?.map(Value::text));
         }
     }
-    Ok(StoreTemplatePage {
-        templates: out,
-        next,
-    })
+    versions_of(tx, wanted.into_iter().collect())
 }
 
-fn catalog_version(tx: &mut dyn Tx, v: &Version, ready: bool) -> Result<TemplateCatalogVersion> {
-    Ok(TemplateCatalogVersion {
-        record: complete(tx, v)?,
-        published: v.body.published,
-        grants: v.body.grants.clone(),
-        ready,
-    })
-}
-
-fn entry(tx: &mut dyn Tx, owner: &str, name: &str) -> Result<Option<TemplateCatalogEntry>> {
-    let (latest, snapshot) = resolve(tx, None, owner, name)?;
-    let Some(latest) = latest else {
+/// The version a read of `kind` resolves to, among those [`resolved`] found; `None` for a name
+/// that has none of the kind.
+fn version_in<'a>(
+    versions: &'a HashMap<String, Version>,
+    name: &Name,
+    kind: WarmTemplateKind,
+) -> Result<Option<&'a Version>> {
+    let Some(artifact) = name.resolved(kind)? else {
         return Ok(None);
     };
-    let latest_ready = has_ready_startup(tx, owner, name, latest.version)?;
-    let latest_view = catalog_version(tx, &latest, latest_ready)?;
-    let ready_snapshot = snapshot
-        .map(|s| catalog_version(tx, &s, true))
-        .transpose()?;
-    Ok(Some(TemplateCatalogEntry {
-        owner: owner.to_owned(),
-        name: name.to_owned(),
-        latest: latest_view,
-        ready_snapshot,
-    }))
+    match versions.get(artifact) {
+        Some(version) => Ok(Some(version)),
+        None => crate::error::invariant("template name", "it names a version that is not there"),
+    }
+}
+
+/// Each of these names with its latest version, among those [`resolved`] found.
+fn latest_of<'a>(
+    names: &'a [Name],
+    versions: &'a HashMap<String, Version>,
+) -> Result<Vec<(&'a Name, &'a Version)>> {
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        out.extend(version_in(versions, name, WarmTemplateKind::Latest)?.map(|v| (name, v)));
+    }
+    Ok(out)
+}
+
+/// The catalog's entries of these names: the latest version of each, and the highest with a
+/// startup checkpoint.
+fn entries(tx: &mut dyn Tx, names: &[Name]) -> Result<Vec<TemplateCatalogEntry>> {
+    let kinds = [WarmTemplateKind::Latest, WarmTemplateKind::ReadySnapshot];
+    let versions = resolved(tx, names, &kinds)?;
+    let mut wanted = Vec::with_capacity(names.len() * 2);
+    for name in names {
+        for kind in kinds {
+            wanted.extend(version_in(&versions, name, kind)?.map(|v| (name, v)));
+        }
+    }
+    let records = records(tx, &wanted)?;
+    let mut views =
+        wanted
+            .iter()
+            .zip(records)
+            .map(|((_, version), record)| TemplateCatalogVersion {
+                published: version.body.published,
+                grants: version.body.grants.clone(),
+                ready: !record.startups.is_empty(),
+                record,
+            });
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let ready = name.resolved(WarmTemplateKind::ReadySnapshot)?.is_some();
+        let Some(latest) = views.next() else { break };
+        out.push(TemplateCatalogEntry {
+            owner: name.owner.clone(),
+            name: name.name.clone(),
+            latest,
+            ready_snapshot: if ready { views.next() } else { None },
+        });
+    }
+    Ok(out)
 }
 
 /// One page of the template catalog, under the generation at the read.
@@ -934,97 +1134,58 @@ pub fn catalog(tx: &mut dyn Tx, after: Option<&str>, limit: i64) -> Result<Templ
     let horizon = tx.horizon()?;
     let generation = generation(tx, horizon)?;
     let limit = limit.min(CATALOG_PAGE);
-    let mut select = Select::from(Table::TemplateNames).asc("owner").asc("name");
-    let after_pair = after
-        .and_then(|a| a.split_once('/'))
-        .map(|(o, n)| (o.to_owned(), n.to_owned()));
-    if let Some((owner, _)) = &after_pair {
-        select = select.when(Cond::Ge("owner", Value::text(owner)));
+    let mut select = Select::from(Table::TemplateNames)
+        .asc("owner")
+        .asc("name")
+        .limit(limit + 1);
+    if let Some((owner, name)) = after.and_then(|a| a.split_once('/')) {
+        select = select.when(Cond::After(
+            &["owner", "name"],
+            vec![Value::text(owner), Value::text(name)],
+        ));
     }
-    let rows = tx.select(&select)?;
-    let mut entries = Vec::new();
-    let mut next = None;
-    for row in &rows {
-        let owner = row.text("owner")?.to_owned();
-        let name = row.text("name")?.to_owned();
-        if let Some((ao, an)) = &after_pair
-            && (&owner, &name) <= (ao, an)
-        {
-            continue;
-        }
-        if entries.len() as i64 >= limit {
-            next = entries
-                .last()
-                .map(|e: &TemplateCatalogEntry| format!("{}/{}", e.owner, e.name));
-            break;
-        }
-        if let Some(e) = entry(tx, &owner, &name)? {
-            entries.push(e);
-        }
-    }
+    let (names, more) = names(tx, &select, limit)?;
     Ok(TemplateCatalogPage {
         generation: u64::try_from(generation).unwrap_or(0),
-        entries,
-        next,
+        entries: entries(tx, &names)?,
+        next: names
+            .last()
+            .filter(|_| more)
+            .map(|n| format!("{}/{}", n.owner, n.name)),
     })
 }
 
-/// The entries whose mark is after `since` and at or below the horizon.
+/// The entries of the names written after `since`, at or below the horizon.
 pub fn changes(tx: &mut dyn Tx, since: i64) -> Result<TemplateCatalogChanges> {
     let horizon = tx.horizon()?;
     let generation = generation(tx, horizon)?;
-    let rows = tx.select(
-        &Select::from(Table::TemplateCatalogMarks)
-            .when(Cond::Gt("stamp", Value::Int(since)))
-            .when(Cond::Le("stamp", Value::Int(horizon)))
-            .asc("stamp")
-            .limit(CHANGES_MAX + 1),
-    )?;
-    let complete_answer = rows.len() as i64 <= CHANGES_MAX;
-    let mut entries = Vec::new();
-    for row in rows
-        .iter()
-        .take(usize::try_from(CHANGES_MAX).unwrap_or(1024))
-    {
-        let owner = row.text("owner")?.to_owned();
-        let name = row.text("name")?.to_owned();
-        if let Some(e) = entry(tx, &owner, &name)? {
-            entries.push(e);
-        }
-    }
+    let select = Select::from(Table::TemplateNames)
+        .when(Cond::Gt("stamp", Value::Int(since)))
+        .when(Cond::Le("stamp", Value::Int(horizon)))
+        .asc("stamp")
+        .limit(CHANGES_MAX + 1);
+    let (names, more) = names(tx, &select, CHANGES_MAX)?;
     Ok(TemplateCatalogChanges {
         generation: u64::try_from(generation).unwrap_or(0),
-        entries,
-        complete: complete_answer,
+        entries: entries(tx, &names)?,
+        complete: !more,
     })
 }
 
 /// Every template nodes are asked to hold, at its name's level.
 pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
-    let rows = tx.select(
-        &Select::from(Table::TemplateNames)
-            .when(Cond::NotNull("distribution_level"))
-            .asc("owner")
-            .asc("name")
-            .limit(DISTRIBUTED_MAX),
-    )?;
+    let select = Select::from(Table::TemplateNames)
+        .when(Cond::NotNull("distribution_level"))
+        .asc("owner")
+        .asc("name")
+        .limit(DISTRIBUTED_MAX);
+    let (names, _) = names(tx, &select, DISTRIBUTED_MAX)?;
+    let versions = resolved(tx, &names, &[WarmTemplateKind::Latest])?;
     let mut out = Vec::new();
-    for row in &rows {
-        let owner = row.text("owner")?.to_owned();
-        let name = row.text("name")?.to_owned();
-        let flat_disk = row.int("flat_disk")? != 0;
-        let flat_memory = row.int("flat_memory")? != 0;
-        let Some(level) = row
-            .opt_text("distribution_level")?
-            .map(level_of)
-            .transpose()?
-        else {
+    for record in records(tx, &latest_of(&names, &versions)?)? {
+        let Some(level) = record.distribution else {
             continue;
         };
-        let Some(latest) = resolve(tx, None, &owner, &name)?.0 else {
-            continue;
-        };
-        let record = complete(tx, &latest)?;
         let mut startups = Vec::new();
         for a in &record.startup_artifacts {
             if a.state != ArtifactState::Ready {
@@ -1055,8 +1216,8 @@ pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
             backend: record.backend,
             startups,
             level,
-            flat_disk,
-            flat_memory,
+            flat_disk: record.flat_disk,
+            flat_memory: record.flat_memory,
             tools: record.tools.as_ref().map(|t| t.image.clone()),
             kernel: record.tools.as_ref().and_then(|t| t.kernel.clone()),
             durable_location: record.durable_location.clone(),
@@ -1098,12 +1259,11 @@ pub fn distribute(
     if request.reader != owner {
         return refuse(Refusal::NotFound, format!("no template {owner}/{name}"));
     }
-    let key = [Value::text(owner), Value::text(name)];
-    let Some(mut row) = tx.get(Table::TemplateNames, &key, Lock::Update)? else {
+    let Some(mut held) = Name::load(tx, owner, name, Lock::Update)? else {
         return refuse(Refusal::NotFound, format!("no template {owner}/{name}"));
     };
     if let Some(level) = request.distribution {
-        if row.opt_text("distribution_level")?.is_none() {
+        if held.level()?.is_none() {
             let distributed =
                 tx.count(Table::TemplateNames, &[Cond::NotNull("distribution_level")])?;
             if distributed >= DISTRIBUTED_MAX {
@@ -1113,51 +1273,57 @@ pub fn distribute(
                 );
             }
         }
-        row.set("distribution_level", level_text(level))?;
+        held.row.set("distribution_level", level_text(level))?;
     } else {
-        row.set("distribution_level", Value::Null)?;
+        held.row.set("distribution_level", Value::Null)?;
     }
-    row.set("flat_disk", Value::Int(i64::from(request.flat_disk)))?;
-    row.set("flat_memory", Value::Int(i64::from(request.flat_memory)))?;
-    tx.update(&row)?;
-    mark(tx, owner, name)?;
-    read(tx, Some(owner), owner, name, None)
+    held.row.set("flat_disk", request.flat_disk)?;
+    held.row.set("flat_memory", request.flat_memory)?;
+    held.save(tx)?;
+    read(tx, Some(owner), owner, name, None, WarmTemplateKind::Latest)
 }
 
-/// Deletes one superseded version's artifact. The latest version and the version a startup
-/// restore resolves to are refused; the row stays, so its number is never reused.
+/// Deletes one superseded version. The latest version and the version a startup restore resolves
+/// to are refused. The row stays, so a repeated delete answers as the first; its number is never
+/// used again in any case.
 pub fn delete(
     tx: &mut dyn Tx,
     owner: &str,
     name: &str,
     version: i64,
 ) -> Result<StoreTemplateRecord> {
-    let key = [Value::text(owner), Value::text(name)];
-    if tx.get(Table::TemplateNames, &key, Lock::Update)?.is_none() {
+    let Some(mut held) = Name::load(tx, owner, name, Lock::Update)? else {
         return refuse(Refusal::NotFound, format!("no template {owner}/{name}"));
-    }
-    let versions = versions_of(tx, owner, name, Lock::Update)?;
-    let Some(v) = versions.iter().find(|v| v.version == version) else {
+    };
+    let key = [Value::text(owner), Value::text(name), Value::Int(version)];
+    let Some(mut row) = tx.get(Table::Templates, &key, Lock::Update)? else {
         return refuse(
             Refusal::NotFound,
             format!("no version {version} of {owner}/{name}"),
         );
     };
-    let (latest, snapshot) = resolve(tx, None, owner, name)?;
-    if latest.as_ref().is_some_and(|l| l.version == version)
-        || snapshot.as_ref().is_some_and(|s| s.version == version)
-    {
-        return refuse(
-            Refusal::LifecycleConflict,
-            "the latest version and the version a startup restore resolves to are held",
-        );
+    let deleted = Version::of(&row)?;
+    let answer = record_of(tx, &held, &deleted)?;
+    if row.opt_int("deleted_at")?.is_some() {
+        return Ok(answer);
     }
-    let artifact_id = v.body.record.artifact_id.clone();
-    let record = complete(tx, v)?;
-    if artifact_ready(tx, &artifact_id)? {
-        artifacts::drop_ref(tx, &artifact_id, &version_holder(owner, name, version))?;
-        artifacts::release_if_unreferenced(tx, &artifact_id)?;
+    for kind in [WarmTemplateKind::Latest, WarmTemplateKind::ReadySnapshot] {
+        if held.resolved(kind)? == Some(deleted.artifact()) {
+            return refuse(
+                Refusal::LifecycleConflict,
+                "the latest version and the version a startup restore resolves to are held",
+            );
+        }
     }
-    mark(tx, owner, name)?;
-    Ok(record)
+    row.set("deleted_at", tx.now_ms()?)?;
+    tx.update(&row)?;
+    tx.delete_where(
+        Table::TemplateStartups,
+        &[Cond::Eq("template", Value::text(deleted.artifact()))],
+    )?;
+    let holder = version_holder(owner, name, version);
+    artifacts::drop_ref(tx, deleted.artifact(), &holder)?;
+    artifacts::release_if_unreferenced(tx, deleted.artifact())?;
+    held.save(tx)?;
+    Ok(answer)
 }

@@ -73,11 +73,11 @@ placeholders.
 | `GET /v1/templates/{owner}/{name}[?version=N]` | One version the caller may read, else the latest, with coverage computed from the replica's node view |
 | `GET .../versions` | The versions the caller may read, oldest first |
 | `GET /v1/templates` | The caller's own names, each at its latest version |
-| `DELETE .../{name}?version=N` | The owner deletes a superseded version's artifact; the latest version and the version a startup restore resolves to are `409`; the row stays, so `N` is never reused |
+| `DELETE .../{name}?version=N` | The owner deletes a superseded version's artifact; the latest version and the version a startup restore resolves to are `409`; `N` is never reused, and the same content registered again makes a new version |
 
 The name holds its latest version's artifact and each startup checkpoint a restore of the name resolves to; the store's reference rule
 refuses an owner's delete of a held artifact. Nothing deletes a version on its own. A version whose artifact is being deleted is gone to
-its readers at once: it reads `404` and no list names it, while its row keeps the number. A name holds the startup checkpoints of the one
+its readers at once: it reads `404`, no list names it, and nothing starts from its checkpoints. A name holds the startup checkpoints of the one
 version a restore of the name resolves to, so a superseded version's checkpoint can be deleted once a later version has its own.
 
 ## Startup checkpoints
@@ -249,7 +249,7 @@ who may read each (no manifests and no object lists).
 | Wake | The policy poll, a template write this replica made, or an announcement through Redis; a 5 s recheck covers a lost wake; a failed read backs off up to 30 s |
 | Announce | A replica that learns a higher generation from the store publishes it, only where higher |
 
-The store marks a name with its new generation in the same transaction as every write that can change its entry. A create resolves a registered
+The store marks a name with its new generation in the same transaction as every write that can change its entry; a delete of a checkpoint marks each name of whose versions one started from it. A create resolves a registered
 template from the catalog where it can answer the store's way; then from this replica's kept reads under its generation (two halves of 2,048);
 then from shared reads in Redis under the same generation (kept an hour); then from the store, with one call for concurrent reads of one key. A read
 that finds nothing is not kept, so a template registered a moment ago is found at once. Redis is a cache: a replica without it reads the store.

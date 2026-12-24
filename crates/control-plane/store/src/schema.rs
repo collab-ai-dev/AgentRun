@@ -6,7 +6,7 @@
 //! text for every layout number ever used, so the change fails until [`LAYOUT`] moves to a new number.
 
 /// The layout number this build declares. A number is never used twice.
-pub const LAYOUT: i64 = 4;
+pub const LAYOUT: i64 = 5;
 
 /// A column's type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -457,6 +457,11 @@ tables! {
             index("artifacts_tenant", &["tenant_id", "state", "kind"]),
             index("artifacts_parent", &["parent_id"]),
             partial(
+                "artifacts_toolkits",
+                &["state", "artifact_id"],
+                Partial::EqualsText("kind", "toolkit"),
+            ),
+            partial(
                 "artifacts_releasing",
                 &["releasing_origin", "deleted_at", "artifact_id"],
                 Partial::EqualsText("state", "deleting"),
@@ -566,13 +571,24 @@ tables! {
             text_null("distribution_level"),
             int("flat_disk"),
             int("flat_memory"),
+            // The highest version number the name ever gave out: no number is used twice.
+            int("last_version"),
+            // The artifact of the latest version, and of the highest version that has a startup
+            // checkpoint: a read of either opens one version, however many the name has.
+            text("latest"),
+            text_null("ready"),
+            // The stamp of the last write that changed what a read of the name answers.
+            int("stamp"),
         ],
         key: &["owner", "name"],
-        indexes: &[partial(
-            "template_names_distributed",
-            &["owner", "name"],
-            Partial::NotNull("distribution_level"),
-        )],
+        indexes: &[
+            partial(
+                "template_names_distributed",
+                &["owner", "name"],
+                Partial::NotNull("distribution_level"),
+            ),
+            index("template_names_stamp", &["stamp"]),
+        ],
         foreign_keys: &[],
         // A settled form only at a level that holds what it is made from: a laid-out disk at
         // `disk` and `full`, flat memory at `full`.
@@ -599,10 +615,15 @@ tables! {
             text("artifact_id"),
             text_null("tools_release"),
             text("content_key"),
+            // Set once its owner deleted the version: no read answers it from then on.
+            int_null("deleted_at"),
             text("body"),
         ],
         key: &["owner", "name", "version"],
-        indexes: &[index("templates_artifact", &["artifact_id"])],
+        indexes: &[
+            index("templates_artifact", &["artifact_id"]),
+            index("templates_content", &["owner", "name", "content_key"]),
+        ],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,
@@ -614,22 +635,18 @@ tables! {
             text("name"),
             int("version"),
             text("node_class"),
+            // The version's artifact, then the checkpoint: a row stands for as long as its
+            // version is not deleted and its checkpoint is ready.
+            text("template"),
             text("artifact_id"),
-            text("state"),
             text("made_by"),
             text("body"),
         ],
         key: &["owner", "name", "version", "node_class"],
-        indexes: &[],
-        foreign_keys: &[],
-        checks: &[],
-        sqlite_only: false,
-    };
-    TemplateCatalogMarks => TableDef {
-        name: "template_catalog_marks",
-        columns: &[text("owner"), text("name"), int("stamp")],
-        key: &["owner", "name"],
-        indexes: &[index("template_catalog_marks_stamp", &["stamp"])],
+        indexes: &[
+            index("template_startups_template", &["template"]),
+            index("template_startups_artifact", &["artifact_id"]),
+        ],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,
@@ -638,6 +655,17 @@ tables! {
         name: "toolkit_hosts",
         columns: &[text("host")],
         key: &["host"],
+        indexes: &[],
+        foreign_keys: &[],
+        checks: &[],
+        sqlite_only: false,
+    };
+    // How often what a feed answers has changed, counted in the order the writes commit: a writer
+    // holds its feed's row to its end.
+    FeedRevisions => TableDef {
+        name: "feed_revisions",
+        columns: &[text("feed"), int("revision")],
+        key: &["feed"],
         indexes: &[],
         foreign_keys: &[],
         checks: &[],

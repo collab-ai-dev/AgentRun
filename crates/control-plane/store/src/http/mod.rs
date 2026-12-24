@@ -28,6 +28,14 @@ pub use roles::{AccessRole, Tokens};
 /// The header that carries the template generation beside a policy snapshot.
 pub const TEMPLATE_GENERATION_HEADER: &str = "agentrun-template-generation";
 
+/// The header a write that changed what a template read answers carries: a feed whose template
+/// generation is at least this carries the write.
+pub const TEMPLATE_MARK_HEADER: &str = "agentrun-template-mark";
+
+/// The header a write of a toolkit or of the hosts carries: a toolkit list of at least this
+/// revision carries the write.
+pub const TOOLKIT_REVISION_HEADER: &str = "agentrun-toolkit-revision";
+
 /// What every handler shares.
 #[derive(Clone, Debug)]
 pub struct AppState {
@@ -163,6 +171,34 @@ where
 {
     match state.store.call(access, body).await {
         Ok(answer) => json(answer.status, &answer.body),
+        Err(e) => error(&e),
+    }
+}
+
+/// Runs one write that may change what a feed answers: its answer carries what `mark` finds in
+/// `header`, for a reader that waits until its copy of the feed carries the write.
+pub(crate) async fn respond_marked<T, F, M>(
+    state: &AppState,
+    header: &'static str,
+    body: F,
+    mark: M,
+) -> Response
+where
+    T: Serialize + Send + 'static,
+    F: Fn(&mut dyn Tx) -> Result<Answer<T>> + Send + Sync + 'static,
+    M: Fn(&mut dyn Tx) -> Result<Option<i64>> + Send + Sync + 'static,
+{
+    let call = move |tx: &mut dyn Tx| Ok((body(tx)?, mark(tx)?));
+    match state.store.call(Access::Write, call).await {
+        Ok((answer, mark)) => {
+            let mut response = json(answer.status, &answer.body);
+            if let Some(mark) = mark {
+                response
+                    .headers_mut()
+                    .insert(header, HeaderValue::from(mark));
+            }
+            response
+        }
         Err(e) => error(&e),
     }
 }

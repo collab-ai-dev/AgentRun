@@ -8,7 +8,7 @@
 //! A ready record names every object its restore reads, or it does not become ready: the
 //! collector takes for garbage what no record names.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use agentrun_artifact_format::{ArtifactKind as FormatKind, Blob, Manifest};
 use agentrun_identity::{ArtifactId, ContentDigest, CopyId, ObjectDigest};
@@ -20,7 +20,7 @@ use agentrun_internal_api::models::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{copies, from_json, to_json};
+use super::{copies, from_json, templates, to_json, toolkits};
 use crate::backend::{Cond, Lock, Of, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, refuse};
 use crate::schema::Table;
@@ -127,7 +127,8 @@ fn kind_text(kind: ArtifactKind) -> &'static str {
     }
 }
 
-fn of_row(row: &Row) -> Result<Artifact> {
+/// The artifact a row holds, without its manifest, objects and grants.
+pub fn of_row(row: &Row) -> Result<Artifact> {
     let body: Body = from_json("artifact", row.text("body")?)?;
     let mut record = body.record;
     let state = row.text("state")?.to_owned();
@@ -196,6 +197,23 @@ pub fn load(
     Ok(Some(artifact))
 }
 
+/// The records of these artifacts, by ID, without their manifests and objects.
+pub fn records(
+    tx: &mut dyn Tx,
+    ids: Vec<Value>,
+) -> Result<HashMap<String, InternalArtifactRecord>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    tx.select(&Select::from(Table::Artifacts).when(Cond::In("artifact_id", ids)))?
+        .iter()
+        .map(|row| {
+            let record = of_row(row)?.record;
+            Ok((record.artifact_id.clone(), record))
+        })
+        .collect()
+}
+
 /// Reads an artifact's manifest, objects and grants into its record.
 pub fn fill_contents(tx: &mut dyn Tx, artifact: &mut Artifact) -> Result<()> {
     let id = Value::text(&artifact.record.artifact_id);
@@ -239,6 +257,9 @@ fn grants_of(tx: &mut dyn Tx, artifact_id: &str) -> Result<Vec<String>> {
 
 /// Inserts a new artifact row with its contents.
 pub fn insert(tx: &mut dyn Tx, artifact: &Artifact) -> Result<()> {
+    if artifact.record.kind == ArtifactKind::Toolkit {
+        toolkits::changed(tx)?;
+    }
     tx.insert(&row_of(artifact)?)?;
     write_contents(tx, artifact, true)?;
     for grantee in &artifact.record.grants {
@@ -277,6 +298,9 @@ fn write_contents(tx: &mut dyn Tx, artifact: &Artifact, insert: bool) -> Result<
 
 /// Writes an artifact's row (not its refcount's in-place moves, which [`add_ref`] makes).
 pub fn save(tx: &mut dyn Tx, artifact: &mut Artifact, contents: bool) -> Result<()> {
+    if artifact.record.kind == ArtifactKind::Toolkit {
+        toolkits::changed(tx)?;
+    }
     artifact.record.updated_at = tx.now_ms()?;
     artifact.record.state = wire_state(&artifact.state)?;
     // The refcount column moves only in place: keep what the row holds now.
@@ -329,6 +353,9 @@ pub fn drop_ref(tx: &mut dyn Tx, artifact_id: &str, holder: &str) -> Result<Opti
 pub fn release(tx: &mut dyn Tx, artifact: &mut Artifact) -> Result<()> {
     let now = tx.now_ms()?;
     let id = artifact.record.artifact_id.clone();
+    if artifact.record.kind == ArtifactKind::Snapshot && artifact.state == "ready" {
+        templates::forget_startup(tx, &id)?;
+    }
     artifact.record.deleted_at = Some(now);
     artifact.releasing_origin = artifact
         .record
@@ -510,12 +537,15 @@ pub fn stage(tx: &mut dyn Tx, request: &ArtifactStageRequest) -> Result<Internal
         }
     }
     let toolkit_state = if request.kind == ArtifactKind::Toolkit {
+        // Behind the row every write of a toolkit takes: of two stages at once, the second counts
+        // the first.
+        toolkits::changed(tx)?;
         let live = tx
             .select(
                 &Select::from(Table::Artifacts)
                     .when(Cond::Eq("tenant_id", Value::text(&request.tenant_id)))
                     .when(Cond::Eq("kind", Value::text("toolkit")))
-                    .lock(Lock::Share),
+                    .when(Cond::In("state", toolkits::listed_states())),
             )?
             .iter()
             .map(of_row)
@@ -700,6 +730,27 @@ pub fn origin_and_key(location: &str) -> Option<(&str, &str)> {
         .filter(|(origin, key)| !origin.is_empty() && !key.is_empty())
 }
 
+/// The rows whose `column` names a published artifact: the IDs between the prefix and the text
+/// after it.
+pub fn published(column: &'static str) -> Vec<Cond> {
+    vec![
+        Cond::Ge(column, Value::text("art1-pub-")),
+        Cond::Lt(column, Value::text("art1-pub.")),
+    ]
+}
+
+/// The rows whose `column` names an artifact granted to `reader`.
+pub fn granted(column: &'static str, reader: &str) -> Cond {
+    Cond::Within(
+        column,
+        Of {
+            table: Table::ArtifactGrants,
+            column: "artifact_id",
+            filter: vec![Cond::Eq("grantee", Value::text(reader))],
+        },
+    )
+}
+
 /// The first of these names that belong only to artifacts `tenant` may not read, so that a
 /// tenant cannot claim another tenant's object by naming it. A name nobody holds is anyone's.
 pub fn first_unreadable(
@@ -723,30 +774,17 @@ pub fn first_unreadable(
             .collect())
     };
     let mut unreadable = held(Vec::new())?;
-    let within = |table, filter| {
-        Cond::Within(
+    for readable in [
+        vec![Cond::Within(
             "artifact_id",
             Of {
-                table,
+                table: Table::Artifacts,
                 column: "artifact_id",
-                filter,
+                filter: vec![Cond::Eq("tenant_id", Value::text(tenant))],
             },
-        )
-    };
-    for readable in [
-        vec![within(
-            Table::Artifacts,
-            vec![Cond::Eq("tenant_id", Value::text(tenant))],
         )],
-        // Every published artifact: the IDs between the prefix and the text after it.
-        vec![
-            Cond::Ge("artifact_id", Value::text("art1-pub-")),
-            Cond::Lt("artifact_id", Value::text("art1-pub.")),
-        ],
-        vec![within(
-            Table::ArtifactGrants,
-            vec![Cond::Eq("grantee", Value::text(tenant))],
-        )],
+        published("artifact_id"),
+        vec![granted("artifact_id", tenant)],
     ] {
         if unreadable.is_empty() {
             return Ok(None);
@@ -991,15 +1029,20 @@ pub fn ready(
 }
 
 /// Reads one artifact. A reader's read applies the access rule, and a denial answers as absence;
-/// a read with no reader is the service's own.
+/// a read with no reader is the service's own. Without `contents` the record leaves out the
+/// manifest and the objects, which are most of it.
 pub fn read(
     tx: &mut dyn Tx,
     artifact_id: &str,
     reader: Option<&str>,
+    contents: bool,
 ) -> Result<InternalArtifactRecord> {
-    let Some(artifact) = load(tx, artifact_id, Lock::None, true)? else {
+    let Some(mut artifact) = load(tx, artifact_id, Lock::None, contents)? else {
         return refuse(Refusal::NotFound, format!("no artifact {artifact_id}"));
     };
+    if !contents {
+        artifact.record.grants = grants_of(tx, artifact_id)?;
+    }
     // A handoff's checkpoint its peers hold is the tenant's to restore, as a ready one is.
     if let Some(reader) = reader
         && ((artifact.state != "ready" && artifact.state != HELD)
@@ -1013,6 +1056,7 @@ pub fn read(
 /// Marks an unreferenced snapshot of `tenant` `deleting`. Any reference but its staging
 /// operation's refuses; another tenant's snapshot and an artifact of another kind are absent.
 pub fn delete(tx: &mut dyn Tx, artifact_id: &str, tenant: &str) -> Result<InternalArtifactRecord> {
+    templates::lock_names_started_from(tx, artifact_id)?;
     let Some(mut artifact) = load(tx, artifact_id, Lock::Update, false)? else {
         return refuse(Refusal::NotFound, format!("no artifact {artifact_id}"));
     };

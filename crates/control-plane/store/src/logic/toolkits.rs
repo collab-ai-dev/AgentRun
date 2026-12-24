@@ -55,20 +55,51 @@ fn toolkit_of(a: &artifacts::Artifact) -> Result<StoreToolkit> {
     })
 }
 
-fn all_toolkits(tx: &mut dyn Tx) -> Result<Vec<artifacts::Artifact>> {
-    let rows = tx.select(
+/// The states of an artifact whose toolkit is not deleted: a delete releases the artifact.
+pub fn listed_states() -> Vec<Value> {
+    ["staging", "sealed", "ready"].map(Value::text).to_vec()
+}
+
+/// Every toolkit that is not deleted.
+fn listed(tx: &mut dyn Tx) -> Result<Vec<artifacts::Artifact>> {
+    tx.select(
         &Select::from(Table::Artifacts)
             .when(Cond::Eq("kind", Value::text("toolkit")))
+            .when(Cond::In("state", listed_states()))
             .asc("artifact_id"),
-    )?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let id = row.text("artifact_id")?.to_owned();
-        if let Some(a) = artifacts::load(tx, &id, Lock::None, false)? {
-            out.push(a);
-        }
+    )?
+    .iter()
+    .map(artifacts::of_row)
+    .collect()
+}
+
+/// The feed of the toolkits and the hosts, among the feeds a revision counts.
+const FEED: &str = "toolkits";
+
+/// Counts a write of what the toolkit list answers, which holds the feed's row to its end: writes
+/// of toolkits commit one by one, in the order of their revisions.
+pub fn changed(tx: &mut dyn Tx) -> Result<i64> {
+    let key = [Value::text(FEED)];
+    if let Some(revision) = tx.add(Table::FeedRevisions, &key, "revision", 1)? {
+        return Ok(revision);
     }
-    Ok(out)
+    tx.insert_new(&Row::new(
+        Table::FeedRevisions,
+        vec![key[0].clone(), Value::Int(0)],
+    )?)?;
+    match tx.add(Table::FeedRevisions, &key, "revision", 1)? {
+        Some(revision) => Ok(revision),
+        None => crate::error::invariant("feed revision", "the row is not there"),
+    }
+}
+
+/// How often the toolkits or the hosts have changed. A list of at least this revision carries
+/// every write this transaction sees.
+pub fn revision(tx: &mut dyn Tx) -> Result<i64> {
+    match tx.get(Table::FeedRevisions, &[Value::text(FEED)], Lock::None)? {
+        Some(row) => row.int("revision"),
+        None => Ok(0),
+    }
 }
 
 fn hosts(tx: &mut dyn Tx) -> Result<Vec<String>> {
@@ -80,14 +111,10 @@ fn hosts(tx: &mut dyn Tx) -> Result<Vec<String>> {
 
 /// Every toolkit that is not deleted, and the hosts a build may fetch from.
 pub fn catalog(tx: &mut dyn Tx) -> Result<StoreToolkitCatalog> {
-    let mut toolkits = Vec::new();
-    for a in all_toolkits(tx)? {
-        let t = toolkit_of(&a)?;
-        if t.state != StoreToolkitState::Deleted {
-            toolkits.push(t);
-        }
-    }
+    let revision = u64::try_from(revision(tx)?).unwrap_or(0);
+    let toolkits = listed(tx)?.iter().map(toolkit_of).collect::<Result<_>>()?;
     Ok(StoreToolkitCatalog {
+        revision,
         toolkits,
         hosts: hosts(tx)?,
     })
@@ -95,6 +122,7 @@ pub fn catalog(tx: &mut dyn Tx) -> Result<StoreToolkitCatalog> {
 
 /// Replaces the hosts a toolkit build may fetch from.
 pub fn put_hosts(tx: &mut dyn Tx, request: &ToolkitHosts) -> Result<ToolkitHosts> {
+    changed(tx)?;
     tx.delete_where(Table::ToolkitHosts, &[])?;
     let mut hosts = request.hosts.clone();
     hosts.sort();
@@ -109,7 +137,7 @@ pub fn put_hosts(tx: &mut dyn Tx, request: &ToolkitHosts) -> Result<ToolkitHosts
 /// that did not build an image reads the origin at that copy.
 pub fn pushed(tx: &mut dyn Tx) -> Result<PushedToolkits> {
     let mut out: Vec<PushedToolkit> = Vec::new();
-    for a in all_toolkits(tx)? {
+    for a in listed(tx)? {
         let t = toolkit_of(&a)?;
         if t.state == StoreToolkitState::Ready
             && t.pushed
@@ -266,14 +294,13 @@ pub fn distribute(tx: &mut dyn Tx, id: &str, request: &ToolkitPushRequest) -> Re
         return toolkit_of(&a);
     }
     if request.pushed {
-        let pushed_now = all_toolkits(tx)?
+        // Behind the row every write of a toolkit takes, so no two pushes count the same number.
+        changed(tx)?;
+        let pushed_now = listed(tx)?
             .iter()
             .filter(|t| {
                 t.record.toolkit.as_ref().is_some_and(|b| b.pushed)
-                    && !matches!(
-                        t.toolkit_state,
-                        Some(StoreToolkitState::Deleted | StoreToolkitState::Failed)
-                    )
+                    && t.toolkit_state != Some(StoreToolkitState::Failed)
             })
             .count();
         if pushed_now >= PUSHED_MAX {

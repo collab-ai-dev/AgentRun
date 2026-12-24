@@ -206,10 +206,9 @@ its restore lease. An archive commit whose operation is gone still commits: the 
 
 | Table | Columns | Writer |
 |---|---|---|
-| `template_names` | PK (`owner`, `name`), `distribution_level`, `flat_disk`, `flat_memory` (0 or 1; checked: `flat_disk` 1 only at `disk` and `full`, `flat_memory` 1 only at `full`) | API server |
-| `templates` | PK (`owner`, `name`, `version`), `artifact_id`, `tools_release`, `body` (start, application, envd, mount slots) | API server; the admin worker for a publication's version. The row stays after its artifact is deleted, so a number is never reused |
-| `template_startups` | PK (`owner`, `name`, `version`, `node_class`), `artifact_id`, `state`, `made_by` (`boot` or `source_capture`) | Admin worker |
-| `template_catalog_marks` | PK (`owner`, `name`), `stamp` | Every write that changes a catalog entry |
+| `template_names` | PK (`owner`, `name`), `distribution_level`, `flat_disk`, `flat_memory` (0 or 1; checked: `flat_disk` 1 only at `disk` and `full`, `flat_memory` 1 only at `full`), `last_version`, `latest` and `ready` (the artifacts of the latest version and of the highest one with a startup checkpoint: a read opens one version, however many there are), `stamp` | Every write that changes what a read of the name answers |
+| `templates` | PK (`owner`, `name`, `version`), `artifact_id`, `tools_release`, `content_key`, `deleted_at`, `body` (start, application, envd, mount slots) | API server; the admin worker for a publication's version. A deleted version is read by nobody; `last_version` keeps its number from being used again |
+| `template_startups` | PK (`owner`, `name`, `version`, `node_class`), `template` (the version's artifact), `artifact_id` (the checkpoint), `made_by` (`boot` or `source_capture`). A row goes with its version, and with its checkpoint | Admin worker; the API server's deletes |
 | `toolkit_hosts` | `host` PK | Operator |
 | `tools_releases` | `release` PK, `state` (`staged`, `active`, `retired`), `body` (images by system and architecture, digests, agent wire, envd version), `active_since` | Operator |
 | `network_policy_contents`, `network_policy_versions`, `network_policy_changes`, `tenant_network_catalogs` | Immutable normalized content (one row per tenant and digest); tenant-owned named versions with a publication or retirement revision; an append-only change log; a per-tenant epoch and revision | API server; at most 10,000 versions, 10,000 contents and 100,000 changes per tenant |
@@ -232,9 +231,9 @@ below the `xmin` of its snapshot, on SQLite the counter.
 |---|---|
 | Node watch | Node rows with a stamp after the cursor and at or below the horizon, in stamp order. A page never ends inside a stamp; a page cut at its limit answers its last stamp as the next cursor; a shorter page answers the horizon. |
 | Node snapshot | Every node row, and the horizon as the cursor a watch starts from |
-| Tenant-policy revision | The highest policy stamp at or below the horizon, or the highest catalog mark of a template a profile names, whichever is higher |
-| Template generation | The highest catalog mark at or below the horizon |
-| Template catalog changes | The names whose mark is after the reader's generation and at or below the horizon |
+| Tenant-policy revision | The highest policy stamp at or below the horizon, or the highest stamp of a template name a profile names, whichever is higher |
+| Template generation | The highest stamp of a template name at or below the horizon |
+| Template catalog changes | The names whose stamp is after the reader's generation and at or below the horizon |
 | Pending operations | The open operations of the kinds the reader names, with a stamp after the cursor, oldest last write first, with the horizon. A page never ends inside a stamp and names the next cursor, null at the end of the sweep: operations nobody can finish hide no later one |
 | Expired operations | The open operations whose deadline is before a time, in deadline order, by the index on the deadline: no amount of live work hides one |
 | An artifact's `ready_revision` | The stamp of its ready transition: an equality check |
@@ -315,7 +314,7 @@ changes run as Lua scripts on one key each.
 
 1. The store keeps only state that cannot be rebuilt.
 
-2. A write that changes a template read marks the template's name in its own transaction.
+2. A write that changes a template read stamps the template's name in its own transaction. That holds for the delete of a checkpoint an older version starts from as well; its answer and every template write's carry the stamp in the header `agentrun-template-mark`, and a feed whose generation is at least that carries the write.
 
 3. The warm-profile budget is checked in the transaction that writes the profile.
 

@@ -261,7 +261,7 @@ impl Cell {
     }
 
     fn artifact_state(&self, id: &str) -> String {
-        self.read(&|tx| artifacts::read(tx, id, None))
+        self.read(&|tx| artifacts::read(tx, id, None, true))
             .map(|record| view(&record)["state"].as_str().unwrap_or("").to_owned())
             .unwrap_or_else(|_| "absent".to_owned())
     }

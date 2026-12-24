@@ -17,10 +17,11 @@ use axum::routing::{delete, get, post, put};
 use serde::Deserialize;
 
 use super::{
-    AccessRole as R, Answer, AppState, TEMPLATE_GENERATION_HEADER, admit, bad_request, decode,
-    error, json, not_found, respond, respond_commit, respond_empty,
+    AccessRole as R, Answer, AppState, TEMPLATE_GENERATION_HEADER, TEMPLATE_MARK_HEADER,
+    TOOLKIT_REVISION_HEADER, admit, bad_request, decode, error, json, not_found, respond,
+    respond_commit, respond_empty, respond_marked,
 };
-use crate::backend::Access;
+use crate::backend::{Access, Tx};
 use crate::logic::{
     anchors, archives, artifacts, condemnations, copies, evacuations, handoffs, network, nodes,
     notices, operations, page, templates, tenants, tenures, toolkits,
@@ -255,9 +256,17 @@ struct ArchivedQuery {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReaderQuery {
+struct ArtifactQuery {
+    reader: Option<String>,
+    contents: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TemplateQuery {
     reader: Option<String>,
     version: Option<i64>,
+    kind: Option<models::WarmTemplateKind>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -327,6 +336,20 @@ struct ExpiredQuery {
     kind: Option<String>,
 }
 
+/// The revision of the entity tag a conditional read sends.
+fn held_revision(headers: &HeaderMap) -> Option<i64> {
+    let tag = headers.get(header::IF_NONE_MATCH)?.to_str().ok()?;
+    tag.trim().trim_matches('"').parse().ok()
+}
+
+/// An answer under the entity tag of its revision.
+fn tagged(mut answer: Response, revision: u64) -> Response {
+    if let Ok(tag) = HeaderValue::from_str(&format!("\"{revision}\"")) {
+        answer.headers_mut().insert(header::ETAG, tag);
+    }
+    answer
+}
+
 /// The operation kinds a query names, separated by commas; none where it names none.
 fn kinds_of(text: Option<&str>) -> crate::error::Result<Vec<models::OperationKind>> {
     let Some(text) = text else {
@@ -394,15 +417,12 @@ enum Snapshot {
 async fn get_snapshot(State(s): State<AppState>, headers: HeaderMap) -> Response {
     // The admin worker reconciles quota against the tenants' policies.
     admit_or_return!(s, headers, &[A, W]);
-    let held: Option<String> = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim().trim_matches('"').to_owned());
+    let held = held_revision(&headers);
     let result = s
         .store
         .read(move |tx| {
             let (revision, generation) = tenants::revision(tx)?;
-            if held.as_deref() == Some(revision.to_string().as_str()) {
+            if held == Some(revision) {
                 return Ok(Snapshot::NotModified(generation));
             }
             Ok(Snapshot::Full(Box::new(tenants::snapshot(tx)?)))
@@ -418,11 +438,7 @@ async fn get_snapshot(State(s): State<AppState>, headers: HeaderMap) -> Response
             r
         }
         Ok(Snapshot::Full(snapshot)) => {
-            let mut r = json(StatusCode::OK, &snapshot);
-            let etag = format!("\"{}\"", snapshot.revision);
-            if let Ok(v) = HeaderValue::from_str(&etag) {
-                r.headers_mut().insert(header::ETAG, v);
-            }
+            let mut r = tagged(json(StatusCode::OK, &snapshot), snapshot.revision);
             r.headers_mut().insert(
                 TEMPLATE_GENERATION_HEADER,
                 generation_header(i64::try_from(snapshot.template_generation).unwrap_or(0)),
@@ -1091,7 +1107,7 @@ async fn get_artifact(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(artifact_id): Path<String>,
-    query: Result<Query<ReaderQuery>, QueryRejection>,
+    query: Result<Query<ArtifactQuery>, QueryRejection>,
 ) -> Response {
     let role = admit_or_return!(s, headers, &[A, W]);
     let q = query_or_return!(query);
@@ -1099,7 +1115,8 @@ async fn get_artifact(
         return bad_request("an API server's read names its reader");
     }
     respond(&s, Access::Read, move |tx| {
-        artifacts::read(tx, &artifact_id, q.reader.as_deref()).map(Answer::ok)
+        let contents = q.contents.unwrap_or(true);
+        artifacts::read(tx, &artifact_id, q.reader.as_deref(), contents).map(Answer::ok)
     })
     .await
 }
@@ -1115,9 +1132,12 @@ async fn delete_artifact(
     let Some(tenant_id) = q.tenant_id else {
         return bad_request("a snapshot's delete names its tenant");
     };
-    respond(&s, Access::Write, move |tx| {
-        artifacts::delete(tx, &artifact_id, &tenant_id).map(Answer::ok)
-    })
+    respond_marked(
+        &s,
+        TEMPLATE_MARK_HEADER,
+        move |tx| artifacts::delete(tx, &artifact_id, &tenant_id).map(Answer::ok),
+        templates::marked,
+    )
     .await
 }
 
@@ -1271,10 +1291,16 @@ async fn post_template(State(s): State<AppState>, headers: HeaderMap, body: Byte
     // The admin worker registers the version a publication made.
     admit_or_return!(s, headers, &[A, W]);
     let request = decode_or_return!(models::StoreTemplateRegistration, body);
-    respond(&s, Access::Write, move |tx| {
-        let r = templates::register(tx, &request)?;
-        Ok(Answer::created(r.record, r.created))
-    })
+    let (owner, name) = (request.owner.clone(), request.name.clone());
+    respond_marked(
+        &s,
+        TEMPLATE_MARK_HEADER,
+        move |tx| {
+            let r = templates::register(tx, &request)?;
+            Ok(Answer::created(r.record, r.created))
+        },
+        move |tx| templates::mark(tx, &owner, &name),
+    )
     .await
 }
 
@@ -1285,9 +1311,12 @@ async fn post_template_startup(
 ) -> Response {
     admit_or_return!(s, headers, &[W]);
     let request = decode_or_return!(models::StoreTemplateStartupRecord, body);
-    respond(&s, Access::Write, move |tx| {
-        templates::record_startup(tx, &request).map(Answer::ok)
-    })
+    respond_marked(
+        &s,
+        TEMPLATE_MARK_HEADER,
+        move |tx| templates::record_startup(tx, &request).map(Answer::ok),
+        templates::marked,
+    )
     .await
 }
 
@@ -1331,15 +1360,17 @@ async fn get_template(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path((owner, name)): Path<(String, String)>,
-    query: Result<Query<ReaderQuery>, QueryRejection>,
+    query: Result<Query<TemplateQuery>, QueryRejection>,
 ) -> Response {
     admit_or_return!(s, headers, &[A]);
     let q = query_or_return!(query);
     if q.reader.is_none() {
         return bad_request("an API server's read names its reader");
     }
+    let kind = q.kind.unwrap_or(models::WarmTemplateKind::Latest);
     respond(&s, Access::Read, move |tx| {
-        templates::read(tx, q.reader.as_deref(), &owner, &name, q.version).map(Answer::ok)
+        let reader = q.reader.as_deref();
+        templates::read(tx, reader, &owner, &name, q.version, kind).map(Answer::ok)
     })
     .await
 }
@@ -1352,9 +1383,13 @@ async fn delete_template(
 ) -> Response {
     admit_or_return!(s, headers, &[A]);
     let q = query_or_return!(query);
-    respond(&s, Access::Write, move |tx| {
-        templates::delete(tx, &owner, &name, q.version).map(Answer::ok)
-    })
+    let of = (owner.clone(), name.clone());
+    respond_marked(
+        &s,
+        TEMPLATE_MARK_HEADER,
+        move |tx| templates::delete(tx, &owner, &name, q.version).map(Answer::ok),
+        move |tx| templates::mark(tx, &of.0, &of.1),
+    )
     .await
 }
 
@@ -1384,26 +1419,56 @@ async fn put_template_distribution(
 ) -> Response {
     admit_or_return!(s, headers, &[A]);
     let request = decode_or_return!(models::StoreTemplateDistribution, body);
-    respond(&s, Access::Write, move |tx| {
-        templates::distribute(tx, &owner, &name, &request).map(Answer::ok)
-    })
+    let of = (owner.clone(), name.clone());
+    respond_marked(
+        &s,
+        TEMPLATE_MARK_HEADER,
+        move |tx| templates::distribute(tx, &owner, &name, &request).map(Answer::ok),
+        move |tx| templates::mark(tx, &of.0, &of.1),
+    )
     .await
 }
 
 // ---- toolkits and tools releases
 
+/// Runs one write of the toolkits or their hosts; the answer names the list's revision.
+async fn respond_toolkits<T, F>(s: &AppState, body: F) -> Response
+where
+    T: serde::Serialize + Send + 'static,
+    F: Fn(&mut dyn Tx) -> crate::error::Result<T> + Send + Sync + 'static,
+{
+    respond_marked(
+        s,
+        TOOLKIT_REVISION_HEADER,
+        move |tx| body(tx).map(Answer::ok),
+        |tx| toolkits::revision(tx).map(Some),
+    )
+    .await
+}
+
 async fn get_toolkits(State(s): State<AppState>, headers: HeaderMap) -> Response {
     admit_or_return!(s, headers, &[A]);
-    respond(&s, Access::Read, |tx| toolkits::catalog(tx).map(Answer::ok)).await
+    let held = held_revision(&headers);
+    let result = s
+        .store
+        .read(move |tx| {
+            if held.is_some() && held == Some(toolkits::revision(tx)?) {
+                return Ok(None);
+            }
+            toolkits::catalog(tx).map(Some)
+        })
+        .await;
+    match result {
+        Ok(None) => StatusCode::NOT_MODIFIED.into_response(),
+        Ok(Some(catalog)) => tagged(json(StatusCode::OK, &catalog), catalog.revision),
+        Err(e) => error(&e),
+    }
 }
 
 async fn put_toolkit_hosts(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     admit_or_return!(s, headers, &[W]);
     let request = decode_or_return!(models::ToolkitHosts, body);
-    respond(&s, Access::Write, move |tx| {
-        toolkits::put_hosts(tx, &request).map(Answer::ok)
-    })
-    .await
+    respond_toolkits(&s, move |tx| toolkits::put_hosts(tx, &request)).await
 }
 
 async fn get_pushed_toolkits(State(s): State<AppState>, headers: HeaderMap) -> Response {
@@ -1422,10 +1487,7 @@ async fn delete_toolkit(
     let Some(tenant_id) = q.tenant_id else {
         return bad_request("a toolkit's delete names its tenant");
     };
-    respond(&s, Access::Write, move |tx| {
-        toolkits::delete(tx, &artifact_id, &tenant_id).map(Answer::ok)
-    })
-    .await
+    respond_toolkits(&s, move |tx| toolkits::delete(tx, &artifact_id, &tenant_id)).await
 }
 
 async fn post_toolkit_verb(
@@ -1442,17 +1504,11 @@ async fn post_toolkit_verb(
     match action {
         "ready" => {
             let request = decode_or_return!(models::ToolkitReadyRequest, body);
-            respond(&s, Access::Write, move |tx| {
-                toolkits::ready(tx, &artifact_id, &request).map(Answer::ok)
-            })
-            .await
+            respond_toolkits(&s, move |tx| toolkits::ready(tx, &artifact_id, &request)).await
         }
         "fail" => {
             let request = decode_or_return!(models::ToolkitFailRequest, body);
-            respond(&s, Access::Write, move |tx| {
-                toolkits::fail(tx, &artifact_id, &request).map(Answer::ok)
-            })
-            .await
+            respond_toolkits(&s, move |tx| toolkits::fail(tx, &artifact_id, &request)).await
         }
         _ => not_found(),
     }
@@ -1466,8 +1522,8 @@ async fn put_toolkit_distribution(
 ) -> Response {
     admit_or_return!(s, headers, &[A]);
     let request = decode_or_return!(models::ToolkitPushRequest, body);
-    respond(&s, Access::Write, move |tx| {
-        toolkits::distribute(tx, &artifact_id, &request).map(Answer::ok)
+    respond_toolkits(&s, move |tx| {
+        toolkits::distribute(tx, &artifact_id, &request)
     })
     .await
 }

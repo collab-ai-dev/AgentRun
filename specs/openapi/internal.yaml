@@ -2368,7 +2368,7 @@ paths:
   /internal/v1/toolkits:
     get:
       operationId: getInternalToolkits
-      summary: Read every toolkit and the hosts a publication may fetch from
+      summary: Read every toolkit and the hosts a publication may fetch from; 304 where If-None-Match names its revision
       security:
         - {internalBearer: []}
       responses:
@@ -7582,8 +7582,9 @@ components:
     StoreToolkitCatalog:
       type: object
       additionalProperties: false
-      required: [toolkits, hosts]
+      required: [revision, toolkits, hosts]
       properties:
+        revision: {type: integer, format: int64, minimum: 0, description: "Grows with every write of a toolkit or of the hosts. The read's entity tag, and what the answer of such a write names in the header `agentrun-toolkit-revision`: a list of at least that revision carries the write."}
         toolkits:
           type: array
           items: {$ref: "#/components/schemas/StoreToolkit"}

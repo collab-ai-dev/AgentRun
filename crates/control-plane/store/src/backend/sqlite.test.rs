@@ -283,6 +283,10 @@ fn a_row_that_breaks_a_check_is_refused_and_nothing_of_the_transaction_stays() {
                 Value::opt_text(level),
                 Value::Int(disk),
                 Value::Int(memory),
+                Value::Int(1),
+                Value::text("art1-t0a1b2c3-v1"),
+                Value::Null,
+                Value::Int(1),
             ],
         )
         .unwrap()

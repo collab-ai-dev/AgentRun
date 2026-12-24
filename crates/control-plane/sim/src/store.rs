@@ -507,7 +507,7 @@ impl StoreApi for SimStore {
 
     async fn artifact(&self, artifact_id: &str) -> CallResult<InternalArtifactRecord> {
         self.call("read an artifact", Access::Read, &|tx| {
-            artifacts::read(tx, artifact_id, None)
+            artifacts::read(tx, artifact_id, None, true)
         })
     }
 

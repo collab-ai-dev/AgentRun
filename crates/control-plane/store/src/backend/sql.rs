@@ -220,6 +220,14 @@ impl Text {
                 }
                 Cond::IsNull(c) => self.sql.push_str(&format!("{c} IS NULL")),
                 Cond::NotNull(c) => self.sql.push_str(&format!("{c} IS NOT NULL")),
+                Cond::After(columns, values) => {
+                    self.sql.push_str(&format!("({}) > (", columns.join(", ")));
+                    for (i, value) in values.iter().enumerate() {
+                        self.sql.push_str(if i == 0 { "" } else { ", " });
+                        self.bind(Param::One(value.clone()));
+                    }
+                    self.sql.push(')');
+                }
             }
         }
     }

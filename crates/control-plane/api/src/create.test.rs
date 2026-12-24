@@ -372,6 +372,7 @@ fn a_startup_build_runs_nearest_the_template_s_bytes_then_on_the_most_free_memor
 
 fn catalog(states: &[(&str, &str, internal::StoreToolkitState)]) -> internal::StoreToolkitCatalog {
     internal::StoreToolkitCatalog {
+        revision: 1,
         toolkits: states
             .iter()
             .map(|(id, tenant, state)| internal::StoreToolkit {

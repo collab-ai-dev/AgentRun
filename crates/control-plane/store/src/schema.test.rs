@@ -21,6 +21,10 @@ const LAYOUTS: &[(i64, &str)] = &[
         4,
         "1b38fc0b2ecb2ca8acdace305ac9eb4bc0ffc66541f9b36709dbd789855d4fd5",
     ),
+    (
+        5,
+        "07817c23776dde54581df05a20ee4a7ced50abbdb20bc832029ffd032cade996",
+    ),
 ];
 
 fn digest() -> String {
@@ -204,8 +208,8 @@ fn the_store_holds_every_table_of_its_schema() {
         "template_names",
         "templates",
         "template_startups",
-        "template_catalog_marks",
         "toolkit_hosts",
+        "feed_revisions",
         "tools_releases",
         "network_policy_contents",
         "network_policy_versions",

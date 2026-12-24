@@ -8,9 +8,12 @@ use std::sync::Arc;
 
 use agentrun_cp_store::backend::postgres::{PostgresDatabase, PostgresSettings, Transport};
 use agentrun_cp_store::backend::sqlite::SqliteDatabase;
-use agentrun_cp_store::backend::{Access, Database, ManualClock, Tx};
+use agentrun_cp_store::backend::{
+    Access, Cond, Database, Lock, ManualClock, Row, Select, Tx, Value as Cell,
+};
 use agentrun_cp_store::http::{self, AppState, Tokens};
 use agentrun_cp_store::logic::artifacts;
+use agentrun_cp_store::schema::Table;
 use agentrun_cp_store::{CallBounds, Store};
 use agentrun_identity::{ArtifactId, NodeTag, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::boundary;
@@ -682,4 +685,235 @@ pub fn template_artifact(owner: &str, n: u128) -> String {
             0x0190_0000_0000_7000_8000_0000_0000_0000 + n
         ))
     )
+}
+
+/// A stage request of an artifact of `kind`.
+pub fn stage(artifact_id: &str, operation: agentrun_identity::Uuid, kind: &str) -> Value {
+    json!({
+        "artifact_id": artifact_id,
+        "tenant_id": TENANT,
+        "created_by": "api",
+        "kind": kind,
+        "parent_id": null,
+        "operation_id": operation.to_string()
+    })
+}
+
+/// A seal request of a checkpoint `origin` stored.
+pub fn seal(operation: agentrun_identity::Uuid, origin: &NodeInstanceKey) -> Value {
+    json!({
+        "operation_id": operation.to_string(),
+        "compatibility_fingerprint": "fp",
+        "cpu_template": "t1",
+        "restore_format": {"family": "firecracker", "revision": 1},
+        "agent_wire": "1.0",
+        "memory_base": null,
+        "boot_fingerprint": digest("boot"),
+        "origin": node_json(origin)
+    })
+}
+
+/// A ready request that names two objects after `seed`.
+pub fn ready(id: &str, operation: agentrun_identity::Uuid, seed: &str) -> Value {
+    let (manifest, manifest_digest) = manifest(id, "snapshot", seed);
+    let objects = [digest(seed), digest(&format!("obj-{seed}"))];
+    json!({
+        "operation_id": operation.to_string(),
+        "manifest": manifest,
+        "manifest_digest": manifest_digest,
+        "durable_locations": [location("o1", &format!("root-{seed}"))],
+        "memory_chain": null,
+        "rootfs_chain": null,
+        "copies": copies(&objects),
+        "object_digests": objects,
+        "object_count": 2,
+        "vcpus": 1,
+        "mem_mib": 512,
+        "disk_mib": 1024
+    })
+}
+
+/// A ready startup checkpoint of `owner`, staged under operation `n`.
+pub async fn ready_startup(h: &Harness, owner: &str, n: u128) -> String {
+    let a = node("node-a", 1);
+    let startup = format!(
+        "art1-{owner}-{}",
+        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
+            0x0190_0000_0000_7000_8000_0000_0000_0f00 + n
+        ))
+    );
+    let mut staged = stage(&startup, op(n), "snapshot");
+    staged["tenant_id"] = json!(owner);
+    h.post("/internal/v1/artifacts", ADMIN, staged)
+        .await
+        .expect(201);
+    h.post(
+        &format!("/internal/v1/artifacts/{startup}:seal"),
+        ADMIN,
+        seal(op(n), &a),
+    )
+    .await
+    .expect(200);
+    h.post(
+        &format!("/internal/v1/artifacts/{startup}:ready"),
+        ADMIN,
+        ready(&startup, op(n), &format!("startup-{n}")),
+    )
+    .await
+    .expect(200);
+    startup
+}
+
+/// A request that records `startup` as the checkpoint of `template`'s version.
+pub fn startup_record(owner: &str, template: &str, startup: &str) -> Value {
+    json!({
+        "owner": owner,
+        "template": template,
+        "startup": {
+            "artifact_id": startup,
+            "vcpus": 1,
+            "mem_mib": 512,
+            "network": {"egress_mode": "native", "adapter_profile_version": 1},
+            "class": {"restore_format": {"family": "firecracker", "revision": 1}, "cpu_template": "t1"},
+            "built_at": START_MS,
+            "producer": "start"
+        }
+    })
+}
+
+/// The rows, by table, and the statements a body read through a transaction.
+#[derive(Debug, Default)]
+pub struct Reads {
+    pub rows: std::collections::HashMap<&'static str, u64>,
+    pub statements: u64,
+}
+
+/// Runs `body` in a read call and answers what it read with what it came to.
+pub fn counted<T: Send>(
+    h: &Harness,
+    body: impl Fn(&mut dyn Tx) -> agentrun_cp_store::error::Result<T> + Sync,
+) -> (T, Reads) {
+    h.read(|tx| {
+        let mut counting = Counting {
+            tx,
+            rows: Default::default(),
+        };
+        let out = body(&mut counting)?;
+        let reads = Reads {
+            rows: counting.rows,
+            statements: counting.tx.statements(),
+        };
+        Ok((out, reads))
+    })
+    .unwrap()
+}
+
+/// A transaction that counts the rows its reads answer.
+struct Counting<'a> {
+    tx: &'a mut dyn Tx,
+    rows: std::collections::HashMap<&'static str, u64>,
+}
+
+type Answer<T> = agentrun_cp_store::error::Result<T>;
+
+impl Tx for Counting<'_> {
+    fn access(&self) -> Access {
+        self.tx.access()
+    }
+
+    fn statements(&self) -> u64 {
+        self.tx.statements()
+    }
+
+    fn now_ms(&mut self) -> Answer<i64> {
+        self.tx.now_ms()
+    }
+
+    fn stamp(&mut self) -> Answer<i64> {
+        self.tx.stamp()
+    }
+
+    fn horizon(&mut self) -> Answer<i64> {
+        self.tx.horizon()
+    }
+
+    fn get(&mut self, table: Table, key: &[Cell], lock: Lock) -> Answer<Option<Row>> {
+        let row = self.tx.get(table, key, lock)?;
+        *self.rows.entry(table.def().name).or_default() += u64::from(row.is_some());
+        Ok(row)
+    }
+
+    fn select(&mut self, select: &Select) -> Answer<Vec<Row>> {
+        let rows = self.tx.select(select)?;
+        *self.rows.entry(select.table.def().name).or_default() += rows.len() as u64;
+        Ok(rows)
+    }
+
+    fn pluck(&mut self, select: &Select, column: &'static str) -> Answer<Vec<Cell>> {
+        self.tx.pluck(select, column)
+    }
+
+    fn distinct(&mut self, table: Table, column: &'static str, of: &[Cond]) -> Answer<Vec<Cell>> {
+        self.tx.distinct(table, column, of)
+    }
+
+    fn count(&mut self, table: Table, of: &[Cond]) -> Answer<i64> {
+        self.tx.count(table, of)
+    }
+
+    fn count_by(
+        &mut self,
+        table: Table,
+        column: &'static str,
+        of: &[Cond],
+    ) -> Answer<Vec<(Cell, i64)>> {
+        self.tx.count_by(table, column, of)
+    }
+
+    fn max(&mut self, table: Table, column: &'static str, of: &[Cond]) -> Answer<Option<i64>> {
+        self.tx.max(table, column, of)
+    }
+
+    fn insert(&mut self, row: &Row) -> Answer<()> {
+        self.tx.insert(row)
+    }
+
+    fn insert_new(&mut self, row: &Row) -> Answer<bool> {
+        self.tx.insert_new(row)
+    }
+
+    fn insert_all(&mut self, table: Table, rows: &[Row]) -> Answer<u64> {
+        self.tx.insert_all(table, rows)
+    }
+
+    fn update(&mut self, row: &Row) -> Answer<bool> {
+        self.tx.update(row)
+    }
+
+    fn update_where(
+        &mut self,
+        table: Table,
+        of: &[Cond],
+        sets: &[(&'static str, Cell)],
+    ) -> Answer<u64> {
+        self.tx.update_where(table, of, sets)
+    }
+
+    fn delete(&mut self, table: Table, key: &[Cell]) -> Answer<bool> {
+        self.tx.delete(table, key)
+    }
+
+    fn delete_where(&mut self, table: Table, of: &[Cond]) -> Answer<u64> {
+        self.tx.delete_where(table, of)
+    }
+
+    fn add(
+        &mut self,
+        table: Table,
+        key: &[Cell],
+        column: &'static str,
+        delta: i64,
+    ) -> Answer<Option<i64>> {
+        self.tx.add(table, key, column, delta)
+    }
 }

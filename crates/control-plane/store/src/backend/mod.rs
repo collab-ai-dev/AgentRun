@@ -216,6 +216,8 @@ pub enum Cond {
     Within(&'static str, Of),
     IsNull(&'static str),
     NotNull(&'static str),
+    /// The rows after this one in the order of these columns: where the last page of a list ended.
+    After(&'static [&'static str], Vec<Value>),
 }
 
 /// The order of one column.

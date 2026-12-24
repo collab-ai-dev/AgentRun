@@ -14276,10 +14276,17 @@
    "type": "object",
    "additionalProperties": false,
    "required": [
+    "revision",
     "toolkits",
     "hosts"
    ],
    "properties": {
+    "revision": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "description": "Grows with every write of a toolkit or of the hosts. The read's entity tag, and what the answer of such a write names in the header `agentrun-toolkit-revision`: a list of at least that revision carries the write."
+    },
     "toolkits": {
      "type": "array",
      "items": {

@@ -20951,11 +20951,16 @@ fn check_store_toolkit_body(v: &Value, at: &At<'_>) -> R {
 
 fn check_store_toolkit_catalog(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
+    refuse(missing(v, "revision"), at, "missing field revision")?;
     refuse(missing(v, "toolkits"), at, "missing field toolkits")?;
     refuse(missing(v, "hosts"), at, "missing field hosts")?;
     for (k1243, x1244) in v.as_object().into_iter().flatten() {
         let at1245 = &At::Key(at, k1243);
         match k1243.as_str() {
+            "revision" => {
+                refuse(!(is_integer(x1244)), at1245, "not integer")?;
+                refuse(below(x1244, 0), at1245, "below 0")?;
+            }
             "toolkits" => {
                 refuse(!(x1244.is_array()), at1245, "not array")?;
                 for (i, x1246) in x1244.as_array().into_iter().flatten().enumerate() {
