@@ -303,6 +303,7 @@ fn every_node_table_round_trips() {
     let kept = KeptCopyRow {
         artifact_id: checkpoint,
         kept_at_ms: 12,
+        ask_at_ms: None,
         body: body(json!({})),
     };
     let intent = PublicationIntentRow {
@@ -432,6 +433,7 @@ fn every_node_table_round_trips() {
             assert_eq!(view.memory_encodes()?, vec![encode.clone()]);
             assert_eq!(view.kept_copy(&checkpoint)?, Some(kept.clone()));
             assert_eq!(view.kept_copies_before(13, 10)?, vec![kept.clone()]);
+            assert!(view.kept_copies_to_ask(i64::MAX, 10)?.is_empty());
             assert_eq!(view.publication_intent(&other)?, Some(intent.clone()));
             assert_eq!(
                 view.publication_intents_in("cutting")?,
@@ -482,6 +484,22 @@ fn every_node_table_round_trips() {
                 vec![custody_checkpoint.clone()]
             );
             assert_eq!(view.operator_drain()?.as_deref(), Some("maintenance"));
+            Ok(())
+        })
+        .unwrap();
+    // One that other nodes were told to read is taken by no age, and is asked about in time.
+    let read = KeptCopyRow {
+        ask_at_ms: Some(40),
+        ..kept.clone()
+    };
+    store
+        .node()
+        .write(WriterUse::StepRecords, |txn| {
+            txn.put_kept_copy(&read)?;
+            assert!(txn.kept_copies_before(i64::MAX, 10)?.is_empty());
+            assert!(txn.kept_copies_to_ask(39, 10)?.is_empty());
+            assert_eq!(txn.kept_copies_to_ask(40, 10)?, vec![read.clone()]);
+            assert_eq!(txn.kept_for_others()?, 1);
             Ok(())
         })
         .unwrap();

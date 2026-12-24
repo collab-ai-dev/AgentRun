@@ -1848,6 +1848,15 @@ pub(crate) fn reclaim_ended<D: Driver + 'static>(core: &Core<D>, before_ms: i64)
             }
         };
         let artifact = job.artifact_id;
+        // What other nodes were told to read goes with its kept copy.
+        match core.store.node().read(|view| view.kept_copy(&artifact)) {
+            Ok(copy) if copy.as_ref().is_none_or(|copy| copy.ask_at_ms.is_none()) => {}
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(%artifact, %error, "the kept copy of an ended publication does not read");
+                continue;
+            }
+        }
         match reclaim_files(core, job, "an ended publication's files were reclaimed") {
             Ok(_) => reclaimed += 1,
             Err(error) => {

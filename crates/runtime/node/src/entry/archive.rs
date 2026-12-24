@@ -40,6 +40,9 @@ const TABLE: &str = "archives";
 
 /// The archives one pass looks at.
 pub(crate) const PASS: usize = 64;
+/// The wait before the cell is asked again about a kept copy that it still needs, or of which it
+/// said nothing.
+const ASK_AGAIN_MS: i64 = 600_000;
 
 /// The steps an archive takes in one turn: a commit refused and then settled, each step after
 /// the last with no pause.
@@ -1144,9 +1147,13 @@ impl<D: Driver + 'static> Engine<D> {
 
     fn keep_copy(&self, archive: &Archive) -> Result<()> {
         let core = &self.core;
+        let now = core.now_ms();
+        // Its target reads it, and so does each next one until the sandbox runs.
+        let read_by_others = archive.record.handoff.is_some();
         let row = KeptCopyRow {
             artifact_id: archive.artifact,
-            kept_at_ms: core.now_ms(),
+            kept_at_ms: now,
+            ask_at_ms: read_by_others.then(|| now.saturating_add(self.kept_copy_age_ms())),
             body: BodyCodec::json(
                 "kept_copies",
                 &serde_json::json!({ "sandbox_id": archive.sandbox.to_string() }),
@@ -1266,12 +1273,68 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
+    fn kept_copy_age_ms(&self) -> i64 {
+        i64::try_from(self.core.settings.kept_copy_max_age.as_millis()).unwrap_or(i64::MAX)
+    }
+
+    /// Asks the cell about the kept copies that other nodes were told to read, and removes each
+    /// that nobody needs any more: answers how many. The cell's notice ends such a copy as soon as
+    /// the sandbox runs; the question is for a notice that is owed no more, or never was. While
+    /// the cell does not answer, every such copy stays: it may be the only one there is.
+    pub(crate) fn remove_unneeded_copies(&self) -> usize {
+        let core = &self.core;
+        let now = core.now_ms();
+        let read = core
+            .store
+            .node()
+            .read(|view| Ok((view.kept_for_others()?, view.kept_copies_to_ask(now, PASS)?)));
+        let (held, due) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(%error, "the kept copies of moved sandboxes do not read");
+                return 0;
+            }
+        };
+        METRICS
+            .handoff_exports_held
+            .set(i64::try_from(held).unwrap_or(i64::MAX));
+        let mut removed = 0;
+        for copy in due {
+            let Some(sandbox) = kept_copy_sandbox(&copy) else {
+                continue;
+            };
+            match core.archives.copy_needed(sandbox, copy.artifact_id) {
+                Ok(false) if self.remove_kept_copy(&copy) => {
+                    removed += 1;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::info!(%sandbox, artifact = %copy.artifact_id, %error,
+                        "the control plane does not say whether a kept copy is needed");
+                    break;
+                }
+            }
+            let later = KeptCopyRow {
+                ask_at_ms: Some(now.saturating_add(ASK_AGAIN_MS)),
+                ..copy
+            };
+            if let Err(error) = core
+                .store
+                .node()
+                .write(WriterUse::StepRecords, |txn| txn.put_kept_copy(&later))
+            {
+                tracing::warn!(artifact = %later.artifact_id, %error, "a kept copy's next question was not recorded");
+            }
+        }
+        removed
+    }
+
     /// Removes the kept copies past their age: their checkpoints and records. Answers how many.
+    /// One that other nodes were told to read has no age.
     pub(crate) fn remove_kept_copies(&self) -> usize {
         let core = &self.core;
-        let max_age =
-            i64::try_from(core.settings.kept_copy_max_age.as_millis()).unwrap_or(i64::MAX);
-        let cutoff = core.now_ms().saturating_sub(max_age);
+        let cutoff = core.now_ms().saturating_sub(self.kept_copy_age_ms());
         let kept = match core
             .store
             .node()

@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use agentrun_cp_rules::settle::{Contact, Evidence, Unanswered, is_silent};
 use agentrun_identity::{ExecutionId, OperationId, SandboxId, Uuid};
-use agentrun_internal_api::models::{self as internal, ActiveAnchor, NodeResumeReady};
+use agentrun_internal_api::models::{
+    self as internal, ActiveAnchor, NodeResumeReady, SandboxAnchor,
+};
 use agentrun_internal_api::path::InternalPath;
 use agentrun_internal_api::validate::Validated;
 use http::Method;
@@ -311,6 +313,31 @@ pub(crate) async fn discard_run(
     Ok(answer.outcome)
 }
 
+/// Whether a restore may still read `artifact`: `anchor` names it.
+fn names(anchor: &SandboxAnchor, artifact: &str) -> bool {
+    match anchor {
+        SandboxAnchor::ActiveAnchor(active) => {
+            let pending = active.pending.as_ref().map(|p| &p.artifact_id);
+            let replica = active.replica.as_ref().map(|r| &r.artifact_id);
+            [pending, replica]
+                .into_iter()
+                .flatten()
+                .any(|named| named == artifact)
+        }
+        SandboxAnchor::ArchivedAnchor(archived) => archived.artifact_id == artifact,
+        SandboxAnchor::DeletedAnchor(_) => false,
+    }
+}
+
+impl ApiService {
+    /// Whether a node that handed `sandbox` over has to keep the checkpoint `artifact`: a node that
+    /// is given the sandbox next may find it nowhere else.
+    pub async fn copy_needed(&self, sandbox: &SandboxId, artifact: &str) -> Result<bool> {
+        let anchor = self.store().anchor(sandbox).await?;
+        Ok(anchor.is_some_and(|anchor| names(&anchor, artifact)))
+    }
+}
+
 async fn ask<T: Validated + DeserializeOwned>(
     client: &NodeClient,
     target: &NodeEntry,
@@ -330,3 +357,7 @@ async fn ask<T: Validated + DeserializeOwned>(
     }
     decode_reply(target.peer(), &reply)
 }
+
+#[cfg(test)]
+#[path = "restores.test.rs"]
+mod tests;

@@ -119,6 +119,12 @@ run. It goes:
 
 - on a release notice from the control plane.
 
+The checkpoint of a sandbox handed to another node is different: until the sandbox runs there, it may be the only copy, and the
+next target reads it from here. Neither its age nor a full disk ends it. It goes on the release notice, which the store owes the
+source in the transaction that confirms the move or deletes the sandbox. A node that heard nothing for `kept_copy_max_age_secs` asks the
+cell (`POST /internal/v1/kept-copies:check`), and again every 600 s: it removes the copy only once it is told that the sandbox's
+anchor no longer names it. `agentrun_handoff_exports_held` counts them.
+
 A sweep looks at 64 kept copies at most each pass.
 
 ## Archived resume

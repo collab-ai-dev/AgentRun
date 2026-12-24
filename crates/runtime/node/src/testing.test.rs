@@ -4957,6 +4957,8 @@ pub struct FakeArchives {
     pub ends: Mutex<Vec<crate::subsystems::EndedRun>>,
     /// The next answers to those; `None` is no answer, and `true` follows the last one.
     pub end_answers: Mutex<Vec<Option<bool>>>,
+    /// Whether the store still names the kept copy asked about; `None` is no answer.
+    pub copies_needed: Mutex<Option<bool>>,
     /// Called with each commit and each handoff's commit before it answers, on the thread that
     /// sent it.
     pub on_commit: Mutex<Option<OnCommit>>,
@@ -5100,6 +5102,17 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
             .lock()
             .push((attempt.sandbox, failure));
         Ok(())
+    }
+
+    fn copy_needed(&self, _: SandboxId, _: ArtifactId) -> Result<bool, BoxError> {
+        self.copies_needed.lock().ok_or_else(|| {
+            BoxError::new(crate::EngineError::RemoteRefused {
+                what: "a kept copy".to_owned(),
+                reason: "the control plane did not answer".to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            })
+        })
     }
 
     fn run_ended(&self, run: &crate::subsystems::EndedRun) -> Result<bool, BoxError> {

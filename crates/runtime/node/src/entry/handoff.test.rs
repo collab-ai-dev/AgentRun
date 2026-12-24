@@ -1,10 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_error::Disposition;
-use agentrun_identity::{SandboxId, Uuid};
+use agentrun_identity::{ArtifactId, SandboxId, Uuid};
 use agentrun_launch::SandboxDemand;
 use agentrun_node_store::NodeState;
 
@@ -1162,4 +1163,58 @@ fn a_handoff_whose_publication_cannot_start_rolls_back_at_once() {
     );
     assert_eq!(state(&node, id), NodeState::Paused);
     assert!(node.archives.commits.lock().is_empty());
+}
+
+/// A node that handed its sandbox over: the sandbox and the files of its checkpoint.
+fn handed_over(node: &FakeNode) -> (SandboxId, ArtifactId, PathBuf) {
+    let id = node.create();
+    node.engine()
+        .handoff_pause(id, mutation(), record(true))
+        .unwrap();
+    let artifact = node.engine().get(id).unwrap().checkpoint().unwrap();
+    settle(node);
+    assert_eq!(state(node, id), NodeState::Ended);
+    let kept = crate::entry::create::load_checkpoint(&node.engine().core, &artifact).unwrap();
+    (id, artifact, PathBuf::from(kept.directory))
+}
+
+#[test]
+fn a_checkpoint_handed_over_outlives_its_age_and_a_full_disk() {
+    let node = FakeNode::new();
+    let (_, _, files) = handed_over(&node);
+    let size = 1 << 40;
+    node.disk.set(size, size / 100);
+    for needed in [None, Some(true)] {
+        *node.archives.copies_needed.lock() = needed;
+        node.clock.advance(7_200_000);
+        let report = node.engine().sweep();
+        assert_eq!(report.kept_copies_removed, 0);
+        assert_eq!(report.unneeded_copies_removed, 0);
+        assert_eq!(report.relief.kept_evicted, 0);
+        assert!(files.is_dir(), "the next target reads it from here");
+    }
+}
+
+#[test]
+fn a_checkpoint_handed_over_goes_once_the_control_plane_names_it_no_more() {
+    let node = FakeNode::new();
+    let (_, _, files) = handed_over(&node);
+    *node.archives.copies_needed.lock() = Some(false);
+    node.clock.advance(299_000);
+    node.engine().sweep();
+    assert!(
+        files.is_dir(),
+        "it is not asked about while its move goes on"
+    );
+    node.clock.advance(1_001);
+    assert_eq!(node.engine().sweep().unneeded_copies_removed, 1);
+    assert!(!files.exists());
+
+    let (_, artifact, files) = handed_over(&node);
+    *node.archives.copies_needed.lock() = None;
+    // The notice of the store, which it owes as the sandbox runs elsewhere, comes at any time.
+    let released = node.engine().release_artifact(artifact.tenant(), artifact);
+    assert!(released.unwrap());
+    node.engine().sweep();
+    assert!(!files.exists());
 }

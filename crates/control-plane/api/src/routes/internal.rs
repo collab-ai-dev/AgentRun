@@ -46,6 +46,7 @@ pub fn internal_router(state: &State) -> Router<State> {
         .route("/internal/v1/replicas:commit", post(replica_commit))
         .route("/internal/v1/replicas:release", post(replica_release))
         .route("/internal/v1/runs:ended", post(run_ended))
+        .route("/internal/v1/kept-copies:check", post(kept_copy))
         .route(
             "/internal/v1/artifacts/ranges:discover",
             post(ranges_discover),
@@ -578,6 +579,20 @@ async fn replica_release(
             )
             .await;
             committed(&s, &node, answer).await
+        }
+        .await,
+    )
+}
+
+async fn kept_copy(Axum(s): Axum<State>, body: Received) -> Response {
+    internal_respond(
+        async {
+            let query: internal::KeptCopyQuery = decode_internal("kept copy", body)?;
+            let sandbox = SandboxId::parse(&query.sandbox_id).map_err(|error| {
+                ApiError::refused(PublicCode::InvalidRequest, error.to_string())
+            })?;
+            let needed = s.service.copy_needed(&sandbox, &query.artifact_id).await?;
+            Answer::json(StatusCode::OK, &internal::KeptCopyAnswer { needed })
         }
         .await,
     )

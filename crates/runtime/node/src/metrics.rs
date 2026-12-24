@@ -445,6 +445,8 @@ pub struct EngineMetrics {
     pub disk_pressure: Gauge,
     /// The disk's reading, in millionths used.
     pub disk_used_ppm: Gauge,
+    /// The checkpoints of moved sandboxes that this node keeps until the sandbox runs elsewhere.
+    pub handoff_exports_held: Gauge,
     /// The bytes the disk guard evicted, of every kind.
     pub disk_evicted_bytes_total: Counter,
     /// Delayed archives the disk's relief brought forward.

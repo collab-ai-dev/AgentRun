@@ -118,6 +118,9 @@ pub struct KeptCopyRow {
     pub artifact_id: ArtifactId,
     /// When it was kept, Unix milliseconds.
     pub kept_at_ms: i64,
+    /// For a copy that other nodes were told to read: when to ask the cell next whether one still
+    /// needs it, Unix milliseconds. Neither its age nor a full disk ends such a copy.
+    pub ask_at_ms: Option<i64>,
     /// The copy's record.
     pub body: JsonBody,
 }

@@ -136,9 +136,11 @@ CREATE TABLE kept_copies (
     artifact_id TEXT PRIMARY KEY NOT NULL
         REFERENCES artifacts (artifact_id) ON DELETE CASCADE,
     kept_at INTEGER NOT NULL,
+    ask_at INTEGER,
     body BLOB NOT NULL
 );
-CREATE INDEX kept_copies_kept_at ON kept_copies (kept_at);
+CREATE INDEX kept_copies_kept_at ON kept_copies (kept_at) WHERE ask_at IS NULL;
+CREATE INDEX kept_copies_ask_at ON kept_copies (ask_at) WHERE ask_at IS NOT NULL;
 
 CREATE TABLE publication_intents (
     artifact_id TEXT PRIMARY KEY NOT NULL,

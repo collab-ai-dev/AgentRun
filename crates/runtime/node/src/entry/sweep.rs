@@ -49,6 +49,8 @@ pub struct SweepReport {
     pub holds_released: usize,
     /// Kept copies of committed archives removed past their age.
     pub kept_copies_removed: usize,
+    /// Kept copies of moved sandboxes removed on the control plane's word.
+    pub unneeded_copies_removed: usize,
     /// History retention's pass.
     pub history: Option<HistoryReport>,
     /// Locks forgotten.
@@ -148,6 +150,7 @@ impl<D: Driver + 'static> Engine<D> {
         report.kept_copies_removed = self.remove_kept_copies();
         if core.store.degraded().is_none() {
             report.ends_settled = self.report_ends();
+            report.unneeded_copies_removed = self.remove_unneeded_copies();
             report.custody = self.reconcile_custody();
             report.exports_reclaimed = self.reclaim_orphan_exports();
             report.retired = self.sweep_publication_store();

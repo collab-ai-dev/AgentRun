@@ -13,8 +13,8 @@ use crate::layout::{NODE_LAYOUT, SHARD_LAYOUT};
 /// The schema each layout number stands for. A change of a table or an index changes the
 /// digest: move the database's layout number and pin the new digest beside it.
 const PINNED_NODE: (u32, &str) = (
-    2,
-    "e6af34d6a06e8fce5f842063e34758fdc3abeb34ab10a47172eb4b3528723b2f",
+    3,
+    "d665a97481c79f1833ba05a77f98376f80ffd49d352422ba735d9294c5d2102c",
 );
 /// The shard's digest also covers the body dictionary: a new dictionary moves the number too.
 const PINNED_SHARD: (u32, &str) = (

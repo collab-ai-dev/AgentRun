@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use agentrun_error::BoxError;
-use agentrun_identity::{ArchiveAttemptId, TenantId, Uuid};
+use agentrun_identity::{ArchiveAttemptId, ArtifactId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::PolicyReadSource;
 use agentrun_node::policies::{self, PolicyCatalog};
@@ -491,6 +491,20 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
         let answer: internal::ReplicaCommitAnswer =
             self.call("/internal/v1/replicas:commit", &request)?;
         Ok(replica_answer(&answer))
+    }
+
+    fn copy_needed(
+        &self,
+        sandbox: SandboxId,
+        artifact: ArtifactId,
+    ) -> std::result::Result<bool, BoxError> {
+        let query = internal::KeptCopyQuery {
+            sandbox_id: sandbox.to_string(),
+            artifact_id: artifact.to_string(),
+        };
+        let answer: internal::KeptCopyAnswer =
+            self.call("/internal/v1/kept-copies:check", &query)?;
+        Ok(answer.needed)
     }
 
     fn run_ended(

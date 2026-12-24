@@ -341,25 +341,27 @@ pub(crate) fn delete_pausing_encode(
 
 // ---------------------------------------------------------------- kept copies
 
-const KEPT: &str = "SELECT artifact_id, kept_at, body FROM kept_copies";
+const KEPT: &str = "SELECT artifact_id, kept_at, ask_at, body FROM kept_copies";
 
 fn kept(row: &Row<'_>) -> SqlResult<KeptCopyRow> {
     Ok(KeptCopyRow {
         artifact_id: text_col(row, 0, "artifact_id", ArtifactId::parse)?,
         kept_at_ms: row.get(1)?,
-        body: body(row, 2)?,
+        ask_at_ms: row.get(2)?,
+        body: body(row, 3)?,
     })
 }
 
 pub(crate) fn put_kept(conn: &Connection, row: &KeptCopyRow) -> SqlResult<()> {
     conn.prepare_cached(
-        "INSERT INTO kept_copies (artifact_id, kept_at, body) VALUES (?1, ?2, ?3)
+        "INSERT INTO kept_copies (artifact_id, kept_at, ask_at, body) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (artifact_id) DO UPDATE SET
-             kept_at = excluded.kept_at, body = excluded.body",
+             kept_at = excluded.kept_at, ask_at = excluded.ask_at, body = excluded.body",
     )?
     .execute(params![
         row.artifact_id.to_string(),
         row.kept_at_ms,
+        row.ask_at_ms,
         row.body.as_bytes()
     ])?;
     Ok(())
@@ -378,10 +380,30 @@ pub(crate) fn kept_before(
 ) -> SqlResult<Vec<KeptCopyRow>> {
     collect(
         conn,
-        &format!("{KEPT} WHERE kept_at < ?1 ORDER BY kept_at LIMIT ?2"),
+        &format!("{KEPT} WHERE ask_at IS NULL AND kept_at < ?1 ORDER BY kept_at LIMIT ?2"),
         params![cutoff_ms, limit as i64],
         kept,
     )
+}
+
+pub(crate) fn kept_to_ask(
+    conn: &Connection,
+    now_ms: i64,
+    limit: usize,
+) -> SqlResult<Vec<KeptCopyRow>> {
+    collect(
+        conn,
+        &format!("{KEPT} WHERE ask_at <= ?1 ORDER BY ask_at LIMIT ?2"),
+        params![now_ms, limit as i64],
+        kept,
+    )
+}
+
+pub(crate) fn kept_for_others(conn: &Connection) -> SqlResult<u64> {
+    let count: i64 = conn
+        .prepare_cached("SELECT COUNT(*) FROM kept_copies WHERE ask_at IS NOT NULL")?
+        .query_row([], |row| row.get(0))?;
+    Ok(u64::try_from(count).unwrap_or(0))
 }
 
 pub(crate) fn delete_kept(conn: &Connection, id: &ArtifactId) -> SqlResult<bool> {

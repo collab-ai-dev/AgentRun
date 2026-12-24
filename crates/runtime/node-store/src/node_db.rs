@@ -173,8 +173,13 @@ impl NodeView<'_> {
         memory_encodes() -> Vec<MemoryEncodeRow> = node_sql::encodes;
         /// A kept copy.
         kept_copy(id: &ArtifactId) -> Option<KeptCopyRow> = node_sql::get_kept;
-        /// Up to `limit` kept copies kept before `cutoff_ms`, oldest first.
+        /// Up to `limit` kept copies kept before `cutoff_ms`, oldest first, without those that
+        /// other nodes were told to read.
         kept_copies_before(cutoff_ms: i64, limit: usize) -> Vec<KeptCopyRow> = node_sql::kept_before;
+        /// Up to `limit` kept copies that the cell is to be asked about by `now_ms`.
+        kept_copies_to_ask(now_ms: i64, limit: usize) -> Vec<KeptCopyRow> = node_sql::kept_to_ask;
+        /// How many kept copies other nodes were told to read.
+        kept_for_others() -> u64 = node_sql::kept_for_others;
         /// A publication intent.
         publication_intent(id: &ArtifactId) -> Option<PublicationIntentRow> = node_sql::get_intent;
         /// The publication intents in a phase.

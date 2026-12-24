@@ -1543,6 +1543,27 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/EndedRunAnswer"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/kept-copies:check:
+    post:
+      operationId: postInternalKeptCopiesCheck
+      summary: Learn whether the store still names a checkpoint a node keeps for others
+      description: >-
+        A node that handed a sandbox to another node keeps its checkpoint until the sandbox runs
+        there. It asks after a while in which it heard nothing. No answer is not a no.
+      security:
+        - {nodeIdentity: []}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/KeptCopyQuery"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/KeptCopyAnswer"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/archives:abandon:
     post:
       operationId: postInternalArchivesAbandon
@@ -4114,6 +4135,21 @@ components:
       description: >-
         `settled`: no anchor names the run any more. `pending`: a restore of the sandbox is
         assigned and decides first; the node asks again.
+    KeptCopyQuery:
+      type: object
+      additionalProperties: false
+      required: [sandbox_id, artifact_id]
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        artifact_id: {$ref: "#/components/schemas/ArtifactId"}
+    KeptCopyAnswer:
+      type: object
+      additionalProperties: false
+      required: [needed]
+      properties:
+        needed:
+          type: boolean
+          description: The sandbox's anchor names the checkpoint, so a restore may still read it.
     EndedRunReport:
       type: object
       additionalProperties: false

@@ -1001,6 +1001,12 @@ pub trait ArchiveAuthority: Send + Sync {
         let _ = run;
         Err(no_archives())
     }
+    /// `kept-copies:check`: whether the store still names `artifact` as what `sandbox` starts
+    /// from.
+    fn copy_needed(&self, sandbox: SandboxId, artifact: ArtifactId) -> Result<bool, BoxError> {
+        let _ = (sandbox, artifact);
+        Err(no_archives())
+    }
     /// `replicas:release`: the owner ended the run on its own; answers whether the anchor let
     /// the replica go (`false`: superseded).
     fn replica_release(&self, sandbox: SandboxId, tenancy: u64) -> Result<bool, BoxError> {
