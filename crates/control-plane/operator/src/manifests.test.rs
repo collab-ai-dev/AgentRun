@@ -127,6 +127,11 @@ fn the_operator_runs_one_replica_recreated_with_a_role_on_its_resources() {
         .unwrap();
     assert_eq!(deployment.1["spec"]["replicas"], 1);
     assert_eq!(deployment.1["spec"]["strategy"]["type"], "Recreate");
+    // Never a second one: the first ends before the next starts, and has the time to.
+    let pod = &deployment.1["spec"]["template"]["spec"];
+    assert_eq!(pod["terminationGracePeriodSeconds"], 30);
+    assert_eq!(probe(pod, "readinessProbe", "/readyz"), [2, 1, 2]);
+    assert_eq!(probe(pod, "livenessProbe", "/livez"), [10, 5, 6]);
     let role = docs.iter().find(|(_, d)| d["kind"] == "Role").unwrap();
     let rules = role.1["rules"].to_string();
     for resource in [
@@ -134,6 +139,7 @@ fn the_operator_runs_one_replica_recreated_with_a_role_on_its_resources() {
         "sandboxbatches",
         "sandboxes/status",
         "sandboxbatches/status",
+        "events",
     ] {
         assert!(rules.contains(&format!("\"{resource}\"")), "{resource}");
     }
@@ -159,19 +165,31 @@ fn args(name: &str) -> Vec<String> {
 #[test]
 fn every_flag_the_operator_and_admin_manifests_pass_is_accepted() {
     let operator = crate::config::Flags::try_parse_from(args("agentrun-operator")).unwrap();
+    crate::config::Settings::of(&operator).unwrap();
     assert!(operator.api_url.is_some() && operator.token_file.is_some());
     let admin = agentrun_cp_admin::config::Flags::try_parse_from(args("agentrun-admin")).unwrap();
     agentrun_cp_admin::config::Settings::from_flags(&admin).unwrap();
 }
 
-/// The deployments whose pods copy their Secret into memory before they start.
-const WITH_SECRETS: [&str; 5] = [
+/// The deployments that a rollout replaces one pod at a time, each once it is ready.
+const ROLLED: [&str; 5] = [
     "agentrun-ingress",
     "agentrun-api-server",
     "agentrun-store",
     "agentrun-admin",
     "agentrun-collector",
 ];
+
+/// A probe of a pod's process: its period, its timeout and the failures it takes.
+fn probe(pod: &Value, kind: &str, path: &str) -> [u64; 3] {
+    let main = &pod["containers"][0];
+    let probe = &main[kind];
+    assert_eq!(probe["httpGet"]["path"], path);
+    let port = probe["httpGet"]["port"].as_str().unwrap();
+    assert!(named(&main["ports"], port).is_some(), "no port {port}");
+    ["periodSeconds", "timeoutSeconds", "failureThreshold"]
+        .map(|field| probe[field].as_u64().unwrap())
+}
 
 fn named<'a>(list: &'a Value, name: &str) -> Option<&'a Value> {
     list.as_array()?.iter().find(|item| item["name"] == name)
@@ -245,7 +263,7 @@ fn secret_problems(name: &str, pod: &Value) -> Vec<String> {
 #[test]
 fn a_secret_reaches_a_process_only_as_a_file_of_its_own_in_memory() {
     let pods = pod_specs();
-    for name in WITH_SECRETS {
+    for name in ROLLED.into_iter().chain(["agentrun-operator"]) {
         let (_, pod) = pods.iter().find(|(n, _)| n == name).unwrap();
         assert_eq!(secret_problems(name, pod), Vec::<String>::new());
 
@@ -274,7 +292,6 @@ fn a_secret_reaches_a_process_only_as_a_file_of_its_own_in_memory() {
     }
 }
 
-/// The deployments that a rollout replaces one pod at a time, each once it is ready.
 #[test]
 fn a_rollout_waits_for_each_new_pod_and_loses_none() {
     let docs = all();
@@ -283,7 +300,7 @@ fn a_rollout_waits_for_each_new_pod_and_loses_none() {
             .map(|(_, d)| d)
             .find(|d| d["kind"] == kind && d["metadata"]["name"] == name)
     };
-    for name in WITH_SECRETS {
+    for name in ROLLED {
         let spec = &of("Deployment", name).unwrap()["spec"];
         assert_eq!(
             spec["strategy"]["rollingUpdate"]["maxUnavailable"], 0,
@@ -297,23 +314,12 @@ fn a_rollout_waits_for_each_new_pod_and_loses_none() {
 
         let pod = &spec["template"]["spec"];
         let main = &pod["containers"][0];
-        let probe = |kind: &str, path: &str| {
-            let probe = &main[kind];
-            assert_eq!(probe["httpGet"]["path"], path, "{name}");
-            let port = probe["httpGet"]["port"].as_str().unwrap();
-            assert!(
-                named(&main["ports"], port).is_some(),
-                "{name}: no port {port}"
-            );
-            ["periodSeconds", "timeoutSeconds", "failureThreshold"]
-                .map(|field| probe[field].as_u64().unwrap())
-        };
-        assert_eq!(probe("readinessProbe", "/readyz"), [2, 1, 2], "{name}");
+        assert_eq!(probe(pod, "readinessProbe", "/readyz"), [2, 1, 2], "{name}");
         let alive = match name {
             "agentrun-api-server" | "agentrun-store" => "/healthz",
             _ => "/livez",
         };
-        assert_eq!(probe("livenessProbe", alive), [10, 5, 6], "{name}");
+        assert_eq!(probe(pod, "livenessProbe", alive), [10, 5, 6], "{name}");
         // The longest stop of each is written beside it.
         let grace = pod["terminationGracePeriodSeconds"].as_u64().unwrap();
         assert!((30..=90).contains(&grace), "{name}");

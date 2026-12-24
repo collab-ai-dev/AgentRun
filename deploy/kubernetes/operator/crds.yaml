@@ -44,7 +44,10 @@ spec:
                 nullable: true
                 type: integer
               pause:
-                description: Whether the sandbox should be paused.
+                description: |-
+                  `true` keeps the sandbox paused: it is paused again where something resumed it. `false`
+                  keeps it running: it is resumed where it paused. Without the field the operator does
+                  neither, so the sandbox may pause when it is idle and run again when it is used.
                 nullable: true
                 type: boolean
               template:
@@ -127,6 +130,12 @@ spec:
                   - type
                   type: object
                 type: array
+              createStartedAt:
+                description: |-
+                  When a create was sent whose answer is not recorded, RFC 3339. A sandbox may exist while
+                  this is set and `sandboxId` is not.
+                nullable: true
+                type: string
               endpoint:
                 description: Its data-plane endpoint.
                 nullable: true
@@ -223,6 +232,29 @@ spec:
             description: A batch's observed state.
             nullable: true
             properties:
+              appliedSpec:
+                description: The spec fields the creates used.
+                nullable: true
+                properties:
+                  labels:
+                    additionalProperties:
+                      type: string
+                    type: object
+                  memMib:
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  template:
+                    type: string
+                  vcpus:
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                required:
+                - template
+                type: object
               conditions:
                 default: []
                 description: Conditions.
@@ -257,9 +289,13 @@ spec:
                   - type
                   type: object
                 type: array
+              createStartedAt:
+                description: When the last of them was sent, RFC 3339.
+                nullable: true
+                type: string
               failed:
                 default: 0
-                description: Replicas whose create was refused for good.
+                description: Replicas whose create the last pass saw refused for good.
                 format: uint32
                 minimum: 0.0
                 type: integer
@@ -279,6 +315,21 @@ spec:
                 description: The replicas' sandbox IDs, by index.
                 items:
                   type: string
+                type: array
+              sentThrough:
+                default: 0
+                description: Every index below this one may have been sent a create; none above it was.
+                format: uint32
+                minimum: 0.0
+                type: integer
+              unsettled:
+                description: |-
+                  The indexes that were sent a create lately. None of them is sent another before every list
+                  would show the first.
+                items:
+                  format: uint32
+                  minimum: 0.0
+                  type: integer
                 type: array
             type: object
         required:

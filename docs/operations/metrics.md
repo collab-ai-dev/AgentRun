@@ -19,6 +19,7 @@
 | Egress worker | A private Unix socket beside its management socket |
 | API server | `/internal/v1/metrics` (metrics scraper token, and over TLS a certificate of the cell) |
 | Admin worker, collector | Their own metrics listeners (`127.0.0.1:2672`, `127.0.0.1:2673`), with `/livez` and `/readyz` |
+| Operator | `--metrics-listen` (`127.0.0.1:2675`), with `/livez` and `/readyz` |
 | Store | `/metrics` of the store API, with a store role token |
 | Public ingress | `--metrics-listen` (`127.0.0.1:2681`), never the public listener |
 | Desktop gateway | `metrics_listen` (`127.0.0.1:2684`), with `/livez` and `/readyz` |
@@ -269,6 +270,16 @@ and then one line with the count of the others; every other line is `debug`.
 | `agentrun_desktop_gateway_refusals_total{reason}`, `agentrun_desktop_gateway_relay_ends_total{cause}` | Sockets refused and sessions ended, by the [reason](../control-plane/desktop-gateway.md#refusals) and the [cause](../control-plane/desktop-gateway.md#close-codes) |
 | `agentrun_desktop_gateway_relay_bytes_total{direction}` | Bytes of the desktop's stream |
 | `agentrun_desktop_gateway_reloads_total{result}` (`ok`, `refused`) | Reads of the owner endpoints after a change or a `SIGHUP` |
+
+## Operator
+
+| Family | Meaning |
+|---|---|
+| `agentrun_operator_reconciles_total{resource,result}` (`sandbox`, `batch`; `settled`, `changing`, `refused`, `unknown`, `ended`, `failed`) | Reconciles by how they ended. `failed` is a write to Kubernetes that failed, a copy that was out of date among them |
+| `agentrun_operator_api_calls_total{route,code}`, `agentrun_operator_api_call_seconds{route}` (10 edges, 10 ms to 120 s) | Calls to the public API by route (`create`, `list`, `get`, `pause`, `resume`, `kill`) and public code; `absent` is `not_found` and `gone`, `no_answer` a call without one |
+| `agentrun_operator_resources{resource,ready}` (`true`, `false`, `unknown`, `unset`) | Resources by their `Ready` condition, counted every 5 s. `unknown` that stays names a node that does not answer: withdraw it |
+| `agentrun_operator_duplicates_removed_total` | Sandboxes ended because another held their resource's place. Any is a create that was sent twice: a defect |
+| `agentrun_operator_secrets_current` | 0 while the token or the certificate authority on disk is refused and the old ones stay in use |
 
 ## Small listeners
 

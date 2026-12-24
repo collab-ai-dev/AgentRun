@@ -199,9 +199,10 @@ runbook drains every node and evacuates before admission reopens ([operations/ru
 
 ### Operator sandbox lifetime
 
-The Kubernetes resources carry no lifecycle field, so an operator-made sandbox runs to the deployment's default TTL and ends; what the operator does with
-an ended sandbox is not settled (the source's reconcile does not name the case). Its dedupe by label rests on a list that may lag a create, so two reconciles close together can create twice.
-**Settled**: sandbox-lab's behavior: the resources carry no lifecycle field, and a create there carries no idempotency key.
+The Kubernetes resources carry no lifecycle field, so an operator-made sandbox runs to the deployment's default TTL and ends. The source's reconcile does not name what follows, and its dedupe by label rests on a
+list that may lag a create, so two reconciles close together create twice there. **Settled**: the resources carry no lifecycle field. A `Sandbox` whose sandbox ended is never made again, and a batch replaces a replica that ended.
+A create carries no idempotency key, so the operator records it in the resource's status before it is sent and repeats it only after a whole list, taken once no list can lag it
+([control-plane/operator.md](../control-plane/operator.md#create)). A key on the public create would make the wait of 150 s unnecessary; it is not built.
 
 ### Store layout migration
 

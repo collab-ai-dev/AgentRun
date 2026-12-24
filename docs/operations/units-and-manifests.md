@@ -112,7 +112,7 @@ service account token except the operator's.
 
 Every manifest follows them. The API server's asks `/healthz` for liveness, which answers whatever the store, Redis or a node does, so that no outage of these restarts a replica; a new replica is
 ready once it can place a create, and serves 5 s before an old one stops. The probes of the admin worker and the collector are on their metrics listeners, and say whether the store answers them: a rollout with a token that the store refuses
-stops at its first pod. The ingress ships an `Ingress` object that ends TLS, whose pods' networks `trusted_proxy_cidrs` has to name, and placeholders that the binary refuses by name; so does the API server's, for its two public URLs. A manifest lists beside its Secret every key that a start needs.
+stops at its first pod. The operator's say that it read its resources and that its reconciles end. The ingress ships an `Ingress` object that ends TLS, whose pods' networks `trusted_proxy_cidrs` has to name, and placeholders that the binary refuses by name; so does the API server's, for its two public URLs. A manifest lists beside its Secret every key that a start needs.
 
 ## Checks
 
