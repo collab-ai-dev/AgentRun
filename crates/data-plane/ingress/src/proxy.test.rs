@@ -19,8 +19,3 @@ fn hop_by_hop_headers_and_the_ones_connection_names_are_removed() {
     assert_eq!(headers.len(), 1);
     assert!(headers.contains_key("content-type"));
 }
-
-#[test]
-fn the_clock_reads_unix_seconds() {
-    assert!(unix_now() > 1_700_000_000);
-}

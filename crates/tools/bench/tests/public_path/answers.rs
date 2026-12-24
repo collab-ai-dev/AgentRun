@@ -120,8 +120,36 @@ async fn a_guests_answer_is_the_same_over_either_transport() {
         for path in [&clear, &tls] {
             let got = answer(path, rest, lines).await;
             assert_eq!((got.0.as_str(), got.1.as_str()), (status, body), "{rest}");
-            assert!(!got.2.contains("x-agentrun-"), "{}", got.2);
+            // The request's ID is the platform's one word to a client.
+            let platform = got.2.lines().filter(|line| line.starts_with("x-agentrun-"));
+            let platform: Vec<_> = platform
+                .map(|line| line.split(':').next().unwrap())
+                .collect();
+            assert_eq!(platform, ["x-agentrun-request-id"], "{}", got.2);
         }
+    }
+}
+
+/// A server that states a length and sends pieces. The HTTP library drops the length of such an
+/// answer; neither hop looks for it again.
+fn two_lengths(mut stream: DuplexStream) -> futures_util::future::BoxFuture<'static, ()> {
+    async move {
+        let mut head = [0; 4096];
+        let _ = stream.read(&mut head).await;
+        let answer = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n9\r\nall of it\r\n0\r\n\r\n";
+        let _ = stream.write_all(answer.as_bytes()).await;
+        let _ = stream.read(&mut head).await;
+    }
+    .boxed()
+}
+
+#[tokio::test]
+async fn a_wrong_length_beside_pieces_cuts_no_answer() {
+    for tls in [false, true] {
+        let path = public_path(two_lengths, tls).await;
+        let (status, body, head) = answer(&path, "/", "Connection: close\r\n").await;
+        assert_eq!((status.as_str(), body.as_str()), ("200", "all of it"));
+        assert!(!head.contains("content-length: 4"), "{head}");
     }
 }
 

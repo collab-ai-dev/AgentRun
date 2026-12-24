@@ -22,7 +22,7 @@ use std::error::Error as StdError;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use agentrun_identity::RequestId;
 use agentrun_relay::{
@@ -33,11 +33,12 @@ use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
 use agentrun_ticket::{
     Access, FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER, FORWARDED_PROTO_HEADER,
     FORWARDED_SIGNATURE_HEADER, ForwardedMetadata, ForwardedScheme, ForwardingKey, OfflineVerifier,
+    now_secs,
 };
 use bytes::Bytes;
 use http::header::{
     CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, COOKIE, HOST, LOCATION, REFERRER_POLICY,
-    SEC_WEBSOCKET_ACCEPT, SET_COOKIE, TRANSFER_ENCODING, UPGRADE,
+    SEC_WEBSOCKET_ACCEPT, SET_COOKIE, UPGRADE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::combinators::UnsyncBoxBody;
@@ -55,7 +56,9 @@ use crate::connection::{ClientConnection, ConnectionBounds, Open, OpenBody};
 use crate::crowd::{ClientBounds, Clients};
 use crate::drain::{Drain, Phase};
 use crate::error::{ConnectionLimitSnafu, RequestError, SdkPortSnafu, TicketSnafu};
-use crate::metrics::{AnswerCode, EVENTS, ForwardOutcome, METRICS, REQUESTS, count_cut};
+use crate::metrics::{
+    AnswerCode, EVENTS, ForwardOutcome, IngressEvent, METRICS, REQUESTS, count_cut,
+};
 use crate::owner_client::{OwnerClients, Sent};
 use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLookup};
 use crate::route::{
@@ -249,14 +252,6 @@ struct Forward {
     open: Open,
 }
 
-/// The time now, in Unix seconds.
-pub fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
 /// Removes the hop-by-hop headers and every header `Connection` names.
 pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
     for token in connection_tokens(headers) {
@@ -388,6 +383,10 @@ impl<C: ControlPlane> PublicIngress<C> {
                 error.answer(request_id).map(boxed)
             }
         };
+        // Last, and in the place of what a guest may have written there: this is the ID to ask for.
+        if let Ok(id) = HeaderValue::from_str(&request_id.to_string()) {
+            response.headers_mut().insert(REQUEST_ID_HEADER, id);
+        }
         if self.drain.phase() != Phase::Open && response.status() != StatusCode::SWITCHING_PROTOCOLS
         {
             // The client's next request opens a connection, which the balancer leads elsewhere.
@@ -467,7 +466,7 @@ impl<C: ControlPlane> PublicIngress<C> {
             }
         }
         let token = route::ticket(&route, &parts.headers)?;
-        let now = unix_now();
+        let now = now_secs();
         let ticket = self
             .verifier
             .authorize(
@@ -497,10 +496,11 @@ impl<C: ControlPlane> PublicIngress<C> {
             .admission
             .admit(route.sandbox)
             .map_err(|bound| ConnectionLimitSnafu { bound }.build())?;
-        let client = self
-            .trusted
-            .client(connection.peer().ip(), &parts.headers)
-            .to_string();
+        let peer = connection.peer().ip();
+        if self.trusted.is_ambiguous(peer, &parts.headers) {
+            EVENTS.record(IngressEvent::AmbiguousForwardedFor);
+        }
+        let client = self.trusted.client(peer, &parts.headers).to_string();
         let upgrade = shape.upgrade.is_some();
         let on_upgrade = if upgrade {
             parts.extensions.remove::<OnUpgrade>()
@@ -821,9 +821,6 @@ impl<C: ControlPlane> PublicIngress<C> {
         parts.headers.remove(NOT_SWITCHED_HEADER);
         if let Some(status) = kept_status {
             parts.status = status;
-        }
-        if parts.headers.contains_key(TRANSFER_ENCODING) {
-            parts.headers.remove(CONTENT_LENGTH);
         }
         if let Some(cookie) = &forward.cookie
             && let Ok(value) = HeaderValue::from_str(cookie)

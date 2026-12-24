@@ -196,17 +196,25 @@ fn the_ticket_comes_from_the_origins_carrier() {
 }
 
 #[test]
-fn several_cookie_headers_are_read_in_order() {
-    let mut headers = HeaderMap::new();
-    headers.append(COOKIE, HeaderValue::from_static("x=1"));
-    headers.append(
-        COOKIE,
-        HeaderValue::from_static("__Secure-agentrun-cap=\"first\"; __Secure-agentrun-cap=second"),
-    );
-    assert_eq!(cap_cookie(&headers, CAP_COOKIE).as_deref(), Some("first"));
-    let mut empty = HeaderMap::new();
-    empty.append(COOKIE, HeaderValue::from_static("__Secure-agentrun-cap="));
-    assert_eq!(cap_cookie(&empty, CAP_COOKIE), None);
+fn two_ticket_cookies_that_differ_are_refused() {
+    let read = |cookies: &[&'static str]| {
+        let mut headers = HeaderMap::new();
+        for cookie in cookies {
+            headers.append(COOKIE, HeaderValue::from_static(cookie));
+        }
+        cap_cookie(&headers, CAP_COOKIE).map_err(|error| error.to_string())
+    };
+    let one = Ok(Some("one".to_owned()));
+    assert_eq!(read(&["x=1", "__Secure-agentrun-cap=\"one\"; y=2"]), one);
+    // The same twice says one thing, and an empty one says nothing.
+    let twice = [
+        "__Secure-agentrun-cap=one",
+        "__Secure-agentrun-cap=; __Secure-agentrun-cap=one",
+    ];
+    assert_eq!(read(&twice), one);
+    assert_eq!(read(&["__Secure-agentrun-cap="]), Ok(None));
+    assert!(read(&["__Secure-agentrun-cap=one; __Secure-agentrun-cap=two"]).is_err());
+    assert!(read(&["__Secure-agentrun-cap=one", "__Secure-agentrun-cap=two"]).is_err());
 }
 
 #[test]

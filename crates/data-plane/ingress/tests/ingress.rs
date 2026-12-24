@@ -926,6 +926,8 @@ async fn an_upgrade_is_relayed_end_to_end() {
     let seen = owner.last();
     assert_eq!(seen.target, format!("/internal/v1/ingress/{ID}/8080/ws"));
     assert!(seen.sealed);
+    let id = seen.headers[REQUEST_ID].to_str().unwrap();
+    assert!(lower.contains(&format!("{REQUEST_ID}: {id}")), "{head}");
     assert_eq!(seen.headers.get("upgrade").unwrap(), "websocket");
     assert_eq!(
         seen.headers.get("sec-websocket-key").unwrap(),
@@ -941,6 +943,91 @@ async fn an_upgrade_is_relayed_end_to_end() {
         assert_eq!(echoed, message);
     }
     drop(stream);
+}
+
+#[tokio::test]
+async fn every_answer_names_the_request_the_owner_saw() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let given = "0190f000aaaa7bbb8ccc000000000009";
+    let mut seen = Vec::new();
+    for asked in [None, Some(given), Some("not-an-id")] {
+        let header = asked.map(|id| format!("{REQUEST_ID}: {id}"));
+        let headers: Vec<&str> = header.iter().map(String::as_str).collect();
+        let raw = get(h.address, HOST, &target, &headers).await;
+        assert_eq!(raw.status, 200, "{raw:?}");
+        let id = owner.last().headers[REQUEST_ID]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            raw.all(REQUEST_ID),
+            [id.as_str()],
+            "one, and not the guest's"
+        );
+        seen.push(id);
+    }
+    assert_eq!(seen[1], given);
+    assert_ne!(seen[2], "not-an-id");
+    // A refusal names it in its header as in its body.
+    let refused = get(h.address, HOST, "/nope", &[]).await;
+    assert_eq!(
+        refused.all(REQUEST_ID),
+        [refused.json()["request_id"].as_str().unwrap()]
+    );
+}
+
+#[tokio::test]
+async fn a_question_for_http2_is_answered_over_http1() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {HOST}\r\nConnection: Upgrade, HTTP2-Settings, close\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
+        path_target(8080, "/", &ticket(ID, 8080))
+    );
+    let raw = send_raw(h.address, request.as_bytes()).await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    for name in ["upgrade", "http2-settings"] {
+        assert!(!owner.last().headers.contains_key(name), "{name}");
+    }
+    let connection = owner.last().headers.get("connection").cloned();
+    assert!(connection.is_none(), "{connection:?}");
+}
+
+#[tokio::test]
+async fn two_ticket_cookies_reach_no_owner() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let cookies = format!(
+        "Cookie: __Secure-agentrun-cap={}; __Secure-agentrun-cap={}",
+        ticket(ID, 8080),
+        connect_ticket(ID)
+    );
+    let raw = get(
+        h.address,
+        HOST,
+        &format!("/sandbox/{ID}/8080/"),
+        &[&cookies],
+    )
+    .await;
+    assert_refusal(&raw, 400, "invalid_ingress_request");
+    assert_eq!(owner.count(), 0);
+}
+
+#[tokio::test]
+async fn a_proxy_that_names_no_client_is_counted_and_served() {
+    let (h, owner) = one_owner(Options {
+        trusted: vec!["127.0.0.0/8".parse().unwrap()],
+        ..Options::default()
+    })
+    .await;
+    let events = &agentrun_dp_ingress::EVENTS;
+    let ambiguous = agentrun_dp_ingress::IngressEvent::AmbiguousForwardedFor;
+    let before = events.count(ambiguous);
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    let client = owner.last().headers["x-agentrun-forwarded-for"].clone();
+    assert_eq!(client, "127.0.0.1");
+    assert!(events.count(ambiguous) > before);
 }
 
 /// A `GET` as a browser sends it when a person opens the URL.

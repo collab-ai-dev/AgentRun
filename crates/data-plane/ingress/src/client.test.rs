@@ -32,6 +32,19 @@ fn an_untrusted_peer_is_the_client_whatever_it_forwards() {
 }
 
 #[test]
+fn a_trusted_peer_that_leaves_the_client_open_is_noted() {
+    let asks = |values: &[&str]| proxies().is_ambiguous(ip("10.0.0.2"), &headers(values));
+    for clear in ["203.0.113.7", "198.51.100.1, 203.0.113.7:4711", "10.0.0.9"] {
+        assert!(!asks(&[clear]), "{clear}");
+    }
+    assert!(asks(&[]));
+    assert!(asks(&["203.0.113.7", "203.0.113.8"]));
+    assert!(asks(&["unknown"]));
+    assert!(asks(&["203.0.113.7, "]));
+    assert!(!proxies().is_ambiguous(ip("203.0.113.9"), &headers(&[])));
+}
+
+#[test]
 fn a_trusted_peer_names_the_last_untrusted_hop() {
     let h = headers(&["198.51.100.1, 203.0.113.7", "10.1.1.1"]);
     assert_eq!(proxies().client(ip("10.0.0.2"), &h), ip("203.0.113.7"));

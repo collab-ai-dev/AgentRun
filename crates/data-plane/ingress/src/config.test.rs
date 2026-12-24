@@ -98,7 +98,11 @@ fn unknown_keys_and_bad_values_are_refused() {
         "response_header_timeout_ms = 99",
         "response_header_timeout_ms = 3600001",
         "owner_connect_timeout_ms = 400\nresponse_header_timeout_ms = 400",
-        "clock_skew_secs = 3601",
+        "clock_skew_secs = 301",
+        "drain_secs = 0",
+        "drain_secs = 301",
+        "max_connections = 1000001",
+        "tenant_share_percent = 101",
         "sdk_domain = \"SDK.Example.com\"",
         "sdk_domain = \"bad..domain\"",
         "sdk_domain = \"\"",
@@ -116,7 +120,11 @@ fn unknown_keys_and_bad_values_are_refused() {
     }
     let bad_cp = [
         "node_table_refresh_secs = 0",
-        "route_cache_entries = 0",
+        "node_table_refresh_secs = 3601",
+        "unknown_tag_refresh_ms = 99",
+        "unknown_tag_refresh_ms = 60001",
+        "route_cache_entries = 63",
+        "route_cache_entries = 10000001",
         "lookup_timeout_ms = 99",
         "lookup_timeout_ms = 30001",
         "surprise = true",
@@ -197,4 +205,38 @@ fn the_shares_follow_the_replica_s_bound() {
     let single = bounds("max_connections = 3\ntenant_share_percent = 100");
     assert_eq!(single.tenant_share, 3);
     assert_eq!(bounds("max_connections = 3").tenant_share, 1);
+}
+
+#[test]
+fn an_api_server_is_named_once() {
+    let listed = |endpoints: &str| {
+        let text = text("", "");
+        let line = text.lines().find(|l| l.starts_with("endpoints")).unwrap();
+        parse(&text.replace(line, &format!("endpoints = [{endpoints}]")))
+    };
+    assert!(listed("\"http://a.example\", \"http://b.example\"").is_ok());
+    assert!(listed("\"http://a.example\", \"http://a.example/\"").is_err());
+    let many: Vec<String> = (0..17)
+        .map(|n| format!("\"http://a{n}.example\""))
+        .collect();
+    assert!(listed(&many[..16].join(",")).is_ok());
+    assert!(listed(&many.join(",")).is_err());
+}
+
+#[test]
+fn a_service_token_is_one_line_of_visible_characters() {
+    let config = parse(&text("", "")).unwrap();
+    assert!(config.check_service_token(&"t".repeat(16)).is_ok());
+    assert!(config.check_service_token(&"t".repeat(4_096)).is_ok());
+    let long = "t".repeat(4_097);
+    for bad in [
+        "short",
+        "one-whole-token\nanother-whole-token",
+        "a token with spaces",
+        &long,
+    ] {
+        let refused = config.check_service_token(bad).unwrap_err().to_string();
+        assert!(refused.contains("token"), "{refused}");
+        assert!(!refused.contains(bad), "a secret in an error");
+    }
 }

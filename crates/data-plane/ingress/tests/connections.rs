@@ -94,12 +94,13 @@ async fn crowded(connections: usize, per_address: usize) -> Harness {
 
 #[tokio::test]
 async fn one_client_too_many_waits_until_another_leaves() {
+    // Read before the first: the listener waits for a place as soon as the eighth is in.
+    let waits = METRICS.accept_waits_total.get(());
     let h = crowded(8, 0).await;
     let mut silent = Vec::new();
     for _ in 0..8 {
         silent.push(TcpStream::connect(h.address).await.unwrap());
     }
-    let waits = METRICS.accept_waits_total.get(());
     let mut ninth = TcpStream::connect(h.address).await.unwrap();
     ninth.write_all(head("").as_bytes()).await.unwrap();
     let early = tokio::time::timeout(millis(300), ninth.read_u8()).await;

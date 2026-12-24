@@ -20,6 +20,7 @@
 
 mod cache;
 mod claims;
+mod clock;
 mod error;
 mod forwarded;
 mod issuer;
@@ -28,6 +29,7 @@ mod text;
 mod ticket;
 mod verifier;
 
+pub use clock::now_secs;
 pub use error::{IssueError, KeyError, Malformation, ScopeMismatch, TicketError};
 pub use forwarded::{
     DEFAULT_FORWARDED_MAX_AGE_SECS, FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER,

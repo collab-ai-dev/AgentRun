@@ -1,5 +1,6 @@
 //! The first step of every request: at most 64 KiB and 256 headers, exactly one `Host`, unambiguous
-//! framing, at most one `Authorization`, and an upgrade only as a complete WebSocket handshake.
+//! framing, at most one `Authorization`, and a WebSocket only as a complete handshake; an upgrade
+//! to another protocol is not taken up.
 
 use agentrun_tls::{HEAD_BYTES, HEAD_HEADERS, header_bytes};
 use http::header::{
@@ -107,6 +108,16 @@ fn check_upgrade(parts: &request::Parts) -> Result<Option<String>, RequestError>
     let tokens = connection_tokens(&parts.headers);
     let asks = tokens.iter().any(|t| t == "upgrade") || parts.headers.contains_key(UPGRADE);
     if !asks {
+        return Ok(None);
+    }
+    let websocket = parts.headers.get_all(UPGRADE).iter().any(|protocols| {
+        let protocols = protocols.to_str().unwrap_or("websocket");
+        let mut protocols = protocols.split(',').map(str::trim);
+        protocols.any(|protocol| protocol.eq_ignore_ascii_case("websocket"))
+    });
+    if !websocket && !parts.headers.contains_key(SEC_WEBSOCKET_KEY) {
+        // Another protocol, such as `h2c`: a server may answer as if it had not been asked
+        // (RFC 9110, 7.8). The question goes no further than this hop.
         return Ok(None);
     }
     let incomplete = || malformed("an upgrade is not a complete WebSocket handshake");

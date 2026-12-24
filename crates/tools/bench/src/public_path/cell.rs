@@ -130,7 +130,7 @@ pub fn target(rest: &str) -> Result<String, Failure> {
 /// The path of `rest` of `sandbox` on the path origin, with a ticket for it.
 pub fn target_of(sandbox: &SandboxId, rest: &str) -> Result<String, Failure> {
     let ticket = issuer()?
-        .issue_ingress(*sandbox, PORT, Some(600), agentrun_dp_ingress::unix_now())?
+        .issue_ingress(*sandbox, PORT, Some(600), agentrun_ticket::now_secs())?
         .into_token();
     Ok(format!("/sandbox/{sandbox}/{PORT}{rest}?cap={ticket}"))
 }

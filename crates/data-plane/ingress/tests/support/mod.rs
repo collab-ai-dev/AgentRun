@@ -34,6 +34,7 @@ use tokio::sync::Notify;
 pub const ID: &str = "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6";
 pub const OTHER_ID: &str = "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v8-n9x8y7w6";
 pub const FORWARDING_KEY: [u8; 32] = [9u8; 32];
+pub const REQUEST_ID: &str = "x-agentrun-request-id";
 pub const SDK_DOMAIN: &str = "sdk.example.com";
 
 pub fn sandbox() -> SandboxId {
@@ -56,7 +57,7 @@ pub fn issuer() -> TicketIssuer {
 }
 
 pub fn now() -> i64 {
-    agentrun_dp_ingress::unix_now()
+    agentrun_ticket::now_secs()
 }
 
 /// An `ingress` ticket for `port` of `id`.
@@ -349,7 +350,13 @@ async fn owner_answer(
                     release.notified().await;
                     Ok(respond(200, body))
                 }
-                _ => Ok(respond(200, body)),
+                _ => {
+                    let mut response = respond(200, body);
+                    // A guest may write any header, the platform's own too.
+                    let of_guest = "11111111111111111111111111111111".parse().unwrap();
+                    response.headers_mut().insert(REQUEST_ID, of_guest);
+                    Ok(response)
+                }
             }
         }
     }

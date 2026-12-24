@@ -124,7 +124,7 @@ fn an_upgrade_is_a_complete_websocket_handshake() {
             ("sec-websocket-key", KEY),
             ("sec-websocket-version", "13"),
         ],
-        // Another protocol.
+        // Another protocol, with a WebSocket's key.
         vec![
             ("host", "a"),
             ("connection", "upgrade"),
@@ -168,8 +168,6 @@ fn an_upgrade_is_a_complete_websocket_handshake() {
             ("upgrade", "websocket"),
             ("sec-websocket-key", KEY),
         ],
-        // Connection: upgrade with no Upgrade.
-        vec![("host", "a"), ("connection", "upgrade")],
     ];
     for headers in incomplete {
         assert_eq!(
@@ -178,6 +176,26 @@ fn an_upgrade_is_a_complete_websocket_handshake() {
             "{headers:?}"
         );
     }
+}
+
+#[test]
+fn an_upgrade_to_another_protocol_is_a_plain_request() {
+    for protocol in ["h2c", "TLS/1.3, h2c", "IRC/6.9"] {
+        for method in [Method::GET, Method::POST] {
+            let asks = [
+                ("host", "a"),
+                ("connection", "Upgrade, HTTP2-Settings"),
+                ("upgrade", protocol),
+                ("http2-settings", "AAMAAABkAAQAAP__"),
+            ];
+            let shape = check(&parts(method, &asks)).unwrap();
+            assert_eq!(shape.upgrade, None, "{protocol}");
+        }
+    }
+    // Some proxies send this with every request.
+    let no_protocol = [("host", "a"), ("connection", "upgrade")];
+    let shape = check(&parts(Method::GET, &no_protocol)).unwrap();
+    assert_eq!(shape.upgrade, None);
 }
 
 #[test]

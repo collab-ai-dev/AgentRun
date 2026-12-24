@@ -182,6 +182,9 @@ pub static METRICS: IngressMetrics = IngressMetrics::new();
 pub enum IngressEvent {
     /// A request carried an ID that is not a UUID.
     InvalidRequestId,
+    /// A trusted proxy sent no `X-Forwarded-For`, more than one, or one with a hop that is no
+    /// address: the client's address is the best guess.
+    AmbiguousForwardedFor,
 }
 
 impl EdgeEvent for IngressEvent {

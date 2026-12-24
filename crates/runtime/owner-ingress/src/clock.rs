@@ -1,4 +1,5 @@
-//! The wall clock, read where a ticket, forwarded metadata or an activity needs Unix time.
+//! The wall clock of what a sandbox did last. Tickets are judged by a clock of their own, which
+//! refuses them all when it is broken.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

@@ -43,6 +43,21 @@ impl TrustedProxies {
         self.nets.iter().any(|net| net.contains(&ip))
     }
 
+    /// Whether a trusted proxy left open which address the client has: it sent no
+    /// `X-Forwarded-For`, more than one line of it, or a hop that is no address.
+    pub fn is_ambiguous(&self, peer: IpAddr, headers: &HeaderMap) -> bool {
+        if !self.trusts(peer) {
+            return false;
+        }
+        let mut lines = headers.get_all(X_FORWARDED_FOR).iter();
+        let (Some(line), None) = (lines.next(), lines.next()) else {
+            return true;
+        };
+        !line
+            .to_str()
+            .is_ok_and(|line| line.split(',').all(|hop| parse_hop(hop).is_some()))
+    }
+
     /// The client of a request from `peer`. Walking `X-Forwarded-For` from its last hop, each
     /// trusted hop passes the question to the one before it; the first untrusted hop is the
     /// client. A hop that does not parse stops the walk at the last hop that did.

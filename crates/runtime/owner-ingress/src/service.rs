@@ -16,7 +16,9 @@ use agentrun_error::DataPlaneCode;
 use agentrun_identity::SandboxId;
 use agentrun_relay::{StallBounds, StallTable};
 use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
-use agentrun_ticket::{ForwardedMetadata, ForwardedScheme, ForwardingKey, KeySet, OfflineVerifier};
+use agentrun_ticket::{
+    ForwardedMetadata, ForwardedScheme, ForwardingKey, KeySet, OfflineVerifier, now_secs,
+};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::header::{CONNECTION, HOST, UPGRADE};
@@ -26,7 +28,6 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::body::{Body, BodyError, empty};
-use crate::clock::unix_secs;
 use crate::config::IngressConfig;
 use crate::control::ControlLink;
 use crate::guest::{AGENT_PORT, FORWARD_PORT, Forwarded, GuestDial, forward};
@@ -177,7 +178,7 @@ impl<D: GuestDial> Ingress<D> {
 
         // 1. The ticket.
         let token = request::ticket(request.headers(), &parsed.target)?.to_owned();
-        let now = unix_secs();
+        let now = now_secs();
         self.verifier
             .load()
             .authorize(&token, now, &parsed.sandbox_id, parsed.target.access())

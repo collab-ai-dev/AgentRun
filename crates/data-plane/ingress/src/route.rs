@@ -302,24 +302,26 @@ fn take_cap(query: Option<&str>, guest_path: &mut String) -> Result<Option<Strin
     Ok(cap)
 }
 
-/// The value of the first cookie `name`.
-fn cap_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    for value in headers.get_all(COOKIE) {
-        let Ok(text) = value.to_str() else {
+/// The value of the cookie `name`. Two of them that differ are refused: which one a browser meant
+/// is not for the ingress to choose.
+fn cap_cookie(headers: &HeaderMap, name: &str) -> Result<Option<String>, RequestError> {
+    let mut found: Option<&str> = None;
+    let texts = headers.get_all(COOKIE).iter();
+    let pairs = texts
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|text| text.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='));
+    for (other, value) in pairs {
+        let value = value.trim().trim_matches('"');
+        if other.trim() != name || value.is_empty() {
             continue;
-        };
-        for pair in text.split(';') {
-            if let Some((other, value)) = pair.trim().split_once('=')
-                && other.trim() == name
-            {
-                let value = value.trim().trim_matches('"');
-                if !value.is_empty() {
-                    return Some(value.to_owned());
-                }
-            }
         }
+        if found.is_some_and(|found| found != value) {
+            return Err(RequestError::malformed("two ticket cookies differ"));
+        }
+        found = Some(value);
     }
-    None
+    Ok(found.map(str::to_owned))
 }
 
 /// The ticket a request carries on its origin.
@@ -327,7 +329,7 @@ pub fn ticket(route: &Route, headers: &HeaderMap) -> Result<String, RequestError
     match route.origin {
         IngressOrigin::Path | IngressOrigin::Browser => match &route.cap {
             Some(cap) => Ok(cap.clone()),
-            None => cap_cookie(headers, route.cookie().0)
+            None => cap_cookie(headers, route.cookie().0)?
                 .ok_or_else(|| crate::error::NoTicketSnafu.build()),
         },
         IngressOrigin::Sdk => {

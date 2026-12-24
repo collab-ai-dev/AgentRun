@@ -163,6 +163,9 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
     let forwarding = ForwardingKey::from_key_text(&secret_text(&config.metadata_key_file)?)
         .map_err(|e| format!("the forwarding key is refused: {e}"))?;
     let token = secret_text(&config.control_plane.service_token_file)?;
+    config
+        .check_service_token(&token)
+        .map_err(|e| e.to_string())?;
     let identity = match &config.tls {
         Some(tls) => Some(
             HopIdentity::load(&tls.files())

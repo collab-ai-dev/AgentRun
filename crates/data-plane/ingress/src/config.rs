@@ -170,6 +170,9 @@ impl TlsConfig {
 fn default_scheme() -> String {
     "https".to_owned()
 }
+/// The API servers one replica asks.
+const MAX_ENDPOINTS: usize = 16;
+
 fn default_max_connections() -> usize {
     16_384
 }
@@ -327,6 +330,8 @@ impl IngressConfig {
             100..=3_600_000,
         )?;
         in_range("lame_duck_secs", self.lame_duck_secs, 0..=60)?;
+        in_range("drain_secs", self.drain_secs, 1..=300)?;
+        in_range("clock_skew_secs", u64::from(self.clock_skew_secs), 0..=300)?;
         in_range(
             "client_idle_timeout_secs",
             self.client_idle_timeout_secs,
@@ -343,12 +348,6 @@ impl IngressConfig {
             return refuse(format!(
                 "owner_connect_timeout_ms ({}) is below response_header_timeout_ms ({})",
                 self.owner_connect_timeout_ms, self.response_header_timeout_ms
-            ));
-        }
-        if self.clock_skew_secs > 3_600 {
-            return refuse(format!(
-                "clock_skew_secs is at most 3600, not {}",
-                self.clock_skew_secs
             ));
         }
         for (name, domain) in [
@@ -370,6 +369,21 @@ impl IngressConfig {
         if cp.endpoints.is_empty() {
             return refuse("control_plane.endpoints names at least one API server".to_owned());
         }
+        if cp.endpoints.len() > MAX_ENDPOINTS {
+            return refuse(format!(
+                "control_plane.endpoints names at most {MAX_ENDPOINTS} API servers"
+            ));
+        }
+        let mut origins: Vec<&str> = cp
+            .endpoints
+            .iter()
+            .map(|e| e.trim_end_matches('/'))
+            .collect();
+        origins.sort_unstable();
+        origins.dedup();
+        if origins.len() < cp.endpoints.len() {
+            return refuse("control_plane.endpoints names an API server twice".to_owned());
+        }
         let mut https = false;
         for endpoint in &cp.endpoints {
             let uri = check_origin_url("control_plane.endpoints", endpoint)
@@ -379,12 +393,21 @@ impl IngressConfig {
         if https && self.tls.is_none() {
             return refuse("an https API server needs [tls]".to_owned());
         }
-        if cp.node_table_refresh_secs == 0 {
-            return refuse("control_plane.node_table_refresh_secs is above 0".to_owned());
-        }
-        if cp.route_cache_entries == 0 {
-            return refuse("control_plane.route_cache_entries is above 0".to_owned());
-        }
+        in_range(
+            "control_plane.node_table_refresh_secs",
+            cp.node_table_refresh_secs,
+            1..=3_600,
+        )?;
+        in_range(
+            "control_plane.unknown_tag_refresh_ms",
+            cp.unknown_tag_refresh_ms,
+            100..=60_000,
+        )?;
+        count(
+            "control_plane.route_cache_entries",
+            cp.route_cache_entries,
+            64..=10_000_000,
+        )?;
         in_range(
             "control_plane.lookup_timeout_ms",
             cp.lookup_timeout_ms,
@@ -464,6 +487,18 @@ impl IngressConfig {
             body_idle: Duration::from_millis(self.request_idle_timeout_ms),
             head: Duration::from_millis(self.response_header_timeout_ms),
         }
+    }
+
+    /// The token for the API servers: one line of 16 to 4,096 visible characters. Another one could
+    /// not stand in a header, and every call would fail where the start should have.
+    pub fn check_service_token(&self, token: &str) -> Result<(), IngressError> {
+        if (16..=4_096).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Ok(());
+        }
+        refuse(format!(
+            "{} holds no token: one line of 16 to 4,096 visible ASCII characters",
+            self.control_plane.service_token_file.display()
+        ))
     }
 
     /// The bound of a connection to an owner.

@@ -32,6 +32,8 @@ A client that holds a connect ticket dials the owner's data-plane address direct
 | Browser origin | Host `<port>-<sandbox_id>.<browser_domain>`, any path | A `cap` query parameter once, then the `__Host-agentrun-cap` cookie |
 | SDK origin | Host `<port>-<sandbox_id>.<sdk_domain>`, any path | `X-Access-Token`, exactly one |
 
+A second ticket cookie with another value is refused with `400`: which one the browser meant is not for the ingress to choose.
+
 A request with `cap` gets a cookie (`HttpOnly`, `Secure`, `SameSite=Lax`, the ticket's remaining lifetime) for `/sandbox/{id}/{port}/` on the path origin and for the
 whole host on the browser origin, and `cap` is removed from the forwarded path. **Both refuse the SDK daemon's port (49983)**: a cookie a browser attaches by itself must
 never reach a root daemon. The SDK origin refuses a `cap` query. The request log omits the query.
@@ -51,9 +53,14 @@ With `browser_domain` set, a browser that opens a URL (`GET` with `Sec-Fetch-Mod
 
 Any other client is served without a redirect.
 
+**No origin serves a web page's calls to the SDK origin.** A browser asks first, with an `OPTIONS` that carries no `X-Access-Token`, and gets `401 invalid_capability` like
+every request without a ticket. The SDK origin is for programs; on the other two the ticket is in the URL or the cookie, and the guest's own server answers that question.
+
+**Clients speak HTTP/1.1**, so a server that needs HTTP/2, such as gRPC, is reached on [the owner's raw port](../node/network/ingress.md) and not here.
+
 ## Request flow
 
-1. Check the head (at most 64 KiB and 256 headers, [Heads](#heads)), one `Host`, unambiguous framing, and that an upgrade is a complete WebSocket handshake.
+1. Check the head (at most 64 KiB and 256 headers, [Heads](#heads)), one `Host`, unambiguous framing, and that a WebSocket's upgrade is a complete handshake. An upgrade to another protocol, such as `h2c`, is not taken up: the request goes on as HTTP/1.1.
 
 2. Parse the route and take the ticket from the origin's carrier; refuse more than one `Authorization` header (a caller's single `Authorization` travels to the owner, which strips it before the guest with the cookies).
 
@@ -61,7 +68,8 @@ Any other client is served without a redirect.
 
 4. Take a place for the relay ([Bounds](#bounds)), or answer `429 connection_limit`.
 
-5. Derive the client address: the peer, or the last untrusted hop of `X-Forwarded-For` when the peer is in `trusted_proxy_cidrs`.
+5. Derive the client address: the peer, or the last untrusted hop of `X-Forwarded-For` when the peer is in `trusted_proxy_cidrs`. Such a peer that sends no line of it, more than
+one, or a hop that is no address, leaves the client open: the request is served with the best guess, and `agentrun_events_total{event="ambiguous_forwarded_for"}` counts it.
 
 6. Seal the forwarded metadata, set the capability header to the verified ticket, and remove every cookie (and `X-Access-Token` on the SDK origin).
 
@@ -249,6 +257,8 @@ is more than `forwarded_metadata_max_age_secs` (30) from its own clock in either
 
 ## Errors
 
+Every answer, a guest's too, carries `X-AgentRun-Request-Id`: the UUID the client sent, or a new one. It is the ID in the logs of both hops, and it replaces one that a guest wrote.
+
 | Condition | Status and code |
 |---|---|
 | Malformed request or route | `400 invalid_ingress_request` |
@@ -325,12 +335,12 @@ Metrics are served on a second listener (`--metrics-listen`, `127.0.0.1:2681`) t
 | `metadata_key_file` | 32 bytes, unpadded base64url, a regular file of at most 16 KiB with no group or other permission, not a symlink |
 | `owner_connect_timeout_ms`, `request_idle_timeout_ms`, `response_header_timeout_ms` | 300 (1 to 5,000), 620,000 and 120,000 (100 to 3,600,000); [Waits](#waits). The first is below the third |
 | `client_idle_timeout_secs`, `relay_idle_timeout_secs` | 75 (1 to 3,600) and 620 (60 to 86,400, or 0 for no bound); [Connections of clients](#connections-of-clients) |
-| `lame_duck_secs`, `drain_secs` | 5 (0 to 60) and 10; [Stop and drain](#stop-and-drain) |
+| `lame_duck_secs`, `drain_secs` | 5 (0 to 60) and 10 (1 to 300); [Stop and drain](#stop-and-drain) |
 | `max_connections`, `tenant_share_percent`, `tenant_share_from_percent`, `max_connections_per_sandbox` | 16,384 (to 1,000,000), 25 (1 to 100), 50 (0 to 100) and by `max_connections`; [Bounds](#bounds). A cell of one tenant sets the share to 100 |
 | `max_client_connections`, `max_client_connections_per_address` | 32,768 (at least `max_connections`) and 256; [Bounds](#bounds) |
-| `clock_skew_secs` | What a ticket's times may be off by |
+| `clock_skew_secs` | 30 (0 to 300): what a ticket's times may be off by. A clock before 1970 refuses every ticket |
 | `browser_domain` | Serve the browser origin under this domain; [Origins](#origins) |
 | `sdk_domain` | Serve the E2B SDK origin under this domain, another than `browser_domain` |
-| `control_plane.endpoints`, `service_token_file` | API server origins and the one service token |
+| `control_plane.endpoints`, `service_token_file` | 1 to 16 API server origins, each once, and the one service token: a line of 16 to 4,096 visible ASCII characters |
 | `control_plane.node_table_file` | Required: a path on storage that outlives the process |
-| `control_plane.node_table_refresh_secs`, `unknown_tag_refresh_ms`, `route_cache_entries`, `lookup_timeout_ms` | Owner finding: 30 s, 1,000 ms, 65,536 entries, 2,000 ms (100 to 30,000) for a whole question |
+| `control_plane.node_table_refresh_secs`, `unknown_tag_refresh_ms`, `route_cache_entries`, `lookup_timeout_ms` | Owner finding: 30 s (1 to 3,600), 1,000 ms (100 to 60,000), 65,536 entries (64 to 10,000,000), 2,000 ms (100 to 30,000) for a whole question |
