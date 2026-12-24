@@ -622,6 +622,41 @@ fn a_resume_goes_to_its_memory_then_to_the_node_it_left() {
     assert_eq!(rig.targets(&resume(anything())), ["node-b"]);
 }
 
+/// The archives of a template's guests hold what each guest wrote, over the template's memory. Five
+/// of twenty nodes have that memory: the resumes go there while they have room, though every other
+/// node has more, and are spread over the five.
+#[test]
+fn the_resumes_of_a_template_s_guests_go_to_the_nodes_that_serve_it() {
+    const SERVE: usize = 5;
+    let base = image();
+    let mut taken = [0_u64; 20];
+    for n in 0..240 {
+        let rig = Rig::new(taken.iter().enumerate().map(|(at, taken)| {
+            let serves = at < SERVE;
+            let room = if serves { 40 } else { 60 };
+            NodeSnapshot {
+                images: Arc::new(serves.then_some((base, false)).into_iter().collect()),
+                free: sized(64 - taken, (room - taken) * 1_024, 1_000),
+                ..node(&format!("node-{at:02}"), 0)
+            }
+        }));
+        // Each checkpoint is its own, which no node holds.
+        let archive = start(
+            1_024,
+            PlacementConstraints {
+                memory_image: Some(image()),
+                memory_base: Some(base),
+                ..anything()
+            },
+        );
+        let first = rig.targets(&archive)[0].clone();
+        let at: usize = first.trim_start_matches("node-").parse().unwrap();
+        assert_eq!(at < SERVE, n < 200, "resume {n} goes to {first}: {taken:?}");
+        taken[at] += 1;
+    }
+    assert_eq!(taken[..SERVE], [40; SERVE]);
+}
+
 #[test]
 fn the_caller_admits_the_nodes_and_three_are_kept() {
     let rig = Rig::new((0..9).map(|n| node(&format!("node-{n}"), 4_096 * (n + 1))));
