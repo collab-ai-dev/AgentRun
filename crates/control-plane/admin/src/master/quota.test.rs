@@ -139,3 +139,78 @@ async fn a_tenant_whose_sandboxes_all_ended_is_written_zero_by_whoever_holds_the
     let again = rig.quota.acquire("tenant01", 10, 0, 1, 0).await.unwrap();
     assert_eq!(again, agentrun_cp_derived::Acquire::Granted { used: 1 });
 }
+
+/// Each way a due round can write nothing is counted by its reason, once a round, and a round
+/// that writes is counted as before.
+#[tokio::test]
+async fn a_round_that_wrote_nothing_is_counted_by_why() {
+    let rig = Rig::new();
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let approximate = policies(&[("tenant01", QuotaMode::Approx)]);
+    let interval = rig.ctx.settings.quota_reconcile_interval.as_millis() as i64;
+    // Its last frame comes just before the next round.
+    let live = |tenant: &str| {
+        let mut v = view("n1", 1, rig.clock.now_ms() + interval);
+        v.roster = Some(vec![sandbox(
+            &sid("tenant01", 1),
+            tenant,
+            RosterState::Running,
+            None,
+        )]);
+        vec![v]
+    };
+    let failed = |why| rig.ctx.metrics.quota_rounds_failed_total.get(why);
+    let step = async |policies: &Policies, memory: &mut QuotaMemory| {
+        rig.clock.advance(interval);
+        rig.backend.advance(interval);
+        let held = rig.hold().await;
+        run(&rig.ctx, &registry, policies, memory, held)
+            .await
+            .unwrap();
+    };
+    let mut memory = QuotaMemory::default();
+
+    step(&Policies::default(), &mut memory).await;
+    assert_eq!(failed(QuotaFailure::Policies), 1);
+
+    step(&approximate, &mut memory).await;
+    assert_eq!(failed(QuotaFailure::Facts), 1);
+
+    rig.facts.state.lock().views = live("tenant02");
+    step(&approximate, &mut memory).await;
+    assert_eq!(failed(QuotaFailure::Roster), 1);
+
+    rig.facts.state.lock().views = live("tenant01");
+    rig.store.state.lock().unavailable.insert("archived_counts");
+    step(&approximate, &mut memory).await;
+    assert_eq!(failed(QuotaFailure::Store), 1);
+    rig.store.state.lock().unavailable.clear();
+
+    assert_eq!(memory.failing, Some(QuotaFailure::Store));
+    rig.facts.state.lock().views = live("tenant01");
+    // The write is tried twice.
+    rig.backend.fail_next(2);
+    step(&approximate, &mut memory).await;
+    assert_eq!(failed(QuotaFailure::Redis), 1);
+    assert_eq!(rig.ctx.metrics.quota_reconciles_total.value(), 0);
+
+    rig.facts.state.lock().views = live("tenant01");
+    step(&approximate, &mut memory).await;
+    assert_eq!(rig.ctx.metrics.quota_reconciles_total.value(), 1);
+    assert_eq!(memory.failing, None);
+    assert_eq!(failed(QuotaFailure::Redis), 1);
+}
+
+/// A row of failed rounds is told once, and once when it ends.
+#[test]
+fn a_row_of_rounds_that_end_alike_is_told_once() {
+    let rig = Rig::new();
+    let mut memory = QuotaMemory::default();
+    let mut ended = |failure| memory.ended(rig.ctx.metrics, failure);
+    assert!(!ended(None), "the first round that writes is the usual one");
+    assert!(ended(Some(QuotaFailure::Redis)));
+    assert!(!ended(Some(QuotaFailure::Redis)));
+    assert!(ended(Some(QuotaFailure::Facts)));
+    assert!(ended(None));
+    assert!(!ended(None));
+}

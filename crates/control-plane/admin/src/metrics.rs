@@ -44,6 +44,24 @@ pub enum ProbeOutcome {
     NoStream,
 }
 
+/// Why a quota round wrote no counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum QuotaFailure {
+    /// The tenants' policies are not read yet, so nobody knows whom to count.
+    Policies,
+    /// No admitted node's fact stream speaks, and seeing nothing is not a count of zero.
+    Facts,
+    /// A node reported a sandbox for a tenant that its ID does not name.
+    Roster,
+    /// The control store did not say which sandboxes are archived or ended.
+    Store,
+    /// Redis did not take the counts.
+    Redis,
+    /// The counters are written under a newer tenure.
+    Fence,
+}
+
 /// Something the warm controller did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "action")]
@@ -155,8 +173,10 @@ pub struct AdminMetrics {
     pub evacuation_starts_total: Counter<(), 1>,
     /// Template target pushes a node accepted.
     pub target_pushes_total: Counter<(), 1>,
-    /// Quota reconciles written.
+    /// Quota rounds that wrote each tenant's counter.
     pub quota_reconciles_total: Counter<(), 1>,
+    /// Quota rounds that wrote none, by why.
+    pub quota_rounds_failed_total: Counter<QuotaFailure, { QuotaFailure::CARDINALITY }>,
     /// What the warm controller did.
     pub warm_actions_total: Counter<WarmAction, { WarmAction::CARDINALITY }>,
     /// Lists of warm stock that did not name all of a key's: a node did not answer, or there is

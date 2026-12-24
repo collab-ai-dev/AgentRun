@@ -13,6 +13,9 @@
 //!    refuses its next create. A node that is admitted and not live holds nothing.
 //!
 //! A roster entry whose tenant differs from the tenant its sandbox ID encodes fails the round.
+//!
+//! A round that was due and wrote nothing is counted by why. The first of a row is logged, and so
+//! is the one that ends the row.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -21,9 +24,10 @@ use agentrun_identity::SandboxId;
 use agentrun_internal_api::models::{AnchorStateQuery, QuotaMode};
 
 use crate::context::{Context, Ports};
-use crate::error::{MalformedSnafu, Result};
+use crate::error::{AdminError, MalformedSnafu, Result};
 use crate::facts::{FactView, RosterSandbox};
 use crate::master::{Policies, call};
+use crate::metrics::{AdminMetrics, QuotaFailure};
 use crate::quota::QuotaSink;
 use crate::registry::Registry;
 use crate::store::StoreApi;
@@ -36,6 +40,38 @@ pub const STATE_QUERY: usize = 1024;
 #[derive(Debug, Default)]
 pub struct QuotaMemory {
     last: Option<Duration>,
+    /// Why the last round that was due wrote nothing.
+    failing: Option<QuotaFailure>,
+}
+
+impl QuotaMemory {
+    /// Counts a round that ended as `failure` says; whether it is told, for it is unlike the last.
+    fn ended(&mut self, metrics: &AdminMetrics, failure: Option<QuotaFailure>) -> bool {
+        match failure {
+            Some(why) => metrics.quota_rounds_failed_total.with(why).inc(),
+            None => metrics.quota_reconciles_total.inc(),
+        }
+        std::mem::replace(&mut self.failing, failure) != failure
+    }
+}
+
+/// A round that wrote nothing.
+struct Failure {
+    why: QuotaFailure,
+    error: Option<AdminError>,
+}
+
+impl Failure {
+    fn plain(why: QuotaFailure) -> Self {
+        Failure { why, error: None }
+    }
+
+    fn of(why: QuotaFailure) -> impl Fn(AdminError) -> Self {
+        move |error| Failure {
+            why,
+            error: Some(error),
+        }
+    }
 }
 
 /// The roster sandboxes of the live admitted streams, by sandbox ID; `None` with no live stream.
@@ -129,10 +165,35 @@ pub async fn run<P: Ports>(
     {
         return Ok(());
     }
-    let Some(snapshot) = policies.get() else {
-        tracing::warn!("no quota was reconciled: the policies are not read yet");
-        return Ok(());
-    };
+    match round(ctx, registry, policies, memory, held, now).await {
+        Ok(false) => {}
+        Ok(true) => {
+            if memory.ended(ctx.metrics, None) {
+                tracing::info!("the tenants' quota counters are written again");
+            }
+        }
+        Err(Failure { why, error }) => {
+            if memory.ended(ctx.metrics, Some(why)) {
+                let error = error.map(|error| error.to_string());
+                tracing::warn!(?why, error, "no quota counter was written");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Counts and writes; `false` where there was nobody to count or the tenure ended meanwhile.
+async fn round<P: Ports>(
+    ctx: &Context<P>,
+    registry: &Registry,
+    policies: &Policies,
+    memory: &mut QuotaMemory,
+    held: Held,
+    now: Duration,
+) -> std::result::Result<bool, Failure> {
+    let snapshot = policies
+        .get()
+        .ok_or_else(|| Failure::plain(QuotaFailure::Policies))?;
     let approximate: BTreeSet<&str> = snapshot
         .policies
         .iter()
@@ -141,13 +202,12 @@ pub async fn run<P: Ports>(
         .collect();
     memory.last = Some(now);
     if approximate.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let views = ctx.facts.views();
-    let Some(roster) = live_rosters(registry, &views, ctx.now_ms()) else {
-        return Ok(());
-    };
-    check_tenants(&roster)?;
+    let roster = live_rosters(registry, &views, ctx.now_ms())
+        .ok_or_else(|| Failure::plain(QuotaFailure::Facts))?;
+    check_tenants(&roster).map_err(Failure::of(QuotaFailure::Roster))?;
     let mut archived = BTreeSet::new();
     let mut ended = BTreeSet::new();
     let ids: Vec<&str> = roster.keys().copied().collect();
@@ -158,7 +218,8 @@ pub async fn run<P: Ports>(
                 sandbox_ids: chunk.iter().map(|s| (*s).to_owned()).collect(),
             })
             .await
-            .map_err(call("read anchor states"))?;
+            .map_err(call("read anchor states"))
+            .map_err(Failure::of(QuotaFailure::Store))?;
         archived.extend(states.archived);
         ended.extend(states.ended);
     }
@@ -166,27 +227,28 @@ pub async fn run<P: Ports>(
         .store
         .archived_counts()
         .await
-        .map_err(call("read archived counts"))?
+        .map_err(call("read archived counts"))
+        .map_err(Failure::of(QuotaFailure::Store))?
         .tenants
         .into_iter()
         .map(|t| (t.tenant_id, t.archived))
         .collect();
     let out = counts(&approximate, &roster, &archived, &ended, &archived_counts);
     if !ctx.tenure.holds_fence(held.fence) {
-        return Ok(());
+        return Ok(false);
     }
     match ctx
         .quota
         .reconcile(&out, held.fence, held.lease_until_ms, trusted_ms(ctx))
         .await
     {
-        Ok(true) => {
-            ctx.metrics.quota_reconciles_total.inc();
+        Ok(true) => Ok(true),
+        Ok(false) => Err(Failure::plain(QuotaFailure::Fence)),
+        Err(error) => {
+            tracing::debug!(%error, "the quota counters were not written");
+            Err(Failure::plain(QuotaFailure::Redis))
         }
-        Ok(false) => tracing::debug!("the quota reconcile was refused by its fence"),
-        Err(error) => tracing::debug!(error = %error, "the quota reconcile failed"),
     }
-    Ok(())
 }
 
 #[cfg(test)]

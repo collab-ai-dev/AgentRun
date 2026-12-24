@@ -27,8 +27,6 @@ use crate::registry::RegistryFeed;
 use crate::store::{PolicyRead, StoreApi};
 use crate::tenure::Tenure;
 
-pub static TEST_METRICS: AdminMetrics = AdminMetrics::new();
-
 /// Start of every fake clock: 2026-01-01.
 pub const T0: i64 = 1_767_225_600_000;
 
@@ -524,12 +522,14 @@ impl StoreApi for FakeStore {
     }
 
     async fn archived_counts(&self) -> CallResult<ArchivedAnchorCounts> {
+        self.gate("archived_counts")?;
         Ok(ArchivedAnchorCounts {
             tenants: self.state.lock().archived_counts.clone(),
         })
     }
 
     async fn anchor_states(&self, query: &AnchorStateQuery) -> CallResult<AnchorStates> {
+        self.gate("anchor_states")?;
         let s = self.state.lock();
         let has = |id: &String| query.sandbox_ids.contains(id);
         Ok(AnchorStates {
@@ -1237,7 +1237,8 @@ impl Rig {
             deadlines,
             clock: dyn_clock,
             tenure,
-            metrics: &TEST_METRICS,
+            // A rig counts for itself: tests run beside each other.
+            metrics: Box::leak(Box::new(AdminMetrics::new())),
             toolkit_seal,
         });
         Rig {
