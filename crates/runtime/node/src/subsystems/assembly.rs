@@ -387,6 +387,16 @@ pub trait StartAssembly: Send + Sync {
         Vec::new()
     }
 
+    /// The closure of each VM directory that stands on devices of the remote process, with the
+    /// directory's name: those of the VMs that run, a restart's adopted ones included, and of
+    /// starts that are being laid out. A closure two directories share is answered once.
+    fn standing_closures(&self) -> Result<Vec<(String, ServedClosure)>, BoxError> {
+        let runs = self.running_closures().into_iter();
+        Ok(runs
+            .map(|run| (run.sandbox.to_string(), ServedClosure::clone(&run.closure)))
+            .collect())
+    }
+
     /// The remote part the held memory chain of `checkpoint` lies over where the part's base is
     /// a device: the generations below it are no file here.
     fn held_part_over_device(&self, _checkpoint: &Path) -> Option<crate::flat::RemotePart> {

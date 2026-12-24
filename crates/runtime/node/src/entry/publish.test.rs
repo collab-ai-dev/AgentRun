@@ -43,6 +43,37 @@ pub(crate) fn order(artifact: ArtifactId, operation: OperationId) -> Publication
     }
 }
 
+/// A publication encoded over the disk chain `document`, whose send failed: its artifact.
+pub(crate) fn encoded_over(node: &FakeNode, document: &[u8]) -> ArtifactId {
+    use agentrun_identity::{ChainIdentity, ObjectDigest};
+    let engine = node.engine();
+    let artifact = snapshot(node);
+    let digest = ObjectDigest::of_bytes(document);
+    let objects = engine.core.publication_dir().join("objects");
+    std::fs::create_dir_all(&objects).unwrap();
+    std::fs::write(objects.join(digest.to_string()), document).unwrap();
+    {
+        let mut state = node.publisher.state.lock();
+        state.outcomes.push(PublicationOutcome::Encoded {
+            content: agentrun_publication::EncodedContent {
+                manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"m"),
+                manifest: "{}".to_owned(),
+                memory_chain: None,
+                rootfs_chain: Some(ChainIdentity::from_bytes(*digest.as_bytes())),
+                objects: 1,
+                bytes: 1,
+            },
+        });
+        state.outcomes.push(failed(FailureClass::Retryable));
+    }
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    let waiting = engine.turn_publication(artifact).unwrap();
+    assert_eq!(waiting.phase, JobPhase::Sending);
+    artifact
+}
+
 fn failed(class: FailureClass) -> PublicationOutcome {
     PublicationOutcome::Failed {
         class,

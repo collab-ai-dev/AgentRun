@@ -587,6 +587,13 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
         )
         .map_err(not_started)?,
     };
+    let _laying_out = core.reads.lay_out(boot.directory).map_err(|error| {
+        not_started(Core::<D>::subsystem(
+            "start assembly",
+            "read the closure a run stands on",
+            error,
+        ))
+    })?;
     let laid = core
         .assembly
         .lay_out_cold_boot(sandbox, generation, boot.directory, &saved, process.id())

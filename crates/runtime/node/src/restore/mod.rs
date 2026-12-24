@@ -193,6 +193,13 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         .map_err(not_started)?,
     };
     timeline.lap(PhaseLabel::VmmProcess);
+    let _laying_out = core.reads.lay_out(input.checkpoint).map_err(|error| {
+        not_started(Core::<D>::subsystem(
+            "start assembly",
+            "read the closure a run stands on",
+            error,
+        ))
+    })?;
     let laid = core
         .assembly
         .lay_out_restore(

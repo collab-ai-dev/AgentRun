@@ -301,6 +301,14 @@ pub enum EngineError {
         location: Location,
     },
 
+    #[snafu(display("{who} does not read, so what it holds is not known: {reason}"))]
+    HolderUnreadable {
+        who: String,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the remote process refused {what}: {reason}"))]
     RemoteRefused {
         what: String,
@@ -390,6 +398,7 @@ impl EngineError {
             | EngineError::Io { .. }
             | EngineError::Subsystem { .. }
             | EngineError::Record { .. }
+            | EngineError::HolderUnreadable { .. }
             | EngineError::Chain { .. }
             | EngineError::Launch { .. } => Disposition::Indeterminate,
             _ => Disposition::NotApplied,
@@ -495,7 +504,9 @@ impl ErrorExt for EngineError {
             EngineError::Driver { source, .. } => return source.status_code(),
             EngineError::Store { source, .. } => return source.status_code(),
             EngineError::Launch { source, .. } => return source.status_code(),
-            EngineError::Io { .. } | EngineError::Record { .. } => I::StoreFailed,
+            EngineError::Io { .. }
+            | EngineError::Record { .. }
+            | EngineError::HolderUnreadable { .. } => I::StoreFailed,
             EngineError::Subsystem { error, .. } => return error.status_code(),
             EngineError::Chain { source, .. } => return source.status_code(),
             EngineError::NoWarm { stock_held, .. } => {

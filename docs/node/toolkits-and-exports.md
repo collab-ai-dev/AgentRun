@@ -57,7 +57,7 @@ inline data, no extra devices, which is the plain layout the export server's use
 exits non-zero fails the build whatever the image is.
 
 5. The control process refuses an image past the bound, stores it in the durable origin under its digest, and
-keeps it; until the result goes, it claims the object at each condemnation.
+keeps it. The result goes after an hour, long before the object is old enough for a collector to take.
 
 6. The settlement worker reads the result from the node and settles the toolkit `ready` or `failed`. A node that
 keeps no result of a build whose sealed source the worker opens is sent the build again, as recorded and with the

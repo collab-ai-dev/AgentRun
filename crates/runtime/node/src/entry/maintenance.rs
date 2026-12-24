@@ -930,18 +930,20 @@ impl<D: Driver + 'static> Engine<D> {
 }
 
 /// The names of the objects `heads` hold: each head's own and the lower layers its document
-/// references.
-pub(crate) fn head_names(heads: &[RootfsHeadRow]) -> BTreeSet<String> {
+/// references. A head that does not read is an error: nothing says what it holds.
+pub(crate) fn head_names(heads: &[RootfsHeadRow]) -> Result<BTreeSet<String>> {
     let mut named = BTreeSet::new();
     for head in heads {
-        if let Ok(record) = decode_head(head) {
-            if let Ok(document) = record.document() {
-                named.extend(document.lowers.iter().map(|lower| lower.name.to_string()));
-            }
-            named.extend(record.objects.into_iter().map(|object| object.name));
-        }
+        let unread = |error: EngineError| {
+            let who = format!("the disk head of {}", head.sandbox_id);
+            crate::entry::owners::unreadable(who, &error)
+        };
+        let record = decode_head(head).map_err(unread)?;
+        let document = record.document().map_err(unread)?;
+        named.extend(document.lowers.iter().map(|lower| lower.name.to_string()));
+        named.extend(record.objects.into_iter().map(|object| object.name));
     }
-    named
+    Ok(named)
 }
 
 /// How an export ended.
@@ -1057,4 +1059,4 @@ fn record_candidates<D: Driver + 'static>(
 
 #[cfg(test)]
 #[path = "maintenance.test.rs"]
-mod tests;
+pub(crate) mod tests;

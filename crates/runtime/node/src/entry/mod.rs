@@ -82,7 +82,7 @@ pub use admit::{
 };
 pub use archive::{ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage};
 pub use cancel::CancelOutcome;
-pub use condemn::{CondemnationMode, HeldCondemnation};
+pub use condemn::{CondemnationMode, CondemnedObject, HeldCondemnation};
 pub use custody::{CUSTODY_PAGE, CustodyPhase, CustodyReport, STALE_IMPORT, Settlement, UNADOPTED};
 pub use diagnostics::{DiagnosticsAsk, DrainReport, row_diagnostics};
 pub use disk_settle::DiskSettleReport;

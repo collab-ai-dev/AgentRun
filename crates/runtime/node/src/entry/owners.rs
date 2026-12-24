@@ -1,26 +1,39 @@
-//! What names the objects and roots of the publication store: one owner list for every reclaim
-//! of the store (the retirement of candidates, the eviction of a landed publication, the reclaim
-//! of a handoff's export record, the release of an import's custody).
+//! What names the objects and roots the node holds or may still read: one list of holders, for
+//! every reclaim of the node's own stores (the retirement of candidates, the eviction of a landed
+//! publication, the reclaim of a handoff's export record, the release of an import's custody) and
+//! for the node's answer to a collector's condemnation.
 //!
-//! The owners, by path under the store (`objects/<name>`, `roots/<digest>`):
+//! The holders ([`crate::metrics::Holder`]) name paths under a store (`objects/<name>`, `roots/<digest>`):
 //!
 //! - every publication record not evicted: the copies its root binds and the root the store
-//!   keeps for it (a handoff's included, whose record names what its export holds);
+//!   keeps for it (a handoff's included, whose record names what its export holds), and, while
+//!   it owes its send, the chains its encode wrote and what they stand on;
+//! - every root-disk cut not finished: the chain its hold stands on;
 //! - every rootfs head: its own objects and the lower layers its document references;
-//! - the served closure of every artifact row: each object its grants name, and each chain
-//!   document it serves with the layers, generations and state that document names;
+//! - the served closure of every checkpoint, and the one the directory of every VM keeps of what
+//!   its devices serve: each object the grants name, and each chain document with the layers,
+//!   generations and state it names. A run keeps its own, since it may outlive its checkpoint;
+//! - every decoded image: the layers of the chain it is the realization of, which a capture over
+//!   it references by name;
 //! - every import in custody: the names its install linked; and every import's kept entry.
 //!
 //! The names hold in both stores the node serves objects from: the publication store
 //! (`<artifact root>/published`, where encodes and publications write) and the store imports
-//! install into (`<data>/published`). A gathering waits while a publication owes work or a
-//! maintenance job runs (neither names yet what it holds), and stops at a served closure whose
-//! record does not read. A path no owner names is taken; an object taken that no other served
-//! store (the other of the two, a hydration directory) holds goes for good and is forgotten by
-//! the held index.
+//! install into (`<data>/published`).
+//!
+//! The holders are read in an order in which nothing is missed when a name passes from one to the
+//! next: a run before the checkpoint a capture of it leaves, a cut before the head it installs. The
+//! step the other way, a run laid out over a checkpoint that goes, is the asker's to watch
+//! ([`crate::engine::OriginReads`]).
+//!
+//! A reclaim waits while a publication owes work or a maintenance job runs (neither names yet
+//! all it will hold), and stops at a record that does not read; the answer to a condemnation takes
+//! what is named so far, since no object still to be named lies at an origin, and stops at the
+//! same records. A path no holder names is taken; an object taken that no other served store (the
+//! other of the two, a hydration directory) holds goes for good and is forgotten by the held index.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agentrun_artifact_format::{DiskChainDocument, MemoryChainDocument, ObjectName};
 use agentrun_identity::{ArtifactId, ObjectDigest};
@@ -29,7 +42,9 @@ use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
 use crate::engine::Core;
-use crate::error::{Result, StoreSnafu};
+use crate::error::{EngineError, Result, StoreSnafu};
+use crate::metrics::Holder;
+use crate::subsystems::{ServedClosure, chain_documents};
 
 /// What a gathering leaves out: the record whose own names are being taken.
 #[derive(Clone, Copy, Debug)]
@@ -43,6 +58,21 @@ pub(crate) enum Except<'a> {
         attempt: &'a str,
         manifest: ObjectDigest,
     },
+}
+
+/// What the holders of a kind name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Named {
+    pub(crate) holder: Holder,
+    pub(crate) paths: BTreeSet<String>,
+}
+
+/// The holders the records of the node name, each kind once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Holders {
+    pub(crate) named: Vec<Named>,
+    /// Why more names are still to come: a reclaim waits for them.
+    pub(crate) unfinished: Option<String>,
 }
 
 /// The paths the owners name.
@@ -59,6 +89,15 @@ impl Owners {
 
     pub(crate) fn extend(&mut self, paths: impl IntoIterator<Item = String>) {
         self.names.extend(paths);
+    }
+}
+
+/// The error of a holder whose record does not read.
+pub(crate) fn unreadable(who: String, error: &dyn std::fmt::Display) -> EngineError {
+    EngineError::HolderUnreadable {
+        who,
+        reason: error.to_string(),
+        location: snafu::location!(),
     }
 }
 
@@ -88,29 +127,61 @@ pub(crate) fn content_of(path: &str) -> Option<ObjectDigest> {
     }
 }
 
-/// The objects a chain document names, with the document itself.
-fn chain_paths(manifest: &str, document: &ObjectDigest) -> Vec<String> {
+/// The objects a chain document names, with the document itself; none where it does not decode.
+pub(crate) fn chain_paths(manifest: &str, document: &ObjectDigest) -> Option<Vec<String>> {
     let mut paths = vec![object_path(&ObjectName::Content(*document))];
     if let Ok(disk) = DiskChainDocument::decode(manifest.as_bytes()) {
         paths.extend(disk.lowers.iter().map(|layer| object_path(&layer.name)));
-    } else if let Ok(memory) = MemoryChainDocument::decode(manifest.as_bytes()) {
-        paths.push(object_path(&memory.state.name));
-        for generation in &memory.generations {
-            paths.push(object_path(&generation.owned.name));
-            paths.push(object_path(&generation.zero.name));
-            match &generation.data {
-                agentrun_artifact_format::GenerationData::Empty => {}
-                agentrun_artifact_format::GenerationData::Raw { object } => {
-                    paths.push(object_path(&object.name));
-                }
-                agentrun_artifact_format::GenerationData::Zfile { object, index, .. } => {
-                    paths.push(object_path(&object.name));
-                    paths.push(object_path(&index.name));
-                }
+        return Some(paths);
+    }
+    let memory = MemoryChainDocument::decode(manifest.as_bytes()).ok()?;
+    paths.push(object_path(&memory.state.name));
+    for generation in &memory.generations {
+        paths.push(object_path(&generation.owned.name));
+        paths.push(object_path(&generation.zero.name));
+        match &generation.data {
+            agentrun_artifact_format::GenerationData::Empty => {}
+            agentrun_artifact_format::GenerationData::Raw { object } => {
+                paths.push(object_path(&object.name));
+            }
+            agentrun_artifact_format::GenerationData::Zfile { object, index, .. } => {
+                paths.push(object_path(&object.name));
+                paths.push(object_path(&index.name));
             }
         }
     }
-    paths
+    Some(paths)
+}
+
+/// Everything the devices of `closure` may be served from. An error names the document that does
+/// not decode.
+fn closure_paths(closure: &ServedClosure) -> std::result::Result<Vec<String>, ObjectDigest> {
+    let images = closure.images.iter().flat_map(|image| &image.grants);
+    let mut paths: Vec<String> = closure
+        .grants
+        .iter()
+        .chain(images)
+        .map(|grant| format!("{OBJECTS_DIR}/{}", grant.blob))
+        .collect();
+    if let Some(reads) = &closure.image_reads {
+        paths.push(format!("{OBJECTS_DIR}/{}", reads.digest));
+    }
+    if ObjectDigest::parse(&closure.source).is_ok() {
+        paths.push(format!("{ROOTS_DIR}/{}", closure.source));
+    }
+    let disks = closure.disks.iter().map(|disk| &disk.chain);
+    let chains = closure.memory.iter().chain(disks);
+    let documents =
+        chains
+            .map(|chain| (&chain.manifest, chain.document))
+            .chain(closure.images.iter().map(|image| {
+                let digest = ObjectDigest::of_bytes(image.manifest.as_bytes());
+                (&image.manifest, digest)
+            }));
+    for (manifest, document) in documents {
+        paths.extend(chain_paths(manifest, &document).ok_or(document)?);
+    }
+    Ok(paths)
 }
 
 /// What a take removed from the store.
@@ -151,60 +222,71 @@ impl<D: Driver + 'static> Core<D> {
         if !self.ledger.idle() {
             return Ok(Gathered::Waits("a maintenance job runs".to_owned()));
         }
-        let mut owners = Owners::default();
-        let skip = match except {
-            Except::Publication(artifact) => Some(artifact),
-            _ => None,
+        let holders = match self.holders(except) {
+            Ok(holders) => holders,
+            Err(error @ EngineError::HolderUnreadable { .. }) => {
+                return Ok(Gathered::Waits(error.to_string()));
+            }
+            Err(error) => return Err(error),
         };
-        let (published, owed) = crate::entry::publish::publication_owners(self, skip)?;
-        if owed {
-            return Ok(Gathered::Waits("a publication owes work".to_owned()));
+        if let Some(reason) = holders.unfinished {
+            return Ok(Gathered::Waits(reason));
         }
-        owners.extend(published);
+        let mut owners = Owners::default();
+        for named in holders.named {
+            owners.extend(named.paths);
+        }
+        Ok(Gathered::Owners(owners))
+    }
+
+    /// Every holder the node's records name, leaving `except` out. A record that does not read is
+    /// an error that names it: nothing says what it holds.
+    pub(crate) fn holders(&self, except: Except<'_>) -> Result<Holders> {
+        let mut holders = Holders::default();
+        let mut hold = |holder: Holder, paths: BTreeSet<String>| {
+            holders.named.push(Named { holder, paths });
+        };
+        hold(Holder::Run, self.run_paths()?);
+        hold(Holder::Cut, self.cut_paths()?);
         let (heads, artifacts) = self
             .store
             .node()
             .read(|view| Ok((view.rootfs_heads()?, view.artifacts()?)))
             .context(StoreSnafu)?;
-        owners.extend(
-            crate::entry::maintenance::head_names(&heads)
+        hold(
+            Holder::Head,
+            crate::entry::maintenance::head_names(&heads)?
                 .into_iter()
-                .map(|name| format!("{OBJECTS_DIR}/{name}")),
+                .map(|name| format!("{OBJECTS_DIR}/{name}"))
+                .collect(),
         );
+        let mut served = BTreeSet::new();
         for row in &artifacts {
             let Ok(record) = crate::entry::create::checkpoint_of_row(row) else {
                 continue;
             };
-            let served = match crate::subsystems::ServedClosure::read(std::path::Path::new(
-                &record.directory,
-            )) {
-                Ok(Some(served)) => served,
-                Ok(None) => continue,
-                Err(error) => {
-                    return Ok(Gathered::Waits(format!(
-                        "the served closure of {} does not read: {error}",
-                        row.artifact_id
-                    )));
-                }
-            };
-            owners.extend(
-                served
-                    .grants
-                    .iter()
-                    .map(|grant| format!("{OBJECTS_DIR}/{}", grant.blob)),
-            );
-            for chain in served
-                .memory
-                .iter()
-                .chain(served.disks.iter().map(|disk| &disk.chain))
-            {
-                owners.extend(chain_paths(&chain.manifest, &chain.document));
+            let read = ServedClosure::read(Path::new(&record.directory));
+            let who = || format!("the served closure of {}", row.artifact_id);
+            let read = read.map_err(|error| unreadable(who(), &error))?;
+            if let Some(closure) = read {
+                served.extend(closure_paths(&closure).map_err(|document| {
+                    unreadable(who(), &format!("{document} does not decode"))
+                })?);
             }
         }
+        hold(Holder::Checkpoint, served);
+        hold(Holder::Image, self.image_paths()?);
+        let skip = match except {
+            Except::Publication(artifact) => Some(artifact),
+            _ => None,
+        };
+        let (published, owed) = crate::entry::publish::publication_owners(self, skip)?;
+        hold(Holder::Publication, published);
         let (attempt, manifest) = match except {
             Except::Import { attempt, manifest } => (Some(attempt), Some(manifest)),
             _ => (None, None),
         };
+        let mut linked = BTreeSet::new();
         for row in self.custody_rows()? {
             if Some(row.attempt_id.as_str()) == attempt {
                 continue;
@@ -213,21 +295,114 @@ impl<D: Driver + 'static> Core<D> {
                 .body
                 .decode::<crate::entry::custody::CustodyRecord>(crate::entry::custody::TABLE)
             {
-                owners.extend(record.linked);
+                linked.extend(record.linked);
             }
         }
+        hold(Holder::Custody, linked);
         let imports = crate::entry::held::imports_dir(&self.settings.data_dir);
+        let mut kept = BTreeSet::new();
         for (kept_manifest, objects) in crate::entry::held::imported_entries(&imports) {
             if Some(kept_manifest) == manifest {
                 continue;
             }
-            owners.extend(
+            kept.extend(
                 objects
                     .iter()
                     .map(|object| object_path(&ObjectName::Content(*object))),
             );
         }
-        Ok(Gathered::Owners(owners))
+        hold(Holder::Import, kept);
+        if owed {
+            holders.unfinished = Some("a publication owes work".to_owned());
+        }
+        Ok(holders)
+    }
+
+    /// What the devices of the node's VMs are served from.
+    fn run_paths(&self) -> Result<BTreeSet<String>> {
+        let runs = self.assembly.standing_closures();
+        let runs = runs.map_err(|error| unreadable("a VM's served closure".to_owned(), &error))?;
+        let mut paths = BTreeSet::new();
+        for (run, closure) in runs {
+            let named = closure_paths(&closure).map_err(|document| {
+                let who = format!("the served closure of the VM {run}");
+                unreadable(who, &format!("{document} does not decode"))
+            })?;
+            paths.extend(named);
+        }
+        Ok(paths)
+    }
+
+    /// The chain each unfinished root-disk cut's hold stands on.
+    fn cut_paths(&self) -> Result<BTreeSet<String>> {
+        use crate::entry::rootfs_cut::{HeldBase, RootfsRow, phase};
+        let rows = self.store.node().read(|view| {
+            let mut rows = Vec::new();
+            for pending in phase::PENDING {
+                rows.extend(view.rootfs_cuts_in(pending)?);
+            }
+            Ok(rows)
+        });
+        let mut paths = BTreeSet::new();
+        for row in rows
+            .context(StoreSnafu)?
+            .iter()
+            .filter_map(RootfsRow::decode)
+        {
+            let (Some(hold), Some(HeldBase::Chain { document, .. })) =
+                (&row.capture.hold, &row.capture.base)
+            else {
+                continue;
+            };
+            let path = self.hold_root(hold).holds().join(hold).join(document);
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let who = || format!("the disk cut {}", row.operation);
+                    let digest = ObjectDigest::of_bytes(text.as_bytes());
+                    let named = chain_paths(&text, &digest);
+                    paths.extend(
+                        named.ok_or_else(|| {
+                            unreadable(who(), &format!("{digest} does not decode"))
+                        })?,
+                    );
+                }
+                // Its hold went since the row was read: the head it installed names the chain.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(unreadable(
+                        format!("the disk cut {}", row.operation),
+                        &error,
+                    ));
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    /// The layers of each chain whose realization the decoded store holds. A document that does
+    /// not read names nothing here, and nothing for a capture either: it encodes what it would
+    /// have referenced.
+    fn image_paths(&self) -> Result<BTreeSet<String>> {
+        let mut paths = BTreeSet::new();
+        for dir in self.settings.shard_dirs() {
+            let entries = match std::fs::read_dir(dir.join("decoded")) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(unreadable("the decoded store".to_owned(), &error)),
+            };
+            for entry in entries.flatten() {
+                let Some(assembly) = chain_documents::decoded_assembly(&entry.path()) else {
+                    continue;
+                };
+                if let Some(document) = chain_documents::told(&self.settings.data_dir, &assembly) {
+                    paths.insert(object_path(&ObjectName::Content(ObjectDigest::of_bytes(
+                        document.bytes(),
+                    ))));
+                    paths.extend(document.lowers.iter().map(|layer| object_path(&layer.name)));
+                }
+            }
+        }
+        Ok(paths)
     }
 
     /// Takes from the store at `store` each of `paths` no owner names, and forgets for good the

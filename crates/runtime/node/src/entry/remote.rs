@@ -24,9 +24,9 @@ use agentrun_launch::{Refusal, RefusalCode, RefusalSubject};
 use agentrun_node_channel::records::backing::Grant;
 use agentrun_vmm_driver::Driver;
 
+use crate::engine::ObjectRead;
 use crate::engine::{CheckpointRecord, Core, Engine, SNAPSHOT_KIND};
 use crate::entry::capture::{place, prepare_staging, record_checkpoint, remove_checkpoint};
-use crate::entry::condemn::{object_name_of, untrusted};
 use crate::entry::create::load_checkpoint;
 use crate::entry::{CreateOutcome, CreateRequest, RootSet, StartOptions, StartSource};
 use crate::error::{EngineError, Result};
@@ -560,29 +560,20 @@ impl<D: Driver + 'static> Engine<D> {
                 });
             }
         };
-        // A copy an enforced condemnation took is never read: the start asks again and is
-        // handed the artifact's current copies.
-        let keys = remote
-            .files
-            .iter()
-            .map(|file| file.digest.as_str())
-            .chain(
-                disks
-                    .iter()
-                    .filter_map(|disk| disk.base.as_ref().map(|(_, image)| image.digest.as_str())),
-            )
-            .map(object_name_of);
-        let condemned = untrusted(core, keys)?;
-        if let Some(name) = condemned.first() {
-            return Err(EngineError::RemoteRefused {
-                what: "a fetch".to_owned(),
-                reason: format!(
-                    "the copy of {name} the start names is condemned: ask again for the artifact's current copies"
-                ),
-                retryable: true,
-                location: snafu::location!(),
-            });
+        // Everything the start may read, on record until its closure's row is: a copy an enforced
+        // condemnation took is never read (the start asks again and is handed the artifact's
+        // current copies), and one the start reads is claimed by the node's answer.
+        let bases = disks.iter().filter_map(|disk| disk.base.as_ref());
+        let files = remote.files.iter().chain(bases.map(|(_, image)| image));
+        let mut objects: Vec<ObjectRead> =
+            files.map(|file| ObjectRead::of_key(&file.digest)).collect();
+        if let Some(served) = &remote.served {
+            objects.extend(ObjectRead::of_closure(served));
         }
+        if let Some((_, key)) = &remote.image_reads {
+            objects.push(ObjectRead::of_key(key));
+        }
+        let _reading = core.reads.admit(objects)?;
         let documents = disks
             .iter()
             .map(|disk| {
@@ -626,7 +617,7 @@ impl<D: Driver + 'static> Engine<D> {
         let data = core.settings.data_dir.as_path();
         let mut wanted = Vec::with_capacity(remote.files.len());
         for file in &remote.files {
-            let held = held_object(data, object_name_of(&file.digest), file.size);
+            let held = held_object(data, &ObjectRead::of_key(&file.digest).name, file.size);
             let linked = held.is_some_and(|object| {
                 let path = staging.join(&file.name);
                 path.parent()

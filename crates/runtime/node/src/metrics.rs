@@ -91,6 +91,34 @@ pub enum FactPlane {
     Placement,
 }
 
+/// What on the node names an object it may still read. Every kind has its case in the tests of a
+/// condemnation's claims.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "holder")]
+pub enum Holder {
+    /// A publication's record.
+    Publication,
+    /// A root-disk cut that is not finished.
+    Cut,
+    /// A rootfs head.
+    Head,
+    /// A VM that stands on devices of the remote process.
+    Run,
+    /// A checkpoint whose closure the remote process serves.
+    Checkpoint,
+    /// A decoded image.
+    Image,
+    /// An import in custody.
+    Custody,
+    /// An import's kept entry.
+    Import,
+    /// A read of an origin that ran while the answer was gathered: a fetch, a fill, a decode, or
+    /// the whole closure of a start.
+    Read,
+    /// A file of the node's own stores.
+    File,
+}
+
 /// How one round of a sandbox's replica ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "outcome")]
@@ -355,6 +383,11 @@ pub struct EngineMetrics {
     /// Documents of network policies the node did not hold and read, by where from.
     pub network_policy_content_reads_total:
         Counter<PolicyReadSource, { PolicyReadSource::CARDINALITY }>,
+    /// 1 while the node cannot answer a condemnation, since a record of what it holds does not
+    /// read: the collector waits for it, and the log names the record.
+    pub condemnation_holders_unreadable: Gauge,
+    /// The candidates the node claimed, each by the first holder that names it.
+    pub condemnation_claims_total: Counter<Holder, { Holder::CARDINALITY }>,
     /// Collector condemnations the node holds.
     pub condemnations_held: Gauge,
     /// Reads of a copy an enforced condemnation took that the node refused itself.

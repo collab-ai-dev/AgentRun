@@ -113,6 +113,26 @@ fn cut_phase(node: &FakeNode, operation: agentrun_identity::OperationId) -> Stri
     RootfsRow::decode(&stored).unwrap().phase
 }
 
+/// Installs a head over the disk chain `document`, no layer of which is its own.
+pub(crate) fn install_head(node: &FakeNode, document: &[u8]) {
+    let id = node.create();
+    let record = HeadRecord {
+        operation_id: mutation().operation_id.to_string(),
+        document: String::from_utf8(document.to_vec()).unwrap(),
+        objects: Vec::new(),
+        published: None,
+    };
+    let core = &node.engine().core;
+    let execution = core.row(&id).unwrap().record.execution_id.unwrap();
+    let row = record.row(id, execution, 1).unwrap();
+    core.store
+        .node()
+        .write(agentrun_node_store::WriterUse::DiskRecords, |txn| {
+            txn.insert_rootfs_head(&row)
+        })
+        .unwrap();
+}
+
 fn head(node: &FakeNode, sandbox: SandboxId) -> (u64, HeadRecord) {
     let row = node
         .engine()

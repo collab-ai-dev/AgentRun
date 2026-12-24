@@ -14,6 +14,7 @@ mod lanes;
 mod live;
 mod locks;
 mod moves;
+mod origin_reads;
 mod revisions;
 mod stock;
 mod tasks;
@@ -58,6 +59,7 @@ pub use lanes::{Lane, LaneError, LaneKind, Lanes};
 pub use live::{Launch, Live, LiveVm};
 pub use locks::{Access, GateState, RecoveryGate, SandboxGuard, SandboxLocks};
 pub use moves::Moves;
+pub(crate) use origin_reads::{AdmittedReads, ObjectRead, OriginRead, OriginReads, Untrusted};
 pub(crate) use stock::{BuildGuard, Pick};
 pub use stock::{StockClaim, StockCount, StockView, WarmStock};
 pub use unrecorded::{UnrecordedKill, UnrecordedKills};
@@ -304,6 +306,10 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) ledger: crate::ledger::MaintenanceLedger,
     /// The shards the templates being decoded are homed in.
     pub(crate) homes: crate::entry::home::TemplateHomes,
+    /// What the node reads from its origin now, and what it may read there no more.
+    pub(crate) reads: Arc<crate::engine::OriginReads>,
+    /// One condemnation is held or let go at a time.
+    pub(crate) condemning: Mutex<()>,
     /// The condemnations the node database holds.
     pub(crate) condemnations: std::sync::atomic::AtomicU64,
 }
@@ -414,8 +420,14 @@ impl<D: Driver + 'static> Engine<D> {
             .set(i64::try_from(settings.max_concurrent_restores).unwrap_or(i64::MAX));
         let (drain, condemnations) = store
             .node()
-            .read(|view| Ok((view.operator_drain()?, view.condemnations()?.len())))
+            .read(|view| Ok((view.operator_drain()?, view.condemnations()?)))
             .context(StoreSnafu)?;
+        let reads = Arc::new(crate::engine::OriginReads::default());
+        reads.distrust(crate::entry::condemn::untrusted_of(&condemnations));
+        let remote = Arc::new(crate::engine::AdmittedReads {
+            inner: remote,
+            reads: Arc::clone(&reads),
+        });
         let fence = AdmissionFence::new();
         fence.close(FenceReason::Recovering);
         if drain.is_some() {
@@ -514,8 +526,10 @@ impl<D: Driver + 'static> Engine<D> {
             locks: SandboxLocks::new(),
             attempts: Arc::new(Attempts::new()),
             live: Live::default(),
+            reads,
+            condemning: Mutex::new(()),
             condemnations: std::sync::atomic::AtomicU64::new(
-                u64::try_from(condemnations).unwrap_or(u64::MAX),
+                u64::try_from(condemnations.len()).unwrap_or(u64::MAX),
             ),
         };
         Ok(Engine {

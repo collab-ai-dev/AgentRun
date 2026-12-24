@@ -3692,6 +3692,45 @@ impl StartAssembly for LocalAssembly {
             .unwrap_or_default()
     }
 
+    fn standing_closures(&self) -> Result<Vec<(String, ServedClosure)>, BoxError> {
+        let mut seen = std::collections::HashSet::new();
+        let mut closures = Vec::new();
+        for root in self.shards.roots() {
+            let vms = root.vms();
+            let entries = match fs::read_dir(&vms) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error("read the VM directories", &vms)(error)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(io_error("read the VM directories", &vms))?;
+                // A run's name is a link to the directory of the process it took.
+                if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                    continue;
+                }
+                let path = entry.path().join(SERVED_CLOSURE);
+                let bytes = match fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(io_error("read a VM's served record", &path)(error)),
+                };
+                // The runs of one checkpoint stand on one closure.
+                if !seen.insert(agentrun_identity::ObjectDigest::of_bytes(&bytes)) {
+                    continue;
+                }
+                let closure = serde_json::from_slice(&bytes).map_err(|error| {
+                    boxed(EngineError::HolderUnreadable {
+                        who: format!("the served record {}", path.display()),
+                        reason: error.to_string(),
+                        location: snafu::location!(),
+                    })
+                })?;
+                closures.push((entry.file_name().to_string_lossy().into_owned(), closure));
+            }
+        }
+        Ok(closures)
+    }
+
     fn record_over(&self, sandbox: SandboxId, closure: Option<ServedClosure>) {
         let mut recording = self.recording.lock();
         match closure {

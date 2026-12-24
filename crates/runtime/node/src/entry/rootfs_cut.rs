@@ -893,4 +893,4 @@ pub(crate) fn abandon<D: Driver + 'static>(core: &Core<D>, row: &mut RootfsRow, 
 
 #[cfg(test)]
 #[path = "rootfs_cut.test.rs"]
-mod tests;
+pub(crate) mod tests;

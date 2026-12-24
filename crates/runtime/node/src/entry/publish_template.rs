@@ -49,7 +49,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use snafu::ResultExt;
 
-use crate::engine::{Access, Core, Engine, ErrorRecord, OperationRequest, applied, begin, failed};
+use crate::engine::{
+    Access, Core, Engine, ErrorRecord, ObjectRead, OperationRequest, OriginRead, applied, begin,
+    failed,
+};
 use crate::entry::registered::{RegisteredRoot, decoded_path};
 use crate::entry::rootfs_cut::read_descriptor;
 use crate::entry::{Command, Mutation, check_accepts, check_run, live_row};
@@ -204,6 +207,9 @@ struct PinnedCut {
     pin: Option<Pin>,
     plan: LayerPlan,
     size: u64,
+    /// The chain of the served device the encode reads, which may outlive the sandbox it was cut
+    /// from.
+    reading: Option<OriginRead>,
 }
 
 impl Drop for PinnedCut {
@@ -656,6 +662,7 @@ impl<D: Driver + 'static> Engine<D> {
             },
             size: 0,
             pin: Some(pin),
+            reading: None,
         };
         let chain = DiskChain::from_head(dir, &head).context(ChainSnafu {
             what: "walk the cut's chain",
@@ -701,9 +708,16 @@ impl<D: Driver + 'static> Engine<D> {
                 })?;
                 pin.dir().join(&base)
             }
-            None => pin.keep_device(dir, &base).context(ChainSnafu {
-                what: "keep the cut's served device",
-            })?,
+            None => {
+                let descriptor = read_descriptor(&dir.join(&base))?;
+                let chain = chain_documents::told(&core.settings.data_dir, &descriptor.content);
+                let layers = chain.iter().flat_map(|chain| &chain.lowers);
+                let objects = layers.map(|layer| ObjectRead::of_key(&layer.name.to_string()));
+                pinned.reading = Some(core.reads.admit(objects.collect())?);
+                pin.keep_device(dir, &base).context(ChainSnafu {
+                    what: "keep the cut's served device",
+                })?
+            }
         };
         pinned.size = chain.size();
         Ok(pinned)

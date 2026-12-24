@@ -101,16 +101,44 @@ them moves it `purged`; a collector that gives up a condemnation moves `purging`
 
 ### On the node
 
-A node claims every candidate it may still read or name: a live sandbox's chains, a checkpoint it sealed, a publication it
-has not finished, a restore it is starting. It gathers the claims **without holding its gate**, so a large node does not stall
-its restores while it walks its sandboxes: the condemnation is *pending* for the whole walk, every restore admitted meanwhile
-pins what it will read (a checkpoint's memory and disk chains as named, expanded to object keys only when something needs the
-keys), a pin released meanwhile is remembered, and all of them are claimed when the answer is fixed. From the answer on, the
-node trusts no candidate it did not claim: a publication that would send one waits a turn, and a restore that would read one
-reads the current copy instead ([D-2](../decisions/register.md#deviations-from-sandbox-lab)). Candidates of an `enforce`
-condemnation are untrusted; those of an `observe` one only counted. While the node holds no condemnation, a restore's admission
-costs one lock and one insert and reads no document. The node reports condemnations held, condemned reads refused, condemned
-sends held and condemned copies touched; enforcement waits for the last to stay at zero.
+A node claims every candidate, by its key and whatever its copies, that any of its holders names. One list of holders serves the
+claims and every reclaim of the node's own stores ([Node-side collection](#node-side-collection)):
+
+| Holder | What it names |
+|---|---|
+| `run` | The closure a VM's devices are served from: every copy its root grants, and what each chain document of its memory, its disks and its images names. The VM's directory keeps it, so a guest keeps its claim when its checkpoint is released and when the daemon restarts |
+| `checkpoint` | The same closure of every checkpoint the node keeps |
+| `cut` | The chain a root-disk cut's hold stands on, until its head is installed |
+| `head` | A rootfs head's objects and the layers below them |
+| `image` | The layers of the chain a decoded image is the realization of, which a capture over it references by name |
+| `publication` | The copies a publication's root binds, its root, and the chains an encode wrote that a send still owes |
+| `custody`, `import` | What an import from a peer installed |
+| `read` | Everything a read of an origin asks for, while it runs: a fetch, a fill, a decode; a start's whole closure, from before its first read until its checkpoint is on record |
+| `file` | An object, a root or a decoded image among the files of the node's own stores |
+
+`agentrun_condemnation_claims_total{holder}` counts the claims by the first holder that names each. A case in the node's tests gives
+the node one of each and nothing else.
+
+The node gathers the claims **without holding its gate or a sandbox's lock**, so a large node does not stall its restores while it
+walks. The condemnation is *pending* for the whole walk: the reads under way when it began and every read admitted since are
+remembered in it, also those that end meanwhile, and all of them are claimed when the answer is fixed. The walk reads the holders in
+an order in which nothing is missed when a name passes from one to the next (a run before the checkpoint its capture leaves).
+
+**A holder whose record does not read ends the answer with an error that names it.** It is never taken for "no claim": the node
+holds no condemnation then, the collector waits, and `agentrun_condemnation_holders_unreadable` is 1 until the record is mended.
+
+From the answer on, the copies of a candidate the node did not claim are **untrusted**. Every read the node makes of an origin passes
+one check, whoever asks it, and is judged by the copies it names, those only a device would read included: a start that names a
+condemned copy is refused, retryably, and asks for the artifact's current copies; a start that names another copy of the same object
+runs. Candidates of an `enforce` condemnation are refused; those of an `observe` one only counted. With no condemnation a read costs one
+lock and one insert, and the restore of a checkpoint the node holds reads no document for it.
+
+A condemnation that was **decided before the node had it**, which a registration's answer carries, is held with no claims: the copies
+are being deleted, and a claim would only make the node trust one. A condemnation the node holds that does not read trusts no copy at
+all until it is purged.
+
+The node reports condemnations held, condemned reads refused and condemned copies touched; enforcement waits for the last to stay at
+zero.
 
 ## Fenced delete
 
@@ -177,10 +205,8 @@ non-blocking across its encode and its metadata commit; reclamation takes it exc
 contention. Reclamation also runs only while the maintenance ledger is idle and no other collection runs. The lifecycle sweep
 records the objects of the encode caches (`.delta-layers`, `.disk-folds`) as candidates, takes the candidates recorded more than
 an hour ago, deletes each one no owner names, and prunes cache entries older than that hour. An unfinished cut does not block
-the pass. The owners are one list, shared with what the node claims to a collector: the disk chains of artifact rows and of
-sandbox checkpoint rows, the chain of the device each unchained snapshot stands on, every unfinished cut's retained manifest,
-every rootfs head, every registered template's chain and the images beneath it, every retained device incarnation's source (an
-unreadable record stops the pass), and retained publication metadata and peer-export records. Removal deletes the object, its
+the pass. The owners are the holders of the table [above](#on-the-node) that keep a record, and a record that does not read stops
+the pass. Removal deletes the object, its
 `rootfs_objects` row and exactly those entries of the peer inventory; an object is never typed by its file name.
 
 A deleted snapshot's origin node is told once. After the control store moves the record `deleting`, the API server asks the node

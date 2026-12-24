@@ -1951,8 +1951,9 @@ pub(crate) fn orphan_exports<D: Driver + 'static>(core: &Core<D>) -> Result<Vec<
 
 /// The paths, under the publication store, the node's publication records hold, but `skip`'s:
 /// `objects/<name>` of every copy a root binds and `roots/<digest>` of the root the store keeps
-/// for the artifact (a handoff's included); and whether a job still owes work, whose objects no
-/// record names yet.
+/// for the artifact (a handoff's included); each chain an encode wrote that a send still owes,
+/// with the layers of other publications it stands on; and whether a job still owes work, whose
+/// objects no record names yet.
 pub(crate) fn publication_owners<D: Driver + 'static>(
     core: &Core<D>,
     skip: Option<ArtifactId>,
@@ -1996,8 +1997,36 @@ pub(crate) fn publication_owners<D: Driver + 'static>(
                 .chain(kept)
                 .map(|root| crate::entry::owners::root_path(&root)),
         );
+        if let Some(content) = &job.record.encoded
+            && JobPhase::OWED.contains(&job.phase)
+        {
+            for chain in content.memory_chain.iter().chain(&content.rootfs_chain) {
+                let document = agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes());
+                names.extend(encoded_chain(&published, job.artifact_id, &document)?);
+            }
+        }
     }
     Ok((names, owed))
+}
+
+/// What the chain document `document`, which the encode of `artifact` left in the publication
+/// store at `published`, names. A document that is gone went with its publication.
+fn encoded_chain(
+    published: &std::path::Path,
+    artifact: ArtifactId,
+    document: &agentrun_identity::ObjectDigest,
+) -> Result<Vec<String>> {
+    use crate::entry::owners::{chain_paths, object_path, unreadable};
+    let path = published.join(object_path(&agentrun_artifact_format::ObjectName::Content(
+        *document,
+    )));
+    let who = || format!("the publication of {artifact}");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => chain_paths(&text, document)
+            .ok_or_else(|| unreadable(who(), &format!("{document} does not decode"))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(unreadable(who(), &error)),
+    }
 }
 
 /// Learns the manifest of every row published, readied or not, as held; answers how many rows
