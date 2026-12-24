@@ -124,6 +124,33 @@ answers. Two settings change what a run measures:
   and 3 by default, as the scheduling bench measures it. Larger times let queues grow in a replica; with zeros an engine is
   infinitely fast.
 
+Three searches need no cell. `restore-workload` lives archived sandboxes on three nodes over the store's transactions and the rule by which a
+pending restore ends: confirms are lost, restores arrive late, nodes fall silent or start again, and the settler reads, asks and writes at
+different moments. No two nodes may hold a run of one sandbox at an accepted tenancy, and no anchor may go back to its archive while its target
+holds the run. The node in it is a model; three defects planted in that model are each found within 256 seeds. A search over many seeds is run in parts:
+
+```sh
+agentrun-sim --workload restore-workload --seeds 0..1000 --only-failures
+```
+
+A run of the whole cell that breaks an invariant is made small before anyone reads it. `--reduce DIR` takes away nodes, replicas, tenants, load,
+message loss and faults, one at a time, and keeps what still breaks the same invariant under one of the twenty seeds of its block; a run draws everything from
+one stream, so a smaller run may need another seed. It writes the run that is left as a file, which `--run FILE` replays, and the lines of its
+trace that name the violation's sandbox, creates, node or tenant. The time a run settles in is never cut: a create that had no time to end would look
+like a lost one.
+
+```sh
+agentrun-sim --workload churn-workload --seed 7 --reduce /tmp/reduced
+agentrun-sim --run /tmp/reduced/churn-workload-7.json --trace
+```
+
+`mobility-workload` does the same for handoffs, replicas and host loss, and `cell-workload` for the features of a cell. Every kind of invariant that a
+run of the whole cell checks has a test that plants its defect.
+
+A counter of the approximate quota is checked in both directions: a tenant's sandboxes stay within its limit and margin, and after each reconcile its
+counter holds no more than the sandboxes that lived when the rosters were read and the charges taken since. A kill gives its charge back in a run as
+the API server does.
+
 A run ends with no charge, no operation older than 10 minutes and no room of an ended offer. An attempt whose
 replica crashed before its silent node spoke again is counted, not refused: its sandbox lives until its TTL
 ([lifecycle/create.md](../lifecycle/create.md#charge)).

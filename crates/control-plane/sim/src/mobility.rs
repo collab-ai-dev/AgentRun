@@ -267,6 +267,14 @@ pub(crate) fn artifact(artifact_id: &str, pause: Uuid, seed: &str) -> Result<Val
     }))
 }
 
+/// What each side of a handoff sends to decide it.
+struct HandoffRequests {
+    migration: Uuid,
+    commit: StoreHandoffCommit,
+    abandon: StoreArchiveAbandon,
+    fail: MigrationFailureRequest,
+}
+
 /// One run of the mobility workload.
 struct Run {
     store: SimStore,
@@ -290,6 +298,17 @@ impl Run {
     fn fresh(&mut self) -> Uuid {
         self.next += 1;
         uuid(self.next)
+    }
+
+    /// The ID of a new sandbox of node `source`.
+    fn born(&mut self, source: usize) -> Result<String> {
+        let refused = |reason: String| SimError::Config {
+            reason,
+            location: snafu::location!(),
+        };
+        let tag = NodeTag::parse(&self.tags[source]).map_err(|e| refused(e.to_string()))?;
+        let tenant = TenantId::parse(TENANT).map_err(|e| refused(e.to_string()))?;
+        Ok(SandboxId::from_uuid(tenant, self.fresh(), tag).to_string())
     }
 
     fn violate(&mut self, what: String) {
@@ -413,15 +432,15 @@ impl Run {
         Ok(())
     }
 
-    /// A handoff of `sandbox` from `source` at `tenancy`, its commit racing an abandon, a lost
-    /// answer or an abort. Answers the decision: `Some(target)` where the commit applied.
-    fn handoff(
+    /// Opens a migration of `sandbox` from `source` to `target`, and answers what each side sends
+    /// to decide it.
+    fn handoff_requests(
         &mut self,
         sandbox: &str,
         source: usize,
+        target: usize,
         tenancy: u64,
-    ) -> Result<Option<(usize, Uuid)>> {
-        let target = (source + 1 + usize::try_from(self.rng.below(2)).unwrap_or(0)) % 3;
+    ) -> Result<HandoffRequests> {
         let migration = self.fresh();
         let create: OperationCreateRequest = decode(json!({
             "operation_id": migration.to_string(),
@@ -491,12 +510,35 @@ impl Run {
                 "commit_not_after": body.request.commit.commit_not_after
             }
         }))?;
-        let fail = MigrationFailureRequest {
-            caller: None,
-            reason: agentrun_internal_api::models::MigrationReason::Aborted,
-            outcome: None,
-            message: "aborted".to_owned(),
-        };
+        Ok(HandoffRequests {
+            migration,
+            commit: body,
+            abandon,
+            fail: MigrationFailureRequest {
+                caller: None,
+                reason: agentrun_internal_api::models::MigrationReason::Aborted,
+                outcome: None,
+                message: "aborted".to_owned(),
+            },
+        })
+    }
+
+    /// A handoff of `sandbox` from `source` at `tenancy`, its commit racing an abandon, a lost
+    /// answer or an abort. Answers the decision: `Some(target)` where the commit applied.
+    fn handoff(
+        &mut self,
+        sandbox: &str,
+        source: usize,
+        tenancy: u64,
+    ) -> Result<Option<(usize, Uuid)>> {
+        let target = (source + 1 + usize::try_from(self.rng.below(2)).unwrap_or(0)) % 3;
+        let HandoffRequests {
+            migration,
+            commit: body,
+            abandon,
+            fail,
+            ..
+        } = self.handoff_requests(sandbox, source, target, tenancy)?;
         let commit_once = |run: &Self| {
             run.store
                 .direct(Access::Write, &|tx| archives::handoff(tx, &body))
@@ -835,8 +877,8 @@ impl Run {
     }
 }
 
-/// Runs the mobility workload of `sandboxes` sandboxes under `seed`.
-pub fn run(seed: u64, sandboxes: usize) -> Result<MobilityReport> {
+/// A cell of three nodes and one tenant, with no sandbox.
+fn open(seed: u64) -> Result<Run> {
     let clock = SimClock::new();
     clock.advance_to(UnixMs(START_MS));
     let mut rng = SimRng::new(seed);
@@ -877,7 +919,7 @@ pub fn run(seed: u64, sandboxes: usize) -> Result<MobilityReport> {
                 location: snafu::location!(),
             })?;
     }
-    let mut run = Run {
+    Ok(Run {
         store,
         clock,
         rng,
@@ -888,15 +930,16 @@ pub fn run(seed: u64, sandboxes: usize) -> Result<MobilityReport> {
             ..MobilityReport::default()
         },
         next: 0,
-    };
+    })
+}
+
+/// Runs the mobility workload of `sandboxes` sandboxes under `seed`.
+pub fn run(seed: u64, sandboxes: usize) -> Result<MobilityReport> {
+    let mut run = open(seed)?;
     let mut protected: Vec<(String, u64, usize)> = Vec::new();
     for s in 0..sandboxes {
         let source = s % 3;
-        let tag = NodeTag::parse(&run.tags[source]).map_err(|error| SimError::Config {
-            reason: error.to_string(),
-            location: snafu::location!(),
-        })?;
-        let sandbox = SandboxId::from_uuid(tenant, run.fresh(), tag).to_string();
+        let sandbox = run.born(source)?;
         let rounds = 1 + run.rng.below(4);
         let source_key = run.nodes[source].clone();
         run.replica_rounds(&sandbox, &source_key, 0, rounds)?;

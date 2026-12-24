@@ -24,6 +24,10 @@
 //!   handoffs, replicas and host loss; and the cell's features (archived resume, fork across
 //!   nodes, snapshot and rollback, templates and their distribution, warm stock with frozen
 //!   takes, copies, policy synchronization and live updates, template publication).
+//! - [`restore`]: archived resumes whose confirm is lost, against the production store and the
+//!   production rule of how a pending restore ends: the search for a second owner.
+//! - [`schedules`]: every order of the steps of a few actors, for a protocol short enough to be
+//!   walked whole.
 //! - [`invariants`] and [`report`]: what every step checks (no sandbox placed twice, quota within
 //!   its margin, the fair order and maximum share, every create resolved, one tenure holder per
 //!   fence, no tombstone silence alone wrote), and what a run reports.
@@ -44,9 +48,12 @@ pub mod mobility;
 pub mod net;
 pub mod node;
 pub mod quota;
+pub mod reduce;
 pub mod replica;
 pub mod report;
+pub mod restore;
 pub mod rng;
+pub mod schedules;
 pub mod sim;
 pub mod store;
 pub mod time;

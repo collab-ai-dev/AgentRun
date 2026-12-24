@@ -112,7 +112,8 @@ impl FailureClass {
 }
 
 /// How a node that fails every create does so.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NodeFailure {
     /// It refuses each at once: its disk is full, a helper of it died.
     Refuses,

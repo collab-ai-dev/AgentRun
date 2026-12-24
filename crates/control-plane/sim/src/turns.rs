@@ -3,7 +3,7 @@
 use agentrun_cp_placement::client::CallOutcome;
 use agentrun_cp_placement::engine::{DispatchResult, Effect};
 use agentrun_identity::OperationId;
-use agentrun_scheduling::NodeKey;
+use agentrun_scheduling::{NodeKey, Pressure};
 
 use crate::error::Result;
 use crate::event::Event;
@@ -93,6 +93,7 @@ impl Simulation {
             match &effect {
                 Effect::TryCreate { operation, .. } | Effect::Tickets { operation, .. } => {
                     granted.push(*operation);
+                    self.read_pressure(r, *operation);
                 }
                 _ => {}
             }
@@ -105,6 +106,19 @@ impl Simulation {
             self.wake(r);
         }
         Ok(())
+    }
+
+    /// Counts the pressure that replica `r` reads as it sends `operation` on.
+    fn read_pressure(&mut self, r: usize, operation: OperationId) {
+        let Some(create) = self.creates.get(&operation) else {
+            return;
+        };
+        let name = match self.replicas[r].engine().pressure(&create.request) {
+            Pressure::Low => "low",
+            Pressure::Suspect => "suspect",
+            Pressure::High => "high",
+        };
+        *self.stats.pressure_readings.entry(name).or_default() += 1;
     }
 
     fn carry_out(&mut self, r: usize, effect: Effect) {

@@ -19,6 +19,7 @@ agentrun-allocator.workspace = true
 agentrun-cp-admin.workspace = true
 agentrun-cp-derived.workspace = true
 agentrun-cp-placement.workspace = true
+agentrun-cp-rules.workspace = true
 agentrun-cp-store.workspace = true
 agentrun-domain.workspace = true
 agentrun-error.workspace = true

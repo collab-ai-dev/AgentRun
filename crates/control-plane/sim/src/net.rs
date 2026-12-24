@@ -274,13 +274,16 @@ impl Simulation {
                     ..
                 },
                 CallReply::Create(reply),
-            ) => self.redeemed(
-                replica,
-                operation,
-                dispatch,
-                offer,
-                CallOutcome::Answered(*reply),
-            ),
+            ) => {
+                self.stats.offers_redeemed += 1;
+                self.redeemed(
+                    replica,
+                    operation,
+                    dispatch,
+                    offer,
+                    CallOutcome::Answered(*reply),
+                );
+            }
             (CallKind::Query { replica, operation }, CallReply::Query(answer)) => self
                 .engine_hears(
                     replica,
@@ -307,6 +310,9 @@ impl Simulation {
             }
             (CallKind::Kill { sandbox }, CallReply::Killed) => {
                 self.killing.remove(&sandbox);
+                if self.returning.remove(&sandbox) {
+                    self.kill_returned(sandbox);
+                }
             }
             _ => {}
         }
@@ -876,6 +882,10 @@ impl Simulation {
                 continue;
             };
             let state = reporter.change(&report, &self.catalog);
+            if self.replica_misses(r) {
+                self.stats.states_missed += 1;
+                continue;
+            }
             let generation = self.replicas[r].generation;
             self.stream_send(
                 n,

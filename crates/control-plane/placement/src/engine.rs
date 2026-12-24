@@ -1014,6 +1014,11 @@ impl PlacementEngine {
         self.operations.get(&operation).map(|op| op.state)
     }
 
+    /// The pressure this replica reads for creates of `shape`.
+    pub fn pressure(&self, shape: &ResourceVector) -> Pressure {
+        self.acquisition.pressure(shape)
+    }
+
     /// How many operations the engine holds.
     pub fn operations(&self) -> usize {
         self.operations.len()

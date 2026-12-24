@@ -290,6 +290,12 @@ impl SimStore {
             .ok()
     }
 
+    /// Adds a tombstone that no reap wrote.
+    #[cfg(test)]
+    pub(crate) fn plant_tombstone(&self, tombstone: Tombstone) {
+        self.inner.log.lock().tombstones.push(tombstone);
+    }
+
     /// The clock the store reads.
     pub fn clock(&self) -> &SimClock {
         &self.inner.clock

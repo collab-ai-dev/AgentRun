@@ -4,6 +4,7 @@
 //! |---|---|
 //! | No sandbox placed twice | a sandbox ID is admitted while it lives, given to two creates, or a create is answered twice; a create keeps a second running sandbox past the grace a stray's kill needs |
 //! | Quota within its margin | a tenant's sandboxes on live nodes, less those no reconcile could count, exceed its limit plus its margin |
+//! | No quota held for nothing | after a reconcile a tenant's counter holds more than the sandboxes that lived when the rosters were read and the charges taken since: its creates would be refused for sandboxes nobody has; or no reconcile was written although every fault healed |
 //! | Fair share within the policy | a replica's filed order decides other than the decision that compares every tenant; a grant takes a tenant past its maximum share |
 //! | Every create resolved | a create is not answered by its timeout; a refused create leaves a running sandbox past the grace; an ambiguous answer omits a sandbox its create left |
 //! | One tenure holder | two admin workers hold the cell tenure at one fence |
@@ -29,6 +30,12 @@ pub const CHARGE_GRACE_MS: u64 = 20_000;
 /// How long after a create's last moment an engine may hold its operation: it forgets one ten
 /// minutes after its end, at its next look.
 pub const OPERATION_LIFE_MS: u64 = 601_000;
+/// How old the rosters are at most that a reconcile counted: a node counts until three beats after
+/// its last word.
+pub const COUNTED_AGE_MS: u64 = 5_000;
+/// How long after every fault healed a reconcile may take: the tenure of a holder that died runs
+/// out, another worker takes it and hears the nodes, and one interval passes.
+pub const RECONCILE_LATE_MS: u64 = 60_000;
 /// How far past its timeout a caller may wait for its answer.
 pub const ANSWER_SLACK_MS: u64 = 50;
 
@@ -39,6 +46,8 @@ pub enum ViolationKind {
     PlacedTwice,
     /// A tenant went above its quota beyond the margin.
     Quota,
+    /// A tenant's counter held charges for sandboxes nobody has, or nobody corrected it.
+    QuotaCounter,
     /// A decision broke the fair order or a tenant's maximum share.
     Fairness,
     /// A create was not resolved as placed, refused with its code, or ambiguous with its IDs.
@@ -61,6 +70,7 @@ impl ViolationKind {
         match self {
             ViolationKind::PlacedTwice => "placed-twice",
             ViolationKind::Quota => "quota",
+            ViolationKind::QuotaCounter => "quota-counter",
             ViolationKind::Fairness => "fairness",
             ViolationKind::Unresolved => "unresolved",
             ViolationKind::Orphan => "orphan",
@@ -90,6 +100,9 @@ pub struct Counted {
     pub at: Option<UnixMs>,
     /// The sandboxes the live rosters it read held.
     pub sandboxes: BTreeSet<SandboxId>,
+    /// The charges that went back since for sandboxes it did not count: each lowered a counter
+    /// that no longer held it.
+    pub returned: BTreeMap<TenantId, u64>,
 }
 
 /// The state of the incremental checks.
@@ -174,6 +187,7 @@ impl Simulation {
     /// The checks of a run's end, once every fault healed and the creates settled.
     pub(crate) fn check_end(&mut self) {
         self.check_answers();
+        self.check_reconciled();
         let now = self.clock.now();
         let unanswered: Vec<OperationId> = self
             .creates
@@ -345,6 +359,7 @@ impl Simulation {
         self.checks.reconciles = entries.len();
         for entry in fresh.into_iter().filter(|e| e.applied) {
             let now_ms = self.clock.now_i64();
+            self.check_counters(UnixMs(u64::try_from(entry.at_ms).unwrap_or(0)));
             let holder = self
                 .admins
                 .iter()
@@ -365,16 +380,105 @@ impl Simulation {
             self.checks.counted = Counted {
                 at: Some(UnixMs(u64::try_from(entry.at_ms).unwrap_or(0))),
                 sandboxes,
+                returned: BTreeMap::new(),
             };
             self.stats.reconciles += 1;
             self.checks.dirty = true;
         }
     }
 
+    /// A charge of `operation` went back to its tenant's counter, for `sandbox` where it had one.
+    /// A reconcile that did not count the charge lowered the counter already.
+    pub(crate) fn returned_past_the_count(
+        &mut self,
+        tenant: TenantId,
+        operation: OperationId,
+        sandbox: Option<SandboxId>,
+    ) {
+        let counted = &mut self.checks.counted;
+        let taken_at = self.creates.get(&operation).and_then(|r| r.acquired_at);
+        let before = match (taken_at, counted.at) {
+            (Some(taken), Some(at)) => taken <= at,
+            // A run that took no charge gives one back all the same.
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        if before && !sandbox.is_some_and(|id| counted.sandboxes.contains(&id)) {
+            *counted.returned.entry(tenant).or_default() += 1;
+        }
+    }
+
+    /// No counter holds a charge for nothing: the reconcile of `at` wrote what the rosters showed,
+    /// so each counter holds at most the sandboxes that lived shortly before it or since, and the
+    /// charges of creates that have none yet.
+    fn check_counters(&mut self, at: UnixMs) {
+        let now = self.clock.now();
+        let since = UnixMs(at.0.saturating_sub(COUNTED_AGE_MS));
+        let mut held: BTreeMap<TenantId, u64> = BTreeMap::new();
+        let mut started: BTreeSet<OperationId> = BTreeSet::new();
+        for life in self.lives.values() {
+            if life.ended.is_none_or(|(ended, _)| ended >= since)
+                && self.up_within(life.node, since.0, now.0)
+            {
+                *held.entry(life.tenant).or_default() += 1;
+                started.insert(life.operation);
+            }
+        }
+        for create in self.creates.values() {
+            let taken = create.acquired_at.is_some_and(|taken| taken >= since);
+            if taken && !started.contains(&create.operation) {
+                *held.entry(create.tenant).or_default() += 1;
+            }
+        }
+        let mut found = Vec::new();
+        for tenant in &self.tenants {
+            if tenant.quota.mode != QuotaMode::Approx {
+                continue;
+            }
+            let key = self.quota.key(tenant.id.as_str());
+            let used = self.derived.quota(&key).map_or(0, |counter| counter.used);
+            self.stats.quota_counters_checked += 1;
+            let most = held.get(&tenant.id).copied().unwrap_or(0);
+            if used > most {
+                found.push(format!(
+                    "the counter of tenant {} holds {used} charges after a reconcile, and at most {most} sandboxes and creates were there to count",
+                    tenant.id
+                ));
+            }
+        }
+        for detail in found {
+            self.violate(ViolationKind::QuotaCounter, detail);
+        }
+    }
+
+    /// Every fault healed long enough ago: a reconcile was written since.
+    fn check_reconciled(&mut self) {
+        let counts = (self.tenants.iter()).any(|t| t.quota.mode == QuotaMode::Approx);
+        let now = self.clock.now();
+        let healed = now.since(self.load_end);
+        if !counts || self.admins.is_empty() || healed < RECONCILE_LATE_MS {
+            return;
+        }
+        let last = self.quota_log.last_applied().map(|r| r.at_ms).unwrap_or(0);
+        let last = UnixMs(u64::try_from(last).unwrap_or(0));
+        if last < self.load_end {
+            self.violate(
+                ViolationKind::QuotaCounter,
+                format!(
+                    "no quota reconcile was written in the {healed} ms since every fault healed"
+                ),
+            );
+            return;
+        }
+        self.check_counters(last);
+    }
+
     /// No tenant above its quota beyond the margin. A tenant's count is its sandboxes on live
     /// nodes; the sandboxes no reconcile could count are excused: those its last reconcile did not
     /// see although their charge was taken before it (on a node the reconcile did not hear from,
-    /// or not yet on any roster), and those a replica admitted from its local bucket.
+    /// or not yet on any roster), those a replica admitted from its local bucket, and those that
+    /// took the place of a charge which went back twice: by a reconcile that did not count it any
+    /// more, and by its own return after that.
     fn check_quota(&mut self) {
         let mut counts: BTreeMap<TenantId, (u64, u64)> = BTreeMap::new();
         let counted_at = self.checks.counted.at;
@@ -404,6 +508,8 @@ impl Simulation {
                 continue;
             }
             let (count, excused) = counts.get(&tenant.id).copied().unwrap_or_default();
+            let returned = &self.checks.counted.returned;
+            let excused = excused + returned.get(&tenant.id).copied().unwrap_or(0);
             self.checks.quota_excused = self.checks.quota_excused.max(excused);
             let bound = tenant.quota.bound();
             if count > bound {
@@ -665,7 +771,8 @@ impl Simulation {
     }
 
     /// A node admitted a create of `tenant`.
-    pub(crate) fn admitted(&mut self, _node: usize, tenant: TenantId) {
+    pub(crate) fn admitted(&mut self, node: usize, tenant: TenantId) {
+        *self.stats.admitted_by_node.entry(node).or_default() += 1;
         *self.stats.admitted_by_tenant.entry(tenant).or_default() += 1;
         self.checks.dirty = true;
     }

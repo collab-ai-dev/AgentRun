@@ -46,7 +46,7 @@ impl QuotaLog {
             .cloned()
     }
 
-    fn record(&self, reconcile: Reconcile) {
+    pub(crate) fn record(&self, reconcile: Reconcile) {
         self.entries.lock().push(reconcile);
     }
 }

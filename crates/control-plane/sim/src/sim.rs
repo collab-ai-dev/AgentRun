@@ -37,7 +37,7 @@ use crate::replica::Replica;
 use crate::report::{FairnessSampler, Report, Stats};
 use crate::store::{SimStore, StoreFaults};
 use crate::time::SimClock;
-use crate::workload::{Arrivals, Episodes, SimConfig, TenantPlan, Workload};
+use crate::workload::{Arrivals, Episodes, Scripted, SimConfig, TenantPlan, Workload};
 
 /// The beat every simulated node states, in seconds: that of a real one.
 pub const BEAT_SECS: u64 = agentrun_domain::NODE_BEAT.as_secs();
@@ -184,10 +184,14 @@ pub struct Simulation {
     /// TTL.
     pub(crate) unsettled_takes: BTreeSet<OperationId>,
     pub(crate) killing: BTreeSet<SandboxId>,
+    /// Sandboxes whose tenant ends them, until the kill is answered and their charge goes back.
+    pub(crate) returning: BTreeSet<SandboxId>,
     pub(crate) lives: BTreeMap<SandboxId, SandboxLife>,
     pub(crate) alive: BTreeSet<SandboxId>,
     pub(crate) unregistered: BTreeSet<usize>,
     pub(crate) faulted: BTreeMap<(usize, usize), (Fault, UnixMs)>,
+    /// Every fault of the run so far, drawn or scripted, as a script would name it.
+    pub(crate) begun: Vec<Scripted>,
     pub(crate) phase: Phase,
     pub(crate) start: UnixMs,
     pub(crate) load_end: UnixMs,
@@ -307,7 +311,7 @@ impl Simulation {
                 what: "the API servers' quota counter",
             })?;
         let catalog = WireCatalog::standard()?;
-        let placement = PlacementSettings::default();
+        let placement = config.placement;
         let admin_settings = admin_settings(config.workload);
         admin_settings.check().context(crate::error::AdminSnafu {
             what: "the admin worker's settings",
@@ -346,10 +350,12 @@ impl Simulation {
             lost_takes: BTreeMap::new(),
             unsettled_takes: BTreeSet::new(),
             killing: BTreeSet::new(),
+            returning: BTreeSet::new(),
             lives: BTreeMap::new(),
             alive: BTreeSet::new(),
             unregistered: BTreeSet::new(),
             faulted: BTreeMap::new(),
+            begun: Vec::new(),
             phase: Phase::Load,
             start,
             load_end,
@@ -393,7 +399,7 @@ impl Simulation {
                 })?,
                 max_queued_operations: plan.max_queued,
                 max_admitted_operations: plan.max_admitted,
-                max_running_sandboxes: 10_000,
+                max_running_sandboxes: plan.max_running,
                 guaranteed_share: None,
                 max_share: Share::WHOLE,
             }
@@ -603,7 +609,15 @@ impl Simulation {
                 );
             }
         }
-        self.next_arrival();
+        if self.config.batches.is_empty() {
+            self.next_arrival();
+        }
+        for batch in self.config.batches.clone() {
+            for i in 0..u64::from(batch.creates) {
+                let at = now.plus(millis(batch.at) + i * millis(batch.every));
+                self.q.at(at, Event::ArriveOf(batch.tenant));
+            }
+        }
         let f = self.config.faults;
         for (fault, episodes) in [
             (Fault::Silent, f.silent),
@@ -712,32 +726,42 @@ impl Simulation {
 
     /// Runs to the end and answers the report.
     pub fn run(mut self) -> Result<Report> {
-        while let Some(at) = self.q.peek_at() {
-            if at > self.end {
-                break;
-            }
-            let Some((at, event)) = self.q.pop() else {
-                break;
-            };
-            self.advance(at);
-            self.stats.events += 1;
-            self.q.trace().step(at, event.label());
-            self.trace_line(|| format!("event {event:?}"));
-            self.handle(event)?;
-            self.pump_admins();
-            if self.config.check_every_step {
-                self.check_step();
-            }
-        }
+        while self.step()? {}
+        self.finish();
+        Ok(self.report())
+    }
+
+    /// The checks at the run's end, once no event is left.
+    pub(crate) fn finish(&mut self) {
         self.advance(self.end);
         self.check_step();
         self.check_end();
-        Ok(self.report())
+    }
+
+    /// Carries out the next event; answers whether there was one before the run's end.
+    pub(crate) fn step(&mut self) -> Result<bool> {
+        if self.q.peek_at().is_none_or(|at| at > self.end) {
+            return Ok(false);
+        }
+        let Some((at, event)) = self.q.pop() else {
+            return Ok(false);
+        };
+        self.advance(at);
+        self.stats.events += 1;
+        self.q.trace().step(at, event.label());
+        self.trace_line(|| format!("event {event:?}"));
+        self.handle(event)?;
+        self.pump_admins();
+        if self.config.check_every_step {
+            self.check_step();
+        }
+        Ok(true)
     }
 
     fn handle(&mut self, event: Event) -> Result<()> {
         match event {
             Event::Arrive => self.arrive(),
+            Event::ArriveOf(tenant) => self.arrival_of(tenant),
             Event::ClientLeave(op) => self.client_leaves(op),
             Event::ClientDelete(op) => self.client_deletes(op),
             Event::ClientTimeout(op) => self.client_timeout(op),
@@ -887,10 +911,19 @@ impl Simulation {
         matches!(self.faulted.get(&(kind, a)), Some((Fault::AdminDeaf, _)))
     }
 
+    /// Whether what nodes state of themselves does not reach replica `r`.
+    pub(crate) fn replica_misses(&self, r: usize) -> bool {
+        let kind = Self::fault_kind(Fault::ReplicaMisses);
+        matches!(
+            self.faulted.get(&(kind, r)),
+            Some((Fault::ReplicaMisses, _))
+        )
+    }
+
     fn fault_kind(fault: Fault) -> usize {
         match fault {
             Fault::Silent | Fault::Crash | Fault::Drain | Fault::Leave | Fault::NodeFails(_) => 0,
-            Fault::ReplicaCrash => 1,
+            Fault::ReplicaCrash | Fault::ReplicaMisses => 1,
             Fault::AdminCrash | Fault::AdminDeaf => 2,
             Fault::StoreOutage => 3,
             Fault::DerivedOutage | Fault::DerivedLoss => 4,
@@ -905,7 +938,7 @@ impl Simulation {
             Fault::Drain => f.drain,
             Fault::Leave => f.leave,
             // Scripted alone.
-            Fault::NodeFails(_) | Fault::AdminDeaf => Episodes::NONE,
+            Fault::NodeFails(_) | Fault::AdminDeaf | Fault::ReplicaMisses => Episodes::NONE,
             Fault::ReplicaCrash => f.replica_crash,
             Fault::AdminCrash => f.admin_crash,
             Fault::StoreOutage => f.store_outage,
@@ -943,13 +976,19 @@ impl Simulation {
         let target = free[pick];
         let length = self.episode(episodes);
         self.faulted.insert((kind, target), (fault, now));
+        self.begun.push(Scripted {
+            at: Duration::from_millis(now.since(self.start)),
+            fault,
+            target,
+            length: Duration::from_millis(length),
+        });
         self.q
             .at(now.plus(length), Event::FaultEnd { fault, target });
         self.begin_fault(fault, target);
         Ok(())
     }
 
-    fn fault_scripted(&mut self, scripted: crate::workload::Scripted) {
+    fn fault_scripted(&mut self, scripted: Scripted) {
         let kind = Self::fault_kind(scripted.fault);
         if self.phase != Phase::Load || self.faulted.contains_key(&(kind, scripted.target)) {
             return;
@@ -957,6 +996,7 @@ impl Simulation {
         let now = self.clock.now();
         self.faulted
             .insert((kind, scripted.target), (scripted.fault, now));
+        self.begun.push(scripted);
         self.q.at(
             now.plus(millis(scripted.length)),
             Event::FaultEnd {
@@ -980,6 +1020,7 @@ impl Simulation {
             }
             Fault::ReplicaCrash => self.replica_crash(target),
             Fault::AdminCrash => self.admin_crash(target),
+            Fault::ReplicaMisses => {}
             // Its streams end, and none opens while the fault lasts.
             Fault::AdminDeaf => {
                 for node in &self.nodes {
@@ -1012,7 +1053,7 @@ impl Simulation {
             }
             Fault::ReplicaCrash => self.replica_start(target)?,
             Fault::AdminCrash => self.admin_start(target)?,
-            Fault::AdminDeaf => {}
+            Fault::AdminDeaf | Fault::ReplicaMisses => {}
             Fault::StoreOutage => {
                 let mut faults = self.store.faults();
                 faults.outage = false;

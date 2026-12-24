@@ -44,6 +44,16 @@ pub struct Stats {
     pub direct_creates: u64,
     /// Ticket dispatches.
     pub ticket_dispatches: u64,
+    /// The pressure that replicas read when they sent a create on, by its name.
+    pub pressure_readings: BTreeMap<&'static str, u64>,
+    /// Offers that creates redeemed.
+    pub offers_redeemed: u64,
+    /// Creates placed, by the second of their answer.
+    pub placed_at_secs: BTreeMap<u64, u64>,
+    /// Sandboxes nodes admitted, by the node's place.
+    pub admitted_by_node: BTreeMap<usize, u64>,
+    /// States of nodes that did not reach a replica.
+    pub states_missed: u64,
     /// Queries sent.
     pub queries: u64,
     /// Cancels sent.
@@ -94,6 +104,10 @@ pub struct Stats {
     pub local_admits: u64,
     /// Charges whose release failed.
     pub quota_release_failed: u64,
+    /// Charges that went back to a tenant's counter.
+    pub quota_returned: u64,
+    /// Counters that were compared with what they may count at most.
+    pub quota_counters_checked: u64,
     /// Reconciles applied.
     pub reconciles: u64,
     /// Admin loop bodies started.
@@ -121,7 +135,7 @@ pub struct Stats {
 
 impl Stats {
     /// Counts an answer.
-    pub(crate) fn answered(&mut self, outcome: &ClientOutcome, latency_ms: u64) {
+    pub(crate) fn answered(&mut self, outcome: &ClientOutcome, latency_ms: u64, at_ms: u64) {
         *self.outcomes.entry(outcome.name()).or_default() += 1;
         if matches!(
             outcome,
@@ -129,6 +143,7 @@ impl Stats {
         ) {
             let bucket = latency_ms.max(1).next_power_of_two();
             *self.placed_latency_ms.entry(bucket).or_default() += 1;
+            *self.placed_at_secs.entry(at_ms / 1_000).or_default() += 1;
         }
     }
 }
@@ -422,11 +437,13 @@ impl fmt::Display for Report {
         )?;
         writeln!(
             f,
-            "quota granted {} full {} unanswered {} local {}; excess past margin {:?}; excused at most {}",
+            "quota granted {} returned {} full {} unanswered {} local {}; counters checked {}; excess past margin {:?}; excused at most {}",
             self.stats.quota_granted,
+            self.stats.quota_returned,
             self.stats.quota_full,
             self.stats.quota_unanswered,
             self.stats.local_admits,
+            self.stats.quota_counters_checked,
             self.quota_excess,
             self.quota_excused_max
         )?;

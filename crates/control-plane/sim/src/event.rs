@@ -9,6 +9,7 @@ use agentrun_internal_api::models::{
 };
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{NodeKey, TicketTerminalReason, WaitTicket, WarmKeyText};
+use serde::{Deserialize, Serialize};
 
 use crate::admin::{AdminLoop, StreamFrame};
 use crate::exec::Slot;
@@ -90,7 +91,8 @@ pub enum AdminAnswer {
 }
 
 /// A fault that starts or ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Fault {
     /// A node goes silent.
     Silent,
@@ -104,6 +106,8 @@ pub enum Fault {
     NodeFails(NodeFailure),
     /// A replica crashes.
     ReplicaCrash,
+    /// What nodes state of themselves does not reach a replica; its channels stay open.
+    ReplicaMisses,
     /// An admin worker crashes.
     AdminCrash,
     /// An admin worker hears nothing on any fact stream: the network, or its certificate.
@@ -121,6 +125,8 @@ pub enum Fault {
 pub enum Event {
     /// The workload's next create arrives.
     Arrive,
+    /// A create of one tenant arrives, as the run's batches say.
+    ArriveOf(usize),
     /// A caller stops waiting for its create.
     ClientLeave(OperationId),
     /// A tenant deletes its sandbox.
@@ -343,7 +349,7 @@ impl Event {
     /// The event's label, for the trace.
     pub fn label(&self) -> &'static str {
         match self {
-            Event::Arrive => "arrive",
+            Event::Arrive | Event::ArriveOf(_) => "arrive",
             Event::ClientLeave(_) => "client-leave",
             Event::ClientDelete(_) => "client-delete",
             Event::ClientTimeout(_) => "client-timeout",
