@@ -1023,7 +1023,8 @@ fn optional_operations_keep_their_defaults() {
     .unwrap();
     assert!(node.backend.exit_fd(&vm).is_none());
     assert!(node.backend.tap_queues(&vm).unwrap().is_empty());
-    assert_eq!(node.backend.vm_usage(&vm).unwrap().memory_bytes, 2048 << 20);
+    let usage = node.backend.vm_usage(&vm).unwrap().read().unwrap();
+    assert_eq!(usage.memory_bytes, 2048 << 20);
     for error in [
         node.backend.cut_root(op(), &vm).unwrap_err(),
         node.backend.start_pool_refill().unwrap_err(),

@@ -77,9 +77,9 @@ pub(crate) fn usage_status(view: &UsageView) -> internal::SandboxUsage {
         host: internal::SandboxHostUsage {
             cpu_usec: view.cpu_usec,
             memory_bytes: view.memory_bytes,
-            memory_peak_bytes: None,
-            io_read_bytes: None,
-            io_write_bytes: None,
+            memory_peak_bytes: view.memory_peak_bytes,
+            io_read_bytes: view.io.map(|io| io.read_bytes),
+            io_write_bytes: view.io.map(|io| io.write_bytes),
         },
         network: view.network.map(|traffic| internal::SandboxNetworkUsage {
             to_guest_bytes: traffic.to_guest_bytes,

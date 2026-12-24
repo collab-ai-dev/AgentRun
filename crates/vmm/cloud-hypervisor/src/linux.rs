@@ -24,6 +24,7 @@ use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, CpuShare, write_memory_max};
 use agentrun_vmm_driver::jail::descriptors::{DescriptorPlan, SHARED_DEVNULL_FD};
 use agentrun_vmm_driver::jail::run_dir::VMM_SUBDIR;
 use agentrun_vmm_driver::jail::spawn::{self as shared, SpawnBlock, SpawnPlan};
+use agentrun_vmm_driver::jail::usage::{read_usage, stat_value};
 use agentrun_vmm_driver::vmm_log::VMM_LOG_FILE;
 use agentrun_vmm_driver::{ExitSignal, ExitStatus, ExitWatch, VmUsage};
 use parking_lot::Mutex;
@@ -308,13 +309,6 @@ impl LinuxLeaf {
     }
 }
 
-fn field(text: &str, name: &str) -> Option<u64> {
-    text.lines().find_map(|line| {
-        let (key, value) = line.split_once(' ')?;
-        (key == name).then(|| value.trim().parse().ok()).flatten()
-    })
-}
-
 impl LeafControl for LinuxLeaf {
     fn write_memory_max(&self, bytes: u64) -> io::Result<()> {
         match &self.memory_max {
@@ -343,20 +337,16 @@ impl LeafControl for LinuxLeaf {
     }
 
     fn usage(&self) -> io::Result<VmUsage> {
-        let cpu = self.read("cpu.stat")?;
-        Ok(VmUsage {
-            cpu_usec: field(&cpu, "usage_usec").unwrap_or(0),
-            memory_bytes: self.memory_current()?,
-        })
+        read_usage(self.leaf.path())
     }
 
     fn anon_bytes(&self) -> io::Result<u64> {
-        field(&self.read("memory.stat")?, "anon")
+        stat_value(&self.read("memory.stat")?, "anon")
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
     }
 
     fn oom_kills(&self) -> io::Result<u64> {
-        Ok(field(&self.read("memory.events")?, "oom_kill").unwrap_or(0))
+        Ok(stat_value(&self.read("memory.events")?, "oom_kill").unwrap_or(0))
     }
 
     fn remove(&self) -> io::Result<()> {

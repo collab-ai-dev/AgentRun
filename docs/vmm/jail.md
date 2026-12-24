@@ -122,7 +122,8 @@ limit is never inherited from the control process (whose limit of 1,048,576 woul
 
 The node owns `/sys/fs/cgroup/agentrun-<node id>-<8 hex of the system directory>/` under the root
 cgroup, with `cpu` and `memory` required and `io` and `pids` as `vmm.cgroup_io` and `vmm.cgroup_pids`
-decide (`auto` where delegated).
+decide (`auto` where delegated): they are enabled down to the leaves at every start, before any VMM starts,
+and set no limit there. `io` makes the kernel count what each VMM reads and writes.
 
 | Group | Holds | Weight and limit |
 |---|---|---|

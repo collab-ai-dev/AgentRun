@@ -625,11 +625,7 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// The VMM's CPU time, where the backend reads it.
     fn cpu_usec(&self, sandbox: &SandboxId) -> Option<u64> {
-        let core = &self.core;
-        core.live
-            .with(sandbox, |live| core.driver.vm_usage(&live.vm))
-            .flatten()
-            .map(|usage| usage.cpu_usec)
+        self.vm_usage(sandbox)?.map(|usage| usage.cpu_usec)
     }
 
     /// Whether the guest used a period's budget of CPU since its last capture. A backend that

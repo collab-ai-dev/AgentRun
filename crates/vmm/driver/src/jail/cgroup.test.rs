@@ -418,6 +418,17 @@ fn the_tree_is_made_with_cpu_and_memory_delegated_down_to_the_leaves() {
 }
 
 #[test]
+fn one_more_controller_is_enabled_at_every_level_of_the_tree() {
+    let fs = FakeCgroupFs::new();
+    let tree = fs.tree();
+    tree.make().unwrap();
+    tree.enable("io").unwrap();
+    for group in [fs.mount.path(), tree.root(), &tree.vms()] {
+        assert_eq!(fs.read(&group.join("cgroup.subtree_control")), "+io");
+    }
+}
+
+#[test]
 fn a_tree_whose_parent_is_missing_is_refused() {
     let fs = FakeCgroupFs::new();
     let tree = CgroupTree::new(

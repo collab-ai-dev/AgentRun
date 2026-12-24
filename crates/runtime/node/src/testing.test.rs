@@ -806,13 +806,17 @@ impl Driver for FakeDriver {
             .collect())
     }
 
-    fn vm_usage(&self, vm: &FakeVm) -> Option<agentrun_vmm_driver::VmUsage> {
-        let state = self.host.state.lock();
-        let spec = state.procs.get(&vm.backend_id)?.description.spec();
-        Some(agentrun_vmm_driver::VmUsage {
-            cpu_usec: 1_000 + state.cpu_usec,
-            memory_bytes: spec.size.mem_mib() << 20,
-        })
+    fn vm_usage(&self, vm: &FakeVm) -> Option<agentrun_vmm_driver::UsageRead> {
+        let (host, backend_id) = (self.host.clone(), vm.backend_id);
+        Some(agentrun_vmm_driver::UsageRead::new(move || {
+            let state = host.state.lock();
+            let spec = state.procs.get(&backend_id)?.description.spec();
+            Some(agentrun_vmm_driver::VmUsage {
+                cpu_usec: 1_000 + state.cpu_usec,
+                memory_bytes: spec.size.mem_mib() << 20,
+                ..agentrun_vmm_driver::VmUsage::default()
+            })
+        }))
     }
 
     fn vm_description(&self, vm: &FakeVm) -> Option<VmDescription> {

@@ -14,6 +14,7 @@ use agentrun_telemetry::{PhaseMetrics, PhaseTimer};
 use agentrun_vmm_driver::{StartStep, StartSteps};
 
 use crate::subsystems::ReadyParts;
+use crate::usage_series::{SandboxUsage, UsageSeries};
 
 /// A lane of the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -530,6 +531,33 @@ pub struct EngineMetrics {
     pub warm_vmm_exits_total: Counter,
     /// Takes that found no warm stock to serve them, by reason.
     pub warm_no_warm_total: Counter<NoWarmReason, { NoWarmReason::CARDINALITY }>,
+    /// The CPU time of a sandbox's VMM since it started.
+    #[metric(scale = 1_000_000)]
+    pub sandbox_cpu_seconds_total: UsageSeries<true>,
+    /// The memory a sandbox's VMM uses.
+    pub sandbox_memory_bytes: UsageSeries<false>,
+    /// The most memory a sandbox's VMM used since it started.
+    pub sandbox_memory_peak_bytes: UsageSeries<false>,
+    /// The bytes a sandbox's VMM read from its devices since it started.
+    pub sandbox_io_read_bytes_total: UsageSeries<true>,
+    /// The bytes a sandbox's VMM wrote to its devices since it started.
+    pub sandbox_io_write_bytes_total: UsageSeries<true>,
+}
+
+impl EngineMetrics {
+    /// These are the VMMs' readings from now on.
+    pub(crate) fn show_usage(&self, readings: &[SandboxUsage]) {
+        self.sandbox_cpu_seconds_total
+            .replace(readings, |usage| Some(usage.cpu_usec));
+        self.sandbox_memory_bytes
+            .replace(readings, |usage| Some(usage.memory_bytes));
+        self.sandbox_memory_peak_bytes
+            .replace(readings, |usage| usage.memory_peak_bytes);
+        self.sandbox_io_read_bytes_total
+            .replace(readings, |usage| Some(usage.io?.read_bytes));
+        self.sandbox_io_write_bytes_total
+            .replace(readings, |usage| Some(usage.io?.write_bytes));
+    }
 }
 
 impl std::fmt::Debug for EngineMetrics {

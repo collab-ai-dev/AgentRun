@@ -44,7 +44,7 @@ use agentrun_vmm_driver::{
     BalloonRequest, Capture, CaptureForm, CaptureRequest, Checkpointed, CreateRequest, Driver,
     DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemorySource, MetricSample, ProbeLine,
     ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, RootCut, Round, RoundRequest,
-    ShedRequest, SnapshotDescription, StartRequest, StartStep, StepLaps, VmShape, VmUsage,
+    ShedRequest, SnapshotDescription, StartRequest, StartStep, StepLaps, UsageRead, VmShape,
 };
 use agentrun_vmm_ir::{
     CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerManifest, RestoreFormatKey,
@@ -1527,8 +1527,9 @@ impl Driver for FirecrackerDriver {
         vm.inner.process.exit_fd()
     }
 
-    fn vm_usage(&self, vm: &FirecrackerVm) -> Option<VmUsage> {
-        self.host.usage(&vm.inner.leaf)
+    fn vm_usage(&self, vm: &FirecrackerVm) -> Option<UsageRead> {
+        let (host, leaf) = (Arc::clone(&self.host), vm.inner.leaf.clone());
+        Some(UsageRead::new(move || host.usage(&leaf)))
     }
 
     fn vm_oom_kills(&self, vm: &FirecrackerVm) -> Option<u64> {

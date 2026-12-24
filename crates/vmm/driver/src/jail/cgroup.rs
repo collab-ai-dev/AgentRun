@@ -689,7 +689,7 @@ mod files {
         }
     }
 
-    /// The controllers every leaf needs, delegated from the group above the node's.
+    /// The controllers every leaf needs, enabled from the group above the node's down.
     const DELEGATED: &str = "+cpu +memory";
 
     impl CgroupTree {
@@ -705,6 +705,19 @@ mod files {
             write(&self.root().join("cgroup.subtree_control"), DELEGATED)?;
             make_dir(&self.vms())?;
             write(&self.vms().join("cgroup.subtree_control"), DELEGATED)
+        }
+
+        /// Enables one more controller (`io`, `pids`) down to the leaves of a tree that was
+        /// made: every leaf there gets its files too.
+        pub fn enable(&self, controller: &str) -> io::Result<()> {
+            let vms = self.vms();
+            for group in self.root().parent().into_iter().chain([self.root(), &vms]) {
+                write(
+                    &group.join("cgroup.subtree_control"),
+                    &format!("+{controller}"),
+                )?;
+            }
+            Ok(())
         }
 
         /// Writes `vms/`'s `memory.max`: every VMM together.

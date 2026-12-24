@@ -580,6 +580,7 @@ impl LeafControl for FakeLeaf {
         Ok(VmUsage {
             cpu_usec: 7,
             memory_bytes: 64 << 20,
+            ..VmUsage::default()
         })
     }
 

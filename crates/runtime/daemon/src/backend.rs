@@ -578,9 +578,10 @@ impl BackendInputs<'_> {
         CgroupTree::new(Path::new(CGROUP_MOUNT), &node.node_id, &node.system_dir)
     }
 
-    /// Makes the node's cgroup tree (its group and `vms/`, `cpu` and `memory` delegated to the
-    /// leaves) before a real backend starts any VMM, and holds every VMM together to the node's
-    /// schedulable memory (`vms/` `memory.max`).
+    /// Makes the node's cgroup tree (its group and `vms/`, `cpu` and `memory` enabled down to the
+    /// leaves, and `io` and `pids` where they are decided present) before a real backend starts
+    /// any VMM, and holds every VMM together to the node's schedulable memory (`vms/`
+    /// `memory.max`). A leaf without the optional controllers only counts less.
     fn make_cgroups(&self, kind: BackendKind) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -588,6 +589,16 @@ impl BackendInputs<'_> {
             tree.make().map_err(|error| {
                 DaemonError::io("make the node's cgroup tree", tree.root(), error)
             })?;
+            for (capability, controller) in [
+                (HostCapability::CgroupIo, "io"),
+                (HostCapability::CgroupPids, "pids"),
+            ] {
+                if self.capabilities.is_enabled(capability)
+                    && let Err(error) = tree.enable(controller)
+                {
+                    tracing::warn!(controller, %error, "the VMMs' cgroups go without a controller");
+                }
+            }
             let node = &self.configuration.node;
             let data_dir = node
                 .data_dirs()

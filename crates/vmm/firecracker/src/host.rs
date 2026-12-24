@@ -27,6 +27,7 @@ use agentrun_vmm_driver::jail::cgroup::{
 };
 use agentrun_vmm_driver::jail::ruleset::{RulesetInputs, RulesetPlan, negotiate};
 use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir, VMS_DIR};
+use agentrun_vmm_driver::jail::usage::{read_usage, stat_value};
 use agentrun_vmm_driver::pool::{
     BuildOutcome, HotPace, PoolConfig, PoolMarker, ProcessPool, Reservation, Take,
 };
@@ -824,13 +825,6 @@ fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
     }
 }
 
-fn read_key(text: &str, key: &str) -> Option<u64> {
-    text.lines().find_map(|line| {
-        let (name, value) = line.split_once(' ')?;
-        (name == key).then(|| value.trim().parse().ok()).flatten()
-    })
-}
-
 impl VmmHost for NodeHost {
     fn launch(&self, request: LaunchRequest<'_>) -> Result<Launched, DriverError> {
         // A pooled process reaches no chain directory of a VM's own.
@@ -928,16 +922,12 @@ impl VmmHost for NodeHost {
     }
 
     fn usage(&self, leaf: &CgroupLeaf) -> Option<VmUsage> {
-        let cpu = fs::read_to_string(leaf.path().join("cpu.stat")).ok()?;
-        Some(VmUsage {
-            cpu_usec: read_key(&cpu, "usage_usec")?,
-            memory_bytes: self.memory_current(leaf).ok()?,
-        })
+        read_usage(leaf.path()).ok()
     }
 
     fn oom_kills(&self, leaf: &CgroupLeaf) -> Option<u64> {
         let events = fs::read_to_string(leaf.path().join("memory.events")).ok()?;
-        read_key(&events, "oom_kill")
+        stat_value(&events, "oom_kill")
     }
 
     fn give(&self, path: &Path, account: Option<&VmmAccount>) -> io::Result<()> {

@@ -46,6 +46,7 @@ mod recovery;
 mod restore;
 mod settings;
 pub mod subsystems;
+mod usage_series;
 
 pub use agentrun_node_store::{DiagnosticsRange, StoredSample, StoredSentry};
 pub use background::{Background, MEMORY_SAMPLE_PERIOD, parse_meminfo};

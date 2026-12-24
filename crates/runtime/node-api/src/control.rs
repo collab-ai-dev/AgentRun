@@ -162,8 +162,8 @@ impl ControlVerbs {
     }
 }
 
-/// The process's metrics: the engine states its gauges in the reads lane first. A lane that
-/// closed for the stop leaves them as the last tick stated them.
+/// The process's metrics: the engine states its gauges in the reads lane first, and reads there
+/// what each VMM uses. A lane that closed for the stop leaves them as they were last stated.
 async fn metrics_read<D: Driver + 'static>(
     shared: &Shared<D>,
     registry: &'static Registry,
@@ -171,6 +171,7 @@ async fn metrics_read<D: Driver + 'static>(
     let noted = shared
         .run(LaneKind::Reads, |engine| {
             engine.note_state();
+            engine.note_usage();
             Ok(())
         })
         .await;

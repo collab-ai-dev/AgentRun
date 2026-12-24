@@ -93,6 +93,10 @@ pub struct UsageView {
     pub cpu_usec: u64,
     /// The VMM's resident memory, in bytes.
     pub memory_bytes: u64,
+    /// The most memory the VMM had, where the host keeps it.
+    pub memory_peak_bytes: Option<u64>,
+    /// The bytes the VMM read from its devices and wrote to them, where the host counts them.
+    pub io: Option<agentrun_vmm_driver::VmIo>,
     /// What crossed the guest's network interface, where the network plane counts it.
     pub network: Option<NetworkTraffic>,
     /// The guest's counters, where its agent answered.
@@ -191,16 +195,12 @@ impl<D: Driver + 'static> Engine<D> {
         let execution_id = running_run(&entry, "a usage read")?;
         // A VM the node holds whose backend has no reading (its leaf unreadable) answers
         // zeros rather than refusing the guest's part.
-        let host = core
-            .live
-            .with(&sandbox, |vm| core.driver.vm_usage(&vm.vm))
+        let host = self
+            .vm_usage(&sandbox)
             .ok_or_else(|| {
                 EngineError::recovering(format!("sandbox {sandbox}: the node does not hold its VM"))
             })?
-            .unwrap_or(agentrun_vmm_driver::VmUsage {
-                cpu_usec: 0,
-                memory_bytes: 0,
-            });
+            .unwrap_or_default();
         let network = network_traffic(core, sandbox);
         let guest = guest_metrics(core, &entry);
         let agent_unresponsive_since_ms = core
@@ -214,10 +214,40 @@ impl<D: Driver + 'static> Engine<D> {
             sampled_at_ms: core.now_ms(),
             cpu_usec: host.cpu_usec,
             memory_bytes: host.memory_bytes,
+            memory_peak_bytes: host.memory_peak_bytes,
+            io: host.io,
             network,
             guest,
             agent_unresponsive_since_ms,
         })
+    }
+
+    /// What the VMM of `sandbox` uses now: none where the node holds no VM of it, and none within
+    /// where its backend has no reading. The registry is not locked while the host is read.
+    pub(crate) fn vm_usage(
+        &self,
+        sandbox: &SandboxId,
+    ) -> Option<Option<agentrun_vmm_driver::VmUsage>> {
+        let core = &self.core;
+        let reading = core
+            .live
+            .with(sandbox, |live| core.driver.vm_usage(&live.vm))?;
+        Some(reading.and_then(agentrun_vmm_driver::UsageRead::read))
+    }
+
+    /// States what each VMM uses now, for the scrape that follows. It reads the host once for
+    /// each, so it belongs on a thread that may block, and to a scrape alone.
+    pub fn note_usage(&self) {
+        let core = &self.core;
+        let read = core.live.sandboxes().into_iter().filter_map(|(id, ..)| {
+            Some(crate::usage_series::SandboxUsage {
+                usage: self.vm_usage(&id)??,
+                sandbox: id.to_string().into(),
+                tenant: core.row(&id)?.record.tenant_id.as_str().into(),
+            })
+        });
+        let readings: Vec<_> = read.collect();
+        crate::METRICS.show_usage(&readings);
     }
 
     /// A dump of each sentry of a running sandbox's guest: only those of `containers` where
