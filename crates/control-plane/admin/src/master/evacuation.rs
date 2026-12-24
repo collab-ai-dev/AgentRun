@@ -24,8 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use agentrun_identity::{InstanceId, OperationId, SandboxId, Uuid};
 use agentrun_internal_api::models::{
     Evacuation, EvacuationFailure, EvacuationProgress, EvacuationState, HandoffOnTimeout,
-    InternalErrorCode, MigrationReason, MigrationRequest, NodeSandboxLifecycle, OperationKind,
-    OperationStatus,
+    InternalErrorCode, MigrationReason, MigrationRequest, NodeSandboxLifecycle, OperationStatus,
 };
 
 use crate::api::MigratorApi;
@@ -376,33 +375,15 @@ fn refusal(error: &CallError) -> Option<MigrationReason> {
 /// read.
 async fn open_migrations<P: Ports>(ctx: &Context<P>) -> Option<BTreeMap<Uuid, Open>> {
     let mut open: BTreeMap<Uuid, Open> = BTreeMap::new();
-    let mut after = 0;
-    loop {
-        let page = ctx
-            .store
-            .pending_operations(&[OperationKind::Migrate], after, PAGE)
-            .await;
-        let page = match page {
-            Ok(page) => page,
-            Err(error) => {
-                tracing::debug!(%error, "the open migrations were not read");
-                return None;
-            }
-        };
-        for event in page.events {
-            let operation = event.operation;
-            let source = operation.coordinator_plan.and_then(|plan| plan.source_node);
-            if let (Some(source), Some(sandbox)) = (source, operation.sandbox_id) {
-                open.entry(source.instance_uid)
-                    .or_default()
-                    .insert(sandbox, operation.operation_id);
-            }
-        }
-        match page.next {
-            Some(next) => after = next,
-            None => return Some(open),
+    for operation in handoffs::open_migrations(ctx).await? {
+        let source = operation.coordinator_plan.and_then(|plan| plan.source_node);
+        if let (Some(source), Some(sandbox)) = (source, operation.sandbox_id) {
+            open.entry(source.instance_uid)
+                .or_default()
+                .insert(sandbox, operation.operation_id);
         }
     }
+    Some(open)
 }
 
 /// The sandboxes of the unfinished handoffs by the incarnation they left. `None` where they were

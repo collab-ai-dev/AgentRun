@@ -1,6 +1,6 @@
 use agentrun_internal_api::models::{
     CoordinatorPlan, HandoffRecovery, InternalOperationView, MigrationError, MigrationView,
-    NodeInstanceKey,
+    NodeInstanceKey, OperationKind,
 };
 
 use super::*;

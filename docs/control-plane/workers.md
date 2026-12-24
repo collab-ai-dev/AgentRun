@@ -69,7 +69,7 @@ the round is the last resort a minute later. The end of a fork owes the cancel o
 | Kind | Driver | What a pass does |
 |---|---|---|
 | `fork` | Coordinator | [The fork coordinator](#fork-coordinator) |
-| `template_prepare` | Coordinator | Asks the node to build a startup checkpoint, then seals, publishes, readies and records it. A coordinator-driven publication runs so: the API server staged the artifact with the operation; the worker asks the node `PUT /internal/v1/artifacts/{id}/publication {operation_id, fence}` and reads its status until the node answers its manifest, chains, object digests and durable location; it then seals and readies the artifact on the store itself (indexing object lists over 4,096 first) |
+| `template_prepare` | Coordinator | Asks the node to build a startup checkpoint, then seals, publishes, readies and records it. A coordinator-driven publication runs so: the API server staged the artifact with the operation; the worker asks the node `PUT /internal/v1/artifacts/{id}/publication {operation_id, fence}` and reads its status until the node answers its manifest, chains, object digests and durable location; it then seals and readies the artifact on the store itself. A version that was deleted meanwhile, or does not fit the checkpoint, fails the build |
 | `template_publish` | Coordinator | Records a published version and, if asked, its source's memory |
 | `toolkit_build` | Coordinator | Reads the build's result from the node its plan names and settles the toolkit and its operation in **one** store write: `ready` completes the operation under its lease, and an operation that fails fails its toolkit. A node that keeps no result of a build whose source the plan keeps sealed under a key the worker holds is sent the build again, until the build's deadline; otherwise a node that keeps no result 30 s past the start fails it |
 | `pause` | Node | None |
@@ -194,7 +194,9 @@ store's owner index (pages of 256), asks an API server to restore each (`POST /i
 admits such an archived resume only while the owner's incarnation is withdrawn, so this round can never give a run a second owner. A node that is only silent is not withdrawn.
 
 One that cannot be restored holds up nobody: a round goes on behind the last sandbox that was asked for, the owners take turns, and a refused one waits 10 s, doubling to 600 s (at most 4,096 of them are
-remembered). An owner whose list is empty is not read again under the tenure: the store takes no replica of a withdrawn incarnation. The refusals are counted by reason, and
+remembered). An API server answers `restoring` after 5 s and goes on without the call: such a restore counts as accepted, and waits in the same way before it is asked for again.
+The list also names an archive that a restore left behind, because every target refused it (`resume_wanted`); an archive that a tenant paused is not on it. The store takes no replica of a withdrawn
+incarnation, so an owner with an empty list gets nothing but those: it is read again each minute for 20 minutes after a restore of its was asked for, and every 10 to 20 minutes else. The refusals are counted by reason, and
 `agentrun_admin_replicas_waiting` says how many sandboxes still wait.
 
 ### Handoff round
@@ -203,6 +205,9 @@ For each handoff whose recovery is unfinished and whose current attempt has wait
 (`POST /internal/v1/migrations/{id}:advance`): the API server holds what placing a restore needs, so the admin worker decides nothing about where a sandbox goes.
 The 10 s count from when the store assigned the attempt, or from when this worker last had it advanced. A recovery with no attempt under way is advanced at once: its guest
 is stopped everywhere. Those asked for longest ago go first.
+
+A migration that is open for 30 s without a committed handoff is advanced too, every 30 s: the API server that accepted it may be gone, and the one that is asked starts it again, or
+joins the start that goes on.
 
 ### Evacuation sweep
 

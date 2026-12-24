@@ -52,6 +52,7 @@ use crate::nodes::{self, NodeEntry, NodeView};
 use crate::owner::{Unresolved, unresolved};
 use crate::registry::Incarnation;
 use crate::restores::{self, Awaited, Pauses, Sent, Silence, Word, contact};
+use crate::resume::ANSWER_WITHIN;
 use crate::service::ApiService;
 use crate::sources::{self, HeldFor, key_of, peer_holder};
 use crate::store::encode;
@@ -279,7 +280,9 @@ impl ApiService {
                 async move { service.drive_handoff(leader, id, sandbox, None).await },
             ));
         }
-        match driven.await {
+        // The drive goes on without the call, which then says how far it is.
+        let driven = tokio::time::timeout(ANSWER_WITHIN, driven).await;
+        match driven.ok().flatten() {
             Some(Driven::Failed(error)) => Err(error.for_another()),
             Some(Driven::NotCommitted) => {
                 self.start_if_lost(&view);

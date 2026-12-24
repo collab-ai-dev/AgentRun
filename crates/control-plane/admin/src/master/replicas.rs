@@ -5,9 +5,12 @@
 //! round never gives a run a second owner; a node that is only silent is not withdrawn.
 //!
 //! One that cannot be restored holds up nobody: each round goes on behind the last sandbox that
-//! was asked for, a refused one waits from 10 s doubling to 600 s, and the owners take turns. An
-//! owner with nothing left is not read again under the tenure, for the store takes no replica of
-//! a withdrawn incarnation.
+//! was asked for, a refused one waits from 10 s doubling to 600 s, and the owners take turns.
+//!
+//! The store takes no replica of a withdrawn incarnation, so an owner with nothing left gets
+//! nothing new but what comes back: a restore that every target refused leaves an archive that
+//! still wants its resume. Such an owner is read again each minute while a restore of its may be
+//! under way, and every 10 to 20 minutes else.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,6 +40,13 @@ const PAGES: usize = 4;
 /// How long a refused restore waits: the first time, and at most.
 pub const AGAIN_MS: (i64, i64) = (10_000, 600_000);
 
+/// How long a restore that was asked for may take to come back as an archive: the lease of its
+/// target, and some.
+const RESTORING_MS: i64 = 1_200_000;
+
+/// How long an owner without replicas is not read: while one may come back, and else at least.
+const READ_AGAIN_MS: (i64, i64) = (60_000, 600_000);
+
 /// The refused restores that are remembered at most.
 const REFUSED_MAX: usize = 4_096;
 
@@ -49,10 +59,30 @@ struct Owner {
     listed: usize,
     /// The sandboxes that the last whole pass read.
     waiting: usize,
-    is_drained: bool,
+    /// When a restore of one of them was last asked for.
+    asked_at: Option<i64>,
+    /// When its list is read again, where it was empty.
+    read_at: i64,
 }
 
-/// A restore that was refused.
+impl Owner {
+    /// When the list of `owner`, empty at `now_ms`, is read again. The owners of a cell that
+    /// restarted node by node do not all come at once.
+    fn next_read(&self, owner: &NodeIdentity, now_ms: i64) -> i64 {
+        let may_come_back = self
+            .asked_at
+            .is_some_and(|at| now_ms.saturating_sub(at) < RESTORING_MS);
+        if may_come_back {
+            return now_ms.saturating_add(READ_AGAIN_MS.0);
+        }
+        let [.., a, b, c, d] = *owner.instance_uid.as_bytes();
+        let mixed = u32::from_be_bytes([a, b, c, d]).wrapping_mul(0x9e37_79b9);
+        let spread = i64::from(mixed) % READ_AGAIN_MS.1;
+        now_ms.saturating_add(READ_AGAIN_MS.1 + spread)
+    }
+}
+
+/// A restore that was refused, or goes on longer than the call that asked for it.
 #[derive(Clone, Copy, Debug)]
 struct Refused {
     times: u32,
@@ -105,7 +135,7 @@ fn reason(error: &CallError) -> ReplicaRefusal {
             ReplicaRefusal::Artifact
         }
         Some(Code::QuotaExceeded | Code::Forbidden) => ReplicaRefusal::Tenant,
-        Some(Code::LifecycleConflict | Code::AnchorSuperseded | Code::Restoring | Code::Gone) => {
+        Some(Code::LifecycleConflict | Code::AnchorSuperseded | Code::Gone) => {
             ReplicaRefusal::Conflict
         }
         Some(_) => ReplicaRefusal::Other,
@@ -118,6 +148,19 @@ fn reason(error: &CallError) -> ReplicaRefusal {
 struct Wanted {
     restores: Vec<(NodeIdentity, String)>,
     owners: BTreeMap<NodeIdentity, Owner>,
+}
+
+/// The sandbox of `anchor` where its replica is owed a restore because `owner` is lost.
+fn owed<'a>(anchor: &'a SandboxAnchor, owner: &NodeIdentity) -> Option<&'a str> {
+    let (sandbox_id, node) = match anchor {
+        SandboxAnchor::ActiveAnchor(a) if a.replica.is_some() => (&a.sandbox_id, &a.owner),
+        // The targets of its restore did not take it.
+        SandboxAnchor::ArchivedAnchor(a) if a.resume_wanted == Some(true) => {
+            (&a.sandbox_id, &a.source)
+        }
+        _ => return None,
+    };
+    (NodeIdentity::of_key(node) == *owner).then_some(sandbox_id.as_str())
 }
 
 async fn read<P: Ports>(
@@ -141,7 +184,7 @@ async fn read<P: Ports>(
             break;
         }
         let mut at = memory.owners.get(&owner).cloned().unwrap_or_default();
-        if at.is_drained {
+        if at.read_at > now_ms {
             continue;
         }
         for _ in 0..PAGES {
@@ -155,28 +198,28 @@ async fn read<P: Ports>(
             let is_first = at.after.is_none();
             let mut is_cut = false;
             for anchor in &page.anchors {
-                let SandboxAnchor::ActiveAnchor(a) = anchor else {
+                let Some(sandbox_id) = owed(anchor, &owner) else {
                     continue;
                 };
-                if a.replica.is_none() || NodeIdentity::of_key(&a.owner) != owner {
-                    continue;
-                }
-                if !memory.waits(&a.sandbox_id, now_ms) {
+                if !memory.waits(sandbox_id, now_ms) {
                     if wanted.restores.len() >= PER_ROUND {
                         is_cut = true;
                         break;
                     }
-                    (wanted.restores).push((owner.clone(), a.sandbox_id.clone()));
+                    (wanted.restores).push((owner.clone(), sandbox_id.to_owned()));
+                    at.asked_at = Some(now_ms);
                 }
                 at.listed += 1;
-                at.after = Some(a.sandbox_id.clone());
+                at.after = Some(sandbox_id.to_owned());
             }
             if is_cut {
                 break;
             }
             at.after = page.next;
             if at.after.is_none() {
-                at.is_drained = is_first && page.anchors.is_empty();
+                if is_first && page.anchors.is_empty() {
+                    at.read_at = at.next_read(&owner, now_ms);
+                }
                 at.waiting = std::mem::take(&mut at.listed);
                 break;
             }
@@ -223,6 +266,13 @@ pub async fn run<P: Ports>(
                 match answer {
                     Ok(()) => {
                         memory.refused.remove(id);
+                        ctx.metrics.recoveries_total.inc();
+                        Some(owner)
+                    }
+                    // It goes on without the call. Where it ends in nothing its sandbox is listed
+                    // again, and waits longer each time.
+                    Err(error) if error.is(InternalErrorCode::Restoring) => {
+                        memory.refuse(id, ctx.now_ms());
                         ctx.metrics.recoveries_total.inc();
                         Some(owner)
                     }

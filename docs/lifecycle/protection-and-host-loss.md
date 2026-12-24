@@ -108,17 +108,17 @@ recovery can never give a run that may still live a second owner.
 The admin worker's tenure holder restores the replicated sandboxes of withdrawn incarnations
 ([control-plane/workers.md](../control-plane/workers.md#replica-restores)):
 
-1. Take each incarnation the registry withdrew that this tenure has not yet found drained.
+1. Take each incarnation the registry withdrew, but for those whose list was empty a moment ago.
 
 2. Read its replicated anchors through the store's owner index, a page of 256, after the last
 sandbox the round before asked for.
 
 3. Ask an API server to restore each (`:recover`, under the migrator credential), 16 at once and
 at most 64 in a round. One that is refused (no node has room, its replica cannot be read) waits 10 s,
-doubling to 600 s, and the others go on without it.
+doubling to 600 s, and the others go on without it. One that takes longer than 5 s goes on without the call.
 
-4. An incarnation whose read from the start finds nothing is drained and is not read again in this
-tenure.
+4. An incarnation whose read from the start finds nothing is read again after a minute while a
+restore may still come back as an archive, and after 10 to 20 minutes else.
 
 The API server runs each restore as an archived resume whose source is the replica
 ([archive.md](archive.md)): one task for each sandbox and replica, which a repeat and a tenant's resume join. It reads the

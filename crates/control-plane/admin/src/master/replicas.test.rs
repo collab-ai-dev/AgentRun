@@ -1,4 +1,4 @@
-use agentrun_internal_api::models::{ActiveAnchor, AnchorReplica};
+use agentrun_internal_api::models::{ActiveAnchor, AnchorReplica, ArchivedAnchor};
 
 use super::*;
 use crate::testkit::{Rig, node_record};
@@ -163,7 +163,7 @@ async fn a_refused_restore_waits_longer_each_time_and_is_asked_for_again() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_owner_without_replicas_is_read_once_under_a_tenure() {
+async fn an_owner_without_replicas_is_read_seldom() {
     let mut lost = Lost::of(500);
     lost.holds(500, ["last".to_owned()].into_iter());
     assert_eq!(lost.round().await, 1);
@@ -174,6 +174,59 @@ async fn an_owner_without_replicas_is_read_once_under_a_tenure() {
     }
     assert_eq!(lost.rig.store.state.lock().replicated_reads, read);
     assert!(read <= 502, "{read}");
+    // The one whose sandbox was restored is looked at again each minute, for it may come back.
+    for _ in 0..12 {
+        lost.round().await;
+    }
+    assert_eq!(lost.rig.store.state.lock().replicated_reads, read + 1);
+    // All are read every 10 to 20 minutes, and not at once.
+    let mut most = 0;
+    let before = lost.rig.store.state.lock().replicated_reads;
+    for _ in 0..240 {
+        let last = lost.rig.store.state.lock().replicated_reads;
+        lost.round().await;
+        most = most.max(lost.rig.store.state.lock().replicated_reads - last);
+    }
+    let read = lost.rig.store.state.lock().replicated_reads - before;
+    assert!((499..1_050).contains(&read), "{read}");
+    assert!(most < 30, "{most}");
+}
+
+/// Every target refused the restore, so the store holds an archive that nobody paused.
+#[tokio::test(start_paused = true)]
+async fn an_archive_that_a_failed_restore_left_is_restored_again() {
+    let mut lost = Lost::of(1);
+    lost.holds(1, ["a".to_owned()].into_iter());
+    lost.rig.api.state.lock().recover_refused =
+        [("a".to_owned(), InternalErrorCode::Restoring)].into();
+    assert_eq!(lost.round().await, 1, "it goes on without the call");
+    let refused = &lost.rig.ctx.metrics.recoveries_refused_total;
+    assert_eq!(refused.get(ReplicaRefusal::Conflict), 0);
+
+    // It has a target, and is listed no more.
+    let anchors = &lost.rig.store.state;
+    anchors.lock().replicated.insert(owner(1), Vec::new());
+    lost.refuse(std::iter::empty());
+    for _ in 0..12 {
+        assert_eq!(lost.round().await, 0);
+    }
+    let archive = |wanted| {
+        SandboxAnchor::ArchivedAnchor(ArchivedAnchor {
+            sandbox_id: if wanted { "a" } else { "paused" }.to_owned(),
+            source: node_record("n1", 1, false).instance,
+            resume_wanted: Some(wanted),
+            ..ArchivedAnchor::default()
+        })
+    };
+    let back = vec![archive(true), archive(false)];
+    (lost.rig.store.state.lock().replicated).insert(owner(1), back);
+    let mut accepted = 0;
+    for _ in 0..13 {
+        accepted += lost.round().await;
+    }
+    assert_eq!(accepted, 1);
+    let asked = lost.rig.api.state.lock().recovered.clone();
+    assert_eq!(asked, ["a", "a"], "a paused sandbox stays paused");
 }
 
 /// The time of the step runs out while nobody answers: the next one asks for the others.

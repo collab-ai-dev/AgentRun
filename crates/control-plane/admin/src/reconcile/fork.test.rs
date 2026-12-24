@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use agentrun_internal_api::models::{
-    ArtifactManifest, CoordinatorPlan, NetworkPolicyDocument, NetworkPolicyPin,
+    ArtifactManifest, ArtifactState, CoordinatorPlan, NetworkPolicyDocument, NetworkPolicyPin,
     NetworkPolicyReference, NodeCancelCreateOutcome, NodeForkSourceRequest, NodeForkSourceSealed,
     NodeNetworkRequirement, NodePublicationPhase, NodePublicationStatus, NodeSandboxRecord,
     OperationKind, OperationUpdateRequest, RestoreFormat, TenantVirt,
@@ -532,6 +532,48 @@ async fn a_fork_captures_its_parent_once_then_sends_its_children() {
     assert_eq!(done.children[0].state, OperationChildState::Ready);
     assert_eq!(done.children[1].state, OperationChildState::Rejected);
     assert_eq!(rig.store.state.lock().seals[0].0, "fork-ck");
+}
+
+/// The store holds the checkpoint under another operation, so nothing may start from it.
+#[tokio::test]
+async fn a_checkpoint_the_store_refuses_starts_no_child_and_leaves_its_node() {
+    let (rig, view, registry) = fork_rig(vec![child(0, vec![key("n1", 1)])]);
+    let l = lease(&rig, &view).await;
+    sealed_source(&rig);
+    {
+        let mut s = rig.store.state.lock();
+        s.seal_conflict = Some("the seal names another operation than the artifact's".to_owned());
+        s.ready_record.state = ArtifactState::Staging;
+    }
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    assert!(rig.nodes.state.lock().materialized.is_empty());
+    let ended = rig.store.operation_view(view.operation_id);
+    assert_eq!(ended.status, OperationStatus::Failed);
+    assert_eq!(ended.children[0].state, OperationChildState::Rejected);
+    assert_eq!(
+        ended.children[0].error.as_ref().unwrap().code,
+        InternalErrorCode::LifecycleConflict
+    );
+    assert_eq!(rig.store.state.lock().owed.len(), 1, "the node drops it");
+
+    // The same refusal of a seal that did land, whose answer was lost, is no refusal.
+    let (rig, view, registry) = fork_rig(vec![child(0, vec![key("n1", 1)])]);
+    let l = lease(&rig, &view).await;
+    sealed_source(&rig);
+    {
+        let mut s = rig.store.state.lock();
+        s.seal_conflict = Some("sealed already".to_owned());
+        s.ready_record.state = ArtifactState::Sealed;
+        s.ready_record.operation_id = Some(
+            capture(true)
+                .fork_source_sealed
+                .unwrap()
+                .artifact
+                .operation_id,
+        );
+    }
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    assert_eq!(rig.nodes.state.lock().materialized.len(), 1);
 }
 
 /// A worker that dies in its pass over the children: all three run, and only the first was

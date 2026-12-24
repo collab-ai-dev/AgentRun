@@ -2,7 +2,7 @@ use agentrun_internal_api::models::{
     ArtifactManifest, CoordinatorPlan, Disposition, NodeBootRegistered, NodeOperationDisposition,
     NodeOperationPhase, NodePauseSealed, NodePublicationPhase, NodePublicationStatus, NodeStart,
     NodeTemplatePrepareRequest, OperationKind, OperationStatus, RegisteredTemplateRef,
-    ResourceRequest, RestoreFormat, SealedArtifactDescriptor,
+    ResourceRequest, RestoreFormat, SealedArtifactDescriptor, ToolsImage,
 };
 
 use super::*;
@@ -114,6 +114,19 @@ fn the_startup_record_names_the_version_and_the_shape() {
     assert_eq!(record.owner, "tenant01");
     assert_eq!(record.startup.vcpus, 2);
     assert_eq!(record.startup.built_at, 77);
+    assert_eq!(record.startup.tools_drive_digest, None);
+    let mut pinned = request();
+    if let NodeStart::NodeBootRegistered(boot) = &mut pinned.workload.start {
+        boot.registered.tools = Some(ToolsImage {
+            digest: "sha256:a1".to_owned(),
+            ..ToolsImage::default()
+        });
+    }
+    let record = startup_record("tenant01", &pinned, NodeClass::default(), 77).unwrap();
+    assert_eq!(
+        record.startup.tools_drive_digest.as_deref(),
+        Some("sha256:a1")
+    );
     let mut configured = request();
     configured.workload.start = NodeStart::default();
     assert!(startup_record("t", &configured, NodeClass::default(), 0).is_none());
@@ -178,6 +191,43 @@ async fn a_build_runs_through_seal_publication_and_record() {
         "the build is never sent twice"
     );
     assert_eq!(rig.nodes.state.lock().publications[0].1.fence, l.fence());
+}
+
+/// The version was deleted while its checkpoint was built.
+#[tokio::test]
+async fn a_checkpoint_the_version_does_not_take_ends_the_build_and_a_busy_store_does_not() {
+    let rig = Rig::new();
+    let view = prepare_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    rig.nodes.state.lock().dispositions.insert(
+        view.operation_id,
+        disposition(Disposition::Applied, NodeOperationPhase::Applied, true),
+    );
+    rig.nodes.state.lock().publication = Some(NodePublicationStatus {
+        phase: NodePublicationPhase::Published,
+        manifest: Some(ArtifactManifest::default()),
+        manifest_digest: Some("sha256:00".to_owned()),
+        durable_location: Some("origin://o/roots/x".to_owned()),
+        copies: Some(Vec::new()),
+        object_count: Some(0),
+        ..NodePublicationStatus::default()
+    });
+    {
+        let mut s = rig.store.state.lock();
+        s.ready_record.restore_format = Some(sealed().restore_format);
+        s.ready_record.cpu_template = Some("intel-v1".to_owned());
+        s.startup_refused = Some((InternalErrorCode::Internal, 503));
+    }
+    assert!(pass(&rig.ctx, &registry, &l, view.clone()).await.is_err());
+    let waiting = rig.store.operation_view(view.operation_id);
+    assert_ne!(waiting.status, OperationStatus::Failed);
+
+    rig.store.state.lock().startup_refused = Some((InternalErrorCode::NotFound, 404));
+    pass(&rig.ctx, &registry, &l, waiting).await.unwrap();
+    let failed = rig.store.operation_view(view.operation_id);
+    assert_eq!(failed.status, OperationStatus::Failed);
+    assert_eq!(failed.error.unwrap().code, InternalErrorCode::NotFound);
 }
 
 #[tokio::test]

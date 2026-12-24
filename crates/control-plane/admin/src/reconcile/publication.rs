@@ -12,7 +12,7 @@ use agentrun_internal_api::models::{
 use crate::context::{Context, Ports};
 use crate::error::Result;
 use crate::nodes::{NodeApi, NodeTarget};
-use crate::reconcile::{Lease, call, untold_error};
+use crate::reconcile::{Lease, call, told, untold_error};
 use crate::store::StoreApi;
 
 /// Where a publication stands.
@@ -153,7 +153,7 @@ pub async fn drive<P: Ports>(
 }
 
 /// Seals the staged artifact `artifact_id` as `request` asks: none once it is sealed, or the
-/// store's final refusal, which fails the operation. A lifecycle conflict is read back: the
+/// store's final refusal, which ends what the seal is for. A lifecycle conflict is read back: the
 /// artifact sealed or ready under the request's operation is a seal whose answer was lost;
 /// anything else is the conflict itself (a seal that names another operation than the one
 /// that staged the artifact is refused again on every pass, and the artifact never readies).
@@ -165,6 +165,9 @@ pub async fn seal<P: Ports>(
     let refused = match ctx.store.seal_artifact(artifact_id, request).await {
         Ok(_) => return Ok(None),
         Err(e) if e.is(InternalErrorCode::LifecycleConflict) => e,
+        Err(e) if e.is_final() => {
+            return Ok(Some(told(&e, "the store refused an artifact's seal")));
+        }
         Err(e) => return Err(call("seal an artifact")(e)),
     };
     let record = ctx

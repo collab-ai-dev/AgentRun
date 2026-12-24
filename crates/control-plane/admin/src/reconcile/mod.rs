@@ -100,6 +100,12 @@ pub fn internal_error(
     }
 }
 
+/// What a refusal said, for the operation it ends; `words` where it says nothing.
+pub fn told(refusal: &crate::error::CallError, words: &'static str) -> InternalError {
+    let body = refusal.body().cloned();
+    body.unwrap_or_else(|| internal_error(InternalErrorCode::Internal, words, false))
+}
+
 /// An error whose `message` another process wrote or that quotes one: it is for the operator, and
 /// the tenant reads the text of `code`.
 pub fn untold_error(

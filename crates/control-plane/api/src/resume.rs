@@ -63,6 +63,9 @@ use crate::targets::{self, Memory, Restore, Room};
 /// behind it (a restore on a node, an open request) is not.
 pub const DRIVES_MAX: usize = 1_024;
 
+/// How long the admin worker's call waits for a restore or a handoff that goes on without it.
+pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+
 /// How often a write that the store does not take is sent again, once nobody waits for it.
 const WRITE_AGAIN: Duration = Duration::from_secs(1);
 
@@ -195,7 +198,8 @@ impl ApiService {
 
     /// Restores a sandbox from its replica once its host is gone: a resume of an archive whose
     /// first target takes the anchor from the lost owner. A repeat joins the one under way, and
-    /// sends its restores under the same operations.
+    /// sends its restores under the same operations. One that takes longer than the call goes on,
+    /// and is `restoring` meanwhile.
     pub async fn recover(
         self: &Arc<Self>,
         caller: &TenantCaller,
@@ -246,7 +250,7 @@ impl ApiService {
             operation,
             request: &public::ResumeRequest::default(),
             body: &body,
-            until: Instant::now() + self.archive_settings().resume_timeout,
+            until: Instant::now() + ANSWER_WITHIN.min(self.archive_settings().resume_timeout),
         };
         let driven = self.drive(&resume, found)?;
         match tokio::time::timeout_at(resume.until, driven).await {
@@ -778,7 +782,14 @@ impl Drive {
                     "the sandbox's archive is not held by the cell",
                 )
             })?;
-        if record.manifest_digest.as_deref() != Some(archive.manifest_digest.as_str()) {
+        // A restore gives the sandbox whatever the checkpoint holds: it has to be this one's own,
+        // of a run that the anchor has had.
+        let own = record.recovery.as_ref().is_some_and(|made| {
+            let of = |tenancy: &str| tenancy.parse::<u64>().ok();
+            made.sandbox_id == self.sandbox.to_string()
+                && of(&made.tenancy).is_some_and(|made| Some(made) <= of(&archive.tenancy))
+        });
+        if !own || record.manifest_digest.as_deref() != Some(archive.manifest_digest.as_str()) {
             return Err(ApiError::refused(
                 PublicCode::LifecycleConflict,
                 "the archive's checkpoint is not the one the anchor names",

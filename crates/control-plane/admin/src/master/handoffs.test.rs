@@ -70,6 +70,34 @@ async fn due_handoffs_are_advanced_through_an_api_server() {
     assert_eq!(run(&rig.ctx, &rig.api, &mut memory, held).await.unwrap(), 0);
 }
 
+/// The API server that accepted it died before the guest stopped.
+#[tokio::test]
+async fn a_migration_nobody_goes_on_with_is_started_again() {
+    let rig = Rig::new();
+    let mut view = crate::testkit::operation(OperationKind::Migrate, 7);
+    view.sandbox_id = Some("s1".to_owned());
+    view.created_at = rig.clock.now_ms();
+    rig.store.add_operation(view.clone());
+    // One whose handoff committed goes by the wait of its attempt alone.
+    let mut committed = crate::testkit::operation(OperationKind::Migrate, 8);
+    committed.sandbox_id = Some("s2".to_owned());
+    committed.created_at = view.created_at;
+    rig.store.add_operation(committed);
+    let mut memory = HandoffMemory::default();
+    let mut asked = Vec::new();
+    for second in (0..100).step_by(5) {
+        let held = rig.hold().await;
+        rig.store.state.lock().handoffs = vec![recovery("s2", 1, rig.clock.now_ms())];
+        if run(&rig.ctx, &rig.api, &mut memory, held).await.unwrap() > 0 {
+            asked.push(second);
+        }
+        rig.clock.advance(5_000);
+    }
+    assert_eq!(asked, [30, 60, 90]);
+    let advanced = rig.api.state.lock().advanced.clone();
+    assert!(advanced.iter().all(|id| *id == view.operation_id));
+}
+
 /// Those that a cut round did not come to go first in the next one.
 #[tokio::test(start_paused = true)]
 async fn each_round_begins_with_those_that_waited_longest() {

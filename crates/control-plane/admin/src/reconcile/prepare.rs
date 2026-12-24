@@ -21,7 +21,9 @@ use crate::context::{Context, Ports};
 use crate::error::{MalformedSnafu, Result};
 use crate::nodes::NodeApi;
 use crate::reconcile::publication::{self, Published, seal_request};
-use crate::reconcile::{Lease, Outcome, call, fail_with, internal_error, milestone, untold_error};
+use crate::reconcile::{
+    Lease, Outcome, call, fail_with, internal_error, milestone, told, untold_error,
+};
 use crate::registry::Registry;
 use crate::store::StoreApi;
 
@@ -96,7 +98,8 @@ pub fn startup_record(
                 adapter_profile_version: request.workload.network.adapter_profile_version,
             },
             class,
-            tools_drive_digest: None,
+            // The drive the guest booted: a version that names none boots the node's own.
+            tools_drive_digest: boot.registered.tools.as_ref().map(|t| t.digest.clone()),
             built_at: built_at_ms,
             producer: TemplateStartupProducer::Start,
         },
@@ -155,13 +158,7 @@ pub async fn pass<P: Ports>(
                     // The node is of another class than the one it was chosen for, or cannot boot
                     // the version: asked again it answers the same, and the caller is to hear it.
                     Err(e) if e.is_final() => {
-                        let error = e.body().cloned().unwrap_or_else(|| {
-                            internal_error(
-                                InternalErrorCode::Internal,
-                                "the node refused the build",
-                                false,
-                            )
-                        });
+                        let error = told(&e, "the node refused the build");
                         return end(ctx, lease, &view, error).await;
                     }
                     Err(e) => return Err(call("prepare a startup checkpoint")(e)),
@@ -244,10 +241,16 @@ pub async fn pass<P: Ports>(
                 return end(ctx, lease, &view, error).await;
             };
             lease.check()?;
-            ctx.store
-                .record_startup(&startup)
-                .await
-                .map_err(call("record a startup checkpoint"))?;
+            match ctx.store.record_startup(&startup).await {
+                Ok(_) => {}
+                // The version was deleted, or holds what this checkpoint does not fit: asked again
+                // the store answers the same.
+                Err(e) if e.is_final() => {
+                    let error = told(&e, "the version did not take its startup checkpoint");
+                    return end(ctx, lease, &view, error).await;
+                }
+                Err(e) => return Err(call("record a startup checkpoint")(e)),
+            }
             milestone(&ctx.store, lease, &view, |u| {
                 u.status = OperationStatus::Completed;
                 u.phase = OperationPhase::Finalizing;

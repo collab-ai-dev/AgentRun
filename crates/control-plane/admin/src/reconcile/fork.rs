@@ -640,6 +640,7 @@ fn materialize_request(
         remote_memory: child.remote_memory.clone(),
         rootfs: child.rootfs.clone(),
         archive_target: child.archive_target,
+        archive_after_secs: child.archive_after_secs,
         replica_period_secs: child.replica_period_secs,
     })
 }
@@ -950,10 +951,14 @@ where
             self.lease.check()?;
             let seal = seal_request(&sources.sealed.artifact);
             let artifact = &self.fork_source.artifact_id;
-            if let Err(e) = self.ctx.store.seal_artifact(artifact, &seal).await
-                && !e.is(InternalErrorCode::LifecycleConflict)
-            {
-                return Err(call("seal a fork source")(e));
+            if let Some(error) = publication::seal(self.ctx, artifact, &seal).await? {
+                // Nothing can start from a checkpoint the store does not know, and nothing keeps
+                // it: the node drops it.
+                self.capture = Capture::Failed;
+                self.capture_error = Some(error);
+                self.sources = None;
+                let dropped = release_notice(&self.view);
+                return self.owe(dropped.into_iter().collect()).await;
             }
             self.write(|u| {
                 u.status = OperationStatus::Running;

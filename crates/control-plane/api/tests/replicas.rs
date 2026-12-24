@@ -164,6 +164,28 @@ async fn a_repeat_and_a_resume_join_the_restore_that_is_under_way() {
     assert_eq!(target.restores.sent.lock().len(), 1);
 }
 
+/// The admin worker's call ends long before a large checkpoint is read.
+#[tokio::test]
+async fn a_restore_goes_on_without_the_call_that_asked_for_it() {
+    let (cell, id) = lost().await;
+    let text = config_text(cell.dir.path(), PROTECTED).replace(
+        "restore_fence_after_ms = 500",
+        "restore_fence_after_ms = 500\narchived_resume_timeout_secs = 1",
+    );
+    let replica = cell.replica_of(&Faulty::new(&cell), &text).await;
+    let target = &cell.nodes[1];
+    let slow = Next::Slow(Duration::from_millis(1_500));
+    target.restores.next.lock().push_back(slow);
+    let began = std::time::Instant::now();
+    let reply = recover_at(&replica, &id).await;
+    assert!(began.elapsed() < Duration::from_millis(1_400));
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.body["code"], "restoring", "{}", reply.body);
+    // Nobody asks again.
+    is_back(&cell, &id, "without the call").await;
+    assert_eq!(target.restores.sent.lock().len(), 1);
+}
+
 #[tokio::test]
 async fn a_replica_whose_target_refuses_is_still_owed() {
     let (cell, id) = lost().await;

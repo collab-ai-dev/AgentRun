@@ -220,6 +220,8 @@ pub struct StoreState {
     /// Where set, every seal is refused `409 lifecycle_conflict` with this message.
     pub seal_conflict: Option<String>,
     pub readies: Vec<(String, ArtifactReadyRequest)>,
+    /// Where set, every startup checkpoint's record is refused so.
+    pub startup_refused: Option<(InternalErrorCode, u16)>,
     /// Where set, every ready is refused `409 lifecycle_conflict` with this message.
     pub ready_conflict: Option<String>,
     /// Each ready answers the last of these as the objects whose copy was taken.
@@ -763,8 +765,12 @@ impl StoreApi for FakeStore {
         &self,
         record: &StoreTemplateStartupRecord,
     ) -> CallResult<StoreTemplateRecord> {
-        self.state.lock().startups.push(record.clone());
-        Ok(StoreTemplateRecord::default())
+        let mut s = self.state.lock();
+        s.startups.push(record.clone());
+        match s.startup_refused {
+            Some((code, status)) => Err(refused(code, status)),
+            None => Ok(StoreTemplateRecord::default()),
+        }
     }
 
     async fn register_template(
