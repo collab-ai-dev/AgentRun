@@ -612,6 +612,146 @@ def gate_documented_settings():
         )
 
 
+# Which crate serves an operation of a contract: by the document, and by the credential it names in the
+# internal one.
+CONTRACT_SERVERS = {
+    ("public", None): "agentrun-cp-api",
+    ("e2b", None): "agentrun-cp-e2b",
+    ("internal", "internalBearer"): "agentrun-cp-store",
+    ("internal", "nodeControl"): "agentrun-node-api",
+    ("internal", None): "agentrun-cp-api",
+}
+# The crates that serve a contract's routes, and the documents they serve them from.
+ROUTE_CRATES = {
+    "agentrun-cp-api": ("public", "internal"),
+    "agentrun-cp-e2b": ("e2b",),
+    "agentrun-cp-store": ("internal",),
+    "agentrun-node-api": ("public", "internal"),
+}
+# Served and in no contract, each with its reason. A line goes when its route does.
+ROUTES_WITHOUT_CONTRACT = {
+    ("agentrun-cp-api", "GET", "/healthz"): "a probe",
+    ("agentrun-cp-api", "GET", "/readyz"): "a probe",
+    ("agentrun-cp-store", "GET", "/healthz"): "a probe",
+    ("agentrun-cp-store", "GET", "/readyz"): "a probe",
+    ("agentrun-node-api", "GET", "/livez"): "a probe",
+    ("agentrun-node-api", "GET", "/readyz"): "a probe",
+    ("agentrun-node-api", "GET", "/metrics"): "the scrape of a node, behind its control token",
+    ("agentrun-node-api", "GET", "/v1/info"): "the operator's own route of one node, behind the admin token",
+    ("agentrun-node-api", "POST", "/v1/drain"): "the operator's own route of one node, behind the admin token",
+    ("agentrun-node-api", "DELETE", "/v1/drain"): "the operator's own route of one node, behind the admin token",
+    ("agentrun-node-api", "PUT", "/v1/templates/{}"): "the operator's own route of one node, behind the admin token",
+    ("agentrun-node-api", "POST", "/v1/templates/{}/startup"): "the operator's own route of one node, behind the admin token",
+    ("agentrun-cp-e2b", "ANY", "/sandboxes/metrics"): "refused: the team metrics of the E2B client",
+}
+
+
+def contract_operations(text):
+    """The operations of a contract: (method, path with `{}` for each parameter, verb after the last
+    one, credential). The documents are written in one fixed form."""
+    found, path = [], None
+    for line in text.split("\n"):
+        if line == "components:":
+            break
+        if m := re.fullmatch(r"  (/\S*):", line):
+            path = m.group(1)
+        elif m := re.fullmatch(r"    (get|put|post|patch|delete):", line):
+            bare, _, verb = path.rpartition("}:") if "}:" in path else (path, "", "")
+            shape = re.sub(r"\{[^}]*\}", "{}", bare + ("}" if verb else ""))
+            found.append([m.group(1).upper(), shape, verb, None])
+        elif (m := re.fullmatch(r"        - \{(\w+): \[\]\}", line)) and found:
+            found[-1][3] = m.group(1)
+    return [tuple(f) for f in found]
+
+
+def served_routes(files):
+    """The routes that a crate's sources declare: (method, path with `{}`), and the verbs it names."""
+    texts = [text for _, text in files]
+    consts = dict(m for t in texts for m in re.findall(r'const (\w+): &str = "(/[^"]*)"', t))
+    served = set()
+    for text in texts:
+        for m in re.finditer(r'\b(GET|PUT|POST|PATCH|DELETE) "(/[^"]+)"', text):
+            served.add((m.group(1), m.group(2)))
+        for m in re.finditer(r"\.route\(\s*", text):
+            depth, end = 1, m.end()
+            while depth and end < len(text):
+                depth += {"(": 1, ")": -1}.get(text[end], 0)
+                end += 1
+            call = text[m.end() : end - 1]
+            if call == "path, methods" and any("routes! {" in t for t in texts):
+                continue  # The store's router walks its table, whose lines are read above.
+            if named := re.match(r"(\w+)::(\w+)\.path\(\)", call):
+                arm = re.search(rf'\b{named.group(1)}::{named.group(2)}\b[^"]*=> "(/[^"]*)"', "\n".join(texts))
+                path = arm and arm.group(1)
+            elif quoted := re.match(r'"(/[^"]*)"', call):
+                path = quoted.group(1)
+            else:
+                path = consts.get(re.match(r"\w*", call).group(0))
+            if path is None:
+                raise GateFailure(f"a route's path does not read: {call[:80]!r}")
+            for method in re.findall(r"\b(get|put|post|patch|delete|any)(?:::<[^>]*>)?\(", call.partition(",")[2]):
+                served.add((method.upper(), path))
+    return {(method, re.sub(r"\{[^*}][^}]*\}", "{}", path)) for method, path in served}
+
+
+def route_violations(contracts, crates, allowed):
+    """`contracts`: document -> operations; `crates`: crate -> (its routes, its source). An operation
+    with no handler, a verb no handler knows, and a route no contract names."""
+    bad = []
+    for document, operations in contracts.items():
+        for method, shape, verb, credential in operations:
+            crate = CONTRACT_SERVERS.get((document, credential)) or CONTRACT_SERVERS[(document, None)]
+            routes, source = crates[crate]
+            name = f"{method} {shape}{':' + verb if verb else ''}"
+            if (method, shape) not in routes:
+                bad.append(f"{crate} serves no {name} of {document}.yaml")
+            elif verb and f'"{verb}"' not in source:
+                bad.append(f"{crate} knows no verb of {name} of {document}.yaml")
+    for crate, (routes, _) in crates.items():
+        shapes = {(m, s) for document in ROUTE_CRATES[crate] for m, s, _, _ in contracts[document]}
+        for method, path in sorted(routes):
+            if (crate, method, path) in allowed:
+                continue
+            stem = path.partition("{*")[0]
+            known = any(
+                (method in ("ANY", m)) and (s == path or ("{*" in path and s.startswith(stem))) for m, s in shapes
+            )
+            if not known:
+                bad.append(f"{crate} serves {method} {path}, which no contract names")
+    for crate, method, path in allowed:
+        if crate in crates and (method, path) not in crates[crate][0]:
+            bad.append(f"{crate} serves {method} {path} no more: its line is left over")
+    return bad
+
+
+def gate_contract_routes():
+    spec = "paths:\n  /v1/a/{id}:go:\n    post:\n        - {tenantBearer: []}\n  /v1/b:\n    get:\ncomponents:\n"
+    code = 'Router::new().route("/v1/a/{target}", post(act::<D>)).route(B, get(b));\nconst B: &str = "/v1/b";\nmatch v { "go" => x }'
+    empty = {"public": [], "internal": [], "e2b": []}
+
+    def planted(spec, code):
+        crates = {c: (set(), "") for c in ROUTE_CRATES}
+        crates["agentrun-cp-api"] = (served_routes([("x.rs", code)]), code)
+        return ({**empty, "public": contract_operations(spec)}, crates, {})
+
+    if found := route_violations(*planted(spec, code)):
+        raise GateFailure(f"the contract routes check refuses a sound router: {found}")
+    prove(route_violations, planted(spec.replace("/v1/b", "/v1/c"), code), "contract routes (a path nobody serves)")
+    prove(route_violations, planted(spec.replace("get:", "put:"), code), "contract routes (a method nobody serves)")
+    prove(route_violations, planted(spec.replace(":go:", ":stop:"), code), "contract routes (a verb nobody knows)")
+    prove(route_violations, planted(spec, code + '\nr.route("/v1/z", get(z))'), "contract routes (a route in no contract)")
+    contracts = {
+        name: contract_operations(read(os.path.join(ROOT, "specs", "openapi", f"{name}.yaml"))) for name in ("public", "internal", "e2b")
+    }
+    crates = {}
+    for name in ROUTE_CRATES:
+        files = [(p, read(p)) for p in rust_files(os.path.join(workspace()[name].dir, "src"), include_tests=False)]
+        crates[name] = (served_routes(files), "\n".join(text for _, text in files))
+    bad = route_violations(contracts, crates, ROUTES_WITHOUT_CONTRACT)
+    if bad:
+        raise GateFailure("; ".join(bad))
+
+
 # The processes that call the store, the nodes and the API servers over their internal routes.
 PATH_CALLERS = ("agentrun-cp-api", "agentrun-cp-admin", "agentrun-cp-collector")
 
@@ -1996,6 +2136,7 @@ GATES = [
     ("metrics-text", gate_metrics_text),
     ("drill-metrics", gate_drill_metrics),
     ("documented-settings", gate_documented_settings),
+    ("contract-routes", gate_contract_routes),
     ("peer-paths", gate_peer_paths),
     ("launch-and-time-hints", gate_launch_and_time_hints),
     ("contract-numbers", gate_contract_numbers),

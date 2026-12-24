@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-// The routes of every OpenAPI document, for the comparison with the routes the servers register.
-//
-// No server registers its routes yet, so this lists each document's routes and checks that a route is
-// declared once; `--json` prints them as one JSON object keyed by document name.
+// The routes of every OpenAPI document: lists each document's routes and checks that a route is
+// declared once; `--json` prints them as one JSON object keyed by document name. That a server serves
+// each of them, and nothing beside them, is what `scripts/verify.py --only contract-routes` checks.
 
 import path from 'node:path';
 import fs from 'node:fs';
@@ -35,7 +34,6 @@ function main(args) {
     console.log(`${name}: ${routes.length} routes`);
     for (const r of routes) console.log(`  ${r}`);
   }
-  console.log('no server registers routes yet: every route above is not served');
 }
 
 try {

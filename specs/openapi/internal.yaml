@@ -3441,7 +3441,7 @@ paths:
       operationId: postInternalObjectsVerify
       summary: Read copies at the node's durable origin whole and answer which hold the bytes their names state
       security:
-        - {internalBearer: []}
+        - {nodeControl: []}
       requestBody:
         required: true
         content:
