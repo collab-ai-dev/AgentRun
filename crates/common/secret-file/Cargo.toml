@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The spoiled files that a test of a process starts it with.
+test-support = []
+
 [dependencies]
 agentrun-error.workspace = true
 agentrun-identity.workspace = true

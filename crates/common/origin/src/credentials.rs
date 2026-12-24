@@ -7,16 +7,17 @@
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
+use agentrun_secret_file::{Error as SecretFileError, read_secret_file};
 use parking_lot::{Condvar, Mutex};
 use serde::Deserialize;
 
-use crate::error::{CredentialSourceSnafu, CredentialsPendingSnafu, Result};
+use crate::error::{CredentialSourceSnafu, CredentialsPendingSnafu, OriginError, Result};
 
 /// The least time between two fetches of one source.
 pub const MIN_FETCH_SPACING: Duration = Duration::from_secs(1);
@@ -102,7 +103,7 @@ pub enum CredentialSource {
     },
     /// `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and an optional `AWS_SESSION_TOKEN`, read once.
     Environment,
-    /// A file in the `credential_process` JSON form, checked by a stat at most once a second
+    /// A secret file in the `credential_process` JSON form, checked by a stat at most once a second
     /// and read again when it changes.
     File { path: PathBuf },
     /// A command (program and arguments) whose output is the `credential_process` JSON form.
@@ -122,6 +123,25 @@ impl fmt::Debug for CredentialSource {
                 f.debug_struct("Process").field("command", command).finish()
             }
         }
+    }
+}
+
+impl CredentialSource {
+    /// Refuses a credential file that is there and is no secret file, or holds no credential. One
+    /// that is missing may still come: the provider looks for it.
+    pub fn check(&self) -> Result<()> {
+        let CredentialSource::File { path } = self else {
+            return Ok(());
+        };
+        let reason = match read_secret_file(path) {
+            Err(SecretFileError::Read { .. }) => return Ok(()),
+            Err(error) => error.to_string(),
+            Ok(text) => match document_of(path, &text) {
+                Err(reason) => reason,
+                Ok(_) => return Ok(()),
+            },
+        };
+        CredentialSourceSnafu { reason }.fail()
     }
 }
 
@@ -262,8 +282,10 @@ impl fmt::Debug for CredentialsProvider {
 
 impl CredentialsProvider {
     /// A provider over `source`, warmed when made: a static or environment credential is read
-    /// now; a file or command is fetched at once on the provider's own thread.
+    /// now; a file or command is fetched at once on the provider's own thread. A file that is no
+    /// secret file is refused here, and later is not read.
     pub fn new(source: CredentialSource) -> Result<Self> {
+        source.check()?;
         let shared = Arc::new(Shared {
             source,
             state: Mutex::new(State::default()),
@@ -410,7 +432,7 @@ struct Stamp {
     modified: Option<SystemTime>,
 }
 
-fn stamp_of(path: &std::path::Path) -> Option<Stamp> {
+fn stamp_of(path: &Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
     Some(Stamp {
         len: meta.len(),
@@ -418,15 +440,22 @@ fn stamp_of(path: &std::path::Path) -> Option<Stamp> {
     })
 }
 
+/// The credential of the file at `path`, which holds `text`.
+fn document_of(path: &Path, text: &[u8]) -> std::result::Result<Credentials, String> {
+    parse_credential_document(text).map_err(|error| match error {
+        OriginError::CredentialSource { reason, .. } => format!("{}: {reason}", path.display()),
+        error => format!("{}: {error}", path.display()),
+    })
+}
+
 fn fetch(source: &CredentialSource) -> std::result::Result<Credentials, String> {
     match source {
         CredentialSource::File { path } => {
-            let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if meta.len() > MAX_DOCUMENT_BYTES {
-                return Err(format!("{} is too long", path.display()));
-            }
-            let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            parse_credential_document(&text).map_err(|e| e.to_string())
+            let text = read_secret_file(path).map_err(|error| match error {
+                SecretFileError::Read { path, error, .. } => format!("{}: {error}", path.display()),
+                error => error.to_string(),
+            })?;
+            document_of(path, &text)
         }
         CredentialSource::Process { command } => run_process(command),
         CredentialSource::Static { .. } | CredentialSource::Environment => {

@@ -202,9 +202,8 @@ fn single_token(what: &str, bytes: &[u8]) -> Result<Arc<str>> {
 
 /// The E2B keys of a tenant's key file: one a line, as in a token file, and at most
 /// [`KEYS_PER_TENANT_MAX`]. A second one lets the tenant's clients move to it one by one.
-fn e2b_keys(tenant: &str, text: &[u8]) -> Result<Vec<E2bKey>> {
-    let what = format!("tenant {tenant}'s e2b_key_file");
-    let lines = tokens_of(&what, text)?;
+fn e2b_keys(what: &str, text: &[u8]) -> Result<Vec<E2bKey>> {
+    let lines = tokens_of(what, text)?;
     if lines.len() > KEYS_PER_TENANT_MAX {
         return Err(ApiError::config(format!(
             "{what} holds {} keys, and at most {KEYS_PER_TENANT_MAX}",
@@ -220,32 +219,40 @@ fn e2b_keys(tenant: &str, text: &[u8]) -> Result<Vec<E2bKey>> {
 }
 
 fn read_secrets(config: &ServerConfig, source: &dyn SecretSource) -> Result<Secrets> {
-    let store_token = single_token("store.token_file", &source.read(&config.store.token_file)?)?;
-    let ticket_seed = utf8(
-        "ticket.signing_seed_file",
-        source.read(&config.ticket.signing_seed_file)?,
-    )?;
+    // What a file is of, with its path, as a refusal names it; and its bytes.
+    let read = |what: &str, path: &Path| -> Result<(String, Vec<u8>)> {
+        Ok((format!("{what} {}", path.display()), source.read(path)?))
+    };
+    let (what, bytes) = read("store.token_file", &config.store.token_file)?;
+    let store_token = single_token(&what, &bytes)?;
+    let (what, bytes) = read("ticket.signing_seed_file", &config.ticket.signing_seed_file)?;
+    let ticket_seed = utf8(&what, bytes)?;
+    if ticket_seed.trim().is_empty() {
+        return Err(ApiError::config(format!("{what} is empty")));
+    }
     let mut tenants = Vec::with_capacity(config.tenants.len());
     for tenant in &config.tenants {
         let what = format!("tenant {}'s token_file", tenant.name);
-        let bearers = tokens_of(&what, &source.read(&tenant.token_file)?)?;
+        let (what, bytes) = read(&what, &tenant.token_file)?;
+        let bearers = tokens_of(&what, &bytes)?;
         let e2b = match &tenant.e2b_key_file {
-            Some(path) => e2b_keys(&tenant.name, &source.read(path)?)?,
+            Some(path) => {
+                let what = format!("tenant {}'s e2b_key_file", tenant.name);
+                let (what, bytes) = read(&what, path)?;
+                e2b_keys(&what, &bytes)?
+            }
             None => Vec::new(),
         };
         tenants.push((bearers, e2b));
     }
     let mut nodes = Vec::with_capacity(config.nodes.len());
     for node in &config.nodes {
-        let identity = tokens_of(
-            &format!("node {}'s identity token", node.node_id),
-            &source.read(&node.identity_token_file)?,
-        )?;
-        let control = single_token(
-            &format!("node {}'s control token", node.node_id),
-            &source.read(&node.control_token_file)?,
-        )?;
-        nodes.push((identity, control));
+        let what = format!("node {}'s identity_token_file", node.node_id);
+        let (what, bytes) = read(&what, &node.identity_token_file)?;
+        let identity = tokens_of(&what, &bytes)?;
+        let what = format!("node {}'s control_token_file", node.node_id);
+        let (what, bytes) = read(&what, &node.control_token_file)?;
+        nodes.push((identity, single_token(&what, &bytes)?));
     }
     let mut services = Vec::new();
     let migration = config.migration.as_ref().map(MigrationSection::service);
@@ -257,17 +264,15 @@ fn read_secrets(config: &ServerConfig, source: &dyn SecretSource) -> Result<Secr
         (Role::Operator, &config.operator),
     ] {
         if let Some(section) = section {
-            let tokens = tokens_of(
-                &format!("the {} tokens", role.as_str()),
-                &source.read(&section.token_file)?,
-            )?;
-            services.push((role, tokens));
+            let what = format!("{}.token_file", role.as_str());
+            let (what, bytes) = read(&what, &section.token_file)?;
+            services.push((role, tokens_of(&what, &bytes)?));
         }
     }
     let (toolkit_seal, toolkit_seal_texts) = match &config.toolkits {
         Some(section) => {
-            let what = "toolkits.seal_key_file";
-            let text = utf8(what, source.read(&section.seal_key_file)?)?;
+            let (what, bytes) = read("toolkits.seal_key_file", &section.seal_key_file)?;
+            let text = utf8(&what, bytes)?;
             let keys = SealKeys::parse(&text)
                 .map_err(|error| ApiError::config(format!("{what}: {error}")))?;
             let texts = text

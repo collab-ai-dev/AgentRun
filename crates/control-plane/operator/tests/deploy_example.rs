@@ -6,6 +6,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 
+use agentrun_secret_file::test_support::refuses_each_spoiled_secret;
 use serde_json::Value;
 
 const MANIFEST: &str = include_str!("../../../../deploy/kubernetes/operator/deployment.yaml");
@@ -62,6 +63,8 @@ fn a_pod_of_the_manifest_starts_with_the_secret_that_it_asks_for() {
     };
     let output = check(&copied);
     assert!(output.status.success(), "{output:?}");
+    let start = || check(&copied);
+    assert_eq!(refuses_each_spoiled_secret(&copied, &["ca.crt"], start), 1);
     // The mounted Secret itself is no secret file, and one that is missing is named.
     assert!(!check(&mounted).status.success());
     for name in ["ca.crt", "tenant.token"] {

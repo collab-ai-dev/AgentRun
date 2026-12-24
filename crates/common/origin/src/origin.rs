@@ -60,7 +60,7 @@ pub enum CredentialsConfig {
     },
     /// The `AWS_*` environment variables, read once.
     Environment {},
-    /// A file in the `credential_process` JSON form.
+    /// A secret file in the `credential_process` JSON form.
     File { path: PathBuf },
     /// A command (program and arguments) whose output is the `credential_process` JSON form.
     Process { command: Vec<String> },
@@ -168,6 +168,14 @@ pub struct FilesystemConfig {
 }
 
 impl OriginConfig {
+    /// Refuses a credential file that is there and breaks the rule of a secret file.
+    pub fn check_secrets(&self) -> Result<()> {
+        match self {
+            OriginConfig::S3(s3) => s3.credentials.source().check(),
+            OriginConfig::Filesystem(_) => Ok(()),
+        }
+    }
+
     /// The origin's ID.
     pub fn id(&self) -> &str {
         match self {

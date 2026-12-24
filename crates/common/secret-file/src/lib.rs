@@ -20,6 +20,8 @@ mod error;
 mod install;
 mod marks;
 mod read;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 mod tokens;
 
 pub use error::Error;

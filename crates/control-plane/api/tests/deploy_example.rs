@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use agentrun_cp_api::config::{RateMode, ServerConfig};
+use agentrun_secret_file::test_support::refuses_each_spoiled_secret;
 use rcgen::{CertificateParams, KeyPair, date_time_ymd};
 use serde_json::Value as Json;
 use toml::Value;
@@ -223,6 +224,10 @@ fn a_pod_of_the_manifest_starts_with_the_secret_that_it_asks_for() {
     };
     let output = check(&at("copied"));
     assert!(output.status.success(), "{output:?}");
+    let copied = dir.path().join("copied");
+    let start = || check(&at("copied"));
+    let public = ["tls.crt", "ca.crt"];
+    assert_eq!(refuses_each_spoiled_secret(&copied, &public, start), 12);
     // The mounted Secret itself is no secret file, and one that is missing is named.
     assert!(!check(&at("mounted")).status.success());
     std::fs::remove_file(dir.path().join("copied/node-a-01.control")).unwrap();

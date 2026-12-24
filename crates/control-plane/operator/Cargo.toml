@@ -45,6 +45,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 agentrun-cp-admin.workspace = true
+agentrun-secret-file = { workspace = true, features = ["test-support"] }
 axum.workspace = true
 parking_lot.workspace = true
 rcgen.workspace = true

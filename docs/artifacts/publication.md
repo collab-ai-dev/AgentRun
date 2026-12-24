@@ -121,7 +121,7 @@ header overwrites anyway (an S3 gateway that ignores all three) leaves it unset.
 |---|---|
 | `static` | Access key and secret in the configuration (tests) |
 | `environment` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and an optional session token, read once |
-| `file {path}` | A file in the `credential_process` JSON form, checked by a stat at most once a second and read again when it changes |
+| `file {path}` | A [secret file](../security/keys-and-credentials.md) in the `credential_process` JSON form, checked by a stat at most once a second and read again when it changes. One that breaks the rule of secret files, or holds no credential, refuses the start; one that is missing may still come |
 | `process {command}` | A command whose output is the `credential_process` JSON form |
 
 A refresh is due at `fetched + max(lifetime / 4, min(lifetime / 2, lifetime − 15 min))`, where `lifetime` is the expiry minus

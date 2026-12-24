@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use agentrun_cp_collector::{CollectorConfig, Mode};
+use agentrun_secret_file::test_support::refuses_each_spoiled_secret;
 use rcgen::{CertificateParams, KeyPair, date_time_ymd};
 use serde_json::Value;
 
@@ -55,7 +56,10 @@ fn put_secrets(dir: &Path, mode: u32) {
     for (name, text) in [
         ("store.token", "store-token-0123456789"),
         ("nodes.tokens", "node-a=node-a-control-token\n"),
-        ("origin-credentials", "{}"),
+        (
+            "origin-credentials",
+            r#"{"Version": 1, "AccessKeyId": "origin-key-0123456789", "SecretAccessKey": "origin-secret-0123456789"}"#,
+        ),
         ("tls.crt", &certificate),
         ("tls.key", &key.serialize_pem()),
         ("ca.crt", &certificate),
@@ -107,6 +111,10 @@ fn a_pod_of_the_manifest_starts_with_the_secret_that_it_asks_for() {
     };
     let output = check(&at("copied"));
     assert!(output.status.success(), "{output:?}");
+    let copied = dir.path().join("copied");
+    let start = || check(&at("copied"));
+    let public = ["tls.crt", "ca.crt"];
+    assert_eq!(refuses_each_spoiled_secret(&copied, &public, start), 4);
     // The mounted Secret itself is no secret file, and one that is missing is named.
     assert!(!check(&at("mounted")).status.success());
     std::fs::remove_file(dir.path().join("copied/nodes.tokens")).unwrap();

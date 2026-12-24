@@ -48,6 +48,7 @@ tracing.workspace = true
 agentrun-artifact-format = { workspace = true, features = ["test-support"] }
 agentrun-cp-store.workspace = true
 agentrun-fact-wire = { workspace = true, features = ["test-support"] }
+agentrun-secret-file = { workspace = true, features = ["test-support"] }
 axum.workspace = true
 hyper = { workspace = true, features = ["http2", "server"] }
 hyper-util = { workspace = true, features = ["service"] }

@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
+use agentrun_secret_file::test_support::refuses_each_spoiled_secret;
 use rcgen::{CertificateParams, KeyPair, date_time_ymd};
 use serde_json::Value;
 
@@ -108,6 +109,12 @@ fn a_pod_of_the_manifest_starts_with_the_secret_that_it_asks_for() {
     let run = || args(&pod["containers"][0]);
     let output = check(run(), POD_SECRETS, copied.path());
     assert!(output.status.success(), "{output:?}");
+    let public = ["postgres-ca.crt", "tls.crt", "ca.crt"];
+    let start = || check(run(), POD_SECRETS, copied.path());
+    assert_eq!(
+        refuses_each_spoiled_secret(copied.path(), &public, start),
+        6
+    );
     // The mounted Secret itself is no secret file, and one that is missing is named.
     assert!(!check(run(), POD_SECRETS, mounted.path()).status.success());
     std::fs::remove_file(copied.path().join("scraper.token")).unwrap();

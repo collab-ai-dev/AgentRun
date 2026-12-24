@@ -1,3 +1,6 @@
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -23,6 +26,12 @@ fn document(key: &str, expiration: Option<&str>) -> String {
         ),
         None => format!(r#"{{"Version":1,"AccessKeyId":"{key}","SecretAccessKey":"s-{key}"}}"#),
     }
+}
+
+/// Writes a secret file.
+fn put(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
 }
 
 #[test]
@@ -134,12 +143,12 @@ fn an_expired_credential_is_pending() {
 fn a_file_source_is_warmed_and_read_again_when_it_changes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("credentials.json");
-    std::fs::write(&path, document("ONE", None)).unwrap();
+    put(&path, &document("ONE", None));
     let provider = CredentialsProvider::new(CredentialSource::File { path: path.clone() }).unwrap();
     wait_until("the first fetch", || provider.current().is_ok());
     assert_eq!(provider.current().unwrap().access_key_id(), "ONE");
     // A different length is a change the once-a-second stat sees.
-    std::fs::write(&path, document("TWO-LONGER", None)).unwrap();
+    put(&path, &document("TWO-LONGER", None));
     wait_until("the reread", || {
         provider
             .current()
@@ -151,7 +160,7 @@ fn a_file_source_is_warmed_and_read_again_when_it_changes() {
 fn a_refused_file_credential_is_withheld_until_refreshed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("credentials.json");
-    std::fs::write(&path, document("ONE", None)).unwrap();
+    put(&path, &document("ONE", None));
     let provider = CredentialsProvider::new(CredentialSource::File { path: path.clone() }).unwrap();
     wait_until("the first fetch", || provider.current().is_ok());
     let first = provider.current().unwrap();
@@ -172,7 +181,7 @@ fn a_missing_file_is_pending_with_its_error() {
     let provider = CredentialsProvider::new(CredentialSource::File { path: path.clone() }).unwrap();
     wait_until("the failed fetch", || provider.last_error().is_some());
     assert!(provider.current().is_err());
-    std::fs::write(&path, document("LATE", None)).unwrap();
+    put(&path, &document("LATE", None));
     wait_until("the late file", || provider.current().is_ok());
     assert_eq!(provider.last_error(), None);
 }
@@ -232,4 +241,35 @@ async fn a_tool_whose_credential_source_fails_says_why_at_once() {
         error.to_string().contains("absent.json"),
         "the source's own error: {error}"
     );
+}
+
+/// A file that others may read, or that holds nothing, is refused at the start, and one that becomes so later is not read:
+/// the credential that is held stays.
+#[test]
+fn a_credential_file_is_a_secret_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("credentials.json");
+    put(&path, &document("ONE", None));
+    let provider = CredentialsProvider::new(CredentialSource::File { path: path.clone() }).unwrap();
+    wait_until("the first fetch", || provider.current().is_ok());
+    std::fs::write(&path, document("TWO-LONGER", None)).unwrap();
+    std::fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
+    wait_until("the refused reread", || provider.last_error().is_some());
+    let why = provider.last_error().unwrap();
+    assert!(
+        why.contains("credentials.json") && !why.contains("TWO"),
+        "{why}"
+    );
+    assert_eq!(provider.current().unwrap().access_key_id(), "ONE");
+
+    let link = dir.path().join("link.json");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let empty = dir.path().join("empty.json");
+    put(&empty, "");
+    for refused in [path, link, empty] {
+        let source = CredentialSource::File { path: refused };
+        let error = source.check().unwrap_err().to_string();
+        assert!(error.contains(".json"), "{error}");
+        assert!(CredentialsProvider::new(source).is_err());
+    }
 }

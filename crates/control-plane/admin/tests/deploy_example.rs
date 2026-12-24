@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
+use agentrun_secret_file::test_support::refuses_each_spoiled_secret;
 use rcgen::{CertificateParams, KeyPair, date_time_ymd};
 use serde_json::Value;
 
@@ -105,6 +106,12 @@ fn a_pod_of_the_manifest_starts_with_the_secret_that_it_asks_for() {
     let output = admin(&check);
     assert!(output.status.success(), "{output:?}");
 
+    let start = || admin(&check);
+    let public = ["tls.crt", "ca.crt"];
+    assert_eq!(
+        refuses_each_spoiled_secret(copied.path(), &public, start),
+        6
+    );
     // The mounted Secret itself is no secret file, and one that is missing is named.
     let mut check = moved(worker, POD_SECRETS, mounted.path());
     check.push("--check=full".to_owned());

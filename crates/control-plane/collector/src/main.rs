@@ -145,6 +145,7 @@ fn main() -> ExitCode {
 /// Reads every file that a start reads.
 fn check_files(config: &CollectorConfig) -> Result<(), String> {
     Secrets::read(config).map_err(|e| e.to_string())?;
+    config.origin.check_secrets().map_err(|e| e.to_string())?;
     identity(config).map(drop)
 }
 

@@ -1317,6 +1317,7 @@ dependencies = [
  "agentrun-error",
  "agentrun-identity",
  "agentrun-metrics",
+ "agentrun-secret-file",
  "bytes",
  "crc32c",
  "hex",
