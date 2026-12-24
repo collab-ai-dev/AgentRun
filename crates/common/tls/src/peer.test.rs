@@ -175,6 +175,84 @@ async fn a_name_is_dialled_only_at_an_admitted_address() {
     assert!(resolver.call("localhost".parse().unwrap()).await.is_err());
 }
 
+#[test]
+fn a_rule_follows_the_way_to_the_control_plane() {
+    let rule = |origins: &[&str], stated| {
+        let rule = AddressRule::beside(origins.iter().copied(), stated, Vec::new());
+        (rule.require_tls, rule.own_host)
+    };
+    let (api, second) = ("https://api-0.cell:8443", "https://api-1.cell:8443");
+    assert_eq!(rule(&[api, second], None), (true, false));
+    assert_eq!(rule(&[api, second], Some(false)), (false, false));
+    // One hop in cleartext: the operator vouches for the network.
+    assert_eq!(rule(&[api, "http://api-1.cell:8080"], None), (false, false));
+    assert_eq!(rule(&["http://127.0.0.1:2670"], None), (false, true));
+    assert_eq!(
+        rule(&["https://[::1]:2670", "https://localhost:1"], None),
+        (true, true)
+    );
+    assert_eq!(rule(&["http://127.0.0.1:2670", api], None), (false, false));
+    assert_eq!(rule(&[], None), (false, false));
+}
+
+#[test]
+fn a_node_is_asked_for_its_own_name_where_it_was_last_told_to_be() {
+    let demanded = |nodes: &StatedNodes, origin: &str| {
+        let demand = nodes.demand(&origin.parse().unwrap()).unwrap();
+        demand.name
+    };
+    let unnamed = StatedNodes::default();
+    unnamed.expect("https://10.0.0.5:1", "node-a");
+    assert_eq!(demanded(&unnamed, "https://10.0.0.5:1"), None);
+
+    let nodes = StatedNodes::new(Arc::default(), true);
+    nodes.expect("https://Node-A.cell:1", "node-a");
+    nodes.expect("https://10.0.0.6:1", "node-b");
+    let named = |origin| demanded(&nodes, origin).unwrap();
+    assert_eq!(named("https://node-a.cell:1/x?y"), "agentrun-node:node-a");
+    assert_eq!(named("https://10.0.0.6:1"), "agentrun-node:node-b");
+    // No certificate carries the name of a node nobody told.
+    assert_eq!(named("https://10.0.0.7:1"), "agentrun-node:");
+    // A node that moved is no longer expected at its old place.
+    nodes.expect("https://10.0.0.7:1", "node-b");
+    assert_eq!(named("https://10.0.0.7:1"), "agentrun-node:node-b");
+    assert_eq!(named("https://10.0.0.6:1"), "agentrun-node:");
+}
+
+#[tokio::test]
+async fn cleartext_opens_no_connection_that_the_rule_refuses() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dial = |rule: AddressRule, host: &str| {
+        let mut connector = GuardedConnector::new(Arc::new(rule), |http| http.set_nodelay(true));
+        connector.call(format!("http://{host}:{port}/x").parse().unwrap())
+    };
+    let own = AddressRule {
+        own_host: true,
+        ..AddressRule::default()
+    };
+    for host in ["127.0.0.1", "localhost"] {
+        dial(own.clone(), host).await.unwrap();
+        listener.accept().await.unwrap();
+        // Written as an address, the resolver is never asked about it.
+        let refused = dial(AddressRule::default(), host).await.unwrap_err();
+        let caused =
+            std::iter::successors(Some(&*refused as &dyn std::error::Error), |e| e.source());
+        assert!(
+            caused.into_iter().any(|e| matches!(
+                e.downcast_ref::<Error>(),
+                Some(Error::PeerOrigin { .. } | Error::AddressDenied { .. })
+            )),
+            "{host}: {refused:?}"
+        );
+    }
+    let accepted = tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept());
+    assert!(
+        accepted.await.is_err(),
+        "a refused dial opened a connection"
+    );
+}
+
 fn certificate(names: Vec<SanType>) -> CertificateDer<'static> {
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
     params.subject_alt_names = names;

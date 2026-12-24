@@ -296,7 +296,7 @@ not touched. What is refused changes nothing: a file that does not parse, a secr
 
 | Changes with a reload | Needs a restart |
 |---|---|
-| `ticket_keys` (a removed key's tickets are refused from the next request, remembered ones too), `clock_skew_secs`, `metadata_key_file`, `trusted_proxy_cidrs`, `[tls]`, every timeout, `lame_duck_secs`, `drain_secs`, and in `[control_plane]` `endpoints`, `service_token_file`, `lookup_timeout_ms`, `node_table_refresh_secs`, `unknown_tag_refresh_ms` | `listen`, `public_scheme`, `sdk_domain`, `browser_domain`, every `max_` and `tenant_share_` key, `route_cache_entries`, `node_table_file`, `[metrics]` |
+| `ticket_keys` (a removed key's tickets are refused from the next request, remembered ones too), `clock_skew_secs`, `metadata_key_file`, `trusted_proxy_cidrs`, `[node_addresses]`, `[tls]`, every timeout, `lame_duck_secs`, `drain_secs`, and in `[control_plane]` `endpoints`, `service_token_file`, `lookup_timeout_ms`, `node_table_refresh_secs`, `unknown_tag_refresh_ms` | `listen`, `public_scheme`, `sdk_domain`, `browser_domain`, every `max_` and `tenant_share_` key, `route_cache_entries`, `node_table_file`, `[metrics]` |
 
 A replica also looks at its secret files and its certificate each 60 s and takes a changed one with no signal, under the configuration in force; the file itself is read only when asked for. A
 timeout of a client's connection holds from the next connection. New connections to owners present a renewed certificate, and the pools that began with the old one close when their last request
@@ -357,4 +357,5 @@ ends. `agentrun_ingress_reloads_total{result}` (`ok`, `refused`) counts the relo
 | `sdk_domain` | Serve the E2B SDK origin under this domain, another than `browser_domain` |
 | `control_plane.endpoints`, `service_token_file` | 1 to 16 API server origins, each once, and the one service token: a line of 16 to 4,096 visible ASCII characters |
 | `control_plane.node_table_file` | Required: a path on storage that outlives the process |
+| `node_addresses.require_tls`, `.allowed_cidrs` | By the transport of the API servers, and none: where an owner may be, asked at each dial ([security/isolation.md](../security/isolation.md#transport-between-processes)). A request for an owner outside is answered as one whose owner is not reached. Another rule opens new pools of connections |
 | `control_plane.node_table_refresh_secs`, `unknown_tag_refresh_ms`, `route_cache_entries`, `lookup_timeout_ms` | Owner finding: 30 s (1 to 3,600), 1,000 ms (100 to 60,000), 65,536 entries (64 to 10,000,000), 2,000 ms (100 to 30,000) for a whole question |

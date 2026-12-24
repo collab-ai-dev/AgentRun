@@ -563,7 +563,14 @@ pub async fn start(control: FakeControl, options: Options) -> Harness {
             head_bounds: options.head_bounds,
             connection: options.connection,
             stop: stop(0, 1_000),
-            clients: Arc::new(OwnerClients::new(options.identity, options.connect_timeout)),
+            clients: Arc::new(OwnerClients::new(
+                options.identity,
+                options.connect_timeout,
+                agentrun_tls::AddressRule {
+                    own_host: true,
+                    ..Default::default()
+                },
+            )),
         },
         owners,
         Arc::clone(&drain),

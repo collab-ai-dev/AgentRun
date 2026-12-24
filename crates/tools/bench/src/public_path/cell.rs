@@ -26,7 +26,7 @@ use agentrun_owner_ingress::{
 use agentrun_ticket::{
     ForwardedScheme, ForwardingKey, KeyId, KeySet, OfflineVerifier, TicketIssuer,
 };
-use agentrun_tls::HopIdentity;
+use agentrun_tls::{AddressRule, HopIdentity};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, SanType,
@@ -48,6 +48,14 @@ pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 /// What a guest port does with one connection, after the forwarder's `OK`.
 pub type Guest = fn(DuplexStream) -> futures_util::future::BoxFuture<'static, ()>;
+
+/// The addresses of a cell whose node is this process.
+pub fn on_this_host() -> AddressRule {
+    AddressRule {
+        own_host: true,
+        ..AddressRule::default()
+    }
+}
 
 #[derive(Clone, Copy)]
 struct GuestPorts(Guest);
@@ -314,7 +322,11 @@ async fn ingress(origin: String, identity: Option<HopIdentity>) -> Result<Socket
             head_bounds: example.head_bounds(),
             connection: example.connection_bounds(),
             stop: example.stop_bounds(),
-            clients: Arc::new(OwnerClients::new(identity, example.owner_connect_timeout())),
+            clients: Arc::new(OwnerClients::new(
+                identity,
+                example.owner_connect_timeout(),
+                on_this_host(),
+            )),
         },
         owners,
         Drain::new(),

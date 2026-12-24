@@ -21,7 +21,7 @@ use agentrun_bench::head::{Figures, Head, Metrics};
 use agentrun_bench::stats::{Summary, median};
 use agentrun_dp_ingress::{BodySlot, LentBody, OwnerClients, Sent};
 use bytes::Bytes;
-use cell::{Failure, Pki, PublicPath, placed, sandbox, target};
+use cell::{Failure, Pki, PublicPath, on_this_host, placed, sandbox, target};
 use clap::Parser;
 use futures_util::FutureExt;
 use http_body_util::{BodyExt, Empty, Full};
@@ -391,7 +391,11 @@ impl Bench {
         let connect = Duration::from_secs(5);
         let kept = pki.identity("ingress")?;
         // The first connection of an identity has no session ticket.
-        dial(&OwnerClients::new(Some(kept.clone()), connect), &path.owner).await?;
+        dial(
+            &OwnerClients::new(Some(kept.clone()), connect, on_this_host()),
+            &path.owner,
+        )
+        .await?;
         let all = async {
             let mut took = Vec::with_capacity(self.flags.dials);
             for _ in 0..self.flags.dials {
@@ -399,7 +403,7 @@ impl Bench {
                     "tls full" => pki.identity("ingress")?,
                     _ => kept.clone(),
                 };
-                let clients = OwnerClients::new(Some(identity), connect);
+                let clients = OwnerClients::new(Some(identity), connect, on_this_host());
                 took.push(dial(&clients, &path.owner).await?);
             }
             Ok(took)

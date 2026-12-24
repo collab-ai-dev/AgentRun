@@ -2,13 +2,16 @@
 //! to a cleartext peer or over pooled HTTP/2 with mutual TLS to an `https` peer. Every call is
 //! bounded by the call timeout, and every answer is decoded through its model's schema.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::InternalError;
 use agentrun_internal_api::path::InternalUrl;
 use agentrun_internal_api::validate::Validated;
-use agentrun_tls::{ConnectorSettings, HopIdentity, PooledConnector};
+use agentrun_tls::{
+    ConnectorSettings, GuardedConnector, HopIdentity, PeerGuard, PooledConnector, StatedNodes,
+};
 use bytes::Bytes;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use http::{Method, Request, Uri};
@@ -31,11 +34,32 @@ pub const MAX_ANSWER_BYTES: usize = 64 << 20;
 /// How a request carries its body.
 type CallBody = Full<Bytes>;
 
-/// The transports of the collector's calls.
+/// The transports of the collector's calls: to a peer its operator named, or to nodes, which said
+/// themselves where they are.
 pub struct HttpCaller {
-    cleartext: Client<HttpConnector, CallBody>,
+    cleartext: Cleartext,
     tls: Option<PooledConnector<CallBody>>,
+    nodes: Option<Arc<StatedNodes>>,
     timeout: Duration,
+}
+
+enum Cleartext {
+    Named(Client<HttpConnector, CallBody>),
+    Stated(Client<GuardedConnector, CallBody>),
+}
+
+fn client<C>(connector: C) -> Client<C, CallBody>
+where
+    C: hyper_util::client::legacy::connect::Connect + Clone,
+{
+    Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build(connector)
+}
+
+fn options<R>(connector: &mut HttpConnector<R>, timeout: Duration) {
+    connector.set_nodelay(true);
+    connector.set_connect_timeout(Some(timeout));
 }
 
 impl std::fmt::Debug for HttpCaller {
@@ -47,29 +71,52 @@ impl std::fmt::Debug for HttpCaller {
     }
 }
 
+fn settings(timeout: Duration) -> ConnectorSettings {
+    ConnectorSettings {
+        connect_timeout: timeout,
+        ..ConnectorSettings::default()
+    }
+}
+
 impl HttpCaller {
     /// A caller whose every call is bounded by `timeout`; an `https` peer needs `identity`. It
     /// spawns its connections' tasks on the current runtime.
     pub fn new(identity: Option<HopIdentity>, timeout: Duration) -> Self {
         let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(timeout));
-        let cleartext = Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(Duration::from_secs(90))
-            .build(connector);
+        options(&mut connector, timeout);
+        HttpCaller {
+            cleartext: Cleartext::Named(client(connector)),
+            tls: identity.map(|identity| PooledConnector::new(identity, settings(timeout))),
+            nodes: None,
+            timeout,
+        }
+    }
+
+    /// The same for calls to nodes alone: a connection opens only where `nodes` admits it.
+    pub fn to_nodes(
+        identity: Option<HopIdentity>,
+        nodes: Arc<StatedNodes>,
+        timeout: Duration,
+    ) -> Self {
+        let connector = GuardedConnector::new(Arc::clone(nodes.addresses()), |connector| {
+            options(connector, timeout);
+        });
         let tls = identity.map(|identity| {
-            PooledConnector::new(
-                identity,
-                ConnectorSettings {
-                    connect_timeout: timeout,
-                    ..ConnectorSettings::default()
-                },
-            )
+            let guard: Arc<dyn PeerGuard> = Arc::clone(&nodes) as _;
+            PooledConnector::guarded(identity, settings(timeout), Some(guard))
         });
         HttpCaller {
-            cleartext,
+            cleartext: Cleartext::Stated(client(connector)),
             tls,
+            nodes: Some(nodes),
             timeout,
+        }
+    }
+
+    /// The node `node_id` said that it is at `origin`: the peer of a call there shows its name.
+    pub fn expect(&self, origin: &str, node_id: &str) {
+        if let Some(nodes) = &self.nodes {
+            nodes.expect(origin, node_id);
         }
     }
 
@@ -136,7 +183,10 @@ impl HttpCaller {
             .context(RequestSnafu { what })?;
         let sent = async {
             let response = match uri.scheme_str() {
-                Some("http") => self.cleartext.request(request).await,
+                Some("http") => match &self.cleartext {
+                    Cleartext::Named(client) => client.request(request).await,
+                    Cleartext::Stated(client) => client.request(request).await,
+                },
                 Some("https") => {
                     let tls = self.tls.as_ref().context(NoIdentitySnafu { what })?;
                     tls.request(request).await

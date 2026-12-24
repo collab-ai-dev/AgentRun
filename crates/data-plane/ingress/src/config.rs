@@ -1,6 +1,7 @@
 //! The public ingress's configuration file (`ingress.toml`): the listener and the scheme it seals,
 //! the trusted proxies, the ticket keys, the forwarding key file, the bounds, the SDK domain, the
-//! control plane it reads the owners from, and the transport identity for `https` peers. Every
+//! control plane it reads the owners from, where those owners may be, and the transport identity
+//! for `https` peers. Every
 //! unknown key, value out of range and incompatible combination is refused at start; a check
 //! reads no secret.
 
@@ -11,7 +12,7 @@ use std::time::Duration;
 use agentrun_relay::HeadBounds;
 use agentrun_telemetry::ExportSection;
 use agentrun_ticket::{ForwardedScheme, IssuerKey, KeySet};
-use agentrun_tls::IdentityFiles;
+use agentrun_tls::{AddressRule, IdentityFiles};
 use ipnet::IpNet;
 use serde::Deserialize;
 use snafu::ResultExt;
@@ -101,6 +102,9 @@ pub struct IngressConfig {
     pub browser_domain: Option<String>,
     /// The control plane the owners are read from.
     pub control_plane: ControlPlaneConfig,
+    /// What is asked of the addresses that the owners stated to the control plane.
+    #[serde(default)]
+    pub node_addresses: NodeAddressConfig,
     /// The transport identity for `https` API servers and TLS owners.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
@@ -142,6 +146,19 @@ pub struct ControlPlaneConfig {
     /// The bound of a control-plane read, however many API servers it asks.
     #[serde(default = "default_lookup_timeout_ms")]
     pub lookup_timeout_ms: u64,
+}
+
+/// `[node_addresses]`: where the owners may be. Each stated its address itself, and the requests of
+/// tenants with their tickets go there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NodeAddressConfig {
+    /// Whether an `http://` address off this host is refused. Absent, it is where every API server
+    /// is reached over TLS.
+    pub require_tls: Option<bool>,
+    /// The networks the nodes are in; without any, every address but loopback, link-local,
+    /// multicast and unspecified ones.
+    pub allowed_cidrs: Vec<String>,
 }
 
 /// `[tls]`: the files of the process's transport identity.
@@ -233,6 +250,14 @@ fn refuse<T>(reason: String) -> Result<T, IngressError> {
     InvalidConfigSnafu { reason }.fail()
 }
 
+fn networks(key: &str, texts: &[String]) -> Result<Vec<IpNet>, IngressError> {
+    let read = |text: &String| match text.parse::<IpNet>() {
+        Ok(network) => Ok(network),
+        Err(_) => refuse(format!("{key}: {text:?} is not a CIDR")),
+    };
+    texts.iter().map(read).collect()
+}
+
 fn in_range(
     key: &str,
     value: u64,
@@ -284,6 +309,7 @@ impl IngressConfig {
     pub fn validate(&self) -> Result<(), IngressError> {
         self.scheme()?;
         self.trusted_proxies()?;
+        self.owner_addresses()?;
         self.key_set()?;
         let count = |name, value: usize, range| {
             in_range(name, u64::try_from(value).unwrap_or(u64::MAX), range)
@@ -455,6 +481,7 @@ impl IngressConfig {
                     route_cache_entries,
                     lookup_timeout_ms: _,
                 },
+            node_addresses: _,
             tls: _,
             metrics,
         } = self;
@@ -534,17 +561,15 @@ impl IngressConfig {
 
     /// The trusted proxies' networks.
     pub fn trusted_proxies(&self) -> Result<Vec<IpNet>, IngressError> {
-        self.trusted_proxy_cidrs
-            .iter()
-            .map(|text| {
-                text.parse::<IpNet>().map_err(|_| {
-                    InvalidConfigSnafu {
-                        reason: format!("trusted_proxy_cidrs: {text:?} is not a CIDR"),
-                    }
-                    .build()
-                })
-            })
-            .collect()
+        networks("trusted_proxy_cidrs", &self.trusted_proxy_cidrs)
+    }
+
+    /// Where the owners may be.
+    pub fn owner_addresses(&self) -> Result<AddressRule, IngressError> {
+        let section = &self.node_addresses;
+        let allowed = networks("node_addresses.allowed_cidrs", &section.allowed_cidrs)?;
+        let servers = self.control_plane.endpoints.iter().map(String::as_str);
+        Ok(AddressRule::beside(servers, section.require_tls, allowed))
     }
 
     /// The ticket keys.

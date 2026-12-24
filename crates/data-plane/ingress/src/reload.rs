@@ -108,9 +108,14 @@ fn lookup_settings(config: &IngressConfig) -> LookupSettings {
     }
 }
 
-fn owner_clients(config: &IngressConfig, identity: Option<&HopIdentity>) -> Arc<OwnerClients> {
+fn owner_clients(
+    config: &IngressConfig,
+    identity: Option<&HopIdentity>,
+) -> Result<Arc<OwnerClients>, IngressError> {
     let timeout = config.owner_connect_timeout();
-    Arc::new(OwnerClients::new(identity.cloned(), timeout))
+    let addresses = config.owner_addresses()?;
+    let clients = OwnerClients::new(identity.cloned(), timeout, addresses);
+    Ok(Arc::new(clients))
 }
 
 /// Builds the ingress from its configuration and gives it what changed since.
@@ -157,7 +162,7 @@ impl Reloader {
             head_bounds: config.head_bounds(),
             connection: config.connection_bounds(),
             stop: config.stop_bounds(),
-            clients: owner_clients(&config, identity.as_ref()),
+            clients: owner_clients(&config, identity.as_ref())?,
         };
         let settings = IngressSettings {
             scheme: config.scheme()?,
@@ -230,12 +235,18 @@ impl Reloader {
         };
         let keys = config.key_set()?;
         let trusted = TrustedProxies::new(config.trusted_proxies()?);
-
-        // Nothing fails from here on.
         let held = self.ingress.live();
         let other_pools = other_files
             || self.old_pools
-            || config.owner_connect_timeout() != self.config.owner_connect_timeout();
+            || config.owner_connect_timeout() != self.config.owner_connect_timeout()
+            || config.owner_addresses()? != self.config.owner_addresses()?;
+        let clients = if other_pools {
+            owner_clients(&config, identity.as_ref())?
+        } else {
+            Arc::clone(&held.clients)
+        };
+
+        // Nothing fails from here on.
         self.ingress.install(Live {
             verifier: held.verifier.reload(keys, config.clock_skew_secs),
             forwarding: secrets.forwarding,
@@ -243,11 +254,7 @@ impl Reloader {
             head_bounds: config.head_bounds(),
             connection: config.connection_bounds(),
             stop: config.stop_bounds(),
-            clients: if other_pools {
-                owner_clients(&config, identity.as_ref())
-            } else {
-                Arc::clone(&held.clients)
-            },
+            clients,
         });
         self.api.install(
             config.control_plane.endpoints.clone(),

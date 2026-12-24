@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use agentrun_internal_api::models::CondemnationMode;
+use agentrun_tls::PeerGuard as _;
 
 use super::*;
 
@@ -62,6 +63,10 @@ max_candidates = 50000
 call_timeout_secs = 5
 delete_concurrency = 4
 node_concurrency = 8
+[node_addresses]
+require_tls = true
+allowed_cidrs = ["10.0.0.0/8"]
+require_name = true
 [metrics]
 listen = "0.0.0.0:9000"
 [tls]
@@ -76,6 +81,13 @@ ca = "/etc/agentrun-collector/ca.pem"
     assert_eq!(config.collector.min_object_age().as_secs(), 3600);
     assert_eq!(config.collector.call_timeout().as_secs(), 5);
     assert_eq!(config.collector.interval().as_secs(), 30);
+    let nodes = config.stated_nodes().unwrap();
+    assert!(nodes.addresses().require_tls);
+    assert_eq!(nodes.addresses().allowed.len(), 1);
+    let demand = nodes
+        .demand(&"https://10.0.0.1:1".parse().unwrap())
+        .unwrap();
+    assert!(demand.name.is_some(), "no node was told");
     assert_eq!(config.metrics.listen.port(), 9000);
     let files = config.tls.unwrap().files();
     assert!(files.key.ends_with("key.pem"));
@@ -161,6 +173,32 @@ fn a_token_leaves_the_host_in_cleartext_only_by_name() {
     assert!(parse(&named).is_ok());
     let unknown = format!("{remote}\nstore_transport = \"cleartext\"\n{ORIGIN}");
     assert!(parse(&unknown).is_err());
+}
+
+#[test]
+fn where_the_nodes_may_be_follows_the_way_to_the_store() {
+    let rule = |text: &str| {
+        let config = parse(&format!("{text}\n{ORIGIN}")).unwrap();
+        config.stated_nodes().unwrap().addresses().as_ref().clone()
+    };
+    // A store on this host is the cell of a developer, with its nodes beside it.
+    let beside = rule("");
+    assert!(beside.own_host && !beside.require_tls);
+    let tls = "store_url = \"https://store.cell:2671\"";
+    let files = "[tls]\ncertificate = \"/c\"\nkey = \"/k\"\nca = \"/a\"";
+    let far = rule(&format!("{tls}\n{files}"));
+    assert!(!far.own_host && far.require_tls);
+    let vouched = rule(&format!(
+        "{tls}\n[node_addresses]\nrequire_tls = false\n{files}"
+    ));
+    assert!(!vouched.require_tls);
+
+    let bad = format!("[node_addresses]\nallowed_cidrs = [\"10.0.0.0/33\"]\n{ORIGIN}");
+    let refused = parse(&bad).unwrap_err().to_string();
+    assert!(
+        refused.contains("node_addresses.allowed_cidrs"),
+        "{refused}"
+    );
 }
 
 #[test]

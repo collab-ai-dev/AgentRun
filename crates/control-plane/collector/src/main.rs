@@ -190,13 +190,17 @@ async fn run(flags: Flags, config: CollectorConfig) -> Result<ExitCode, String> 
     let mut secrets = Secrets::read(&config).map_err(|e| e.to_string())?;
     let identity = identity(&config)?;
     let settings = config.collector;
-    let caller = Arc::new(HttpCaller::new(identity, settings.call_timeout()));
+    let timeout = settings.call_timeout();
     let store = Arc::new(HttpStore::new(
-        Arc::clone(&caller),
+        Arc::new(HttpCaller::new(identity.clone(), timeout)),
         &config.store_url,
         secrets.store.clone(),
     ));
-    let nodes = Arc::new(HttpNodes::new(caller, secrets.nodes.clone()));
+    let stated = Arc::new(config.stated_nodes().map_err(|e| e.to_string())?);
+    let nodes = Arc::new(HttpNodes::new(
+        Arc::new(HttpCaller::to_nodes(identity, stated, timeout)),
+        secrets.nodes.clone(),
+    ));
     let client = OriginClient::new(ClientSettings::default())
         .map_err(|e| format!("cannot build the origin client: {e}"))?;
     let origin = Origin::open(&config.origin, &client)

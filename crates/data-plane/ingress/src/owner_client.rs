@@ -1,16 +1,20 @@
 //! The connections to owners. For a cleartext owner, one of 8 HTTP/1.1 client pools picked by the
 //! owner's origin (at most 64 idle connections to an owner, each at most 30 s); for a TLS owner, one
 //! of 8 pooled HTTP/2 clients over mutual TLS picked by owner and sandbox, an upgrade being an
-//! extended CONNECT stream. Every connection sets `TCP_NODELAY`.
+//! extended CONNECT stream. Every connection sets `TCP_NODELAY`, and opens only where the operator's
+//! [`AddressRule`] admits the owner: each stated its address itself.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_identity::SandboxId;
-use agentrun_tls::{ConnectorSettings, HOP_HEAD_BYTES, HOP_HEADERS, HopIdentity, PooledConnector};
+use agentrun_tls::{
+    AddressRule, ConnectorSettings, GuardedConnector, HOP_HEAD_BYTES, HOP_HEADERS, HopIdentity,
+    PeerGuard, PooledConnector, StatedNodes,
+};
 use http::{Request, Response};
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 use crate::body::LentBody;
@@ -54,7 +58,7 @@ pub enum Sent {
 
 /// The pools of connections to owners.
 pub struct OwnerClients {
-    cleartext: Vec<Client<HttpConnector, LentBody>>,
+    cleartext: Vec<Client<GuardedConnector, LentBody>>,
     tls: Option<Vec<PooledConnector<LentBody>>>,
     hasher: ahash::RandomState,
 }
@@ -83,18 +87,28 @@ fn caused_by_dial(error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 impl OwnerClients {
-    /// Pools whose connections open within `connect_timeout`; a TLS owner needs `identity`.
-    pub fn new(identity: Option<HopIdentity>, connect_timeout: Duration) -> Self {
+    /// Pools whose connections open within `connect_timeout`, to owners where `addresses` admits
+    /// them; a TLS owner needs `identity`.
+    pub fn new(
+        identity: Option<HopIdentity>,
+        connect_timeout: Duration,
+        addresses: AddressRule,
+    ) -> Self {
+        let addresses = Arc::new(addresses);
+        // The table of the nodes gives their tags, not the IDs that their certificates name.
+        let guard: Arc<dyn PeerGuard> = Arc::new(StatedNodes::new(Arc::clone(&addresses), false));
         let cleartext = (0..POOLS)
             .map(|_| {
-                let mut connector = HttpConnector::new();
-                connector.set_nodelay(true);
-                connector.set_connect_timeout(Some(connect_timeout));
-                // Finds a dead node under a silent tunnel. No bound on unacknowledged data
-                // (`TCP_USER_TIMEOUT`): it would also end an upload to a living guest that pauses.
-                connector.set_keepalive(Some(KEEPALIVE_IDLE));
-                connector.set_keepalive_interval(Some(KEEPALIVE_INTERVAL));
-                connector.set_keepalive_retries(Some(KEEPALIVE_PROBES));
+                let connector = GuardedConnector::new(Arc::clone(&addresses), |connector| {
+                    connector.set_nodelay(true);
+                    connector.set_connect_timeout(Some(connect_timeout));
+                    // Finds a dead node under a silent tunnel. No bound on unacknowledged data
+                    // (`TCP_USER_TIMEOUT`): it would also end an upload to a living guest that
+                    // pauses.
+                    connector.set_keepalive(Some(KEEPALIVE_IDLE));
+                    connector.set_keepalive_interval(Some(KEEPALIVE_INTERVAL));
+                    connector.set_keepalive_retries(Some(KEEPALIVE_PROBES));
+                });
                 Client::builder(TokioExecutor::new())
                     .timer(TokioTimer::new())
                     .pool_timer(TokioTimer::new())
@@ -108,7 +122,7 @@ impl OwnerClients {
         let tls = identity.map(|identity| {
             (0..POOLS)
                 .map(|_| {
-                    PooledConnector::new(
+                    PooledConnector::guarded(
                         identity.clone(),
                         ConnectorSettings {
                             connect_timeout,
@@ -116,6 +130,7 @@ impl OwnerClients {
                             shared: true,
                             ..ConnectorSettings::default()
                         },
+                        Some(Arc::clone(&guard)),
                     )
                 })
                 .collect()

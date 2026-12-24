@@ -23,6 +23,7 @@ the copy rows in the control store.
 | `collector.call_timeout_secs` | 20 | Every store and node call. Above the 10 s after which the store sends no statement of a call, so a round that took long is answered and not guessed at |
 | `collector.delete_concurrency` | 16 | Deletes in flight |
 | `collector.node_concurrency` | 16 | Nodes asked at once |
+| `node_addresses.require_tls`, `.allowed_cidrs`, `.require_name` | By the store's transport, none, `false` | Where a node may be, asked at each dial ([security/isolation.md](../security/isolation.md#transport-between-processes)). A node outside does not acknowledge, so nothing is deleted while it is admitted |
 
 ## Physical copies
 

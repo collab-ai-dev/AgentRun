@@ -67,7 +67,8 @@ impl DialMode {
     }
 }
 
-fn is_loopback(host: &str) -> bool {
+/// Whether `host` names this host itself, as a configuration writes it.
+pub(crate) fn is_loopback(host: &str) -> bool {
     let address = host.trim_start_matches('[').trim_end_matches(']');
     host == "localhost"
         || address

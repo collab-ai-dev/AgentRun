@@ -115,6 +115,27 @@ async fn the_file_is_read_when_asked_and_ticket_keys_come_and_go() {
     assert!(!takes(&reloader, &a) && takes(&reloader, &b));
 }
 
+/// A connection that is open passed the rule of its time: another rule starts with none.
+#[tokio::test]
+async fn another_rule_for_the_owners_addresses_opens_new_pools_of_connections() {
+    let files = Files::new();
+    let mut reloader = files.start();
+    let first = reloader.ingress().live();
+    let table = format!(
+        "{}\n[node_addresses]\nallowed_cidrs = [\"10.0.0.0/8\"]\n",
+        text(&files, &[issuer("a")], "")
+    );
+    files.write("ingress.toml", &table);
+    reloader.turn(true).unwrap().unwrap();
+    let second = reloader.ingress().live();
+    assert!(!Arc::ptr_eq(&first.clients, &second.clients));
+    reloader.turn(true).unwrap().unwrap();
+    assert!(Arc::ptr_eq(
+        &second.clients,
+        &reloader.ingress().live().clients
+    ));
+}
+
 #[tokio::test]
 async fn what_is_refused_changes_nothing_and_names_the_reason() {
     let files = Files::new();

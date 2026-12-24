@@ -1,15 +1,16 @@
 //! The collector's configuration file: the store it calls, the collection settings (`[collector]`),
-//! the origin it collects (`[origin]`), where it serves metrics (`[metrics]`) and its transport
-//! identity (`[tls]`, needed for an `https` store or node). Every unknown key, value out of range
+//! the origin it collects (`[origin]`), where the nodes may be (`[node_addresses]`), where it serves
+//! metrics (`[metrics]`) and its transport identity (`[tls]`, needed for an `https` store or node). Every unknown key, value out of range
 //! and incompatible combination is refused at start.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_internal_api::models::CondemnationMode;
 use agentrun_origin::OriginConfig;
-use agentrun_tls::{DialMode, IdentityFiles};
+use agentrun_tls::{AddressRule, DialMode, IdentityFiles, StatedNodes};
 use serde::Deserialize;
 use snafu::ResultExt;
 
@@ -46,6 +47,9 @@ pub struct CollectorConfig {
     pub collector: CollectionSettings,
     /// The origin this collector deletes from.
     pub origin: OriginConfig,
+    /// What is asked of the addresses that nodes state.
+    #[serde(default)]
+    pub node_addresses: NodeAddressSettings,
     /// The metrics listener.
     #[serde(default)]
     pub metrics: MetricsSettings,
@@ -163,6 +167,21 @@ impl CollectionSettings {
     }
 }
 
+/// `[node_addresses]`: where the nodes may be, which each states itself. A node's control token goes
+/// there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NodeAddressSettings {
+    /// Whether an `http://` address off this host is refused. Absent, it is where the store is
+    /// reached over TLS.
+    pub require_tls: Option<bool>,
+    /// The networks the nodes are in; without any, every address but loopback, link-local,
+    /// multicast and unspecified ones.
+    pub allowed_cidrs: Vec<String>,
+    /// Whether the certificate of a node must carry the URI name `agentrun-node:<node_id>`.
+    pub require_name: bool,
+}
+
 /// `[metrics]`: where the registry is served.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -220,9 +239,28 @@ impl CollectorConfig {
         Self::parse(&text, path)
     }
 
+    /// What a dial asks of a node.
+    pub fn stated_nodes(&self) -> Result<StatedNodes, CollectorError> {
+        let section = &self.node_addresses;
+        let allowed = (section.allowed_cidrs.iter())
+            .map(|text| {
+                text.parse().map_err(|_| {
+                    InvalidConfigSnafu {
+                        reason: format!("node_addresses.allowed_cidrs: {text:?} is not a CIDR"),
+                    }
+                    .build()
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let store = std::iter::once(self.store_url.as_str());
+        let rule = AddressRule::beside(store, section.require_tls, allowed);
+        Ok(StatedNodes::new(Arc::new(rule), section.require_name))
+    }
+
     /// Checks the whole configuration.
     pub fn validate(&self) -> Result<(), CollectorError> {
         self.collector.validate()?;
+        self.stated_nodes()?;
         self.origin.validate().context(OriginSnafu)?;
         let stated = self.store_transport.as_deref().map(str::parse).transpose();
         stated

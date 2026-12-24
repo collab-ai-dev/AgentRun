@@ -69,8 +69,11 @@ impl HttpNodes {
         HttpNodes { caller, tokens }
     }
 
-    /// The token of `node`: nothing is sent to a node without its own.
+    /// The token of `node`, which is expected where it said that it is: nothing is sent to a node
+    /// without its own.
     fn token(&self, what: &'static str, node: &AdmittedNode) -> Result<Arc<str>, CallError> {
+        self.caller
+            .expect(&node.control_address, &node.instance.node_id);
         self.tokens.of(&node.instance.node_id).ok_or_else(|| {
             NoTokenSnafu {
                 what,

@@ -56,7 +56,10 @@ pub use identity::{
 };
 pub use listener::{HopConnection, HopListener, HopStream, ListenerMode, ListenerSettings};
 pub use metrics::{HandshakeResult, METRICS, RenewalResult, TlsMetrics, register_metrics};
-pub use peer::{AddressRule, GuardedResolver, HopOrigin, NODE_NAME, PeerDemand, PeerGuard};
+pub use peer::{
+    AddressRule, GuardedConnector, GuardedResolver, HopOrigin, NODE_NAME, PeerDemand, PeerGuard,
+    StatedNodes,
+};
 pub use renew::{LOOK_EVERY, keep_identities};
 pub use role::{CallerRole, HopPeer, Transport};
 pub use shared::{

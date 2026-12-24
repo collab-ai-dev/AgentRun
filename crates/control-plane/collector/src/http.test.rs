@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_internal_api::models::{ObjectReachAnswer, ObjectReachQuery};
+use agentrun_tls::AddressRule;
 use axum::Router;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
@@ -192,6 +193,38 @@ async fn a_peer_that_refuses_connections_is_a_send_failure() {
         .await
         .unwrap_err();
     assert!(matches!(error, CallError::Send { .. }), "{error:?}");
+}
+
+/// A node says itself where it is, and its token goes there.
+#[tokio::test]
+async fn a_node_where_none_may_be_hears_nothing() {
+    let asked = Arc::new(Mutex::new(0));
+    let counted = Arc::clone(&asked);
+    let answer = move || {
+        *counted.lock() += 1;
+        async { StatusCode::NO_CONTENT }
+    };
+    let router = Router::new().route("/x", axum::routing::delete(answer));
+    let port = serve(router).await.port();
+    let call = async |rule: AddressRule, host: &str| {
+        let nodes = Arc::new(StatedNodes::new(Arc::new(rule), false));
+        let caller = HttpCaller::to_nodes(None, nodes, Duration::from_secs(5));
+        let to = at(&format!("http://{host}:{port}"), "/x");
+        caller
+            .call_empty("a release", Method::DELETE, &to, "t")
+            .await
+    };
+    for host in ["127.0.0.1", "localhost"] {
+        let refused = call(AddressRule::default(), host).await.unwrap_err();
+        assert!(matches!(refused, CallError::Send { .. }), "{refused:?}");
+        assert_eq!(*asked.lock(), 0, "{host}");
+    }
+    let own_host = AddressRule {
+        own_host: true,
+        ..AddressRule::default()
+    };
+    call(own_host, "localhost").await.unwrap();
+    assert_eq!(*asked.lock(), 1);
 }
 
 #[tokio::test]

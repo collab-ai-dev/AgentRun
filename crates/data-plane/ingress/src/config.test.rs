@@ -80,6 +80,29 @@ lookup_timeout_ms = 700"#,
 }
 
 #[test]
+fn where_the_owners_may_be_follows_the_way_to_the_api_servers() {
+    let rule = |servers: &str, more: &str| {
+        let text = text("", more).replace("http://api-1.cell:2700", servers);
+        let files = "[tls]\ncertificate = \"/c\"\nkey = \"/k\"\nca = \"/a\"";
+        parse(&format!("{text}\n{files}"))?.owner_addresses()
+    };
+    let far = rule("https://api-1.cell:2700", "").unwrap();
+    assert!(far.require_tls && !far.own_host && far.allowed.is_empty());
+    let beside = rule("http://127.0.0.1:2700", "").unwrap();
+    assert!(!beside.require_tls && beside.own_host);
+    let stated = "[node_addresses]\nrequire_tls = false\nallowed_cidrs = [\"10.0.0.0/8\"]";
+    let stated = rule("https://api-1.cell:2700", stated).unwrap();
+    assert!(!stated.require_tls && stated.allowed.len() == 1);
+    let bad = "[node_addresses]\nallowed_cidrs = [\"10.0.0.0\"]";
+    let refused = rule("https://api-1.cell:2700", bad).unwrap_err();
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("node_addresses.allowed_cidrs"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn unknown_keys_and_bad_values_are_refused() {
     let bad_top = [
         "colour = 1",
