@@ -251,17 +251,39 @@ def linked_modules(root):
     )
 
 
+def installed_modules(root):
+    """Whether `node_modules` under `root` is what the lock file names. npm keeps a copy of the lock
+    in it, which it writes once an install is whole."""
+
+    def packages(*path):
+        try:
+            found = json.loads(read(os.path.join(root, *path))).get("packages", {})
+        except (OSError, ValueError):
+            return None
+        return {name: package for name, package in found.items() if name}
+
+    wanted = packages("package-lock.json")
+    return wanted is not None and wanted == packages("node_modules", ".package-lock.json")
+
+
 def gate_contracts():
     if not os.path.exists(os.path.join(ROOT, "package.json")):
         raise GateFailure("package.json is missing: the code generation toolchain is not set up")
     with tempfile.TemporaryDirectory() as tmp:
         os.symlink(os.path.join(tmp, "elsewhere"), os.path.join(tmp, "node_modules"))
         prove(linked_modules, (tmp,), "linked node_modules")
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, "package-lock.json"), "w", encoding="utf-8") as lock:
+            json.dump({"packages": {"": {}, "node_modules/a": {"version": "1.0.0"}}}, lock)
+        prove(lambda root: not installed_modules(root), (tmp,), "missing node_modules")
     if refusal := linked_modules(ROOT):
         raise GateFailure(refusal)
     if not have("npm"):
         raise GateFailure("npm is not installed")
-    run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    # `npm ci` empties the directory first: one that is cut off, or that runs beside another gate,
+    # leaves none.
+    if not installed_modules(ROOT):
+        run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"])
     scripts = json.loads(read(os.path.join(ROOT, "package.json"))).get("scripts", {})
     for script in ("check:codegen", "test:codegen", "check:spec-routes", "check:generated-typescript"):
         if script in scripts:
