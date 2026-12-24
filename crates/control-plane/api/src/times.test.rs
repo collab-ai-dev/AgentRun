@@ -24,12 +24,42 @@ async fn the_steps_of_a_create_add_up_to_the_whole() {
         times.enter(step);
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
-    times.border(Instant::now());
-    let of = |step: CreateStep| times.spent[step.index()].as_millis();
+    let whole = times.laps.end();
+    let of = |step: CreateStep| times.laps.spent[step.index()].as_millis();
     assert_eq!(of(CreateStep::Prepare), 3);
     assert_eq!(of(CreateStep::Take), 250);
-    let sum: Duration = times.spent.iter().sum();
-    assert_eq!(sum, times.began.elapsed());
+    let sum: Duration = times.laps.spent.iter().sum();
+    assert_eq!(sum, whole);
+}
+
+/// No other test ends a resume that moved, so the counts are this one's.
+#[tokio::test(start_paused = true)]
+async fn the_steps_of_an_archived_resume_add_up_to_the_whole() {
+    let mut times = RestoreTimes::begin();
+    for (step, ms) in [
+        (RestoreStep::Plan, 4),
+        (RestoreStep::Assign, 2),
+        (RestoreStep::Restore, 800),
+        (RestoreStep::Settle, 30),
+        // The next node.
+        (RestoreStep::Plan, 1),
+        (RestoreStep::Restore, 163),
+    ] {
+        times.enter(step);
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+    let of = |times: &RestoreTimes, step: RestoreStep| times.laps.spent[step.index()].as_millis();
+    times.laps.end();
+    assert_eq!(of(&times, RestoreStep::Plan), 5);
+    assert_eq!(of(&times, RestoreStep::Bring), 0);
+    assert_eq!(of(&times, RestoreStep::Restore), 963);
+    let whole = times.laps.spent.iter().sum::<Duration>();
+    assert_eq!(whole, Duration::from_secs(1));
+    times.ended(RestoreEnd::Moved);
+    let ends = &RESTORE_METRICS.archived_resume_seconds;
+    assert_eq!(ends.count_of(RestoreEnd::Moved), 1);
+    let nanos = u64::try_from(whole.as_nanos()).unwrap();
+    assert_eq!(ends.sum_of(RestoreEnd::Moved), nanos);
 }
 
 #[tokio::test]

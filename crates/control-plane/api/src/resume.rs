@@ -58,6 +58,7 @@ use crate::service::{
 use crate::sources::{self, HeldFor};
 use crate::store::encode;
 use crate::targets::{self, Memory, Restore, Room};
+use crate::times::{RestoreEnd, RestoreStep, RestoreTimes};
 
 /// The sandboxes one replica resumes from their archives at a time. A task is small; what waits
 /// behind it (a restore on a node, an open request) is not.
@@ -293,6 +294,7 @@ struct Drive {
     held_back: Option<String>,
     /// The owner whose host is gone, where its replica is what is restored.
     lost: Option<internal::NodeInstanceKey>,
+    times: RestoreTimes,
 }
 
 #[derive(Clone)]
@@ -333,6 +335,7 @@ impl Drive {
             own: Vec::new(),
             checkpoint: None,
             held_back: None,
+            times: RestoreTimes::begin(),
             lost: match found {
                 SandboxAnchor::ActiveAnchor(active) if active.pending.is_none() => {
                     Some(active.owner.clone())
@@ -346,6 +349,16 @@ impl Drive {
     }
 
     async fn run(mut self, found: SandboxAnchor) -> Driven {
+        let driven = self.go(found).await;
+        self.times.ended(match &driven {
+            Driven::Ready(_) => RestoreEnd::Ready,
+            Driven::Moved => RestoreEnd::Moved,
+            Driven::Failed(_) => RestoreEnd::Failed,
+        });
+        driven
+    }
+
+    async fn go(&mut self, found: SandboxAnchor) -> Driven {
         let mut anchor = found;
         let mut pauses = Pauses::new();
         let failed = |error| Driven::Failed(Arc::new(error));
@@ -394,6 +407,7 @@ impl Drive {
         archive: &ArchivedAnchor,
         replica_of: Option<&internal::NodeInstanceKey>,
     ) -> Result<Step> {
+        self.times.enter(RestoreStep::Plan);
         if self.tried.len() >= TARGETS {
             return Err(self.spent());
         }
@@ -424,6 +438,7 @@ impl Drive {
                 tenancy: &next.tenancy.to_string(),
                 until: next.lease_until,
             };
+            self.times.enter(RestoreStep::Bring);
             let client = self.service.client();
             let brought = sources::hold(client, &target, held, restore, nodes::VM_WORK).await;
             if let Err(error) = brought {
@@ -438,6 +453,7 @@ impl Drive {
         let service = Arc::clone(&self.service);
         let placer = service.creator().placer();
         placer.start_sent(&start, &node);
+        self.times.enter(RestoreStep::Assign);
         let planned = self
             .write_target(archive, replica_of, source, &target, &next)
             .await;
@@ -456,6 +472,7 @@ impl Drive {
         let Some(awaited) = Awaited::of(&service, self.sandbox, &active) else {
             return Ok(Step::Look);
         };
+        self.times.enter(RestoreStep::Restore);
         let sent = awaited
             .send(&target, restore, deadline_of(&self.body))
             .await;
@@ -555,6 +572,7 @@ impl Drive {
 
     /// Follows the pending restore of `active` to its end, from what is `known` of it.
     async fn settle(&mut self, active: &ActiveAnchor, mut known: Option<Word>) -> Result<Step> {
+        self.times.enter(RestoreStep::Settle);
         let service = Arc::clone(&self.service);
         let Some(restore) = Awaited::of(&service, self.sandbox, active) else {
             return Ok(Step::Look);

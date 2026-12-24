@@ -27,7 +27,7 @@ use agentrun_cp_api::placement::{
 use agentrun_cp_api::registry::NodeTable;
 use agentrun_cp_api::routes::Served;
 use agentrun_cp_api::server::{ApiServer, FileSecrets, Parts, check_secrets};
-use agentrun_cp_api::times::CREATE_METRICS;
+use agentrun_cp_api::times::{CREATE_METRICS, RESTORE_METRICS};
 use agentrun_cp_api::transport::{HttpTransport, KEPT_UNUSED};
 use agentrun_cp_derived::{DerivedConfig, NoBackend};
 use agentrun_cp_placement::client::TlsDialer;
@@ -233,6 +233,7 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     REGISTRY.register_collection(&API_METRICS);
     REGISTRY.register_collection(&REPLICA_METRICS);
     REGISTRY.register_collection(&CREATE_METRICS);
+    REGISTRY.register_collection(&RESTORE_METRICS);
     REGISTRY.register_collection(&agentrun_cp_derived::metrics::DERIVED_METRICS);
     REGISTRY.register(&API_EVENTS);
     REGISTRY.register(&agentrun_cp_api::requests::REQUESTS);

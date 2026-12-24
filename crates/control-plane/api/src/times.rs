@@ -1,7 +1,7 @@
-//! What became of each create, and where its time went.
+//! What became of each create and of each resume of an archived sandbox, and where its time went.
 //!
 //! The clock is read once at each border between two steps, so the end of a step is the start of
-//! the next, and the steps of a create add up to the whole of it.
+//! the next, and the steps add up to the whole.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -164,15 +164,138 @@ pub struct CreateMetrics {
 /// The process's families of creates.
 pub static CREATE_METRICS: CreateMetrics = CreateMetrics::new();
 
+/// A step of the resume of an archived sandbox, which one task does for all who wait for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "step")]
+pub enum RestoreStep {
+    /// The look at the archive, and the choice of a node.
+    Plan,
+    /// The way of a checkpoint that only nodes hold to the node chosen.
+    Bring,
+    /// The write of that node on the sandbox's anchor.
+    Assign,
+    /// The node's restore, until its answer.
+    Restore,
+    /// What became of a restore that gave no answer or that another resume sent, and its reversal.
+    Settle,
+}
+
+impl RestoreStep {
+    const ALL: [RestoreStep; RestoreStep::CARDINALITY] = [
+        RestoreStep::Plan,
+        RestoreStep::Bring,
+        RestoreStep::Assign,
+        RestoreStep::Restore,
+        RestoreStep::Settle,
+    ];
+}
+
+/// How the resume of an archived sandbox ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "result")]
+pub enum RestoreEnd {
+    /// A node runs it.
+    Ready,
+    /// It was somewhere else by then.
+    Moved,
+    /// No node restored it.
+    Failed,
+}
+
+/// The families of the resumes of archived sandboxes.
+#[derive(Collection, Debug)]
+#[metrics(prefix = "agentrun_")]
+pub struct RestoreMetrics {
+    /// The time of the resume of an archived sandbox, by how it ended. Callers who wait for the
+    /// same one are one resume.
+    #[metric(buckets = EDGES)]
+    pub archived_resume_seconds: Histogram<19, RestoreEnd, { RestoreEnd::CARDINALITY }>,
+    /// The time of each step of the resume of an archived sandbox. Its steps add up to the whole.
+    #[metric(buckets = EDGES)]
+    pub archived_resume_step_seconds: Histogram<19, RestoreStep, { RestoreStep::CARDINALITY }>,
+}
+
+/// The process's families of the resumes of archived sandboxes.
+pub static RESTORE_METRICS: RestoreMetrics = RestoreMetrics::new();
+
+/// The times of one resume of an archived sandbox.
+#[derive(Debug)]
+pub struct RestoreTimes {
+    laps: Laps<{ RestoreStep::CARDINALITY }>,
+}
+
+impl RestoreTimes {
+    /// Those of a resume that begins now.
+    pub fn begin() -> Self {
+        RestoreTimes {
+            laps: Laps::begin(RestoreStep::Plan.index()),
+        }
+    }
+
+    /// Ends the step under way and begins `step`.
+    pub fn enter(&mut self, step: RestoreStep) {
+        self.laps.enter(step.index());
+    }
+
+    /// Ends it.
+    pub fn ended(mut self, end: RestoreEnd) {
+        let whole = self.laps.end();
+        RESTORE_METRICS
+            .archived_resume_seconds
+            .with(end)
+            .observe_duration(whole);
+        for step in RestoreStep::ALL {
+            let spent = self.laps.spent[step.index()];
+            if !spent.is_zero() {
+                RESTORE_METRICS
+                    .archived_resume_step_seconds
+                    .with(step)
+                    .observe_duration(spent);
+            }
+        }
+    }
+}
+
+/// The time spent in each of `N` steps.
+#[derive(Debug)]
+struct Laps<const N: usize> {
+    began: Instant,
+    /// When the step under way began.
+    since: Instant,
+    step: usize,
+    spent: [Duration; N],
+}
+
+impl<const N: usize> Laps<N> {
+    fn begin(step: usize) -> Self {
+        let now = Instant::now();
+        Laps {
+            began: now,
+            since: now,
+            step,
+            spent: [Duration::ZERO; N],
+        }
+    }
+
+    fn enter(&mut self, step: usize) {
+        self.end();
+        self.step = step;
+    }
+
+    /// Ends the step under way; answers the time since the first began.
+    fn end(&mut self) -> Duration {
+        let now = Instant::now();
+        self.spent[self.step] += now.duration_since(self.since);
+        self.since = now;
+        now.duration_since(self.began)
+    }
+}
+
 /// The times of one create, from its arrival to its answer. One that is dropped before it ends
 /// is counted as cancelled.
 #[derive(Debug)]
 pub struct CreateTimes {
-    began: Instant,
-    /// When the step under way began.
-    since: Instant,
-    step: CreateStep,
-    spent: [Duration; CreateStep::CARDINALITY],
+    laps: Laps<{ CreateStep::CARDINALITY }>,
     /// What warm stock did for it; none while it was not asked.
     take: Option<WarmTake>,
     operation: Option<OperationId>,
@@ -185,12 +308,8 @@ pub struct CreateTimes {
 impl CreateTimes {
     /// The times of a create of a caller, which arrives now.
     pub fn arrival() -> Self {
-        let now = Instant::now();
         CreateTimes {
-            began: now,
-            since: now,
-            step: CreateStep::Resolve,
-            spent: [Duration::ZERO; CreateStep::CARDINALITY],
+            laps: Laps::begin(CreateStep::Resolve.index()),
             take: None,
             operation: None,
             placement: None,
@@ -201,20 +320,17 @@ impl CreateTimes {
     /// Those of a build of stock, which nobody counts.
     pub fn of_a_build() -> Self {
         CreateTimes {
+            laps: Laps::begin(CreateStep::Resolve.index()),
+            take: None,
+            operation: None,
+            placement: None,
             counted: false,
-            ..Self::arrival()
         }
     }
 
     /// Ends the step under way and begins `step`.
     pub fn enter(&mut self, step: CreateStep) {
-        self.border(Instant::now());
-        self.step = step;
-    }
-
-    fn border(&mut self, now: Instant) {
-        self.spent[self.step.index()] += now.duration_since(self.since);
-        self.since = now;
+        self.laps.enter(step.index());
     }
 
     /// What warm stock did for it.
@@ -278,16 +394,14 @@ impl CreateTimes {
         if !std::mem::take(&mut self.counted) {
             return;
         }
-        let now = Instant::now();
-        self.border(now);
-        let whole = now.duration_since(self.began);
+        let whole = self.laps.end();
         CREATE_METRICS.creates_total.with(end).inc();
         CREATE_METRICS
             .create_seconds
             .with(served)
             .observe_duration(whole);
         for step in CreateStep::ALL {
-            let spent = self.spent[step.index()];
+            let spent = self.laps.spent[step.index()];
             // A step a create did not come to is none of its steps.
             if !spent.is_zero() {
                 CREATE_METRICS
@@ -300,7 +414,7 @@ impl CreateTimes {
             CREATE_METRICS.warm_takes_total.with(take).inc();
         }
         if self.is_logged(end, whole) {
-            let ms = |step: CreateStep| self.spent[step.index()].as_secs_f64() * 1_000.0;
+            let ms = |step: CreateStep| self.laps.spent[step.index()].as_secs_f64() * 1_000.0;
             tracing::info!(
                 operation = self.operation.map(tracing::field::display),
                 request_id = current_request_id().map(tracing::field::display),
