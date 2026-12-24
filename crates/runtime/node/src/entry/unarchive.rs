@@ -151,10 +151,13 @@ fn put_refusal(
     tenancy: Tenancy,
     keep_until_ms: i64,
 ) -> agentrun_node_store::Result<()> {
-    let tenancy = match txn.view().restore_refusal(&sandbox)? {
-        Some(held) if held.tenancy > tenancy => held.tenancy,
-        _ => tenancy,
-    };
+    let held = txn.view().restore_refusal(&sandbox)?;
+    let (tenancy, keep_until_ms) = held.map_or((tenancy, keep_until_ms), |held| {
+        (
+            held.tenancy.max(tenancy),
+            held.keep_until_ms.max(keep_until_ms),
+        )
+    });
     txn.put_restore_refusal(&RestoreRefusal {
         sandbox_id: sandbox,
         tenancy,

@@ -157,3 +157,33 @@ Processes: `CP` control process, `EW` egress worker, `RP` remote process, `NP` n
 | G1 | GA | Create step 16 | readiness | Bounded by the attempt; once the budget runs out the attempt ends `budget_exhausted` (a host fault, answered `capacity_unavailable`); a guest that fails with budget left is `guest_not_ready` and never retried | `SIGSTOP` the agent |
 | G2 | GA | Silent while running | — | Unresponsive after 3 missed probes; nothing ends the sandbox | `SIGSTOP` the agent 200 s |
 | V1 | VMM | Driver `create` or `restore` | VMM answer | `not_applied`: unwind; `gone`: unwind, ambiguous; other: quarantine naming the backend ID | `SIGKILL` the VMM at BP in the call |
+
+### What drives them
+
+Each point of the table stands once below. A point **crashed in the engine's tests** ends the operation at that boundary in a unit test of the node
+over a fake VMM driver, and the test restarts the engine on the same store; no debugger and no real process is involved. A **scenario** is one of
+`agentrun-bench`'s acceptance suite: with the breakpoint harness on a KVM host, or with the simulated backend, which breaks at the driver's call.
+No control-plane process is killed at a point: the acceptance suite runs the replicas and the admin workers inside its own process and no collector, and
+an aborted task runs its destructors, which a killed process does not. What their tests drop is the work at the boundary, over a store that keeps what
+was written.
+
+| Points | Driven by |
+|---|---|
+| CR1, P4, T1, T2 | Crashed in the engine's tests (test `every_named_kill_point_of_the_slice_is_reached`) |
+| CR2, CR3, CR4, P1, P2, P3, P5, S1, S2, RS2, K1 | Crashed in the engine's tests, as above, and the scenarios `r1.restart.*` that carry the point's name |
+| AD1 | Crashed in the engine's tests (test `a_restart_killed_at_the_adoption_of_a_vmm_leaves_it_to_the_next_restart`), and the scenario `r1.restart.ad1-killed-at-adoption` |
+| E1, E2, E3, E4 | Crashed in the engine's tests (tests `e1_a_crash_before_select_leaves_the_row_pending_and_the_retry_installs_its_own`, `e2_a_crash_after_select_installs_the_selected_result_and_never_encodes_again`, `e3_and_e4_resume_from_the_row`), and the scenario `r2.encode-crash` |
+| A1, A2 | Crashed in the engine's tests at every point of an archived pause (test `a_crash_at_every_point_of_an_archived_pause_and_its_archive`) |
+| H2 | Crashed in the engine's tests (test `a_crash_in_a_round_ends_the_delivery_and_recovery_runs_the_guest_on`) |
+| H3, H4 | Crashed in the engine's tests at every point of a handoff (tests `a_crash_at_every_point_of_a_committed_handoff`, `a_crash_at_every_point_of_an_abandoned_handoff`), and the scenario `r3.migration.interrupted-source` |
+| RP1 | Crashed in the engine's tests (test `a_crash_at_every_point_of_a_round_commits_it_once_or_not_at_all`) |
+| C1, C2, F1 | A model of the disk chain that ends the node before and after the update and during a fold (test `the_visible_disk_equals_the_model_on_several_queues`) |
+| L1 | A scenario of partial writes that ends the VMM at the header write, on a KVM host |
+| P8 | A scenario of the record of first reads, whose double fails `FlushMemory` |
+| K3 | Crashed in the API server's tests: each call of a kill is once the last that its replica makes, and another replica repeats the kill (test `whatever_call_goes_wrong_a_repeat_ends_the_sandbox`) |
+| W2 | Crashed in the admin worker's tests, between the children of a fork (test `the_next_worker_finishes_a_fork_and_makes_no_child_twice`) |
+| CL1, CL2, CL3 | Crashed in the collector's tests, or stopped at the read before a batch until its lease was over (tests `the_next_collector_finishes_a_condemnation_that_was_half_delivered`, `the_delayed_old_collector_deletes_nothing_it_should_not`, `a_republication_during_a_delete_keeps_its_new_copy`) |
+| AP1, AR1, A3 | Nothing stops at the point. The simulator ends a replica with creates under way (test `a_second_sandbox_outlives_only_a_replica_that_died_before_its_node_spoke`), the settler's tests start from an anchor whose restore was never sent (test `pending_resumes_settle_by_their_target_s_answer`), and the store answers a repeated commit from its record (test `every_transition_sent_again_after_a_lost_reply_is_a_replay`) |
+| W1, W3 | Nothing stops at the point. The simulator crashes admin workers between any two events (test `the_tenure_moves_when_its_holder_crashes_and_never_has_two_holders`), a late write is refused by its fence (test `an_old_holder_s_tombstone_is_refused_by_its_fence`), and the store refuses a reap whose evidence is old (test `the_lost_node_reap_carries_its_evidence_into_the_tombstone_transaction`) |
+| P6, P7, S3, S4, C3, C4, C5, L2, L3, L4, F2, F3, R1, R2, M1, M2, RD1, RD2, E5, B1, B2, B3, B4, B5, B6, A4, A5 | Nothing stops at the point: it needs the VMM, the guest agent, the remote process or a fault device of a KVM host, and no scenario names it |
+| AR2, AR3, AR4, H1, H5, H6, H7, H8, H9, RP2, RS1, RS3, RS4, K2, K4, N1, N2, N3, G1, G2, V1 | Nothing, as above |

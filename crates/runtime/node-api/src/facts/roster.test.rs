@@ -208,6 +208,49 @@ fn a_stream_below_the_journal_s_low_water_mark_is_reset() {
     assert_eq!(view.view.digest(), feed.digest().1);
 }
 
+/// The journal holds the changes after its mark: a stream that stands at the mark misses none.
+#[test]
+fn a_stream_at_the_mark_is_given_its_changes_and_one_below_it_the_whole_roster() {
+    let feed = feed();
+    let (mut at, mut below) = (View::new(), View::new());
+    below.follow(&feed);
+    let last = JOURNAL_CAPACITY as u64 + 1;
+    change(&feed, 1, 1, Some(entry(1, tenant(0), 1, 3)));
+    feed.advance(1);
+    at.follow(&feed);
+    for seq in 2..=last {
+        let key = u128::from(seq);
+        change(&feed, seq, key, Some(entry(key, tenant(0), seq, 3)));
+    }
+    feed.advance(last);
+    assert_eq!(feed.state.lock().low_water, 1);
+    let (upserted, _) = applied(&at.follow(&feed).unwrap());
+    assert_eq!(upserted.len(), JOURNAL_CAPACITY);
+    assert!(matches!(
+        below.follow(&feed).unwrap(),
+        agentrun_fact_wire::RosterOutcome::Reset { .. }
+    ));
+    assert_eq!(at.view, below.view);
+}
+
+#[test]
+fn a_sandbox_that_changes_often_takes_one_place_in_the_journal() {
+    let feed = feed();
+    let mut view = View::new();
+    view.follow(&feed);
+    let last = 3 * JOURNAL_CAPACITY as u64;
+    for seq in 1..=last {
+        // One sandbox changes always, a second one once.
+        let key = if seq == 7 { 2 } else { 1 };
+        change(&feed, seq, key, Some(entry(key, tenant(0), seq, 3)));
+        feed.advance(seq);
+    }
+    assert_eq!(feed.state.lock().journal.len(), 2);
+    let (mut upserted, removed) = applied(&view.follow(&feed).unwrap());
+    upserted.sort_unstable();
+    assert_eq!((upserted, removed), (vec![1, 2], Vec::new()));
+}
+
 #[test]
 fn a_reset_binds_the_tenants_again_and_names_a_foreign_birth_tag() {
     let feed = feed();

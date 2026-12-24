@@ -556,6 +556,79 @@ def text_files(paths):
                 yield os.path.join(base, f)
 
 
+# A number that stands in more than one place: what it bounds, the constant that says it (its file
+# and the pattern of its value), and each other place, where every match must be that value.
+RESTART_IN_CONTRACTS = r"\n    RestartApplicationRequest:\n(?:      .*\n)*? +timeout_ms: \{[^}]*maximum: (\d+)\}"
+LIFE_IN_CONTRACTS = r"\b(?:idle_timeout_secs: \{|ttl_secs: \{type: \[integer, \"null\"\],)[^}]*maximum: (\d+)\}"
+STARTUPS_IN_CONTRACTS = r"\bstartup(?:s|_artifacts):\n +type: array\n +maxItems: (\d+)"
+SHARED_NUMBERS = [
+    (
+        "the longest application restart, in milliseconds",
+        ("crates/control-plane/api/src/nodes.rs", r"\bAPPLICATION_RESTART_MAX: Duration = Duration::from_millis\(([\d_]+)\)"),
+        [
+            ("crates/control-plane/api/src/wait.rs", r"\bRESTART_MAX: Duration = Duration::from_millis\(([\d_]+)\)"),
+            ("crates/runtime/node/src/entry/environment.rs", r"\bMAX_RESTART: Duration = Duration::from_millis\(([\d_]+)\)"),
+            ("specs/openapi/public.yaml", RESTART_IN_CONTRACTS),
+            ("specs/openapi/internal.yaml", RESTART_IN_CONTRACTS),
+            ("specs/json/agent-operations.schema.json", r'"wait_ms": \{\s*"type": "integer",\s*"minimum": 100,\s*"maximum": (\d+)'),
+        ],
+    ),
+    (
+        "the longest life of a sandbox, in seconds",
+        ("crates/common/domain/src/limits.rs", r"\bTTL_SECS_MAX: u64 = ([\d_]+);"),
+        [
+            ("specs/openapi/public.yaml", LIFE_IN_CONTRACTS),
+            ("specs/openapi/internal.yaml", LIFE_IN_CONTRACTS),
+            ("specs/openapi/e2b.yaml", r"\n    NewSandbox:\n(?:      .*\n)*? +timeout:\n(?:          .*\n)*? +maximum: (\d+)"),
+        ],
+    ),
+    (
+        "the startup checkpoints of a template version",
+        ("crates/control-plane/store/src/logic/templates.rs", r"\bSTARTUPS_MAX: usize = ([\d_]+);"),
+        [
+            ("specs/openapi/public.yaml", STARTUPS_IN_CONTRACTS),
+            ("specs/openapi/internal.yaml", STARTUPS_IN_CONTRACTS),
+        ],
+    ),
+    (
+        "the shortest replica period, in seconds",
+        ("crates/runtime/node-api/src/mobility.rs", r"\bMIN_REPLICA_PERIOD_SECS: u64 = ([\d_]+);"),
+        [("specs/openapi/internal.yaml", r"\bReplicaPeriodSecs: \{type: integer, format: int64, minimum: (\d+)\}")],
+    ),
+]
+
+
+def unequal_numbers(rows, text_of):
+    bad = []
+    for what, (home, constant), places in rows:
+        said = [int(n) for n in re.findall(constant, text_of(home))]
+        if len(said) != 1:
+            bad.append(f"{home}: the constant of {what} was not found")
+            continue
+        for path, pattern in places:
+            found = {int(n) for n in re.findall(pattern, text_of(path))}
+            if found != set(said):
+                bad.append(f"{path}: {what}: {sorted(found) or 'nothing'}, and {said[0]} in {home}")
+    return bad
+
+
+def gate_contract_numbers():
+    planted = {"home": "MAX: u64 = 1_000;", "same": "maximum: 1000", "other": "maximum: 1000, maximum: 999"}
+    rows = [("x", ("home", r"MAX: u64 = ([\d_]+)"), [("same", r"maximum: (\d+)"), ("other", r"maximum: (\d+)")])]
+    prove(unequal_numbers, (rows, planted.get), "contract numbers")
+    if len(unequal_numbers(rows, planted.get)) != 1:
+        raise GateFailure("the check of the numbers refuses equal ones")
+    bad = unequal_numbers(SHARED_NUMBERS, lambda path: read(os.path.join(ROOT, path)))
+    internal = read(os.path.join(ROOT, "specs/openapi/internal.yaml"))
+    bad += [
+        f"specs/openapi/internal.yaml: a replica period of its own ({line.strip()})"
+        for line in re.findall(r"^ +replica_period_secs:.*$", internal, re.M)
+        if "ReplicaPeriodSecs" not in line
+    ]
+    if bad:
+        raise GateFailure("; ".join(bad))
+
+
 def gate_fixtures():
     vectors = os.path.join(ROOT, "fixtures", "vectors")
     names = []
@@ -627,11 +700,31 @@ def missing_page_tests(pages, sources):
     return bad
 
 
+# A row of the table of kill points: its name and the process killed. A row of the table of what
+# drives them: names alone.
+KILL_POINT = re.compile(r"^\| ([A-Z]+\d+) \| (?!Nothing|Crashed|As above|The |A )", re.M)
+KILL_POINTS_DRIVEN = re.compile(r"^\| ((?:[A-Z]+\d+(?:, )?)+) \| (?:Nothing|Crashed|As above|The |A )", re.M)
+
+
+def undriven_kill_points(text):
+    """Each kill point says once what drives it, or why nothing does."""
+    points = KILL_POINT.findall(text)
+    said = [name for row in KILL_POINTS_DRIVEN.findall(text) for name in row.split(", ")]
+    bad = [f"kill point {name} does not say what drives it" for name in points if name not in said]
+    bad += [f"kill point {name} is not in the table" for name in sorted(set(said) - set(points))]
+    return bad + [f"kill point {name} says twice what drives it" for name in sorted(set(said)) if said.count(name) > 1]
+
+
 def gate_page_tests():
     planted = ([("x", "A rule (tests `it_holds`, `it_is_gone`).")], ["fn it_holds() {"])
     prove(missing_page_tests, planted, "page tests")
     pages = [(os.path.relpath(path, ROOT), read(path)) for path in text_files(["docs"]) if path.endswith(".md")]
     bad = missing_page_tests(pages, [read(path) for path in text_files(["crates"]) if path.endswith(".rs")])
+    prove(undriven_kill_points, ("| CR1 | CP | Create |\n| CR2 | CP | Create |\n| CR1 | Crashed in a test |\n",), "kill points")
+    named = [text for path, text in pages if path.endswith("fault-injection.md")]
+    if not named or len(KILL_POINT.findall(named[0])) < 80:
+        raise GateFailure("the table of kill points was not found")
+    bad += undriven_kill_points(named[0])
     if bad:
         raise GateFailure("; ".join(bad))
 
@@ -1739,6 +1832,7 @@ GATES = [
     ("metrics-text", gate_metrics_text),
     ("peer-paths", gate_peer_paths),
     ("launch-and-time-hints", gate_launch_and_time_hints),
+    ("contract-numbers", gate_contract_numbers),
     ("fixtures", gate_fixtures),
     ("doc-references", gate_doc_references),
     ("upstream-series", gate_upstream_series),

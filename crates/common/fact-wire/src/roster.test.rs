@@ -245,6 +245,18 @@ fn malformed_entries_are_refused() {
             execution: vec![1; 3],
             ..wire_entry(5, 0, 5)
         },
+        facts::RosterEntry {
+            state: 0,
+            ..wire_entry(5, 0, 5)
+        },
+        facts::RosterEntry {
+            state: 15,
+            ..wire_entry(5, 0, 5)
+        },
+        facts::RosterEntry {
+            node_tag: "NODE0002".to_owned(),
+            ..wire_entry(5, 0, 5)
+        },
     ] {
         assert!(
             view.apply(
@@ -410,4 +422,199 @@ fn a_reset_that_names_a_key_twice_is_refused() {
     );
     assert!(view.apply(&twice, &mut tenants).is_err());
     assert!(!view.is_initialized());
+}
+
+#[test]
+fn a_key_named_twice_is_refused_and_an_absent_one_changes_nothing() {
+    let (view, mut tenants) = reset_view();
+    let c = wire_entry(3, 0, 5);
+    let mut with_c = view.digest();
+    with_c.insert(hash_of(&c, tenant(0)));
+    // A key the view never held leaves with no trace.
+    let mut absent = view.clone();
+    let outcome = absent
+        .apply(
+            &delta(4, 5, false, vec![c.clone()], vec![9], with_c),
+            &mut tenants,
+        )
+        .unwrap();
+    let RosterOutcome::Applied { upserted, removed } = outcome else {
+        panic!("not applied: {outcome:?}");
+    };
+    assert_eq!((keys(&upserted), keys(&removed)), (vec![key(3)], vec![]));
+    assert_eq!(absent.digest(), with_c);
+    for (upserts, removed) in [
+        (vec![c.clone(), c.clone()], Vec::new()),
+        (vec![c.clone()], vec![3]),
+        (Vec::new(), vec![1, 1]),
+    ] {
+        let mut twice = view.clone();
+        assert!(
+            twice
+                .apply(&delta(4, 5, false, upserts, removed, with_c), &mut tenants)
+                .is_err()
+        );
+        assert_eq!(twice, view);
+    }
+}
+
+#[test]
+fn the_first_reset_may_be_empty_and_a_wrong_one_opens_nothing() {
+    let a = wire_entry(1, 0, 3);
+    let right = digest_of(&[&a]);
+    let wrong_count = SetDigest { count: 2, ..right };
+    let wrong_sum = SetDigest {
+        sum: right.sum ^ 1,
+        ..right
+    };
+    for wrong in [wrong_count, wrong_sum, SetDigest::default()] {
+        let mut view = RosterView::new(tag());
+        let reset = delta(0, 3, true, vec![a.clone()], Vec::new(), wrong);
+        assert_eq!(
+            view.apply(&reset, &mut TenantDictionary::tenants())
+                .unwrap(),
+            RosterOutcome::DigestMismatch
+        );
+        assert!(!view.is_initialized() && view.is_empty());
+    }
+    let mut view = RosterView::new(tag());
+    let mut empty = delta(0, 0, true, Vec::new(), Vec::new(), SetDigest::default());
+    // A digest of another length is no digest.
+    let short = facts::RosterDelta {
+        digest: vec![0; 15],
+        ..empty.clone()
+    };
+    assert!(
+        view.apply(&short, &mut TenantDictionary::tenants())
+            .is_err()
+    );
+    // A node that never held anything stands at sequence 0.
+    empty.tenants.clear();
+    assert!(matches!(
+        view.apply(&empty, &mut TenantDictionary::tenants())
+            .unwrap(),
+        RosterOutcome::Reset { .. }
+    ));
+    assert!(view.is_initialized() && view.is_empty());
+    assert_eq!(view.cursor(), 0);
+}
+
+#[test]
+fn a_number_names_another_tenant_only_after_a_reset() {
+    let (mut view, mut tenants) = reset_view();
+    let mut renamed = delta(4, 5, false, Vec::new(), Vec::new(), view.digest());
+    renamed.tenants[0].tenant_id = tenant(1).to_string();
+    let before = view.clone();
+    assert!(view.apply(&renamed, &mut tenants.clone()).is_err());
+    assert_eq!(view, before);
+    // The same number after a reset: the entries it carries are the other tenant's.
+    let a = wire_entry(1, 0, 6);
+    let mut digest = SetDigest::default();
+    digest.insert(hash_of(&a, tenant(1)));
+    let mut reset = delta(0, 6, true, vec![a], Vec::new(), digest);
+    reset.tenants[0].tenant_id = tenant(1).to_string();
+    let outcome = view.apply(&reset, &mut tenants).unwrap();
+    let RosterOutcome::Reset { removed, .. } = outcome else {
+        panic!("not a reset: {outcome:?}");
+    };
+    // Both entries of the first tenant are gone, the one whose key stands too.
+    assert_eq!(removed.len(), 2);
+    assert!(!view.snapshot().holds(&tenant(0)));
+    assert!(view.snapshot().holds(&tenant(1)));
+}
+
+/// Random changes against a plain map: the view's entries, its digest and its two sets of tenants
+/// are those of the map after each.
+#[test]
+fn a_view_follows_a_plain_map_through_random_changes() {
+    let mut draw = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = |bound: u64| {
+        draw ^= draw << 13;
+        draw ^= draw >> 7;
+        draw ^= draw << 17;
+        draw % bound
+    };
+    let named = |mut change: facts::RosterDelta| {
+        change.tenants = (0..3)
+            .map(|n| facts::TenantDictEntry {
+                ordinal: n,
+                tenant_id: tenant(n as usize).to_string(),
+            })
+            .collect();
+        change
+    };
+    let digest_of = |model: &BTreeMap<u8, facts::RosterEntry>| {
+        let mut digest = SetDigest::default();
+        for entry in model.values() {
+            digest.insert(hash_of(entry, tenant(entry.tenant_ordinal as usize)));
+        }
+        digest
+    };
+    let states = [
+        facts::SandboxState::Running,
+        facts::SandboxState::Paused,
+        facts::SandboxState::Warm,
+    ];
+    let mut view = RosterView::new(tag());
+    let mut tenants = TenantDictionary::tenants();
+    let mut model = BTreeMap::<u8, facts::RosterEntry>::new();
+    let opening = delta(0, 1, true, Vec::new(), Vec::new(), SetDigest::default());
+    view.apply(&named(opening), &mut tenants).unwrap();
+    for seq in 2..600_u64 {
+        let mut upserts = BTreeMap::new();
+        for _ in 0..below(4) {
+            let n = u8::try_from(below(24)).unwrap();
+            let entry = facts::RosterEntry {
+                state: states[usize::try_from(below(3)).unwrap()] as i32,
+                ..wire_entry(n, u32::try_from(below(3)).unwrap(), seq)
+            };
+            upserts.insert(n, entry);
+        }
+        let mut removed = BTreeSet::new();
+        for _ in 0..below(4) {
+            let n = u8::try_from(below(24)).unwrap();
+            if !upserts.contains_key(&n) {
+                removed.insert(n);
+            }
+        }
+        for n in &removed {
+            model.remove(n);
+        }
+        model.extend(upserts.clone());
+        let change = named(delta(
+            seq - 1,
+            seq,
+            false,
+            upserts.into_values().collect(),
+            removed.into_iter().collect(),
+            digest_of(&model),
+        ));
+        let outcome = view.apply(&change, &mut tenants).unwrap();
+        assert!(
+            matches!(outcome, RosterOutcome::Applied { .. }),
+            "{seq}: {outcome:?}"
+        );
+        let mut held: Vec<u128> = view.entries().map(|e| e.canonical.sandbox_key).collect();
+        held.sort_unstable();
+        let want: Vec<u128> = model.keys().map(|n| key(*n)).collect();
+        assert_eq!((held, view.len()), (want, model.len()), "{seq}");
+        let snapshot = view.snapshot();
+        for n in 0..3_u32 {
+            let of = |with_stock: bool| {
+                model.values().any(|entry| {
+                    let stock = entry.state == facts::SandboxState::Warm as i32;
+                    entry.tenant_ordinal == n && (with_stock || !stock)
+                })
+            };
+            let tenant = tenant(n as usize);
+            assert_eq!(
+                (
+                    snapshot.holds(&tenant),
+                    snapshot.holds_beyond_stock(&tenant)
+                ),
+                (of(true), of(false)),
+                "{seq}"
+            );
+        }
+    }
 }

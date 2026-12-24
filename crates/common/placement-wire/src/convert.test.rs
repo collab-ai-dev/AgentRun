@@ -278,6 +278,46 @@ fn failures_keep_their_class_and_an_unknown_one_is_ambiguous() {
     assert!(reply(&none, operation(), RejectionPhase::DirectCreate).is_err());
 }
 
+/// Each class and each code the wire has a name for is read as the one of the same name; what it
+/// has none for may hide a sandbox, or is the node's own fault.
+#[test]
+fn every_failure_the_wire_names_is_read_by_its_name() {
+    let read = |class: i32, code: i32| {
+        let failed = wire::CreateReply {
+            operation_id: operation().to_string(),
+            outcome: Some(wire::create_reply::Outcome::Failed(wire::CreateFailed {
+                class,
+                code,
+                ..wire::CreateFailed::default()
+            })),
+        };
+        match reply(&failed, operation(), RejectionPhase::DirectCreate).unwrap() {
+            NodeReply::Failed { class, code, .. } => (class, code),
+            other => panic!("not a failure: {other:?}"),
+        }
+    };
+    let (mut classes, mut codes) = (0, 0);
+    for number in 1..64 {
+        let (class, code) = read(number, number);
+        let class = serde_json::to_value(class).unwrap();
+        let class = class.as_str().unwrap().to_uppercase();
+        if let Ok(wire) = wire::FailureClass::try_from(number) {
+            assert_eq!(wire.as_str_name(), format!("FAILURE_CLASS_{class}"));
+            classes += 1;
+        } else {
+            assert_eq!(class, "AMBIGUOUS", "{number}");
+        }
+        if let Ok(wire) = wire::NodeErrorCode::try_from(number) {
+            let code = code.as_str().to_uppercase();
+            assert_eq!(wire.as_str_name(), format!("NODE_ERROR_CODE_{code}"));
+            codes += 1;
+        } else {
+            assert_eq!(code, NodeErrorCode::Ambiguous, "{number}");
+        }
+    }
+    assert!(classes == 5 && codes == 16, "{classes} {codes}");
+}
+
 #[test]
 fn an_offer_is_parsed_and_kept_whole() {
     let wire = wire::ReadyOffer {

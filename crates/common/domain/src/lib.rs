@@ -33,11 +33,11 @@ pub use class::{BURST_SECS_MAX, SandboxClass, SandboxLimits, TokenRate};
 pub use error::{DomainError, Result};
 pub use idempotency::{IDEMPOTENCY_KEY_MAX_BYTES, IDEMPOTENCY_KEY_MIN_BYTES, IdempotencyKey};
 pub use limits::{
-    ENV_BYTES_MAX, ENV_ENCODED_BYTES_MAX, ENV_NAME_BYTES_MAX, ENV_NAMES_MAX, ENV_VALUE_BYTES_MAX,
-    LABEL_BYTES_MAX, LABEL_FILTERS_MAX, LABELS_MAX, PAGE_LIMIT_DEFAULT, PAGE_LIMIT_MAX,
-    PAGE_LIMIT_MIN, PageLimit, RESERVED_ENV_PREFIX, TEMPLATE_START_BYTES_MAX, TOOLKIT_MOUNTS_MAX,
-    TTL_SECS_MAX, TTL_SECS_MIN, TtlSecs, WORKLOAD_BYTES_MAX, check_env, check_env_name,
-    check_label_filters, check_labels, check_toolkit_mounts, narrowed,
+    DEADLINE_BUCKET_SECS, ENV_BYTES_MAX, ENV_ENCODED_BYTES_MAX, ENV_NAME_BYTES_MAX, ENV_NAMES_MAX,
+    ENV_VALUE_BYTES_MAX, LABEL_BYTES_MAX, LABEL_FILTERS_MAX, LABELS_MAX, PAGE_LIMIT_DEFAULT,
+    PAGE_LIMIT_MAX, PAGE_LIMIT_MIN, PageLimit, RESERVED_ENV_PREFIX, TEMPLATE_START_BYTES_MAX,
+    TOOLKIT_MOUNTS_MAX, TTL_SECS_MAX, TTL_SECS_MIN, TtlSecs, WORKLOAD_BYTES_MAX, check_env,
+    check_env_name, check_label_filters, check_labels, check_toolkit_mounts, narrowed,
 };
 pub use mount::{
     BoundSlot, GUEST_PATH_MAX_BYTES, GuestPath, MOUNT_SLOTS_MAX, MountAccess, MountSlot,

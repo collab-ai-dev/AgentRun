@@ -670,6 +670,31 @@ async fn a_call_waits_no_longer_than_the_create_has_left() {
 }
 
 #[tokio::test]
+async fn a_node_that_never_answers_delays_no_create_of_another() {
+    let mut patient = settings();
+    patient.node_request_timeout_ms = 30_000;
+    let cell = cell(&[("node-a", 0), ("node-b", 0)], patient).await;
+    for node in &cell.nodes {
+        node.on_create(OnCreate::Slow(Duration::from_secs(20)));
+    }
+    let asked = |node: &FakeNode| node.seen(|seen| !seen.try_creates.is_empty());
+    let other = async {
+        eventually(|| cell.nodes.iter().any(asked)).await;
+        let hung = cell.nodes.iter().position(asked).unwrap();
+        let free = &cell.nodes[1 - hung];
+        free.on_create(OnCreate::Ready);
+        // Only the other node has this much left.
+        let place = cell.worker.place(request(2, 224));
+        let placed = tokio::time::timeout(Duration::from_secs(5), place).await;
+        assert_eq!(placed.unwrap().unwrap().node, free.key());
+    };
+    tokio::select! {
+        ended = cell.worker.place(request(1, 64)) => panic!("nothing answered it: {ended:?}"),
+        () = other => {}
+    }
+}
+
+#[tokio::test]
 async fn a_wait_whose_channels_ended_does_not_wait_for_its_re_probe() {
     let mut patient = settings();
     patient.ticket_reprobe_ms = 60_000;

@@ -87,6 +87,36 @@ fn a_fact_stream_also_waits_for_its_roster_reset() {
 }
 
 #[test]
+fn a_roster_opens_no_stream_and_a_compressed_one_applies_like_a_plain_one() {
+    let tag = agentrun_identity::NodeTag::parse("node0001").unwrap();
+    let mut roster = test_support::Roster::new(tag);
+    let rows: Vec<_> = (0..200)
+        .map(|n| test_support::Row {
+            sandbox: agentrun_identity::SandboxId::new(test_support::tenant(0), n, tag),
+            state: 3,
+            tenancy: 1,
+            seq: 1,
+        })
+        .collect();
+    roster.change(&rows, &[]);
+    let facts::node_fact::Payload::Roster(reset) = roster.reset() else {
+        panic!("not a roster");
+    };
+    let mut early = FactConsumer::new(key("node-a", 1), true);
+    let first = facts::node_fact::Payload::Roster(reset.clone());
+    assert!(early.accept(&fact(1, first)).is_err());
+    let compressed = crate::codec::compress(&FactPayload::roster(reset))
+        .unwrap()
+        .unwrap();
+    let mut consumer = opened(true);
+    consumer
+        .accept(&fact(3, facts::node_fact::Payload::Compressed(compressed)))
+        .unwrap();
+    assert!(consumer.is_open());
+    assert_eq!(consumer.roster().unwrap().len(), 200);
+}
+
+#[test]
 fn a_sequence_that_does_not_rise_is_refused() {
     let mut consumer = opened(false);
     let beat = facts::StateReport {

@@ -183,8 +183,18 @@ fn the_rules_of_a_start_refuse() {
             "margin",
         ),
         (
-            MINIMAL.replace("boot_snapshot_file", "evict_after_secs = 300\nboot_snapshot_file"),
-            "evict",
+            MINIMAL.replace(
+                "boot_snapshot_file",
+                "lost_declare_after_secs = 300\nevict_after_secs = 599\nboot_snapshot_file",
+            ),
+            "sooner than a deadline's step",
+        ),
+        (
+            MINIMAL.replace(
+                "boot_snapshot_file",
+                "lost_declare_after_secs = 700\nevict_after_secs = 699\nboot_snapshot_file",
+            ),
+            "sooner than a node is lost",
         ),
         (with("[e2b]\npath_prefix = \"/v1\"\n"), "prefix"),
         (with("[redis]\nurl = \"redis://x\"\nkey_prefix = \"bad prefix\"\n"), "key_prefix"),
@@ -198,6 +208,11 @@ fn the_rules_of_a_start_refuse() {
     for (text, why) in cases {
         assert!(ServerConfig::parse(&text).is_err(), "not refused: {why}");
     }
+    let soonest = MINIMAL.replace(
+        "boot_snapshot_file",
+        "lost_declare_after_secs = 300\nevict_after_secs = 600\nboot_snapshot_file",
+    );
+    ServerConfig::parse(&soonest).unwrap();
 }
 
 #[test]

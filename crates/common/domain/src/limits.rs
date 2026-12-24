@@ -53,6 +53,10 @@ pub const TTL_SECS_MIN: u64 = 1;
 /// The longest lifetime of a sandbox, in seconds (a week).
 pub const TTL_SECS_MAX: u64 = 604_800;
 
+/// The width of the steps in which a node states the end of a run, rounded up, in seconds. Nobody
+/// may judge a silent node's runs over sooner than one step after it was heard.
+pub const DEADLINE_BUCKET_SECS: u64 = 600;
+
 /// The fewest items a list page asks.
 pub const PAGE_LIMIT_MIN: u32 = 1;
 

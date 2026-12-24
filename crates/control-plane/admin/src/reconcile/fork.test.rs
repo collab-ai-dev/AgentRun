@@ -362,6 +362,57 @@ async fn a_fork_captures_its_parent_once_then_sends_its_children() {
     assert_eq!(rig.store.state.lock().seals[0].0, "fork-ck");
 }
 
+/// A worker that dies in its pass over the children: all three run, and only the first was
+/// recorded.
+#[tokio::test]
+async fn the_next_worker_finishes_a_fork_and_makes_no_child_twice() {
+    let nodes = || vec![key("n1", 1)];
+    let (rig, view, registry) = fork_rig(vec![
+        child(0, nodes()),
+        child(1, nodes()),
+        child(2, nodes()),
+    ]);
+    sealed_source(&rig);
+    let first = lease(&rig, &view).await;
+    pass(&rig.ctx, &registry, &first, view.clone())
+        .await
+        .unwrap();
+    // The store as it stood before the second child was recorded.
+    let mut left = view.clone();
+    left.children[0] = rig.store.operation_view(view.operation_id).children[0].clone();
+    assert_eq!(left.children[0].state, OperationChildState::Ready);
+    let held = left.clone();
+    rig.store
+        .state
+        .lock()
+        .operations
+        .insert(view.operation_id, held);
+
+    rig.clock.advance(61_000);
+    let next = lease(&rig, &view).await;
+    assert_eq!(next.fence(), first.fence() + 1);
+    pass(&rig.ctx, &registry, &next, left).await.unwrap();
+    let done = rig.store.operation_view(view.operation_id);
+    assert_eq!(done.status, OperationStatus::Completed);
+    assert!(
+        done.children
+            .iter()
+            .all(|child| child.state == OperationChildState::Ready)
+    );
+    let sent = &rig.nodes.state.lock().materialized;
+    let ids_of = |slot: u32| -> Vec<&String> {
+        let of = sent.iter().filter(|(_, request)| request.slot == slot);
+        of.map(|(_, request)| &request.sandbox_id).collect()
+    };
+    assert_eq!(ids_of(0).len(), 1, "a child on record is not sent again");
+    for slot in [1, 2] {
+        // The node answers a child it already runs by its ID.
+        let ids = ids_of(slot);
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert_eq!(ids[0], ids[1]);
+    }
+}
+
 #[tokio::test]
 async fn an_unanswered_release_keeps_the_fork_open() {
     let (rig, view, registry) = fork_rig(vec![child(0, vec![key("n1", 1)])]);

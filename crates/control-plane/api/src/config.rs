@@ -1343,11 +1343,14 @@ impl ServerConfig {
         if s.default_vcpus == 0 || s.default_mem_mib == 0 || s.default_disk_mib == 0 {
             return refuse("a create's default shape is zero".into());
         }
-        if s.evict_after_secs < s.lost_declare_after_secs || s.evict_after_secs < 600 {
-            return refuse(
-                "api_server.evict_after_secs must be at least lost_declare_after_secs and 600"
-                    .into(),
-            );
+        let least = s
+            .lost_declare_after_secs
+            .max(agentrun_domain::DEADLINE_BUCKET_SECS);
+        if s.evict_after_secs < least {
+            return refuse(format!(
+                "api_server.evict_after_secs must be at least lost_declare_after_secs and {}",
+                agentrun_domain::DEADLINE_BUCKET_SECS
+            ));
         }
         let p = &self.placement;
         if p.domain.is_empty() {

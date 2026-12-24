@@ -15,6 +15,11 @@ use crate::{
 /// A sandbox of the node archived: its row ended, its checkpoint a kept copy.
 fn archived(node: &FakeNode) -> (agentrun_identity::SandboxId, agentrun_identity::ArtifactId) {
     let id = node.create();
+    (id, archive(node, id))
+}
+
+/// Archives the running sandbox `id`: its row ends with its checkpoint a kept copy.
+fn archive(node: &FakeNode, id: agentrun_identity::SandboxId) -> agentrun_identity::ArtifactId {
     let paused = node
         .engine()
         .pause(
@@ -37,7 +42,7 @@ fn archived(node: &FakeNode) -> (agentrun_identity::SandboxId, agentrun_identity
         }
     }
     assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
-    (id, paused.checkpoint().unwrap())
+    paused.checkpoint().unwrap()
 }
 
 fn lease(node: &FakeNode, tenancy: u64) -> ArchivedLease {
@@ -151,6 +156,49 @@ fn a_lease_that_ended_or_outlasts_the_longest_is_refused() {
         ),
         Err(crate::EngineError::InvalidRequest { .. })
     ));
+}
+
+#[test]
+fn a_refusal_outlasts_every_lease_and_two_are_the_higher_tenancy_and_the_later_end() {
+    let longest = i64::try_from(super::LONGEST_LEASE.as_millis()).unwrap();
+    // A restore at tenancy 2, `after` milliseconds past a fence of 2 and a later one of 1; under
+    // the longest lease that the node would take, given just before the first, or a fresh one. A
+    // node takes one attempt at a tenancy, so each is made on a node of its own.
+    let restored = |after: i64, given_before: bool| {
+        let node = FakeNode::new();
+        let (id, artifact) = archived(&node);
+        let before = ArchivedLease {
+            lease_until_ms: node.clock.now_ms() + longest,
+            ..lease(&node, 2)
+        };
+        for (tenancy, passed) in [(2, 60_000), (1, after)] {
+            let fenced = node.engine().fence_restore(id, Tenancy(tenancy)).unwrap();
+            assert_eq!(fenced, FenceOutcome::Fenced);
+            // A fence of a lower tenancy takes nothing back.
+            assert_eq!(refusal(&node, id), Some(Tenancy(2)));
+            node.clock.advance(passed);
+        }
+        let lease = if given_before {
+            before
+        } else {
+            lease(&node, 2)
+        };
+        node.engine()
+            .restore_archived(
+                restore_request(&node, id, artifact),
+                lease,
+                None,
+                StartOptions::default(),
+            )
+            .map(|_| ())
+            .map_err(|error| error.refusal().map(agentrun_launch::Refusal::code))
+    };
+    let stale = Err(Some(RefusalCode::StaleGeneration));
+    // The last instant of the lease, of the first fence, and of the later one.
+    assert_eq!(restored(longest - 60_000 - 1, true), stale);
+    assert_eq!(restored(longest - 60_000 + 1, false), stale);
+    assert_eq!(restored(longest, false), stale);
+    assert_eq!(restored(longest + 1, false), Ok(()));
 }
 
 #[test]

@@ -363,6 +363,38 @@ async fn nothing_is_deleted_while_a_node_admitted_since_the_decision_is_silent()
     assert!(!cell.exists(&orphan));
 }
 
+/// A collector that dies with its condemnation on record and half of the nodes asked.
+#[tokio::test]
+async fn the_next_collector_finishes_a_condemnation_that_was_half_delivered() {
+    let cell = Cell::new();
+    cell.add_node("node-a");
+    let b = cell.add_node("node-b");
+    let held = cell.upload(name(1), DAY * 2).await;
+    let orphan = cell.upload(name(2), DAY * 2).await;
+    assert!(cell.nodes.claim(&b, &blob(1)));
+    cell.nodes.set_answering(&b, Answering::Silent);
+    let first = cell.collector("c1", settings(Mode::Enforce));
+    let left = cell.round(&first).await;
+    let waiting = RoundOutcome::AwaitingNodes {
+        unanswered: vec![b.clone()],
+    };
+    assert_eq!((left.fence, left.outcome), (Some(1), waiting));
+    drop(first);
+    cell.nodes.set_answering(&b, Answering::Yes);
+    let next = cell.collector("c2", settings(Mode::Enforce));
+    assert!(matches!(
+        cell.round(&next).await.outcome,
+        RoundOutcome::NotHeld { fence: 1, .. }
+    ));
+    assert_eq!(cell.store.decisions(), 0);
+    cell.clock.advance(Duration::from_secs(61));
+    let report = cell.round(&next).await;
+    assert_eq!((report.fence, report.condemnation), (Some(2), Some(1)));
+    assert_eq!(report.outcome, RoundOutcome::Purged { deleted: 1 });
+    assert!(cell.exists(&held), "a node of the second half claims it");
+    assert!(!cell.exists(&orphan));
+}
+
 #[tokio::test]
 async fn an_answer_is_kept_while_another_node_is_awaited() {
     let cell = Cell::new();

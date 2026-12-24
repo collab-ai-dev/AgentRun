@@ -34,7 +34,7 @@ use crate::facts::report::TenantOrdinals;
 pub const JOURNAL_CAPACITY: usize = 5_000;
 
 /// The expiry bucket's width, in seconds.
-const BUCKET_SECS: i64 = 600;
+const BUCKET_SECS: i64 = agentrun_domain::DEADLINE_BUCKET_SECS.cast_signed();
 
 /// The roster's lifecycle number of a node state; an ended row is not on the roster.
 pub(crate) fn state_number(state: NodeState) -> Option<u8> {

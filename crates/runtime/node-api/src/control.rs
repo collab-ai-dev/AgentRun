@@ -1248,9 +1248,6 @@ async fn resize<D: Driver + 'static>(
     .await
 }
 
-/// The longest running time a lifecycle names, in seconds.
-const MAX_TTL_SECS: u64 = 604_800;
-
 /// The engine's create of an archived resume's restore.
 fn restore_create<D: Driver + 'static>(
     engine: &Engine<D>,
@@ -1292,7 +1289,7 @@ fn restore_create<D: Driver + 'static>(
 /// it. None where the restore starts the TTL again, and for a deadline past the longest TTL,
 /// which no run counts down.
 fn kept_deadline(request: &internal::NodeRestoreRequest, now_ms: i64) -> Option<i64> {
-    let longest = i64::try_from(MAX_TTL_SECS).unwrap_or(i64::MAX) * 1_000;
+    let longest = i64::try_from(agentrun_domain::TTL_SECS_MAX).unwrap_or(i64::MAX) * 1_000;
     (request.expiry == Some(internal::RestoreExpiry::Inherited)
         && request.expires_at > 0
         && request.expires_at.saturating_sub(now_ms) <= longest)
