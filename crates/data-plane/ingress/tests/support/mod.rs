@@ -238,7 +238,7 @@ pub fn sealed(method: &str, target: &str, headers: &HeaderMap) -> bool {
         .is_ok()
 }
 
-fn respond(status: u16, body: impl Into<Bytes>) -> Response<OwnerBody> {
+pub fn respond(status: u16, body: impl Into<Bytes>) -> Response<OwnerBody> {
     let body = Full::new(body.into()).map_err(|never| match never {});
     let mut response = Response::new(body.boxed());
     *response.status_mut() = StatusCode::from_u16(status).unwrap();

@@ -176,6 +176,60 @@ async fn the_sdk_origin_takes_its_ticket_from_x_access_token() {
 }
 
 #[tokio::test]
+async fn the_sdk_origin_keeps_its_ticket_to_its_header_and_its_port() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let token = format!("X-Access-Token: {}", ticket(ID, 8080));
+    let host = sdk_host(8080);
+
+    // The guest's own credential is not the ingress's to judge: the node removes it.
+    let raw = get(
+        h.address,
+        &host,
+        "/",
+        &[&token, "Authorization: Basic dTpw"],
+    )
+    .await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    assert_eq!(owner.last().headers["authorization"], "Basic dTpw");
+    assert_eq!(raw.header("set-cookie"), None);
+
+    let raw = get(h.address, &sdk_host(9090), "/", &[&token]).await;
+    assert_refusal(&raw, 403, "capability_scope_denied");
+    let cap = format!("/?cap={}", ticket(ID, 8080));
+    for target in ["/a/../b", "/a/%2e%2e/b", &cap] {
+        let raw = get(h.address, &host, target, &[&token]).await;
+        assert_refusal(&raw, 400, "invalid_ingress_request");
+        assert_eq!(raw.header("set-cookie"), None);
+    }
+    assert_eq!(owner.count(), 1);
+}
+
+/// A length and a transfer coding on one request are how a request hides behind another. The
+/// coding decides, and the connection ends with the answer, so that what follows is no request.
+#[tokio::test]
+async fn a_request_with_a_length_and_a_coding_is_the_last_of_its_connection() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let (length, coding) = ("Content-Length: 5\r\n", "Transfer-Encoding: chunked\r\n");
+    for (nth, framing) in [[length, coding].concat(), [coding, length].concat()]
+        .iter()
+        .enumerate()
+    {
+        let hidden = format!("GET {target} HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
+        let request = format!(
+            "POST {target} HTTP/1.1\r\nHost: {HOST}\r\n{framing}\r\n3\r\nabc\r\n0\r\n\r\n{hidden}"
+        );
+        // Reads to the end of the connection.
+        let raw = send_raw(h.address, request.as_bytes()).await;
+        assert_eq!(raw.status, 200, "{raw:?}");
+        assert_eq!(raw.body, b"abc", "the coding's body and no second answer");
+        assert_eq!(owner.count(), nth + 1, "the owner sees one request");
+        assert_eq!(owner.last().body, "abc");
+        assert!(owner.last().headers.get("content-length").is_none());
+    }
+}
+
+#[tokio::test]
 async fn malformed_requests_answer_invalid_ingress_request() {
     let (h, owner) = one_owner(Options::default()).await;
     let token = ticket(ID, 8080);
@@ -462,7 +516,7 @@ async fn a_not_here_after_the_body_went_is_never_sent_again() {
         1,
         "the owner is found for the client's retry"
     );
-    // The retry goes to the owner the API server named.
+    // The retry goes to the owner the API server named, and asks it no second time.
     let raw = post(
         h.address,
         HOST,
@@ -473,6 +527,7 @@ async fn a_not_here_after_the_body_went_is_never_sent_again() {
     .await;
     assert_eq!(raw.status, 200);
     assert_eq!(current.count(), 1);
+    assert_eq!(h.control.asked(), 1);
 }
 
 #[tokio::test]
@@ -495,6 +550,73 @@ async fn an_unreachable_owner_passes_to_the_next_candidate() {
     .await;
     assert_eq!(raw.status, 200, "{raw:?}");
     assert_eq!(current.last().body, "kept", "the body was taken back whole");
+}
+
+/// The origin of a port that nothing listens on.
+fn dead_origin() -> String {
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", dead.local_addr().unwrap())
+}
+
+#[tokio::test]
+async fn a_kept_route_to_a_dead_owner_gives_way_to_what_the_api_server_says() {
+    let (birth, first, second) = (fake_owner().await, dead_origin(), fake_owner().await);
+    birth.set(Behavior::NotHere);
+    let control = FakeControl::default();
+    control.route_tag_to(&birth.origin());
+    control.answer_owner(&first);
+    let h = start(control, Options::default()).await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    // The API server's answer is out of date.
+    assert_eq!(get(h.address, HOST, &target, &[]).await.status, 503);
+    h.control.answer_owner(&second.origin());
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    let asked = h.control.asked();
+    for _ in 0..3 {
+        assert_eq!(get(h.address, HOST, &target, &[]).await.status, 200);
+    }
+    assert_eq!(h.control.asked(), asked, "the new route is kept");
+    assert_eq!(second.count(), 4);
+}
+
+#[tokio::test]
+async fn a_node_that_drops_every_packet_costs_one_connect_bound() {
+    // A listener whose backlog is full answers no handshake.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let full = socket.listen(1).unwrap();
+    let address = full.local_addr().unwrap();
+    let mut waiting = Vec::new();
+    while let Ok(Ok(stream)) = tokio::time::timeout(
+        Duration::from_millis(200),
+        tokio::net::TcpStream::connect(address),
+    )
+    .await
+    {
+        waiting.push(stream);
+        assert!(waiting.len() < 1_000, "the backlog has no end here");
+    }
+    let current = fake_owner().await;
+    let control = FakeControl::default();
+    control.route_tag_to(&format!("http://{address}"));
+    control.answer_owner(&current.origin());
+    let options = Options {
+        connect_timeout: Duration::from_millis(500),
+        ..Options::default()
+    };
+    let h = start(control, options).await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let began = std::time::Instant::now();
+    assert_eq!(get(h.address, HOST, &target, &[]).await.status, 200);
+    let first = began.elapsed();
+    assert!(
+        first >= Duration::from_millis(500) && first < Duration::from_millis(1_000),
+        "{first:?}"
+    );
+    let began = std::time::Instant::now();
+    assert_eq!(get(h.address, HOST, &target, &[]).await.status, 200);
+    assert!(began.elapsed() < Duration::from_millis(250));
 }
 
 #[tokio::test]

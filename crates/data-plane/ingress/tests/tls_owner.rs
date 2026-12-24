@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use agentrun_tls::{HopIdentity, PeerCertificates};
 use bytes::Bytes;
-use http::{Method, Request, Response, StatusCode};
-use http_body_util::Full;
+use http::{Method, Request, Response};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -88,7 +88,7 @@ struct TlsSeen {
 async fn answer(
     mut request: Request<Incoming>,
     seen: Arc<Mutex<Vec<TlsSeen>>>,
-) -> Result<Response<Full<Bytes>>, std::io::Error> {
+) -> Result<Response<OwnerBody>, std::io::Error> {
     let protocol = request
         .extensions()
         .get::<hyper::ext::Protocol>()
@@ -128,7 +128,7 @@ async fn answer(
                 }
             }
         });
-        let mut response = Response::new(Full::new(Bytes::new()));
+        let mut response = respond(200, "");
         // The owner keeps the guest's accept value only for a key that crossed the hop, so an
         // ingress that drops the key gets no value to answer its client with.
         if request.headers().get("sec-websocket-key").is_some() && !target.ends_with("/no-accept") {
@@ -139,9 +139,10 @@ async fn answer(
         }
         return Ok(response);
     }
-    let mut response = Response::new(Full::new(Bytes::from(format!("tls {target}"))));
-    *response.status_mut() = StatusCode::OK;
-    Ok(response)
+    if target.ends_with("/flood") {
+        return Ok(respond(200, "").map(|_| flood()));
+    }
+    Ok(respond(200, format!("tls {target}")))
 }
 
 async fn tls_owner(identity: &HopIdentity) -> (SocketAddr, Arc<Mutex<Vec<TlsSeen>>>) {
@@ -443,4 +444,102 @@ async fn a_node_that_lost_one_connection_still_serves_all_its_sandboxes() {
         assert_eq!(raw.status, 200, "{raw:?}");
     }
     assert_eq!(seen.lock().len(), 60);
+}
+
+/// The bytes that [`flood`] handed to its connection.
+static FLOODED: AtomicUsize = AtomicUsize::new(0);
+
+/// A body that does not end, as fast as it is read.
+fn flood() -> OwnerBody {
+    let (mut sender, body) = http_body_util::channel::Channel::<Bytes, std::io::Error>::new(1);
+    tokio::spawn(async move {
+        let piece = Bytes::from(vec![b'x'; 16 * 1024]);
+        while sender.send_data(piece.clone()).await.is_ok() {
+            FLOODED.fetch_add(piece.len(), Ordering::SeqCst);
+        }
+    });
+    body.boxed()
+}
+
+/// An address that leads to `address`, and the count of its connections.
+async fn counted(address: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        while let Ok((mut near, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut far = tokio::net::TcpStream::connect(address).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+            });
+        }
+    });
+    (front, accepted)
+}
+
+/// A TLS cell with one owner, which counts its connections.
+async fn one_tls_owner() -> (Harness, Arc<Mutex<Vec<TlsSeen>>>, Arc<AtomicUsize>) {
+    let pki = Pki::new();
+    let (address, seen) = tls_owner(&pki.identity("owner")).await;
+    let (front, accepted) = counted(address).await;
+    let control = FakeControl::default();
+    control.route_tag_to(&format!("https://127.0.0.1:{}", front.port()));
+    let options = Options {
+        identity: Some(pki.identity("ingress")),
+        ..Options::default()
+    };
+    (start(control, options).await, seen, accepted)
+}
+
+#[tokio::test]
+async fn two_websockets_of_a_sandbox_share_one_connection_to_its_owner() {
+    let (h, seen, accepted) = one_tls_owner().await;
+    let target = path_target(8080, "/ws", &ticket(ID, 8080));
+    let request = format!(
+        "GET {target} HTTP/1.1\r\nHost: {HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let mut stream = tokio::net::TcpStream::connect(h.address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101"));
+        open.push(stream);
+    }
+    for (stream, said) in open.iter_mut().zip([b"one", b"two"]) {
+        stream.write_all(said).await.unwrap();
+    }
+    for (stream, said) in open.iter_mut().zip([b"one", b"two"]).rev() {
+        let mut echoed = [0; 3];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, said);
+    }
+    assert_eq!(seen.lock().len(), 2);
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_ingress_takes_no_more_of_an_answer_than_its_client_reads_and_one_window() {
+    let (h, _seen, _accepted) = one_tls_owner().await;
+    let target = path_target(8080, "/flood", &ticket(ID, 8080));
+    let mut client = tokio::net::TcpStream::connect(h.address).await.unwrap();
+    let request = format!("GET {target} HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
+    client.write_all(request.as_bytes()).await.unwrap();
+    // One byte at a time, until the owner's side stands still.
+    let mut held = usize::MAX;
+    let began = std::time::Instant::now();
+    while held != FLOODED.load(Ordering::SeqCst) || held == 0 {
+        held = FLOODED.load(Ordering::SeqCst);
+        client.read_u8().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(began.elapsed() < Duration::from_secs(10), "{held} bytes");
+    }
+    // What the sockets of this host hold between the three is in it.
+    println!("{held} bytes on their way to a client that does not read");
+    assert!(held < 4 * 1024 * 1024, "{held} bytes");
 }

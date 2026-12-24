@@ -262,7 +262,9 @@ impl IngressMetrics {
     pub(crate) fn observe(&self, phase: RequestPhase, began: Instant) -> Instant {
         let now = Instant::now();
         let took = now.saturating_duration_since(began);
-        self.phase_duration_seconds.with(phase).observe_duration(took);
+        self.phase_duration_seconds
+            .with(phase)
+            .observe_duration(took);
         now
     }
 }

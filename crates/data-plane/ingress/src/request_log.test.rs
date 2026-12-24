@@ -23,7 +23,11 @@ async fn a_window_writes_ten_lines_and_holds_the_others_back() {
 async fn a_window_that_held_nothing_back_ends_by_itself() {
     let start = Instant::now();
     let mut window = Window::default();
-    assert!(turns(&mut window, start, 10).iter().all(|t| *t == Turn::Write));
+    assert!(
+        turns(&mut window, start, 10)
+            .iter()
+            .all(|t| *t == Turn::Write)
+    );
     let next = turns(&mut window, start + WINDOW, 11);
     assert!(next[..10].iter().all(|turn| *turn == Turn::Write));
     assert_eq!(next[10], Turn::HoldBackFirst(start + WINDOW + WINDOW));

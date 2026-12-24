@@ -109,11 +109,20 @@ async fn a_failed_request_writes_one_warning_that_names_it_and_no_secret() {
     ] {
         assert!(warnings[0].contains(named), "{named} in {warnings:?}");
     }
-    assert!(warnings[0].replace('-', "").contains(&id), "{id} in {warnings:?}");
+    assert!(
+        warnings[0].replace('-', "").contains(&id),
+        "{id} in {warnings:?}"
+    );
 
     // A relayed answer and a refused ticket are lines for whoever asks for them.
     owner.set(Behavior::Echo);
-    get(h.address, HOST, &path_target(8080, "/private/file", &token), &[]).await;
+    get(
+        h.address,
+        HOST,
+        &path_target(8080, "/private/file", &token),
+        &[],
+    )
+    .await;
     get(
         h.address,
         HOST,
@@ -255,7 +264,10 @@ async fn a_relay_that_ends_early_is_counted_by_who_ended_it() {
     let mut client = half_read(&h).await;
     let mut rest = Vec::new();
     let _ = client.read_to_end(&mut rest).await;
-    assert!(!rest.ends_with(b"0\r\n\r\n"), "the client sees a broken body");
+    assert!(
+        !rest.ends_with(b"0\r\n\r\n"),
+        "the client sees a broken body"
+    );
     expected[0] += 1;
     assert_eq!(cut(), expected);
 
@@ -277,6 +289,9 @@ async fn a_body_that_cannot_be_sent_again_is_counted() {
     owner.set(Behavior::NotHereAfterBody);
     let before = METRICS.body_resend_refused_total.value();
     let target = path_target(8080, "/", &ticket(ID, 8080));
-    assert_eq!(post(h.address, HOST, &target, &[], "body").await.status, 503);
+    assert_eq!(
+        post(h.address, HOST, &target, &[], "body").await.status,
+        503
+    );
     assert_eq!(METRICS.body_resend_refused_total.value(), before + 1);
 }

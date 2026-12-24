@@ -323,6 +323,30 @@ async fn ask(stream: &mut TcpStream, request: &str) -> (u16, bool) {
 
 /// A balancer hears that the replica goes while the replica still serves.
 #[tokio::test]
+async fn a_request_whose_head_was_on_its_way_at_the_stop_is_answered_and_is_the_last() {
+    let h = cell(Behavior::Echo, 10_000, 10_000, None).await;
+    let whole = head("");
+    let (first, rest) = whole.split_at(whole.len() / 2);
+    let mut client = TcpStream::connect(h.address).await.unwrap();
+    client.write_all(first.as_bytes()).await.unwrap();
+    tokio::time::sleep(millis(50)).await;
+    let stopping = tokio::spawn({
+        let drain = std::sync::Arc::clone(&h.drain);
+        async move { drain.stop(stop(0, 5_000), std::future::pending()).await }
+    });
+    while h.drain.is_open() {
+        tokio::time::sleep(millis(5)).await;
+    }
+    client.write_all(rest.as_bytes()).await.unwrap();
+    let answer = read_head(&mut client).await;
+    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+    assert!(answer.contains("retry-after: 1"), "{answer}");
+    assert!(answer.contains("connection: close"), "{answer}");
+    assert!(closed_after(&mut client).await < millis(500));
+    assert_eq!(stopping.await.unwrap().ended, 0);
+}
+
+#[tokio::test]
 async fn a_stopping_replica_says_so_and_serves_on_for_a_moment() {
     let h = cell(Behavior::Echo, 10_000, 10_000, None).await;
     let probe = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: {HOST}\r\n\r\n");

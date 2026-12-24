@@ -102,12 +102,14 @@ fn the_shipped_ingress_waits_longer_than_the_shipped_node() {
     ))
     .unwrap();
     let node = agentrun_owner_ingress::IngressConfig::from_settings(&node.network.ingress, 10, 30);
-    assert_eq!(node, {
-        let mut shipped = agentrun_owner_ingress::IngressConfig::default();
-        shipped.stop_drain = node.stop_drain;
-        shipped.clock_skew_secs = node.clock_skew_secs;
-        shipped
-    });
+    assert_eq!(
+        node,
+        agentrun_owner_ingress::IngressConfig {
+            stop_drain: node.stop_drain,
+            clock_skew_secs: node.clock_skew_secs,
+            ..agentrun_owner_ingress::IngressConfig::default()
+        }
+    );
     let ingress = ingress_example().unwrap().head_bounds();
     assert!(
         ingress.head > node.longest_head_wait(),

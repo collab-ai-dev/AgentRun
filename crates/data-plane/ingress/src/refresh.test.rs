@@ -237,6 +237,35 @@ async fn the_table_is_kept_when_it_changes_only() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_hundred_unknown_tags_in_one_interval_read_the_table_once() {
+    let servers = Servers::new(vec![Some(vec![("nodeaaaa", A)])]);
+    let lookup = lookup(&servers);
+    *servers.owner.lock() = Some(B);
+    let (stop, stopped) = watch::channel(false);
+    let task = tokio::spawn(Arc::clone(&lookup).run_refresh(stopped));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(servers.asked.lock().len(), 1);
+    for n in 0..100 {
+        let sandbox = SandboxId::new(
+            TenantId::parse("t0a1b2c3").unwrap(),
+            n,
+            NodeTag::parse("nodebbbb").unwrap(),
+        );
+        lookup.next(&sandbox, &Attempts::default()).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1_400)).await;
+    let asked = servers.asked.lock().len();
+    // The first at once, and one for all that came until its second was over.
+    assert!(
+        (2..=3).contains(&asked),
+        "{asked} reads for 100 unknown tags"
+    );
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_replica_without_a_table_asks_again_within_a_second() {
     let servers = Servers::new(vec![None]);
     let lookup = lookup(&servers);
