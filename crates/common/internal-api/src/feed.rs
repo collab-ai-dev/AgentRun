@@ -34,10 +34,7 @@ impl FeedMark {
     /// The mark an entity tag without its quotes names.
     pub fn parse(text: &str) -> Option<Self> {
         let (epoch, revision) = text.rsplit_once('.')?;
-        let named = !epoch.is_empty()
-            && epoch
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b'-');
+        let named = !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
         let revision = revision.parse().ok().filter(|_| named)?;
         Some(FeedMark::new(epoch, revision))
     }
