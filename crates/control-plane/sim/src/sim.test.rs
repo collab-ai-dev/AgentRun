@@ -1,5 +1,5 @@
 use super::*;
-use crate::workload::{Fault, Scripted};
+use crate::workload::{Fault, Reports, Scripted};
 
 fn small(workload: Workload, seed: u64) -> SimConfig {
     SimConfig {
@@ -90,4 +90,54 @@ fn the_admin_settings_pass_the_workers_checks() {
     for workload in Workload::ALL {
         admin_settings(workload).check().unwrap();
     }
+}
+
+/// Twice the creates its replicas can take: what waits for an engine grows as long as they arrive,
+/// and no node goes stale for it, because a frame counts as it arrives.
+#[test]
+fn an_overloaded_engine_queues_and_loses_no_node() {
+    let config = |rate_per_sec| {
+        let mut config = small(Workload::Churn, 3);
+        config.faults = crate::workload::Faults::NONE;
+        config.nodes = 12;
+        config.node_slots = 1_000;
+        config.node_vcpus = 1_000;
+        config.node_memory_mib = 2_000_000;
+        config.replicas = 1;
+        config.rate_per_sec = rate_per_sec;
+        config.load = Duration::from_secs(10);
+        config.settle = Duration::from_secs(40);
+        // 100 creates a second fill the engine: 10 ms each, over a turn, its answer and its start.
+        config.service = crate::workload::ServiceTime {
+            turn_us: 1_000,
+            answer_us: 1_000,
+            create_us: 8_000,
+            report_us: 1_000,
+        };
+        config
+    };
+    let calm = Simulation::new(config(25)).unwrap().run().unwrap();
+    let pressed = Simulation::new(config(200)).unwrap().run().unwrap();
+    assert!(calm.passed(), "{calm}");
+    assert!(pressed.passed(), "{pressed}");
+    assert!(calm.stats.backlog_largest < 50, "{calm}");
+    assert!(pressed.stats.backlog_largest > 200, "{pressed}");
+    assert_eq!(calm.stats.live_nodes_lowest, Some(12), "{calm}");
+    assert_eq!(pressed.stats.live_nodes_lowest, Some(12), "{pressed}");
+}
+
+/// The same creates against nodes that report at every change and at their beat only.
+#[test]
+fn a_run_states_when_its_nodes_reported() {
+    let run = |reports| {
+        let mut config = small(Workload::Scheduling, 1);
+        config.reports = reports;
+        Simulation::new(config).unwrap().run().unwrap()
+    };
+    let (change, beat) = (run(Reports::OnChange), run(Reports::AtBeat));
+    assert!(change.passed(), "{change}");
+    assert!(beat.passed(), "{beat}");
+    assert_eq!(change.stats.arrivals, beat.stats.arrivals);
+    assert!(change.to_string().contains("reports on change"), "{change}");
+    assert!(beat.to_string().contains("reports at the beat"), "{beat}");
 }

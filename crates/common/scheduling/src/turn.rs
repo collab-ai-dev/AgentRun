@@ -11,9 +11,6 @@ use crate::value::UnixMs;
 /// The most answers and dispatch results one turn applies.
 pub const MAX_ANSWERS_PER_TURN: usize = 8_192;
 
-/// The most commands one turn handles.
-pub const MAX_COMMANDS_PER_TURN: usize = 1_024;
-
 /// The most results that may wait for the engine; past it a round waits.
 pub const MAX_WAITING_RESULTS: usize = 8_192;
 
@@ -44,13 +41,12 @@ pub struct Wake {
     pub arrival: bool,
 }
 
-/// One turn's plan: how much it applies and handles, and whether it runs a round.
+/// One turn's plan: how much it applies, and whether it runs a round. What callers asked meanwhile
+/// is taken whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Turn {
     /// Answers and dispatch results applied, at most [`MAX_ANSWERS_PER_TURN`].
     pub answers: usize,
-    /// Commands handled, at most [`MAX_COMMANDS_PER_TURN`].
-    pub commands: usize,
     /// Whether the turn ends with an admission round.
     pub round: bool,
 }
@@ -60,12 +56,11 @@ impl Turn {
     /// or an arrival woke the engine, unless more than [`MAX_WAITING_RESULTS`] results still wait
     /// after this turn's share is applied: only the engine drains them, so no node can hold the
     /// gate closed.
-    pub fn plan(pending_answers: usize, pending_commands: usize, wake: Wake) -> Self {
+    pub fn plan(pending_answers: usize, wake: Wake) -> Self {
         let answers = pending_answers.min(MAX_ANSWERS_PER_TURN);
         let still_waiting = pending_answers - answers;
         Turn {
             answers,
-            commands: pending_commands.min(MAX_COMMANDS_PER_TURN),
             round: (wake.tick || wake.arrival) && still_waiting <= MAX_WAITING_RESULTS,
         }
     }
@@ -189,10 +184,11 @@ impl Round {
         true
     }
 
-    /// Whether a round is due at `now` after one at `last`: an arrival makes it due at the next
-    /// turn, and a round runs at least every `round_interval_ms`.
-    pub fn is_due(last: UnixMs, now: UnixMs, round_interval_ms: u64, arrival: bool) -> bool {
-        arrival || now.since(last) >= round_interval_ms
+    /// Whether a round is due at `now` after one at `last`: an arrival or a tick makes it due,
+    /// and where answers keep the turns from hearing the tick, the interval that passed does. A
+    /// tick is no question of the clock: one that comes a moment early by it is no tick to skip.
+    pub fn is_due(last: UnixMs, now: UnixMs, round_interval_ms: u64, wake: Wake) -> bool {
+        wake.arrival || wake.tick || now.since(last) >= round_interval_ms
     }
 }
 

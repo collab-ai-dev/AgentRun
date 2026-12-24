@@ -48,6 +48,9 @@ fn a_minimal_file_takes_every_default() {
     assert_eq!(config.api_server.tag_question_timeout_ms, 200);
     assert_eq!(config.placement.create_wait_timeout_secs, 60);
     assert_eq!(config.placement.replicas, 1);
+    let connector = config.placement.connector();
+    assert_eq!(connector.ping_interval.as_millis(), 10_000);
+    assert_eq!(connector.ping_timeout.as_millis(), 5_000);
     let tenant = &config.tenants[0];
     assert_eq!(tenant.quota_mode.0, QuotaMode::Off);
     assert_eq!(tenant.archive_target.0, ArchiveTarget::ObjectStorage);
@@ -88,6 +91,18 @@ fn the_rules_of_a_start_refuse() {
             "rate",
         ),
         (
+            MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\nlist = { rate = 1, burst = 0 }"),
+            "burst",
+        ),
+        (
+            MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\nlist = { rate = 1, period_secs = 3601 }"),
+            "period",
+        ),
+        (
+            MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\ncreates = { rate = 1 }"),
+            "a group that is none",
+        ),
+        (
             MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\npause_per_sandbox = { limit = 1, period_secs = 0 }"),
             "pause",
         ),
@@ -101,6 +116,10 @@ fn the_rules_of_a_start_refuse() {
             "UUID",
         ),
         (MINIMAL.replace("domain = \"cell-a\"", "domain = \"cell-a\"\nreplicas = 0"), "replicas"),
+        (
+            MINIMAL.replace("domain = \"cell-a\"", "domain = \"cell-a\"\nnode_keep_alive_interval_ms = 0"),
+            "interval",
+        ),
         (
             MINIMAL.replace("domain = \"cell-a\"", "domain = \"cell-a\"\ncreate_return_margin_ms = 5000"),
             "margin",

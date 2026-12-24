@@ -181,75 +181,121 @@ fn abandoning_a_start_gives_its_room_back_once() {
     );
 }
 
+fn offered(ledger: &mut CapacityLedger, n: u8, kind: OfferKind) {
+    ledger
+        .reserve_offer(operation(n), guest(), kind, AdmitConditions::OPEN)
+        .unwrap();
+}
+
 #[test]
 fn an_offer_holds_its_room_until_redeemed_and_is_never_refused_for_it() {
     let mut ledger = CapacityLedger::new(ceiling_of(1));
-    ledger
-        .reserve_offer(
-            operation(1),
-            guest(),
-            OfferKind::Ready,
-            AdmitConditions::OPEN,
-        )
-        .unwrap();
-    // No other decision spends the offered room.
+    offered(&mut ledger, 1, OfferKind::Ready);
+    // No other decision spends the offered room, and no tenant holds it.
     assert!(
         ledger
             .admit_start(sandbox(1, 9), guest(), AdmitConditions::OPEN)
             .is_err()
     );
-    // Redeemed even with the fence closed: the offer protects its room.
-    let id = ledger
-        .redeem_offer(operation(1), sandbox(1, 1), guest())
-        .unwrap();
+    assert_eq!(ledger.tenant_charge(&tenant(1)), Charge::ZERO);
+    assert_eq!(ledger.accept_offer(operation(1), tenant(1)), Ok(guest()));
     let view = ledger.view();
-    assert_eq!(view.offered, Charge::ZERO);
-    assert_eq!(view.admitting, guest());
+    assert_eq!((view.offered, view.accepted), (Charge::ZERO, guest()));
+    assert_eq!((view.offers, view.accepts), (0, 1));
     assert_eq!(ledger.offer(&operation(1)), None);
+    assert_eq!(ledger.tenant_charge(&tenant(1)), guest());
     // A release that races the redeem finds no offer.
     assert_eq!(ledger.release_offer(&operation(1)), None);
+    let id = ledger
+        .admit_accepted(&operation(1), sandbox(1, 1), guest())
+        .unwrap();
+    let view = ledger.view();
+    assert_eq!((view.accepted, view.admitting), (Charge::ZERO, guest()));
     ledger.commit(id).unwrap();
     assert_eq!(ledger.view().committed, guest());
+    assert_eq!(ledger.tenant_charge(&tenant(1)), guest());
 }
 
 #[test]
-fn a_redeem_must_match_its_offer() {
-    let mut ledger = CapacityLedger::new(ceiling_of(2));
-    let missing = ledger
-        .redeem_offer(operation(1), sandbox(1, 1), guest())
-        .unwrap_err();
+fn only_a_live_ready_offer_is_redeemed_and_only_once() {
+    let mut ledger = CapacityLedger::new(ceiling_of(3));
+    let missing = ledger.accept_offer(operation(1), tenant(1)).unwrap_err();
     assert_eq!(missing.code(), RefusalCode::OfferInvalidOrExpired);
-
-    ledger
-        .reserve_offer(
-            operation(1),
-            guest(),
-            OfferKind::Ready,
-            AdmitConditions::OPEN,
-        )
-        .unwrap();
-    let other = guest().with(Resource::Memory, 1);
-    let mismatch = ledger
-        .redeem_offer(operation(1), sandbox(1, 1), other)
-        .unwrap_err();
-    assert_eq!(mismatch.code(), RefusalCode::InvalidRequest);
-    assert_eq!(
-        ledger.offer(&operation(1)),
-        Some((guest(), OfferKind::Ready))
-    );
-
-    ledger
-        .reserve_offer(
-            operation(2),
-            guest(),
-            OfferKind::InboundHold,
-            AdmitConditions::OPEN,
-        )
-        .unwrap();
-    let hold = ledger
-        .redeem_offer(operation(2), sandbox(1, 2), guest())
-        .unwrap_err();
+    offered(&mut ledger, 2, OfferKind::InboundHold);
+    let hold = ledger.accept_offer(operation(2), tenant(1)).unwrap_err();
     assert_eq!(hold.code(), RefusalCode::OfferInvalidOrExpired);
+    assert_eq!(
+        ledger.offer(&operation(2)),
+        Some((guest(), OfferKind::InboundHold))
+    );
+    offered(&mut ledger, 1, OfferKind::Ready);
+    ledger.accept_offer(operation(1), tenant(1)).unwrap();
+    offered(&mut ledger, 1, OfferKind::Ready);
+    let before = ledger.view();
+    let twice = ledger.accept_offer(operation(1), tenant(1)).unwrap_err();
+    assert_eq!(twice.code(), RefusalCode::DuplicateConflict);
+    assert_eq!(ledger.view(), before);
+}
+
+#[test]
+fn an_accepted_create_holds_its_room_for_its_tenant_until_its_row_or_its_end() {
+    let mut ledger = CapacityLedger::new(ceiling_of(1));
+    ledger
+        .accept(operation(1), tenant(1), guest(), AdmitConditions::OPEN)
+        .unwrap();
+    assert_eq!(ledger.view().held(), Some(guest()));
+    assert_eq!(ledger.tenant_charge(&tenant(1)), guest());
+    // The room is promised: nothing else is accepted, offered or started in it.
+    let refusal = ledger
+        .accept(operation(2), tenant(2), guest(), AdmitConditions::OPEN)
+        .unwrap_err();
+    assert_eq!(refusal.code(), RefusalCode::CapacityUnavailable);
+    let twice = ledger
+        .accept(operation(1), tenant(1), guest(), AdmitConditions::OPEN)
+        .unwrap_err();
+    assert_eq!(twice.code(), RefusalCode::DuplicateConflict);
+    assert_eq!(ledger.release_accepted(&operation(1)), Some(guest()));
+    assert_eq!(ledger.release_accepted(&operation(1)), None);
+    assert_eq!(ledger.view().used(), Some(Charge::ZERO));
+    assert_eq!(ledger.tenants().count(), 0);
+    let refusal = ledger
+        .admit_accepted(&operation(1), sandbox(1, 1), guest())
+        .unwrap_err();
+    assert_eq!(refusal.code(), RefusalCode::OfferInvalidOrExpired);
+}
+
+#[test]
+fn a_start_charged_more_than_was_accepted_is_checked_for_the_rest() {
+    let mut ledger = CapacityLedger::new(ceiling_of(2).with(Resource::Disk, 10_000));
+    let more = guest().with(Resource::Disk, 6_000);
+    ledger
+        .accept(operation(1), tenant(1), guest(), AdmitConditions::OPEN)
+        .unwrap();
+    let id = ledger
+        .admit_start(sandbox(1, 9), guest(), AdmitConditions::OPEN)
+        .unwrap();
+    // 1,808 MiB of disk are left beside the two: the rest of the start's disk is not there.
+    let before = ledger.view();
+    let refusal = ledger
+        .admit_accepted(&operation(1), sandbox(1, 1), more)
+        .unwrap_err();
+    assert_eq!(refusal.code(), RefusalCode::CapacityUnavailable);
+    assert_eq!(ledger.view(), before);
+    ledger.abandon(id);
+    ledger
+        .admit_accepted(&operation(1), sandbox(1, 1), more)
+        .unwrap();
+    assert_eq!(ledger.tenant_charge(&tenant(1)), more);
+    // One charged less gives the difference back at once.
+    let less = guest().with(Resource::Disk, 1_000);
+    let mut ledger = CapacityLedger::new(ceiling_of(1));
+    ledger
+        .accept(operation(1), tenant(1), guest(), AdmitConditions::OPEN)
+        .unwrap();
+    ledger
+        .admit_accepted(&operation(1), sandbox(1, 1), less)
+        .unwrap();
+    assert_eq!(ledger.view().used(), Some(less));
 }
 
 #[test]
@@ -420,7 +466,7 @@ fn a_pause_keeps_what_its_row_gave_up_charged_until_its_vmm_exited() {
     let view = ledger.view();
     assert_eq!(view.committed, paused);
     assert_eq!(view.exiting, guest().saturating_sub(&paused));
-    assert_eq!(ledger.tenant_charge(&tenant(1)), paused);
+    assert_eq!(ledger.tenant_charge(&tenant(1)), guest());
     // Placement offers nothing the launch would refuse: the room is still taken.
     assert!(
         ledger
@@ -433,6 +479,7 @@ fn a_pause_keeps_what_its_row_gave_up_charged_until_its_vmm_exited() {
     );
     ledger.release_exited(&vmm(1)).unwrap();
     assert_eq!(ledger.view().exiting, Charge::ZERO);
+    assert_eq!(ledger.tenant_charge(&tenant(1)), paused);
 }
 
 #[test]
@@ -554,8 +601,8 @@ fn releasing_a_row_is_idempotent_and_keeps_per_tenant_sums() {
     assert_eq!(ledger.release_row(&a, None).unwrap(), None);
     assert_eq!(ledger.tenant_charge(&tenant(1)), guest());
     ledger.release_row(&b, Some(vmm(2))).unwrap();
-    assert_eq!(ledger.tenant_charge(&tenant(1)), Charge::ZERO);
-    assert_eq!(ledger.tenants().count(), 1);
+    // The tenant holds what its VMM keeps until that has exited.
+    assert_eq!(ledger.tenant_charge(&tenant(1)), guest());
     assert_eq!(ledger.exiting(&vmm(2)), Some(guest()));
     // A second kill of the same VMM's rows adds to what it keeps.
     ledger.release_row(&c, Some(vmm(2))).unwrap();
@@ -564,6 +611,9 @@ fn releasing_a_row_is_idempotent_and_keeps_per_tenant_sums() {
         Some(guest().checked_add(&guest()).unwrap())
     );
     assert_eq!(ledger.view().committed, Charge::ZERO);
+    assert_eq!(ledger.tenants().count(), 2);
+    ledger.release_exited(&vmm(2)).unwrap();
+    assert_eq!(ledger.tenants().count(), 0);
 }
 
 #[test]
@@ -576,7 +626,7 @@ fn a_rebuild_refuses_a_row_twice_and_may_exceed_a_shrunk_ceiling() {
     let ledger =
         CapacityLedger::rebuild(ceiling_of(1), [(a, guest()), (sandbox(1, 2), guest())]).unwrap();
     let view = ledger.view();
-    assert!(!view.committed_and_offered_fit());
+    assert!(!view.held_and_offered_fit());
     assert_eq!(view.free(), Charge::ZERO);
     assert!(view.any_ceiling_reached());
 }

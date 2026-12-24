@@ -30,7 +30,7 @@ Every request carries `version` (`ContractVersion`, field 1); another **major** 
 
 2. The node refuses another major, node, incarnation, a zero epoch or no section, a first frame that is not a hello and a second hello, and ends the channel.
 
-3. The node answers `hello_ack` with the same identity, its inventory and a full state report; the report is written after the inventory, through the state queue below.
+3. The node answers `hello_ack` with the same identity, its inventory and a full state report, in this order and before any other frame.
 
 4. Every later frame carries a rising `sequence` and one payload; the scheduler refuses a frame before the hello's answer.
 
@@ -51,17 +51,17 @@ The node writes a channel from **two queues**:
 (`node.placement_workers` plus `node.placement.worker_queue_capacity`) and `node.placement.event_capacity` places for
 events. A frame that finds the queue full ends the channel.
 
-2. The **state queue** holds one state report. While that place is taken, the node encodes no report; when it frees, the node
-encodes one report from its newest state, against the last report it encoded. A report that has been encoded is always
-written, and the next report covers every state the node passed through meanwhile. Every state report goes through this
-place: the full report after the hello, the full report after a `resync`, and each change.
+2. The **state place** holds the node's newest state, which the node's one publisher replaces
+([control-plane/facts.md](../control-plane/facts.md#state-reports)). The writer encodes a report from it, against the last
+report it wrote, only when it is about to write it, so a report covers every state the node passed through meanwhile. An
+inventory that moved goes before the report.
 
-3. The writer writes the frames queue first, and writes the waiting state report after every 64 frames while both queues hold
-something. A frame's `sequence` is its position in what the channel wrote.
+3. The writer writes the frames queue first, and a report that waits after at most 64 frames. A frame's `sequence` is its
+position in what the channel wrote.
 
 A state report may be lost to a later one; a `create_settled` frame is never dropped, because nothing repeats it. A scheduler
-whose channel ended asks `QueryOperation` for each create it has no end of, and the node answers from its record for 15
-minutes. Evidence (sandbox-lab): historical measurement M-287: a channel bounded at 64 frames ended in 2 of 4 bursts at 240
+whose channel ended asks `QueryOperation` for each create it has no end of: the node answers a ready create from its row and
+another end from its record, which it keeps 15 minutes. Evidence (sandbox-lab): historical measurement M-287: a channel bounded at 64 frames ended in 2 of 4 bursts at 240
 workers and left 745 and 45 admitted creates settled to nobody; at the bound above, none ended in 22 bursts.
 
 ## Messages
@@ -72,21 +72,23 @@ workers and left 745 and 45 admitted creates settled to nobody; at the bound abo
 | `ReadyOffer` | `offer_id`, `offer_fence`, `operation_id`, `node_id`, `instance_uid`, `resource_digest`, `generation`, `remaining_ttl_ms`, `warm_sandbox_id` (an offer of warm stock) |
 | `TryCreateRequest` | `operation_id`, `node_id`, `instance_uid`, `generation`, `not_after_unix_ms`, `domain_id`, `resource_request`, `workload` (the encoded start), `meanings`, `constraints`, `scheduler_instance_id`, `budget_ms` |
 | `CreateWithOfferRequest` | The same identity fields, the offer's ID and fence, and the workload |
-| `TakeWarmRequest` | `operation_id`, `node_id`, `instance_uid`, `take` (the encoded take), `sandbox_id` (an offered sandbox, or empty) |
+| `TakeWarmRequest` | `operation_id`, `node_id`, `instance_uid`, `take` (the encoded take), `sandbox_id` (an offered sandbox, or empty), `budget_ms` (what the caller has left; 0: the budget the take names) |
 | `CreateReply` | `operation_id` and one outcome: `creating` or `ready` (`CreateAccepted`: the node's operation ID, the sandbox ID and the encoded record), `rejected` (`Rejection`), `indeterminate`, `failed` (`CreateFailed`: class and node error code), `no_warm` |
-| `Rejection` | `code`, `phase`, `detail` (for logs, and for the caller's message when the rejection fails the create), optional `subject` with the holdings revision, `retry_after_ms` for busy |
+| `Rejection` | `code`, `phase`, `detail` (for logs, and for the caller's message when the rejection fails the create), optional `subject` with the holdings revision, `retry_after_ms` for busy, `ticket_id` for a refused ticket |
 | `PlacementConstraints` | Pin, CPU templates, a template (a filter only against a node that has published its holdings and lacks it), origins, restore formats, remote memory backends, root realizations, a memory image, agent wire major, required capabilities, `virt`, mount demands per provider, a registered template (rank only: a node that lacks it pulls it) and a memory base (rank only) |
-| `ResourceMeaning` | A resource name and its descriptor digest |
+| `ResourceMeaning` | A resource name and its descriptor digest. A ticket or a create carries one for each resource it asks for and for no other; a node that sells no such resource, or reads one otherwise, refuses it `catalog_incompatible` and names the resource in the detail |
 
 A node holds at most one ticket and one live offer for an operation. A ticket of a lower generation than the operation's is
-refused `stale_generation`; a ticket of the same generation is answered as queued again; a ticket of a higher generation, once
-the node would admit it, replaces the old one: the node ends the old ticket and its live offer, gives the offer's room back,
+refused `stale_generation`; the same ticket sent again is answered as queued again, and another ticket of the same generation is
+refused `duplicate_conflict`; a ticket of a higher generation, once every check and bound took it, replaces the old one: the node ends the old ticket and its live offer, gives the offer's room back,
 and sends the old ticket's scheduler `ticket_terminated` (`generation_superseded`). A redeem presents the live offer's ID and
 fence; any other is refused `offer_invalid_or_expired`. A `decline_offer` (`OfferDisposition`: `operation_id`, `offer_id`)
 ends the live offer only when its offer ID is the live offer's, since an offer ID is unique to one offer. A decline of the
 offer a create is redeeming, of an offer that has ended, or of an offer the node never made changes nothing: it ends no ticket
 and forgets no generation ([D-57](../decisions/register.md#deviations-from-sandbox-lab)). A decline is one-way; the offer's
-TTL ends an offer whose decline was lost.
+TTL ends an offer whose decline was lost, and the ticket with it (`ticket_expired`). A create never redeems an offer of warm
+stock (`offer_invalid_or_expired`, and the offer stays): its take does. A cancel of an operation at another incarnation of the
+node is answered `ended`, since this one admits none of that one's creates.
 
 ## Codes
 

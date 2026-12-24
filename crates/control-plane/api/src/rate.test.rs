@@ -120,6 +120,15 @@ fn the_shadow_mode_counts_and_admits() {
         ..RateLimits::default()
     };
     let (rate, _clock) = limiter(limits, 1);
+    let past = || {
+        let limited = RateLabels {
+            group: GroupLabel::List,
+            mode: ModeLabel::Shadow,
+            decision: DecisionLabel::Limited,
+        };
+        API_METRICS.rate_limit_requests_total.get(limited)
+    };
+    let before = past();
     for _ in 0..5 {
         let decision = rate.check(tenant(), RateGroup::List);
         assert_eq!(
@@ -128,6 +137,7 @@ fn the_shadow_mode_counts_and_admits() {
             "no header, never a refusal"
         );
     }
+    assert!(past() >= before + 4, "those past the budget are counted");
 }
 
 #[test]
@@ -216,4 +226,178 @@ fn checks_take_no_lock_and_race_safely() {
         .collect();
     let total: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
     assert_eq!(total, 1_000, "exactly the burst passes");
+}
+
+/// The limits of creates alone.
+fn creates(rate: u64, burst: u64, period_secs: u64) -> RateLimits {
+    RateLimits {
+        create: Some(RateBudget {
+            rate,
+            burst: Some(burst),
+            period_secs,
+        }),
+        ..RateLimits::default()
+    }
+}
+
+/// How many of `sent` creates at once pass.
+fn passed(rate: &TenantRate, sent: usize) -> usize {
+    (0..sent)
+        .filter(|_| admitted(rate, RateGroup::Create))
+        .count()
+}
+
+/// Quiet saves up no more than the burst.
+#[test]
+fn an_idle_budget_is_full_again_and_no_fuller() {
+    let (rate, clock) = limiter(creates(10, 2, 1), 1);
+    assert_eq!(passed(&rate, 1), 1);
+    clock.advance_ms(3_600_000);
+    assert_eq!(passed(&rate, 10), 2);
+}
+
+#[test]
+fn a_replica_admits_its_share_and_no_more() {
+    let (rate, clock) = limiter(creates(10, 10, 1), 2);
+    assert_eq!(passed(&rate, 20), 5);
+    clock.advance_ms(199);
+    assert_eq!(passed(&rate, 1), 0);
+    clock.advance_ms(1);
+    assert_eq!(passed(&rate, 2), 1);
+}
+
+#[test]
+fn the_headers_state_the_budget_and_when_it_is_full_again() {
+    let (rate, clock) = limiter(creates(1, 4, 1), 1);
+    let headers = |rate: &TenantRate| {
+        let headers = rate.check(tenant(), RateGroup::Create).headers.unwrap();
+        (headers.limit, headers.remaining, headers.reset_secs)
+    };
+    assert_eq!(headers(&rate), (4, 3, 1));
+    assert_eq!(headers(&rate), (4, 2, 2));
+    clock.advance_ms(1_000);
+    assert_eq!(headers(&rate), (4, 2, 2));
+}
+
+/// A larger burst adds its difference, and a faster rate shortens what is still owed.
+#[test]
+fn a_changed_limit_carries_what_the_one_before_it_admitted() {
+    let (rate, clock) = limiter(creates(10, 3, 1), 1);
+    assert_eq!(passed(&rate, 10), 3);
+    rate.install(1, [(tenant(), creates(10, 5, 1))]);
+    assert_eq!(passed(&rate, 10), 2);
+    rate.install(1, [(tenant(), creates(20, 5, 1))]);
+    assert_eq!(passed(&rate, 10), 0);
+    clock.advance_ms(100);
+    assert_eq!(passed(&rate, 10), 2);
+}
+
+#[test]
+fn a_lowered_limit_refuses_at_once() {
+    let (rate, clock) = limiter(creates(100, 100, 1), 1);
+    assert_eq!(passed(&rate, 10), 10);
+    rate.install(1, [(tenant(), creates(1, 1, 1))]);
+    assert_eq!(passed(&rate, 1), 0);
+    clock.advance_ms(500);
+    assert_eq!(passed(&rate, 1), 0);
+    clock.advance_ms(500);
+    assert_eq!(passed(&rate, 2), 1);
+}
+
+/// What was owed is owed as requests and not as time: an hour of the old limit is one request of
+/// the new one.
+#[test]
+fn a_raised_limit_admits_at_once_whatever_the_old_period() {
+    let (rate, _clock) = limiter(creates(1, 1, 3_600), 1);
+    assert_eq!(passed(&rate, 2), 1);
+    rate.install(1, [(tenant(), creates(100, 100, 1))]);
+    assert_eq!(passed(&rate, 200), 99);
+}
+
+#[test]
+fn a_reload_limits_exactly_the_tenants_and_groups_it_names() {
+    let (rate, _clock) = limiter(creates(1, 1, 60), 1);
+    assert_eq!(passed(&rate, 2), 1);
+    let wider = RateLimits {
+        list: Some(budget(1, Some(2))),
+        ..creates(1, 1, 60)
+    };
+    rate.install(1, [(tenant(), wider)]);
+    assert_eq!(passed(&rate, 2), 0, "a spent budget stays spent");
+    let lists = (0..5).filter(|_| admitted(&rate, RateGroup::List)).count();
+    assert_eq!(lists, 2, "a new one starts full");
+    let other = TenantId::parse("tenant02").unwrap();
+    rate.install(1, [(other, creates(1, 1, 60))]);
+    assert_eq!(
+        rate.check(tenant(), RateGroup::Create),
+        RateDecision::UNLIMITED
+    );
+    assert!(rate.check(other, RateGroup::Create).headers.is_some());
+}
+
+fn pauses(limit: u64) -> RateLimits {
+    RateLimits {
+        pause_per_sandbox: Some(PauseBudget {
+            limit,
+            period_secs: 60,
+        }),
+        ..RateLimits::default()
+    }
+}
+
+fn sandbox(n: usize) -> SandboxId {
+    SandboxId::parse(&format!("ar1-tenant01-{n:025}-node0001")).unwrap()
+}
+
+#[test]
+fn a_reload_keeps_the_pauses_of_each_sandbox() {
+    let (rate, _clock) = limiter(pauses(1), 1);
+    let taken = |of: usize, sent: usize| {
+        (0..sent)
+            .filter(|_| admitted(&rate, RateGroup::Pause(sandbox(of))))
+            .count()
+    };
+    assert_eq!(taken(1, 2), 1);
+    rate.install(1, [(tenant(), pauses(1))]);
+    assert_eq!(taken(1, 1), 0);
+    rate.install(1, [(tenant(), pauses(2))]);
+    assert_eq!(taken(1, 3), 1);
+    assert_eq!(taken(2, 3), 2);
+}
+
+#[test]
+fn a_refused_pause_says_when_the_next_one_fits() {
+    let (rate, clock) = limiter(pauses(2), 4);
+    let pause = RateGroup::Pause(sandbox(1));
+    assert!(admitted(&rate, pause) && admitted(&rate, pause));
+    assert_eq!(
+        rate.check(tenant(), pause).verdict,
+        RateVerdict::Limited {
+            retry_after_secs: 30
+        }
+    );
+    clock.advance_ms(30_000);
+    assert!(admitted(&rate, pause));
+}
+
+/// A map by sandbox would grow with every sandbox that was ever paused; and one that holds only
+/// sandboxes paused lately is not walked for each pause.
+#[test]
+fn a_full_pause_map_drops_the_sandboxes_whose_budget_is_full_again() {
+    let (rate, clock) = limiter(pauses(60), 1);
+    let held = |rate: &TenantRate| {
+        let table = rate.table.load();
+        let tats = table.tenants[&tenant()].pause.as_ref().unwrap().tats.lock();
+        (tats.of.len(), tats.prune_at)
+    };
+    for n in 0..PAUSE_PRUNE_AT + 1 {
+        assert!(admitted(&rate, RateGroup::Pause(sandbox(n))));
+    }
+    assert_eq!(held(&rate), (PAUSE_PRUNE_AT + 1, 2 * PAUSE_PRUNE_AT));
+    for n in PAUSE_PRUNE_AT + 1..2 * PAUSE_PRUNE_AT {
+        assert!(admitted(&rate, RateGroup::Pause(sandbox(n))));
+    }
+    clock.advance_ms(9_000);
+    assert!(admitted(&rate, RateGroup::Pause(sandbox(0))));
+    assert_eq!(held(&rate), (1, PAUSE_PRUNE_AT));
 }

@@ -14,14 +14,16 @@ use agentrun_cp_placement::claims::InFlightClaims;
 use agentrun_cp_placement::engine::{
     Context, DispatchResult, Effect, NodeEvent, PlaceRequest, PlacementEngine, Reason,
 };
-use agentrun_cp_placement::view::{Applied, NodeView};
-use agentrun_fact_wire::{FactEvent, FactPayload};
+use agentrun_cp_placement::redeem::Redeem;
+use agentrun_cp_placement::slot::{FactReader, Read, Update};
+use agentrun_cp_placement::takes::{Reservation, TakeAnswer, TakeBoard};
+use agentrun_cp_placement::view::{NodeView, Pulse};
+use agentrun_cp_placement::wait::OfferWait;
+use agentrun_fact_wire::FactPayload;
 use agentrun_identity::{OperationId, SchedulerInstanceId, TenantId};
-use agentrun_placement_wire::convert::NodeRejection;
-use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{
-    DomainId, MAX_COMMANDS_PER_TURN, NodeKey, PlacementSettings, ResourceVector, Round,
-    TenantTerms, Turn, UnixMs, WaitTicket, Wake,
+    DomainId, NodeKey, PlacementSettings, ResourceVector, Round, StockKey, TenantTerms, Turn,
+    UnixMs, Wake,
 };
 use snafu::ResultExt;
 
@@ -36,19 +38,22 @@ pub enum Turned {
     Event(NodeEvent),
 }
 
+/// How a caller left.
+#[derive(Clone, Copy, Debug)]
+enum Leave {
+    Cancel(OperationId),
+    Expire(OperationId),
+}
+
 /// A ticket dispatch in flight: the offer collection of one operation.
 #[derive(Debug)]
 pub struct Collection {
     /// The dispatch the result belongs to.
     pub dispatch: u64,
-    /// One ticket per node.
-    pub tickets: Vec<WaitTicket>,
-    /// The create to redeem an offer with.
-    pub create: Arc<wire::CreateWithOfferRequest>,
-    /// The nodes whose ticket is still out.
-    pub outstanding: BTreeSet<NodeKey>,
-    /// Ticket refusals met on the way.
-    pub refusals: Vec<(NodeKey, NodeRejection)>,
+    /// Which offer it takes, and when it ends.
+    pub wait: OfferWait,
+    /// What redeems the offer.
+    pub redeem: Arc<Redeem>,
     /// The call of the redeem in flight, where an offer was taken.
     pub redeeming: Option<u64>,
 }
@@ -62,6 +67,18 @@ pub struct TurnReport {
     pub rounded: bool,
     /// The room the round admitted from, where it ran one.
     pub room: Option<ResourceVector>,
+    /// The answers and events it applied.
+    pub answers: u64,
+}
+
+/// A replica's channel to one node.
+#[derive(Debug)]
+struct Channel {
+    epoch: u64,
+    pulse: Pulse,
+    reader: FactReader,
+    /// What its reader made and the view has not taken.
+    waiting: Option<Update>,
 }
 
 /// One scheduler replica.
@@ -79,17 +96,23 @@ pub struct Replica {
     view: NodeView,
     board: FaultBoard,
     claims: InFlightClaims,
+    takes: TakeBoard,
     settings: PlacementSettings,
+    started: UnixMs,
     last_round: UnixMs,
     /// When the engine last turned.
     pub last_turn: UnixMs,
     pending: VecDeque<Turned>,
-    commands: VecDeque<OperationId>,
+    commands: VecDeque<Leave>,
     arrival: bool,
+    /// Until when its engine holds its state, in microseconds of simulated time.
+    busy_until_us: u64,
+    /// The nodes with facts the view has not taken, each once, in the order they came.
+    waiting: VecDeque<NodeKey>,
     /// Whether a turn is scheduled.
     pub turn_scheduled: bool,
-    /// The nodes it holds a channel to, with each channel's epoch.
-    pub channels: BTreeMap<NodeKey, u64>,
+    /// The nodes it holds a channel to.
+    channels: BTreeMap<NodeKey, Channel>,
     /// Channels being dialled.
     pub dialing: BTreeSet<NodeKey>,
     /// The epoch of the next channel.
@@ -128,12 +151,16 @@ impl Replica {
             view: NodeView::new(DomainId::default_domain(), settings.node_silent_beats),
             board: FaultBoard::new(),
             claims: InFlightClaims::new(),
+            takes: TakeBoard::new(),
             settings,
+            started: now,
             last_round: now,
             last_turn: now,
             pending: VecDeque::new(),
             commands: VecDeque::new(),
             arrival: false,
+            busy_until_us: 0,
+            waiting: VecDeque::new(),
             turn_scheduled: false,
             channels: BTreeMap::new(),
             dialing: BTreeSet::new(),
@@ -176,12 +203,46 @@ impl Replica {
 
     /// A caller left: the engine cancels the operation at its next turn.
     pub fn cancel(&mut self, operation: OperationId) {
-        self.commands.push_back(operation);
+        self.commands.push_back(Leave::Cancel(operation));
+    }
+
+    /// A caller's time ended: the engine ends the operation at its next turn, and answers what it
+    /// may have left.
+    pub fn expire(&mut self, operation: OperationId) {
+        self.commands.push_back(Leave::Expire(operation));
     }
 
     /// Something for the engine arrived.
     pub fn deliver(&mut self, turned: Turned) {
         self.pending.push_back(turned);
+    }
+
+    /// The first instant from `now` on at which its engine holds nothing.
+    pub fn free_at(&self, now: UnixMs) -> UnixMs {
+        now.max(UnixMs(self.busy_until_us.div_ceil(1_000)))
+    }
+
+    /// Its engine holds its state for `us` more microseconds.
+    pub fn spend(&mut self, us: u64, now: UnixMs) {
+        self.busy_until_us = self
+            .busy_until_us
+            .max(now.0.saturating_mul(1_000))
+            .saturating_add(us);
+    }
+
+    /// How long its process has run.
+    pub fn running_since(&self, now: UnixMs) -> u64 {
+        now.since(self.started)
+    }
+
+    /// Whether a round interval passed since the last round.
+    pub fn round_overdue(&self, now: UnixMs) -> bool {
+        now.since(self.last_round) >= self.settings.round_interval_ms
+    }
+
+    /// What waits for its engine: answers, events, and creates no round admitted.
+    pub fn backlog(&self) -> usize {
+        self.pending.len() + self.engine.fairness().queued()
     }
 
     /// Whether a turn has work.
@@ -210,8 +271,15 @@ impl Replica {
     /// A channel to `node` opened at `epoch`: its facts start over.
     pub fn attach(&mut self, node: NodeKey, epoch: u64, now: UnixMs) {
         self.dialing.remove(&node);
-        self.view.attach(node.clone(), now);
-        self.channels.insert(node, epoch);
+        let pulse = self.view.attach(node.clone(), now);
+        self.takes.open(node.clone(), pulse.clone());
+        let channel = Channel {
+            epoch,
+            pulse,
+            reader: FactReader::new(node.clone(), self.settings.node_silent_beats),
+            waiting: None,
+        };
+        self.channels.insert(node, channel);
     }
 
     /// A node's channel ended: its facts, fault entry and claims go, and the engine hears.
@@ -219,87 +287,115 @@ impl Replica {
         self.channels.remove(node);
         self.dialing.remove(node);
         self.view.detach(node);
+        self.takes.withdraw(node);
         self.board.forget(&node.node_id);
         self.claims.forget(node);
         self.pending
             .push_back(Turned::Event(NodeEvent::Detached { node: node.clone() }));
     }
 
+    /// Reserves a sandbox of `key` for a take, as the API server does before it asks a node.
+    pub fn reserve_stock(
+        &self,
+        key: &StockKey,
+        operation: &OperationId,
+        asked: &[NodeKey],
+        now: UnixMs,
+    ) -> Option<Reservation> {
+        self.takes.reserve(&self.board, key, operation, asked, now)
+    }
+
+    /// What a node answered to the take of `reservation`.
+    pub fn take_answered(&self, reservation: Reservation, answer: TakeAnswer, now: UnixMs) {
+        self.takes.answered(&self.board, reservation, answer, now);
+    }
+
+    /// The nodes it holds a channel to.
+    pub fn connected(&self) -> impl Iterator<Item = &NodeKey> {
+        self.channels.keys()
+    }
+
+    /// The epoch of the live channel to `node`.
+    pub fn epoch(&self, node: &NodeKey) -> Option<u64> {
+        self.channels.get(node).map(|channel| channel.epoch)
+    }
+
     /// Whether `epoch` is the live channel to `node`.
     pub fn channel_is(&self, node: &NodeKey, epoch: u64) -> bool {
-        self.channels.get(node) == Some(&epoch)
+        self.epoch(node) == Some(epoch)
     }
 
     /// Any frame from `node` arrived: it keeps the node live.
     pub fn heard(&mut self, node: &NodeKey, now: UnixMs) {
-        self.view.heard(node, now);
+        if let Some(channel) = self.channels.get(node) {
+            channel.pulse.beat(now);
+        }
     }
 
-    /// Applies one fact of `node`'s channel, as the fact applier does. Answers whether the
-    /// channel must end (a report the scheduler's checks refuse, or a gap past the silent
-    /// beats), and whether the node must send a full report.
-    pub fn apply_fact(
-        &mut self,
-        node: &NodeKey,
-        payload: &FactPayload,
-        now: UnixMs,
-    ) -> FactOutcome {
-        self.view.heard(node, now);
-        let applied = match self.view.apply(node, payload, now) {
-            Ok(applied) => applied,
-            Err(_) => return FactOutcome::End,
+    /// Reads one fact of `node`'s channel, as its reader does whatever the engine is at: what it
+    /// makes of it waits for the view, over what waits already.
+    pub fn read_fact(&mut self, node: &NodeKey, payload: &FactPayload, now: UnixMs) -> FactOutcome {
+        let Some(channel) = self.channels.get_mut(node) else {
+            return FactOutcome::Read;
         };
-        match applied {
-            Applied::Applied(FactEvent::Gap(_)) => {
-                let silent = u64::from(self.settings.node_silent_beats)
-                    .saturating_mul(self.view.beat_ms(node).unwrap_or(5_000));
-                if self
-                    .view
-                    .gap_since(node)
-                    .is_some_and(|since| now.since(since) >= silent)
-                {
-                    return FactOutcome::End;
-                }
-                if self.view.gap_since(node) == Some(now) {
-                    FactOutcome::Resync
-                } else {
-                    FactOutcome::Applied
-                }
-            }
-            Applied::Applied(FactEvent::State(changes)) => {
-                let problem = self.view.inventory(node).and_then(|inventory| {
-                    self.view
-                        .state(node)
-                        .and_then(|state| state.check(&inventory.allocatable))
+        channel.pulse.beat(now);
+        match channel.reader.read(payload, now) {
+            Ok(Read::Update(update)) => {
+                channel.waiting = Some(match channel.waiting.take() {
+                    Some(older) => older.then(update),
+                    None => {
+                        self.waiting.push_back(node.clone());
+                        update
+                    }
                 });
-                if problem.is_some() {
-                    return FactOutcome::End;
-                }
-                if changes.full {
+                FactOutcome::Read
+            }
+            Ok(Read::Resync(_)) => FactOutcome::Resync,
+            Ok(Read::Waiting) => FactOutcome::Read,
+            Err(_) => FactOutcome::End,
+        }
+    }
+
+    /// How many nodes have facts the view has not taken.
+    pub fn facts_waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// The view takes the facts that wait longest, as the applier has it do. Answers whether any
+    /// did.
+    pub fn take_facts(&mut self, now: UnixMs) -> bool {
+        let Some(node) = self.waiting.pop_front() else {
+            return false;
+        };
+        if let Some(channel) = self.channels.get_mut(&node)
+            && let Some(update) = channel.waiting.take()
+        {
+            let full = update.full;
+            if self.view.put(&node, &channel.pulse, update, now) {
+                if full {
                     self.pending
                         .push_back(Turned::Event(NodeEvent::Attached { node: node.clone() }));
                 }
-                FactOutcome::Applied
+                if let Some(stock) = self.view.stock_view(&node) {
+                    self.takes.publish(&node, stock);
+                }
             }
-            Applied::Applied(_) | Applied::NotMember | Applied::NotAttached => FactOutcome::Applied,
         }
+        true
     }
 
     /// One turn at `now`, woken by a tick or by what arrived.
     pub fn turn(&mut self, now: UnixMs, tick: bool) -> Result<TurnReport> {
-        let arrival = std::mem::take(&mut self.arrival);
-        let due = Round::is_due(
-            self.last_round,
-            now,
-            self.settings.round_interval_ms,
-            arrival,
-        );
+        let wake = Wake {
+            tick,
+            arrival: std::mem::take(&mut self.arrival),
+        };
+        let due = Round::is_due(self.last_round, now, self.settings.round_interval_ms, wake);
         let plan = Turn::plan(
             self.pending.len(),
-            self.commands.len(),
             Wake {
-                tick: tick || due,
-                arrival,
+                tick: wake.tick || due,
+                ..wake
             },
         );
         let mut report = TurnReport::default();
@@ -307,30 +403,28 @@ impl Replica {
             view: &mut self.view,
             board: &self.board,
             claims: &self.claims,
+            takes: &self.takes,
         };
         for _ in 0..plan.answers {
             let Some(turned) = self.pending.pop_front() else {
                 break;
             };
+            report.answers += 1;
             match turned {
                 Turned::Result(result) => self.engine.apply_result(result, &mut ctx, now),
                 Turned::Event(event) => self.engine.apply_event(event, &mut ctx, now),
             }
         }
-        for _ in 0..plan.commands.min(MAX_COMMANDS_PER_TURN) {
-            let Some(operation) = self.commands.pop_front() else {
-                break;
-            };
-            self.engine.cancel(operation, now);
+        while let Some(command) = self.commands.pop_front() {
+            match command {
+                Leave::Cancel(operation) => self.engine.cancel(operation, now),
+                Leave::Expire(operation) => self.engine.expire(operation, now),
+            }
         }
         if plan.round && due {
             let headroom = ctx.view.totals().headroom.clone();
-            let unreported = self
-                .engine
-                .fairness()
-                .unreported_charges()
-                .unwrap_or_default();
-            report.room = Some(headroom.saturating_sub(&unreported));
+            let unreported = self.engine.fairness().unreported_charges();
+            report.room = Some(headroom.saturating_sub(unreported));
             self.engine
                 .round(&mut ctx, now)
                 .context(PlacementSnafu { what: "a round" })?;
@@ -338,16 +432,17 @@ impl Replica {
             report.rounded = true;
         }
         self.last_turn = now;
-        report.effects = self.engine.take_effects();
+        report.effects = self.engine.take_chosen(&mut ctx, now);
+        self.arrival |= self.engine.take_wake();
         Ok(report)
     }
 }
 
-/// What applying a fact asks of the channel.
+/// What a fact asks of its channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FactOutcome {
-    /// Applied, or dropped as the view drops it.
-    Applied,
+    /// Nothing.
+    Read,
     /// A gap: the node must send a full report.
     Resync,
     /// The channel ends.

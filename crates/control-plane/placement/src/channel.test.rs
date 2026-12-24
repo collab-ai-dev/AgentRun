@@ -52,7 +52,7 @@ fn the_hello_names_the_identity_and_the_sections() {
     assert_eq!(hello.version, Some(ContractVersion { major: 1, minor: 0 }));
     assert_eq!(hello.node_id, "node-a");
     assert_eq!(hello.stream_epoch, 3);
-    assert_eq!(hello.sections.len(), 8);
+    assert_eq!(hello.sections.len(), SCHEDULER_SECTIONS.len());
     // The hello vector carries the same fields.
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../fixtures/vectors/placement/messages.valid.json");
@@ -72,6 +72,13 @@ fn the_hello_names_the_identity_and_the_sections() {
 
 #[test]
 fn nothing_is_read_before_the_hello_answer() {
+    for other in ["node-b", ""] {
+        let mut session = session();
+        let mut ack = ack(&session);
+        ack.node_id = other.to_owned();
+        let answer = node_frame(1, wire::node_frame::Payload::HelloAck(ack));
+        assert!(session.receive(&answer).is_err(), "{other:?}");
+    }
     let mut session = session();
     let state = node_frame(
         1,

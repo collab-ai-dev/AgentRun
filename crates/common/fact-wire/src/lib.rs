@@ -10,19 +10,23 @@
 //! - [`digest`]: the section digests and the roster's canonical entry and set digest.
 //! - [`dictionary`]: the per-connection tenant and warm key ordinals.
 //! - [`codec`]: compressed facts and the frame bounds.
+//! - [`limits`]: how much one node may state of itself.
 //! - [`convert`]: checked conversions of resource vectors, memory backends and root realizations.
 //! - The consumer view: [`inventory`], [`state`] (a node's applied reports), [`roster`] (its
 //!   sandbox set under the set digest) and [`consumer`] (one stream's facts in order).
 
 #![forbid(unsafe_code)]
 
+mod alike;
 pub mod codec;
 pub mod consumer;
 pub mod convert;
 pub mod dictionary;
 pub mod digest;
 mod error;
+mod held;
 pub mod inventory;
+pub mod limits;
 pub mod roster;
 pub mod state;
 #[cfg(any(test, feature = "test-support"))]
@@ -30,17 +34,18 @@ pub mod test_support;
 mod version;
 
 pub use codec::{FactPayload, MAX_FRAME_BYTES, MAX_INFLATED_BYTES, compress, inflate};
-pub use consumer::{FactConsumer, FactEvent};
+pub use consumer::{FactConsumer, FactEvent, Facts};
 pub use dictionary::{
     Dictionary, TENANT_ORDINALS, TenantDictionary, WARM_KEY_ORDINALS, WarmKeyDictionary,
 };
 pub use digest::{CanonicalRosterEntry, SetDigest};
 pub use error::{Error, Result};
-pub use inventory::{Catalog, Inventory, MountProvider};
+pub use held::Held;
+pub use inventory::{Catalog, Inventory};
 pub use roster::{RosterEntry, RosterOutcome, RosterView};
 pub use state::{
-    Changes, Counts, Dictionaries, Disk, DrainProgress, Holding, Holdings, Host, NodeState,
-    ReportOutcome, Totals, WarmStock,
+    Changes, Counts, Dictionaries, Disk, DrainProgress, Gap, Holdings, Host, NodeState,
+    ReportOutcome, Totals,
 };
 pub use version::FACT_PLANE;
 

@@ -8,7 +8,7 @@ mod support;
 use agentrun_cp_placement::engine::Reason;
 use agentrun_scheduling::Unplaced;
 use axum::http::{Method, StatusCode};
-use serde_json::json;
+use serde_json::{Value, json};
 use support::*;
 
 const NO_KEY: &[(&str, &str)] = &[];
@@ -222,6 +222,11 @@ async fn an_approximate_quota_refuses_past_its_limit_and_a_failed_create_gives_i
         "{}",
         unplaced.body
     );
+    // The build of a sandbox of idle stock holds its quota: the create it serves holds none.
+    cell.placer.push(Script::Stock { on: 0 });
+    let served = create().await;
+    assert_eq!(served.status, StatusCode::CREATED, "{}", served.body);
+    assert_eq!(served.body["served_from"], "warm");
     let first = create().await;
     assert_eq!(first.status, StatusCode::CREATED, "{}", first.body);
     let second = create().await;
@@ -232,8 +237,8 @@ async fn an_approximate_quota_refuses_past_its_limit_and_a_failed_create_gives_i
         second.body
     );
     assert_eq!(second.body["code"], "quota_exceeded");
-    // Two creates reached the placement step; the refused one did not.
-    assert_eq!(cell.placer.requests.lock().len(), 2);
+    // Three creates reached the placement step; the refused one did not.
+    assert_eq!(cell.placer.requests.lock().len(), 3);
     // A tenant with no approximate quota is not counted.
     for _ in 0..2 {
         let reply = cell
@@ -246,6 +251,32 @@ async fn an_approximate_quota_refuses_past_its_limit_and_a_failed_create_gives_i
             .await;
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
     }
+}
+
+/// A create past its tenant's rate costs nothing: it is refused before anything is placed.
+#[tokio::test]
+async fn a_create_past_its_tenant_s_rate_is_refused_before_it_is_placed() {
+    let limits = "[tenants.rate_limits]\ncreate = { rate = 1, period_secs = 10 }";
+    let cell = Cell::with(store_router(), limits).await;
+    let create = |token| {
+        cell.call(
+            Method::POST,
+            "/v1/sandboxes",
+            Some(token),
+            Some(json!({"source": {"kind": "boot", "template": "base"}})),
+        )
+    };
+    let first = create(OTHER_TOKEN).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.body);
+    let second = create(OTHER_TOKEN).await;
+    assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(second.body["code"], "rate_limited");
+    assert_eq!(second.header("retry-after"), Some("10"));
+    assert_eq!(second.header("ratelimit-limit"), Some("1"));
+    assert_eq!(cell.placer.requests.lock().len(), 1);
+    // The budget is this tenant's own.
+    let other = create(TENANT_TOKEN).await;
+    assert_eq!(other.status, StatusCode::CREATED, "{}", other.body);
 }
 
 #[tokio::test]
@@ -709,6 +740,77 @@ async fn a_fork_is_an_operation_after_its_checks() {
         )
         .await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+}
+
+/// The children of the operation `id` in the store: each one's nodes and its state.
+async fn planned(cell: &Cell, id: &Value) -> Vec<(Vec<String>, String)> {
+    let path = format!("/internal/v1/operations/{}", id.as_str().unwrap());
+    let view = store_admin(&cell.store, Method::GET, &path, Value::Null).await;
+    let children = view["children"].as_array().unwrap();
+    let nodes = |child: &Value| {
+        let nodes = child["nodes"].as_array().unwrap().iter();
+        nodes
+            .map(|node| node["node_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    children
+        .iter()
+        .map(|child| (nodes(child), child["state"].as_str().unwrap().to_owned()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_fork_s_children_go_where_there_is_room_for_them() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let fork = async |body: Value, name: &str| {
+        cell.call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}:fork"),
+            Some(TENANT_TOKEN),
+            Some(body),
+            &key(name),
+        )
+        .await
+    };
+    let names = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let pending = |nodes: &[&str]| (names(nodes), "pending".to_owned());
+
+    // Room for one more on the parent's node: a child each takes its own.
+    cell.placer
+        .restate(&cell.nodes[0], |node| node.free = room_of(2, 2_048));
+    let published = fork(json!({"count": 2, "publish": true}), "f-1").await;
+    assert_eq!(published.status, StatusCode::ACCEPTED, "{}", published.body);
+    assert_eq!(
+        planned(&cell, &published.body["operation_id"]).await,
+        [pending(&["nodea", "nodeb"]), pending(&["nodeb"])]
+    );
+    // Unpublished only the parent's node reads it: the second is told at once.
+    let local = fork(json!({"count": 2}), "f-2").await;
+    assert_eq!(local.status, StatusCode::ACCEPTED, "{}", local.body);
+    assert_eq!(
+        planned(&cell, &local.body["operation_id"]).await,
+        [pending(&["nodea"]), (Vec::new(), "rejected".to_owned())]
+    );
+    // Room for none: nothing is captured, and a fork that was accepted is still answered.
+    cell.placer
+        .restate(&cell.nodes[0], |node| node.free = room_of(1, 2_048));
+    let full = fork(json!({"count": 2}), "f-3").await;
+    assert_eq!(
+        full.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        full.body
+    );
+    assert_eq!(full.body["code"], "capacity_unavailable");
+    let again = fork(json!({"count": 2}), "f-2").await;
+    assert_eq!(again.status, StatusCode::ACCEPTED, "{}", again.body);
+    assert_eq!(again.body["operation_id"], local.body["operation_id"]);
 }
 
 #[tokio::test]

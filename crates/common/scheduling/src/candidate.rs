@@ -72,11 +72,11 @@ pub enum MemoryDistance {
     None,
 }
 
-/// A node's rank for one create, compared field by field; less ranks better. Pressure, traffic
-/// and the fault band rank and never exclude, so a cell whose every node is pressed or failing
-/// still places.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct RankKey {
+/// What a node's rank for one create says before the node's name does: compared field by field in
+/// this order; less is better. Pressure, traffic and the fault band rank and never exclude, so a
+/// cell whose every node is pressed or failing still places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Score {
     /// The node's network is degraded.
     pub traffic_degraded: bool,
     /// The worst band of the node's own score and each subject the create carries.
@@ -91,34 +91,29 @@ pub struct RankKey {
     pub template: TemplateDistance,
     /// Distance to the memory.
     pub memory: MemoryDistance,
-    /// The fill rank the policy gives the node's use after placement; less is better, and a node
-    /// without room now ranks last.
+    /// The fill rank the policy gives the node's use after placement; a node without room now
+    /// ranks last.
     pub fill: u32,
+}
+
+/// A node's rank for one create: its score, then the names.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RankKey {
+    /// Its score.
+    pub score: Score,
     /// A stable tie-break of the operation and the node ([`stable_tie`]).
     pub tie: u64,
     /// The node, the last tie-break.
     pub node: NodeKey,
 }
 
-impl Ord for RankKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.traffic_degraded
-            .cmp(&other.traffic_degraded)
-            .then_with(|| self.fault_band.cmp(&other.fault_band))
-            .then_with(|| self.pressure.cmp(&other.pressure))
-            .then_with(|| self.at_warm_ceiling.cmp(&other.at_warm_ceiling))
-            .then_with(|| self.stock_of_key.cmp(&other.stock_of_key))
-            .then_with(|| self.template.cmp(&other.template))
-            .then_with(|| self.memory.cmp(&other.memory))
-            .then_with(|| self.fill.cmp(&other.fill))
-            .then_with(|| self.tie.cmp(&other.tie))
-            .then_with(|| self.node.cmp(&other.node))
-    }
-}
-
-impl PartialOrd for RankKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+impl RankKey {
+    /// How this rank compares with the one of these parts.
+    pub(crate) fn order(&self, score: &Score, tie: u64, node: &NodeKey) -> Ordering {
+        self.score
+            .cmp(score)
+            .then_with(|| self.tie.cmp(&tie))
+            .then_with(|| self.node.cmp(node))
     }
 }
 
@@ -138,22 +133,30 @@ impl Candidate {
     }
 }
 
-/// The stable tie-break of an operation and a node: FNV-1a over the operation's bytes and the
-/// node ID's bytes, then a 64-bit mixer. Every rank of the same pair gives the same value.
-pub fn stable_tie(operation: &OperationId, node: &NodeId) -> u64 {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = OFFSET;
-    for byte in operation.as_bytes().iter().chain(node.as_str().as_bytes()) {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    // The mixer: the finalizer of SplitMix64.
+/// Where an FNV-1a hash starts.
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a over `bytes`, going on from `hash`.
+pub(crate) fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// The finalizer of SplitMix64: each bit of the input moves every bit of the output.
+pub(crate) const fn mix64(mut hash: u64) -> u64 {
     hash ^= hash >> 30;
     hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     hash ^= hash >> 27;
     hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
     hash ^ (hash >> 31)
+}
+
+/// The stable tie-break of an operation and a node: FNV-1a over the operation's bytes and the
+/// node ID's bytes, then a 64-bit mixer. Every rank of the same pair gives the same value.
+pub fn stable_tie(operation: &OperationId, node: &NodeId) -> u64 {
+    let started = fnv1a(FNV_OFFSET, operation.as_bytes());
+    mix64(fnv1a(started, node.as_str().as_bytes()))
 }
 
 /// Why a create whose every feasible node was tried ends unplaced, in the order the reasons are

@@ -2,9 +2,8 @@
 
 use std::fmt;
 
-use snafu::OptionExt;
-
 use crate::error::{OverflowSnafu, Result, invalid};
+use crate::name::{Met, Name, Names};
 
 /// A sandbox slot (a count).
 pub const SANDBOX: &str = "sandbox";
@@ -22,7 +21,13 @@ pub const MAX_RESOURCE_NAME_LEN: usize = 64;
 
 /// A resource's name: a lowercase letter, then up to 63 lowercase letters, digits and `_`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ResourceName(Box<str>);
+pub struct ResourceName(Name);
+
+thread_local! {
+    static MET: Met = const { Met::new(std::collections::BTreeSet::new()) };
+}
+
+static RESOURCE_NAMES: Names = Names::new(&MET);
 
 impl ResourceName {
     /// Parses a resource name.
@@ -36,29 +41,29 @@ impl ResourceName {
         if !valid {
             return invalid("resource name", "not a lowercase name of at most 64 bytes");
         }
-        Ok(ResourceName(text.into()))
+        Ok(ResourceName(RESOURCE_NAMES.name(text)))
     }
 
     /// The name's text.
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 }
 
 impl fmt::Display for ResourceName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
 impl fmt::Debug for ResourceName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&*self.0, f)
+        fmt::Debug::fmt(self.as_str(), f)
     }
 }
 
-/// Quantities by resource, sorted by name with each name once. A resource the vector does not
-/// name has quantity 0.
+/// Quantities by resource, sorted by name with each name once and no quantity of 0: a resource the
+/// vector does not name has quantity 0. Two vectors are equal exactly when they hold the same.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ResourceVector {
     entries: Vec<(ResourceName, u64)>,
@@ -71,11 +76,12 @@ impl ResourceVector {
     }
 
     /// A vector of entries already sorted by name, as the wire carries them; an entry out of
-    /// order or named twice is refused.
-    pub fn from_sorted(entries: Vec<(ResourceName, u64)>) -> Result<Self> {
+    /// order or named twice is refused, also one of quantity 0. Entries of 0 are then dropped.
+    pub fn from_sorted(mut entries: Vec<(ResourceName, u64)>) -> Result<Self> {
         if entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
             return invalid("resource vector", "names are not sorted and unique");
         }
+        entries.retain(|(_, quantity)| *quantity > 0);
         Ok(ResourceVector { entries })
     }
 
@@ -101,8 +107,26 @@ impl ResourceVector {
             .map_or(0, |index| self.entries[index].1)
     }
 
+    /// The quantity of `name`; 0 when the vector does not name it. A vector has about five
+    /// entries: comparing the pointers of all of them is less than a search by text.
+    #[inline]
+    pub fn quantity(&self, name: &ResourceName) -> u64 {
+        self.entries
+            .iter()
+            .find(|(entry, _)| entry == name)
+            .map_or(0, |(_, quantity)| *quantity)
+    }
+
+    #[inline]
+    fn index_of(&self, name: &ResourceName) -> std::result::Result<usize, usize> {
+        match self.entries.iter().position(|(entry, _)| entry == name) {
+            Some(index) => Ok(index),
+            None => Err(self.entries.partition_point(|(entry, _)| entry < name)),
+        }
+    }
+
     /// The entries, sorted by name.
-    pub fn iter(&self) -> impl Iterator<Item = (&ResourceName, u64)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&ResourceName, u64)> + Clone {
         self.entries
             .iter()
             .map(|(name, quantity)| (name, *quantity))
@@ -120,14 +144,21 @@ impl ResourceVector {
 
     /// Whether every quantity is 0.
     pub fn is_zero(&self) -> bool {
-        self.entries.iter().all(|(_, quantity)| *quantity == 0)
+        self.entries.is_empty()
     }
 
     /// Whether `room` holds this request: each quantity at most the room's.
     pub fn fits_in(&self, room: &ResourceVector) -> bool {
         self.entries
             .iter()
-            .all(|(name, quantity)| *quantity <= room.get(name.as_str()))
+            .all(|(name, quantity)| *quantity <= room.quantity(name))
+    }
+
+    /// Whether `room` less `held` holds this request, building no vector.
+    pub fn fits_in_less(&self, room: &ResourceVector, held: &ResourceVector) -> bool {
+        self.entries.iter().all(|(name, quantity)| {
+            *quantity <= room.quantity(name).saturating_sub(held.quantity(name))
+        })
     }
 
     /// How many whole copies of this request `room` holds: the scarcest resource decides, and a
@@ -135,35 +166,90 @@ impl ResourceVector {
     pub fn copies_in(&self, room: &ResourceVector) -> Option<u64> {
         self.entries
             .iter()
-            .filter(|(_, quantity)| *quantity > 0)
-            .map(|(name, quantity)| room.get(name.as_str()) / quantity)
+            .map(|(name, quantity)| room.quantity(name) / quantity)
             .min()
     }
 
     /// The sum of two vectors.
     pub fn checked_add(&self, other: &ResourceVector) -> Result<ResourceVector> {
-        let mut entries = self.entries.clone();
-        for (name, quantity) in &other.entries {
-            match entries.binary_search_by(|(entry, _)| entry.cmp(name)) {
-                Ok(index) => {
-                    let sum = entries[index].1.checked_add(*quantity);
-                    entries[index].1 = sum.context(OverflowSnafu {
-                        what: "resource quantity",
-                    })?;
-                }
-                Err(index) => entries.insert(index, (name.clone(), *quantity)),
+        let mut sum = self.clone();
+        sum.checked_add_assign(other)?;
+        Ok(sum)
+    }
+
+    /// Adds `other`; a sum past 64 bits changes nothing.
+    pub fn checked_add_assign(&mut self, other: &ResourceVector) -> Result<()> {
+        self.checked_add_each(other.iter())
+    }
+
+    /// Adds these quantities, each of another resource; a sum past 64 bits changes nothing.
+    pub fn checked_add_each<'a>(
+        &mut self,
+        more: impl Iterator<Item = (&'a ResourceName, u64)> + Clone,
+    ) -> Result<()> {
+        let overflows = more
+            .clone()
+            .any(|(name, quantity)| self.quantity(name).checked_add(quantity).is_none());
+        if overflows {
+            return OverflowSnafu {
+                what: "resource quantity",
+            }
+            .fail();
+        }
+        for (name, quantity) in more.filter(|(_, quantity)| *quantity > 0) {
+            match self.index_of(name) {
+                Ok(index) => self.entries[index].1 += quantity,
+                Err(index) => self.entries.insert(index, (name.clone(), quantity)),
             }
         }
-        Ok(ResourceVector { entries })
+        Ok(())
+    }
+
+    /// Takes `other` off a sum it is part of; a difference below 0 changes nothing: the sum is
+    /// wrong and is made again from its parts.
+    pub fn checked_sub_assign(&mut self, other: &ResourceVector) -> Result<()> {
+        if !other.fits_in(self) {
+            return invalid("resource vector", "a sum less a part it does not hold");
+        }
+        self.saturating_sub_assign(other);
+        Ok(())
     }
 
     /// This vector less `other`, each quantity at least 0.
     pub fn saturating_sub(&self, other: &ResourceVector) -> ResourceVector {
-        let mut entries = self.entries.clone();
-        for (name, quantity) in &mut entries {
-            *quantity = quantity.saturating_sub(other.get(name.as_str()));
+        let mut rest = self.clone();
+        rest.saturating_sub_assign(other);
+        rest
+    }
+
+    /// Takes `other` off, each quantity at least 0.
+    pub fn saturating_sub_assign(&mut self, other: &ResourceVector) {
+        self.saturating_sub_each(other.iter());
+    }
+
+    /// Takes these quantities off, each of another resource; none falls below 0.
+    pub fn saturating_sub_each<'a>(&mut self, less: impl Iterator<Item = (&'a ResourceName, u64)>) {
+        let mut emptied = false;
+        for (name, quantity) in less {
+            if let Ok(index) = self.index_of(name) {
+                let left = &mut self.entries[index].1;
+                *left = left.saturating_sub(quantity);
+                emptied |= *left == 0;
+            }
         }
-        ResourceVector { entries }
+        if emptied {
+            self.entries.retain(|(_, quantity)| *quantity > 0);
+        }
+    }
+
+    /// Raises each quantity to `other`'s where that is more.
+    pub fn raise_to(&mut self, other: &ResourceVector) {
+        for (name, quantity) in &other.entries {
+            match self.index_of(name) {
+                Ok(index) => self.entries[index].1 = self.entries[index].1.max(*quantity),
+                Err(index) => self.entries.insert(index, (name.clone(), *quantity)),
+            }
+        }
     }
 }
 

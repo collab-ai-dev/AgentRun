@@ -284,7 +284,6 @@ impl<D: Driver + 'static> Engine<D> {
         self.create_with(
             &request.create,
             Some(&spec),
-            None,
             &crate::entry::StartOptions::default(),
         )
     }
@@ -302,7 +301,7 @@ impl<D: Driver + 'static> Engine<D> {
             network_open: false,
             frozen: true,
         };
-        self.create_with(&request.create, Some(&spec), None, &StartOptions::default())
+        self.create_with(&request.create, Some(&spec), &StartOptions::default())
     }
 
     /// Builds stock that binds `options` beside its create: the network its egress is admitted
@@ -323,7 +322,7 @@ impl<D: Driver + 'static> Engine<D> {
             network_open: request.network_open,
             frozen: false,
         };
-        self.create_with(&request.create, Some(&spec), None, &options)
+        self.create_with(&request.create, Some(&spec), &options)
     }
 
     /// Builds stock as `build` says, of a template the node holds or, where `pull` names it, of
@@ -340,16 +339,15 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<CreateOutcome> {
         let spec = stock_spec(&create, build, &options)?;
         match pull {
-            Some(pull) => self.create_pulling_as(create, pull, Some(&spec), None, options),
-            None => self.create_with(&create, Some(&spec), None, &options),
+            Some(pull) => self.create_pulling_as(create, pull, Some(&spec), options),
+            None => self.create_with(&create, Some(&spec), &options),
         }
     }
 
     /// Builds stock as `build` says by a restore of the published checkpoint `remote` (a
     /// registered template's startup checkpoint): the node that holds it restores it as it lies,
     /// any other fetches its closure first. The stock owes the checkpoint's `after_restore` hook
-    /// to its take. Stock is built with no request mount, is never resizable, and redeems no
-    /// offer.
+    /// to its take. Stock is built with no request mount, and is never resizable.
     pub fn build_stock_from_published(
         &self,
         create: CreateRequest,
@@ -359,7 +357,7 @@ impl<D: Driver + 'static> Engine<D> {
         options: StartOptions,
     ) -> Result<CreateOutcome> {
         let spec = stock_spec(&create, build, &options)?;
-        self.create_from_published_as(create, remote, disks, Some(&spec), None, options)
+        self.create_from_published_as(create, remote, disks, Some(&spec), options)
     }
 
     /// Takes warm stock, in the take's fixed order.
@@ -487,6 +485,15 @@ impl<D: Driver + 'static> Engine<D> {
                 _ => core.stock.remove(&sandbox),
             }
         };
+        // A cancel is recorded before it looks for the take, and the pick is known before the
+        // record is read: one of the two sees the other.
+        if self.cancelled(request.tenant, operation)? {
+            core.stock.unclaim(&entry.sandbox_id);
+            return Err(EngineError::Cancelled {
+                sandbox: entry.sandbox_id,
+                location: snafu::location!(),
+            });
+        }
         timeline.lap(PhaseLabel::TakePick);
         // From here the sandbox is the caller's: a failure destroys it, but for a room or a
         // capacity failure, which gives the stock back.
@@ -1030,8 +1037,27 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
+    /// Whether the operation was cancelled here: its cancel is kept under the sandbox a create
+    /// of it would make.
+    fn cancelled(&self, tenant: TenantId, operation: OperationId) -> Result<bool> {
+        let core = &self.core;
+        let attempt = SandboxId::create_attempt(
+            tenant,
+            operation,
+            core.identity.instance(),
+            core.identity.node_tag(),
+        );
+        core.store
+            .shard_for(&attempt)
+            .read(|view| Ok(view.cancellation(&attempt)?.is_some()))
+            .context(StoreSnafu)
+    }
+
     /// The row a committed take of `operation` took.
-    fn taken_by(&self, operation: &OperationId) -> Result<Option<std::sync::Arc<SandboxEntry>>> {
+    pub(super) fn taken_by(
+        &self,
+        operation: &OperationId,
+    ) -> Result<Option<std::sync::Arc<SandboxEntry>>> {
         for shard in self.core.store.shards() {
             if let Some(entry) = shard
                 .read(|view| view.row_by_take(operation))

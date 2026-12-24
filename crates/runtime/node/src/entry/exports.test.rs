@@ -565,7 +565,7 @@ fn a_restore_of_a_published_checkpoint_takes_the_toolkits_its_root_carries() {
     let id = sandbox();
     let request = node.remote_request(id, &remote);
     node.engine()
-        .create_from_published_with(request, remote.clone(), Vec::new(), None, networked(DIGEST))
+        .create_from_published_with(request, remote.clone(), Vec::new(), networked(DIGEST))
         .unwrap();
     let entry = node.engine().get(id).unwrap();
     assert_eq!(

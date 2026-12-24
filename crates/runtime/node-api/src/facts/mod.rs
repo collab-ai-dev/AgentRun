@@ -4,13 +4,17 @@
 //! (`failed_precondition`, `retry-after: 5`), a subscription naming no section or an unknown one
 //! (`invalid_argument`), and a stream past its limit (`resource_exhausted`, `retry-after: 5`),
 //! before it sends any fact. It then sends the inventory, a full state report and a roster
-//! reset, and from there a state report and any roster delta at each beat and each ack, a
-//! roster delta at each committed change, and a full report at each resync. `sequence` rises
-//! strictly; a payload over 512 bytes is deflated where that makes it smaller.
+//! reset, and from there a state report at each move of the node's state, each beat and each
+//! ack, a roster delta at each committed change, and a full report at each resync. The states
+//! are the node's one publisher's: a stream that is behind sends the newest, with every change
+//! since the one it sent last. `sequence` rises strictly; a payload over 512 bytes is deflated
+//! where that makes it smaller.
 
+mod feed;
 mod holdings;
 pub(crate) mod inventory;
 mod provider;
+mod publisher;
 mod report;
 mod roster;
 
@@ -27,13 +31,12 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
+pub use feed::{FeedState, FeedStream, StateFeed};
 pub use holdings::{Holding, Holdings, TemplateHoldings};
 pub(crate) use inventory::inventory;
 pub use provider::ProviderInventorySource;
-pub(crate) use report::{
-    CatalogIndex, Published, ReportSources, StateEncoder, StatePublisher, TenantOrdinals,
-};
-pub use report::{StateSnapshot, WarmCount};
+pub(crate) use publisher::{State, StatePublisher};
+pub(crate) use report::{CatalogIndex, ReportSources, StateEncoder, TenantOrdinals};
 pub use roster::RosterFeed;
 
 use crate::error::NodeApiError;
@@ -265,30 +268,30 @@ async fn serve<D: Driver + 'static>(
         sequence: 0,
     };
     let mut ordinals = TenantOrdinals::default();
-    let mut encoder = StateEncoder::new(sections, Arc::clone(&shared.catalog));
+    let mut encoder = StateEncoder::new(sections);
     let mut cursor: Option<u64> = None;
-    let inventory = shared
-        .inventory()
-        .await
-        .map_err(|error| status_of(&error))?;
-    let mut sent_inventory = inventory.inventory_revision;
-    if !writer.send(FactPayload::inventory(inventory)).await? {
-        return Ok(());
-    }
+    let mut states = shared.publisher.subscribe();
+    let mut state = shared.state().await.map_err(|error| status_of(&error))?;
+    let mut sent_inventory = None;
     let mut full = true;
-    let mut beat = tokio::time::interval(shared.settings.beat_interval);
-    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    beat.reset();
-    let mut asked = shared.reports_asked.subscribe();
     let mut report_now = true;
     loop {
         if report_now {
-            let published = shared
-                .published()
-                .await
-                .map_err(|error| status_of(&error))?;
+            if let Some(newer) = states.borrow_and_update().clone() {
+                state = newer;
+            }
+            // An inventory that moved (the remote process started or stopped serving) goes
+            // before the report.
+            let revision = state.inventory.inventory_revision;
+            if sent_inventory != Some(revision) {
+                sent_inventory = Some(revision);
+                let inventory = facts::NodeInventory::clone(&state.inventory);
+                if !writer.send(FactPayload::inventory(inventory)).await? {
+                    return Ok(());
+                }
+            }
             let report = encoder
-                .report(&published, full, &mut ordinals)
+                .report(&state.published, full, &mut ordinals)
                 .map_err(|error| status_of(&error))?;
             full = false;
             if !writer.send(FactPayload::state(report)).await? {
@@ -321,9 +324,11 @@ async fn serve<D: Driver + 'static>(
         tokio::select! {
             message = inbound.message() => match message? {
                 Some(facts::FactRequest { body: Some(facts::fact_request::Body::Ack(_)) }) => {
+                    shared.publish_now(false);
                     report_now = true;
                 }
                 Some(facts::FactRequest { body: Some(facts::fact_request::Body::Resync(_)) }) => {
+                    shared.publish_now(false);
                     full = true;
                     report_now = true;
                 }
@@ -335,28 +340,12 @@ async fn serve<D: Driver + 'static>(
                 }
                 None => return Ok(()),
             },
-            _ = beat.tick() => {
-                // An inventory that moved (the remote process started or stopped serving)
-                // goes before the beat's report.
-                if let Some(inventory) = shared
-                    .inventory_moved(sent_inventory)
-                    .await
-                    .map_err(|error| status_of(&error))?
-                {
-                    sent_inventory = inventory.inventory_revision;
-                    if !writer.send(FactPayload::inventory(inventory)).await? {
-                        return Ok(());
-                    }
-                }
+            Ok(()) = states.changed() => {
                 report_now = true;
             }
             () = &mut changed => {
                 settle(&shared).await;
                 report_now = false;
-            }
-            // A report asked at once (a drain held or ended) goes now, not at the beat.
-            Ok(()) = asked.changed() => {
-                report_now = true;
             }
             () = sender.closed() => return Ok(()),
         }

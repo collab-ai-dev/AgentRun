@@ -4,11 +4,12 @@
 //! a node does when a message, a timer or a fault reaches it.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use agentrun_cp_placement::PlacementError;
 use agentrun_cp_placement::client::CallOutcome;
 use agentrun_cp_placement::engine::{DispatchResult, Effect, NodeEvent, TicketsOutcome};
+use agentrun_cp_placement::redeem::Redemption;
+use agentrun_cp_placement::wait::{OfferWait, WaitEvent, WaitStep};
 use agentrun_fact_wire::FactPayload;
 use agentrun_identity::{InstanceId, OperationId, SandboxId, TenantId, WaitTicketId};
 use agentrun_placement_wire::convert::{self, Offer};
@@ -21,9 +22,12 @@ use crate::invariants::ViolationKind;
 use crate::node::{EndReason, Life, NodeOut, NodeTimer};
 use crate::replica::{Collection, FactOutcome, Turned};
 use crate::sim::{REPORT_DEBOUNCE_MS, SandboxLife, Simulation, Stream};
+use crate::workload::Reports;
 
 /// How long a take waits for its node.
 pub const TAKE_TIMEOUT_MS: u64 = 1_000;
+/// How long one look for a take that was not answered waits for its node.
+pub const LOOK_TIMEOUT_MS: u64 = 500;
 /// How long a kill waits before it is sent again to a node that did not hear it.
 pub const KILL_RETRY_MS: u64 = 1_000;
 /// How long a connection outlives a silence: past it, the node's channels end at both ends.
@@ -54,7 +58,7 @@ pub enum CallKind {
         /// The offer.
         offer: Box<Offer>,
         /// The request.
-        request: Box<wire::CreateWithOfferRequest>,
+        request: Box<Redemption>,
     },
     /// A query of an operation.
     Query {
@@ -78,14 +82,27 @@ pub enum CallKind {
         tenant: TenantId,
         /// The key.
         key: WarmKeyText,
-        /// 0 for the take; 1 to 3 for the asks again of a take not answered.
-        ask: u8,
     },
+    /// The question what became of a take that was not answered.
+    Disposition(LostTake),
     /// The kill of a sandbox.
     Kill {
         /// The sandbox.
         sandbox: SandboxId,
     },
+}
+
+/// The search for a take that was not answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LostTake {
+    /// The take's operation.
+    pub take: OperationId,
+    /// The replica that searches, and its start.
+    pub replica: (usize, u64),
+    /// When the take's exchange ended.
+    pub since: UnixMs,
+    /// Which look at the node this is, from 0.
+    pub look: usize,
 }
 
 /// A call in flight.
@@ -159,7 +176,11 @@ impl Simulation {
             }
             CallKind::Redeem { request, .. } => {
                 let request = request.clone();
-                (self.nodes[n].create_with_offer(id, &request, now), None)
+                let outs = match &*request {
+                    Redemption::Create(create) => self.nodes[n].create_with_offer(id, create, now),
+                    Redemption::Take(take) => self.nodes[n].take_warm(id, take, now),
+                };
+                (outs, None)
             }
             CallKind::Query { operation, .. } => {
                 let answer = self.nodes[n].query(*operation).map(Box::new);
@@ -170,11 +191,14 @@ impl Simulation {
                 let (answer, outs) = self.nodes[n].cancel_create(operation, now);
                 (outs, Some(CallReply::Cancel(answer)))
             }
+            CallKind::Disposition(lost) => {
+                let found = self.nodes[n].disposition(lost.take);
+                (Vec::new(), Some(CallReply::Disposition(found)))
+            }
             CallKind::Take {
                 operation,
                 tenant,
                 key: warm_key,
-                ..
             } => {
                 let (operation, tenant, warm_key) = (*operation, *tenant, warm_key.clone());
                 let ttl = self.config.ttl_secs.saturating_mul(1_000);
@@ -251,7 +275,7 @@ impl Simulation {
                 replica,
                 operation,
                 dispatch,
-                *offer,
+                offer,
                 CallOutcome::Answered(*reply),
             ),
             (CallKind::Query { replica, operation }, CallReply::Query(answer)) => self
@@ -272,16 +296,11 @@ impl Simulation {
                         answer: Ok(answer),
                     }),
                 ),
-            (
-                CallKind::Take {
-                    operation,
-                    tenant,
-                    key,
-                    ask,
-                },
-                CallReply::Take(taken),
-            ) => {
-                self.take_answered(operation, tenant, key, ask, &node, Some(taken));
+            (CallKind::Take { operation, .. }, CallReply::Take(taken)) => {
+                self.take_answered(operation, &node, Some(taken));
+            }
+            (CallKind::Disposition(lost), CallReply::Disposition(found)) => {
+                self.lost_take_found(lost, node, found);
             }
             (CallKind::Kill { sandbox }, CallReply::Killed) => {
                 self.killing.remove(&sandbox);
@@ -324,7 +343,7 @@ impl Simulation {
                 replica,
                 operation,
                 dispatch,
-                *offer,
+                offer,
                 CallOutcome::Unknown(timeout_error("offer redeem")),
             ),
             CallKind::Query { replica, operation } => self.engine_hears(
@@ -343,12 +362,8 @@ impl Simulation {
                     answer: Err(timeout_error("cancel")),
                 }),
             ),
-            CallKind::Take {
-                operation,
-                tenant,
-                key,
-                ask,
-            } => self.take_answered(operation, tenant, key, ask, &node, None),
+            CallKind::Take { operation, .. } => self.take_answered(operation, &node, None),
+            CallKind::Disposition(lost) => self.lost_take_found(lost, node, None),
             CallKind::Kill { sandbox } => {
                 // Sent again while a node may still hold the sandbox.
                 let now = self.clock.now();
@@ -378,9 +393,9 @@ impl Simulation {
         }
         replica.turn_scheduled = true;
         let generation = replica.generation;
-        let now = self.clock.now();
+        let at = replica.free_at(self.clock.now());
         self.q.at(
-            now,
+            at,
             Event::ReplicaTurn {
                 replica: r,
                 generation,
@@ -438,7 +453,13 @@ impl Simulation {
                 NodeOut::TicketTerminated {
                     scheduler,
                     operation,
-                } => self.push_to(n, scheduler, NodePush::TicketTerminated(operation)),
+                    ticket,
+                    reason,
+                } => self.push_to(
+                    n,
+                    scheduler,
+                    NodePush::TicketTerminated(operation, ticket, reason),
+                ),
                 NodeOut::Timer { at, timer } => self.q.at(
                     at,
                     Event::NodeTimer {
@@ -470,6 +491,7 @@ impl Simulation {
                             tenant,
                             operation,
                             taken_by: None,
+                            taken_at: None,
                             warm,
                             born: now,
                             ready: None,
@@ -502,6 +524,7 @@ impl Simulation {
                     }
                     if let Some(life) = self.lives.get_mut(&sandbox) {
                         life.taken_by = Some(operation);
+                        life.taken_at = Some(now);
                         life.warm = false;
                         life.expires_at = expires;
                     }
@@ -607,9 +630,9 @@ impl Simulation {
         self.held.retain(|_, (stream, _)| stream.node() != n);
         self.reporters.retain(|(node, _), _| *node != n);
         for r in 0..self.replicas.len() {
-            if self.replicas[r].up && self.replicas[r].channels.contains_key(&key) {
+            if self.replicas[r].up && self.replicas[r].epoch(&key).is_some() {
                 self.stats.channels_ended += 1;
-                self.replicas[r].detached(&key);
+                self.detached(r, &key);
                 self.wake(r);
             }
         }
@@ -641,8 +664,7 @@ impl Simulation {
         let outs = match msg {
             ChannelMsg::Ticket(ticket) => self.nodes[n].enqueue_ticket(*ticket, now),
             ChannelMsg::CancelTicket(operation, ticket) => {
-                self.nodes[n].cancel_ticket(operation, ticket);
-                Vec::new()
+                self.nodes[n].cancel_ticket(operation, ticket, now)
             }
             ChannelMsg::Decline(operation, offer) => {
                 self.nodes[n].decline_offer(operation, offer, now)
@@ -657,7 +679,7 @@ impl Simulation {
 
     /// Sends a one-way message to a node over replica `r`'s channel.
     fn channel_send(&mut self, r: usize, key: &NodeKey, msg: ChannelMsg) -> bool {
-        if !self.replicas[r].channels.contains_key(key) {
+        if !self.replicas[r].epoch(key).is_some() {
             return false;
         }
         let Some(n) = self.node_for(key) else {
@@ -716,7 +738,7 @@ impl Simulation {
         self.reporters.retain(|(node, _), _| *node != n);
         // Every channel to the node ends.
         for r in 0..self.replicas.len() {
-            let Some(epoch) = self.replicas[r].channels.get(&key).copied() else {
+            let Some(epoch) = self.replicas[r].epoch(&key) else {
                 continue;
             };
             let generation = self.replicas[r].generation;
@@ -740,6 +762,16 @@ impl Simulation {
         };
         for admin in &self.admins {
             admin.facts().ended(&identity);
+        }
+    }
+
+    /// The host is gone for good, and its operator retires its incarnation.
+    pub(crate) fn node_leave(&mut self, n: usize) {
+        let key = self.nodes[n].key();
+        self.node_crash(n);
+        self.stats.leaves += 1;
+        if self.store.retire_node(&key).is_err() {
+            self.stats.registrations_refused += 1;
         }
     }
 
@@ -776,7 +808,7 @@ impl Simulation {
 
     /// Schedules a change report of node `n`, folding the changes until it goes.
     pub(crate) fn report_soon(&mut self, n: usize) {
-        if !self.report_due.insert(n) {
+        if self.config.reports == Reports::AtBeat || !self.report_due.insert(n) {
             return;
         }
         let incarnation = self.nodes[n].incarnation;
@@ -881,18 +913,53 @@ impl Simulation {
         &mut self,
         r: usize,
         generation: u64,
-        key: &NodeKey,
+        key: NodeKey,
         epoch: u64,
-        payload: &FactPayload,
+        payload: Box<FactPayload>,
     ) {
-        let replica = &self.replicas[r];
-        if !replica.up || replica.generation != generation || !replica.channel_is(key, epoch) {
+        let replica = &mut self.replicas[r];
+        if !replica.up || replica.generation != generation || !replica.channel_is(&key, epoch) {
             return;
         }
         let now = self.clock.now();
-        let outcome = self.replicas[r].apply_fact(key, payload, now);
+        // It is read as it arrives, and keeps its node live however long its state waits.
+        let first = replica.facts_waiting() == 0;
+        let outcome = replica.read_fact(&key, &payload, now);
+        self.fact_read(r, &key, epoch, outcome);
+        let replica = &mut self.replicas[r];
+        if first && replica.facts_waiting() > 0 {
+            let at = replica.free_at(now);
+            if at > now {
+                self.q.at(
+                    at,
+                    Event::FactsDue {
+                        replica: r,
+                        generation,
+                    },
+                );
+            } else {
+                self.facts_due(r, generation);
+            }
+        }
+    }
+
+    /// The replica's engine let its state go: what nodes stated meanwhile applies.
+    pub(crate) fn facts_due(&mut self, r: usize, generation: u64) {
+        if !self.replicas[r].up || self.replicas[r].generation != generation {
+            return;
+        }
+        let waiting = self.replicas[r].facts_waiting();
+        self.stats.facts_waiting_largest = self.stats.facts_waiting_largest.max(waiting as u64);
+        let now = self.clock.now();
+        while self.replicas[r].take_facts(now) {
+            self.replicas[r].spend(self.config.service.report_us, now);
+        }
+        self.wake(r);
+    }
+
+    fn fact_read(&mut self, r: usize, key: &NodeKey, epoch: u64, outcome: FactOutcome) {
         match outcome {
-            FactOutcome::Applied => {}
+            FactOutcome::Read => {}
             FactOutcome::Resync => {
                 self.stats.resyncs += 1;
                 if let Some(n) = self.node_for(key) {
@@ -913,13 +980,12 @@ impl Simulation {
             }
             FactOutcome::End => {
                 self.stats.channels_ended += 1;
-                self.replicas[r].detached(key);
+                self.detached(r, key);
                 if let Some(n) = self.node_for(key) {
                     self.reporters.remove(&(n, r));
                 }
             }
         }
-        self.wake(r);
     }
 
     // ---- channels
@@ -950,12 +1016,13 @@ impl Simulation {
         };
         let gone = self.replicas[r].set_membership(membership.clone());
         for key in gone {
+            self.waits_lose(r, &key);
             if let Some(n) = self.node_of_id(key.node_id.as_str()) {
                 self.reporters.remove(&(n, r));
             }
         }
         for key in membership {
-            if self.replicas[r].channels.contains_key(&key)
+            if self.replicas[r].epoch(&key).is_some()
                 || !self.replicas[r].dialing.insert(key.clone())
             {
                 continue;
@@ -1034,8 +1101,26 @@ impl Simulation {
             return;
         }
         self.stats.channels_ended += 1;
-        self.replicas[r].detached(key);
+        self.detached(r, key);
         self.wake(r);
+    }
+
+    /// The channel to `key` ended: the replica's engine hears, and every wait at the node.
+    fn detached(&mut self, r: usize, key: &NodeKey) {
+        self.replicas[r].detached(key);
+        self.waits_lose(r, key);
+    }
+
+    fn waits_lose(&mut self, r: usize, key: &NodeKey) {
+        let waiting: Vec<OperationId> = self.replicas[r]
+            .collections
+            .iter()
+            .filter(|(_, c)| c.wait.waits_at().any(|node| node == key))
+            .map(|(operation, _)| *operation)
+            .collect();
+        for operation in waiting {
+            self.wait_hears(r, operation, WaitEvent::ChannelEnded { node: key.clone() });
+        }
     }
 
     pub(crate) fn push(
@@ -1062,28 +1147,33 @@ impl Simulation {
                     }),
                 );
             }
-            NodePush::Offer(offer) => self.offer_arrived(r, key, *offer),
-            NodePush::TicketRejected(operation, rejection) => {
-                let rejection = convert::rejection(&rejection, RejectionPhase::TicketAdmission);
-                if let Some(c) = self.replicas[r].collections.get_mut(&operation)
-                    && c.redeeming.is_none()
-                {
-                    c.outstanding.remove(key);
-                    c.refusals.push((key.clone(), rejection));
-                    if c.outstanding.is_empty() {
-                        self.finish_collection(r, operation, None);
-                    }
+            NodePush::Offer(wire) => {
+                let Ok(offer) = convert::offer(&wire) else {
+                    return;
+                };
+                let (operation, offer_id) = (offer.operation, offer.offer_id);
+                let event = WaitEvent::Offer {
+                    offer: Box::new(offer),
+                    at: now,
+                };
+                if !self.wait_hears(r, operation, event) {
+                    // Nobody waits for it: declined, one-way.
+                    self.channel_send(r, key, ChannelMsg::Decline(operation, offer_id));
                 }
             }
-            NodePush::TicketTerminated(operation) => {
-                if let Some(c) = self.replicas[r].collections.get_mut(&operation)
-                    && c.redeeming.is_none()
-                {
-                    c.outstanding.remove(key);
-                    if c.outstanding.is_empty() {
-                        self.finish_collection(r, operation, None);
-                    }
-                }
+            NodePush::TicketRejected(operation, rejection) => {
+                self.wait_hears(
+                    r,
+                    operation,
+                    WaitEvent::Rejected {
+                        node: key.clone(),
+                        ticket: WaitTicketId::parse(&rejection.ticket_id).ok(),
+                        rejection: convert::rejection(&rejection, RejectionPhase::TicketAdmission),
+                    },
+                );
+            }
+            NodePush::TicketTerminated(operation, ticket, reason) => {
+                self.wait_hears(r, operation, WaitEvent::Terminated { ticket, reason });
             }
         }
     }
@@ -1097,42 +1187,45 @@ impl Simulation {
             operation,
             dispatch,
             tickets,
-            create,
+            redeem,
             reprobe_ms,
         } = effect
         else {
             return;
         };
-        let mut outstanding = BTreeSet::new();
+        let mut wait = OfferWait::new(&tickets);
         for ticket in &tickets {
-            let node = ticket.parts().node.clone();
-            if self.channel_send(r, &node, ChannelMsg::Ticket(Box::new(ticket.clone()))) {
-                outstanding.insert(node);
+            let node = &ticket.parts().node;
+            if !self.channel_send(r, node, ChannelMsg::Ticket(Box::new(ticket.clone()))) {
+                wait.unsent(node);
             }
         }
         self.stats.ticket_dispatches += 1;
-        let not_after = tickets.first().map_or(UnixMs(0), |t| t.parts().not_after);
         let now = self.clock.now();
-        let wait = reprobe_ms.min(not_after.since(now));
-        let empty = outstanding.is_empty();
+        let left = redeem.not_after().since(now);
+        let empty = wait.waits_at().next().is_none();
         self.replicas[r].collections.insert(
             operation,
             Collection {
                 dispatch,
-                tickets,
-                create: Arc::clone(&create),
-                outstanding,
-                refusals: Vec::new(),
+                wait,
+                redeem,
                 redeeming: None,
             },
         );
         if empty {
-            self.finish_collection(r, operation, None);
+            self.finish_collection(
+                r,
+                operation,
+                TicketsOutcome::Dropped {
+                    refusals: Vec::new(),
+                },
+            );
             return;
         }
         let generation = self.replicas[r].generation;
         self.q.at(
-            now.plus(wait),
+            now.plus(reprobe_ms.min(left)),
             Event::Reprobe {
                 replica: r,
                 generation,
@@ -1142,43 +1235,69 @@ impl Simulation {
         );
     }
 
-    fn offer_arrived(&mut self, r: usize, key: &NodeKey, wire: wire::ReadyOffer) {
-        let Ok(offer) = convert::offer(&wire) else {
-            return;
-        };
-        let operation = offer.operation;
-        let valid = self.replicas[r]
+    /// Hands `event` to the wait of `operation` and does what it answers, as the worker's
+    /// dispatch task does; answers whether anything waits.
+    fn wait_hears(&mut self, r: usize, operation: OperationId, event: WaitEvent) -> bool {
+        let now = self.clock.now();
+        let Some(c) = self.replicas[r]
             .collections
-            .get(&operation)
-            .is_some_and(|c| {
-                c.redeeming.is_none()
-                    && c.outstanding.contains(&offer.node)
-                    && c.tickets.iter().any(|t| {
-                        t.parts().node == offer.node && t.parts().generation == offer.generation
-                    })
-            });
-        if !valid {
-            // Nobody waits for it: declined, one-way.
-            self.channel_send(r, key, ChannelMsg::Decline(operation, offer.offer_id));
-            return;
+            .get_mut(&operation)
+            .filter(|c| c.redeeming.is_none())
+        else {
+            return false;
+        };
+        match c.wait.on(event, now) {
+            WaitStep::Wait => {}
+            WaitStep::Decline { offer, end } => {
+                self.channel_send(
+                    r,
+                    &offer.node,
+                    ChannelMsg::Decline(operation, offer.offer_id),
+                );
+                if let Some(outcome) = end {
+                    self.finish_collection(r, operation, *outcome);
+                }
+            }
+            WaitStep::End(outcome) => self.finish_collection(r, operation, *outcome),
+            WaitStep::Redeem(offer) => self.redeem(r, operation, offer),
         }
+        true
+    }
+
+    fn redeem(&mut self, r: usize, operation: OperationId, offer: Box<Offer>) {
+        let now = self.clock.now();
         let generation = self.replicas[r].generation;
+        let sent = self.replicas[r].epoch(&offer.node).is_some();
         let Some(c) = self.replicas[r].collections.get_mut(&operation) else {
             return;
         };
-        c.outstanding.remove(&offer.node);
-        let mut request = (*c.create).clone();
-        request.offer = Some(offer.wire.clone());
+        let left = c.redeem.not_after().since(now);
+        let request = c.redeem.of(&offer, left).filter(|_| sent && left > 0);
+        let Some(request) = request else {
+            let outcome = c.wait.redeemed(offer, CallOutcome::NotSent);
+            self.finish_collection(r, operation, outcome);
+            return;
+        };
         let dispatch = c.dispatch;
-        let timeout = self.placement.node_request_timeout_ms;
+        let timeout = self.call_budget_ms(left);
         let node = offer.node.clone();
+        // The engine knows of the attempt before the call leaves.
+        self.engine_hears(
+            (r, generation),
+            Turned::Result(DispatchResult::Redeeming {
+                operation,
+                dispatch,
+                node: node.clone(),
+                warm_sandbox: offer.warm_sandbox,
+            }),
+        );
         let call = self.send_call(
             node.clone(),
             CallKind::Redeem {
                 replica: (r, generation),
                 operation,
                 dispatch,
-                offer: Box::new(offer),
+                offer,
                 request: Box::new(request),
             },
             timeout,
@@ -1194,21 +1313,32 @@ impl Simulation {
         (r, generation): (usize, u64),
         operation: OperationId,
         dispatch: u64,
-        offer: Offer,
+        offer: Box<Offer>,
         outcome: CallOutcome,
     ) {
-        let replica = &self.replicas[r];
+        let Some(c) = self.live_collection(r, generation, operation, dispatch) else {
+            return;
+        };
+        let outcome = c.wait.redeemed(offer, outcome);
+        self.finish_collection(r, operation, outcome);
+    }
+
+    /// The collection of `dispatch`, where the replica that started it still runs.
+    fn live_collection(
+        &mut self,
+        r: usize,
+        generation: u64,
+        operation: OperationId,
+        dispatch: u64,
+    ) -> Option<&mut Collection> {
+        let replica = &mut self.replicas[r];
         if !replica.up || replica.generation != generation {
-            return;
+            return None;
         }
-        if !replica
+        replica
             .collections
-            .get(&operation)
-            .is_some_and(|c| c.dispatch == dispatch)
-        {
-            return;
-        }
-        self.finish_collection(r, operation, Some((offer, outcome)));
+            .get_mut(&operation)
+            .filter(|c| c.dispatch == dispatch)
     }
 
     pub(crate) fn reprobe(
@@ -1218,103 +1348,44 @@ impl Simulation {
         operation: OperationId,
         dispatch: u64,
     ) {
-        let replica = &self.replicas[r];
-        if !replica.up || replica.generation != generation {
-            return;
-        }
-        if replica
-            .collections
-            .get(&operation)
-            .is_some_and(|c| c.dispatch == dispatch && c.redeeming.is_none())
-        {
-            self.finish_reprobe(r, operation);
-        }
-    }
-
-    fn finish_reprobe(&mut self, r: usize, operation: OperationId) {
-        let Some(c) = self.replicas[r].collections.remove(&operation) else {
+        let Some(c) = self
+            .live_collection(r, generation, operation, dispatch)
+            .filter(|c| c.redeeming.is_none())
+        else {
             return;
         };
-        self.cancel_tickets(r, operation, &c);
-        let generation = self.replicas[r].generation;
-        self.engine_hears(
-            (r, generation),
-            Turned::Result(DispatchResult::Tickets {
-                operation,
-                dispatch: c.dispatch,
-                outcome: TicketsOutcome::Reprobe {
-                    refusals: c.refusals,
-                },
-            }),
-        );
+        let outcome = c.wait.reprobe();
+        self.finish_collection(r, operation, outcome);
     }
 
     /// The caller left: a collection not redeeming ends `aborted`.
     pub(crate) fn abort_collection(&mut self, r: usize, operation: OperationId) {
-        let redeeming = self.replicas[r]
+        if self.replicas[r]
             .collections
             .get(&operation)
-            .is_none_or(|c| c.redeeming.is_some());
-        if redeeming {
-            return;
+            .is_some_and(|c| c.redeeming.is_none())
+        {
+            self.finish_collection(r, operation, TicketsOutcome::Aborted);
         }
+    }
+
+    /// Ends a collection: the engine hears how, and the tickets left are cancelled.
+    fn finish_collection(&mut self, r: usize, operation: OperationId, outcome: TicketsOutcome) {
         let Some(c) = self.replicas[r].collections.remove(&operation) else {
             return;
         };
-        self.cancel_tickets(r, operation, &c);
         let generation = self.replicas[r].generation;
         self.engine_hears(
             (r, generation),
             Turned::Result(DispatchResult::Tickets {
                 operation,
                 dispatch: c.dispatch,
-                outcome: TicketsOutcome::Aborted,
+                outcome,
             }),
         );
-    }
-
-    fn cancel_tickets(&mut self, r: usize, operation: OperationId, c: &Collection) {
-        let outstanding: Vec<(NodeKey, WaitTicketId)> = c
-            .tickets
-            .iter()
-            .filter(|t| c.outstanding.contains(&t.parts().node))
-            .map(|t| (t.parts().node.clone(), t.parts().ticket_id))
-            .collect();
-        for (node, ticket) in outstanding {
+        for (node, ticket) in c.wait.close() {
             self.channel_send(r, &node, ChannelMsg::CancelTicket(operation, ticket));
         }
-    }
-
-    /// Ends a collection: redeemed, or every ticket dropped.
-    fn finish_collection(
-        &mut self,
-        r: usize,
-        operation: OperationId,
-        redeemed: Option<(Offer, CallOutcome)>,
-    ) {
-        let Some(c) = self.replicas[r].collections.remove(&operation) else {
-            return;
-        };
-        self.cancel_tickets(r, operation, &c);
-        let outcome = match redeemed {
-            Some((offer, outcome)) => TicketsOutcome::Redeemed {
-                offer: Box::new(offer),
-                outcome,
-                refusals: c.refusals,
-            },
-            None => TicketsOutcome::Dropped {
-                refusals: c.refusals,
-            },
-        };
-        let generation = self.replicas[r].generation;
-        self.engine_hears(
-            (r, generation),
-            Turned::Result(DispatchResult::Tickets {
-                operation,
-                dispatch: c.dispatch,
-                outcome,
-            }),
-        );
     }
 
     /// The node's life, for the report.

@@ -11,12 +11,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_api::models as public;
+use agentrun_cp_placement::planner::Children;
 use agentrun_domain::{IdempotencyKey, PageLimit};
 use agentrun_error::PublicCode;
-use agentrun_identity::{DigestRoute, OperationId, SandboxId, TenantId};
+use agentrun_identity::{DigestRoute, NodeId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::seal::SealKeys;
 use agentrun_internal_api::validate::Validated;
+use agentrun_scheduling::NodeKey;
 use arc_swap::ArcSwap;
 use base64::Engine as _;
 use http::{Method, StatusCode};
@@ -32,7 +34,7 @@ use crate::nodes::{self, NodeAnswer, NodeClient, NodeEntry, NodeTable};
 use crate::owner::{OwnerResolution, Resolved};
 use crate::policy::TenantCaller;
 use crate::store::{StoreClient, encode};
-use crate::targets::{MemoryClass, RestorePlacement, Room, restore_targets};
+use crate::targets::{self, Memory, Restore, Room};
 use crate::tickets::TicketIssue;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1018,10 +1020,10 @@ impl ApiService {
     /// A cell's fork of a running sandbox, or its snapshot (a fork with no children): a durable
     /// operation the admin worker's fork coordinator drives. The operation derives from the tenant,
     /// the sandbox and the key, and stages the fork source's checkpoint, whose ID derives from it;
-    /// a retry with the key replays the operation and places nothing more. Each child ranks the
-    /// parent's node first; with `publish` (a snapshot always) every other admitted node follows,
-    /// so a child the parent's node cannot take restores the published checkpoint elsewhere. A
-    /// `spread` sends each node at most `max_per_node` children first.
+    /// a retry with the key replays the operation and places nothing more. The planner lays the
+    /// children out: they fill the parent's node first, and with `publish` the other nodes that
+    /// can restore the published checkpoint; without it only the parent's node reads it. A child
+    /// no node has room for is refused in the plan, and a fork whose every child is so is refused.
     pub async fn fork(
         &self,
         caller: &TenantCaller,
@@ -1049,17 +1051,14 @@ impl ApiService {
             operation,
             agentrun_identity::ArtifactPurpose::ForkSource,
         );
-        let mut others: Vec<internal::NodeInstanceKey> = self
-            .nodes
-            .view()
-            .nodes()
-            .filter(|node| node.node_id != parent.node_id)
-            .map(|node| internal::NodeInstanceKey {
-                node_id: node.node_id.to_string(),
-                instance_uid: node.instance,
-            })
-            .collect();
-        others.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        let remote_memory = match &request.remote_memory {
+            Some(asked) => same_shape("remote memory", asked)?,
+            None => policy.remote_memory.clone(),
+        };
+        let rootfs = match &request.root {
+            Some(asked) => same_shape("root", asked)?,
+            None => policy.rootfs.clone(),
+        };
         if let Some(spread) = &request.spread
             && !request.publish
             && request.count > spread.max_per_node
@@ -1070,42 +1069,78 @@ impl ApiService {
                 "a spread that needs a second node needs publish",
             ));
         }
-        let children: Vec<internal::InternalOperationChild> = (0..request.count)
-            .map(|slot| {
-                let mut nodes = vec![parent_key.clone()];
-                if request.publish && !others.is_empty() {
-                    let n = others.len();
-                    let start = usize::try_from(slot).unwrap_or(0) % n;
-                    nodes.extend((0..n).map(|i| others[(start + i) % n].clone()));
-                    if let Some(spread) = &request.spread
-                        && spread.max_per_node > 0
-                        && slot >= spread.max_per_node
-                    {
-                        nodes.rotate_left(1);
-                    }
-                }
-                nodes.truncate(8);
-                Ok(internal::InternalOperationChild {
-                    slot,
-                    state: internal::OperationChildState::Pending,
-                    sandbox_id: None,
-                    node_operation_id: None,
-                    nodes,
-                    labels: request.labels.clone(),
-                    remote_memory: match &request.remote_memory {
-                        Some(asked) => same_shape("remote memory", asked)?,
-                        None => policy.remote_memory.clone(),
-                    },
-                    rootfs: match &request.root {
-                        Some(asked) => same_shape("root", asked)?,
-                        None => policy.rootfs.clone(),
-                    },
-                    error: None,
-                    archive_target: policy.archive_target,
-                    replica_period_secs: policy.replica_period_secs,
-                })
+        let laid = if request.count == 0 {
+            Vec::new()
+        } else {
+            let start = Restore {
+                operation,
+                room: Room::of(&record.resources),
+                virt: crate::policy::virt_of(policy),
+                template_ref: &record.template_ref,
+                // A child has its template's mounts, not its parent's.
+                mounts: &[],
+                rootfs: &rootfs,
+                remote_memory: &remote_memory,
+                memory: Some(Memory::of_guest(&record.cpu_template, Some(&parent))),
+            }
+            .start()?
+            .from_holder(parent.node_id.clone());
+            let view = self.nodes.view();
+            let among = |key: &NodeKey| {
+                (request.publish || key.node_id == parent.node_id)
+                    && targets::entry_of(&view, key).is_some()
+            };
+            let children = Children {
+                count: request.count,
+                max_per_node: request.spread.as_ref().map(|spread| spread.max_per_node),
+                relax: request.spread.as_ref().is_some_and(|spread| {
+                    spread.when_unsatisfiable == public::fork_spread::WhenUnsatisfiable::Relax
+                }),
+            };
+            self.create.placer().plan_children(&start, children, &among)
+        };
+        // A retry of a fork that was accepted replays it, whatever room there is now.
+        if request.count > 0
+            && laid.iter().all(Vec::is_empty)
+            && self.store.operation(uuid_of(operation)).await?.is_none()
+        {
+            return Err(targets::no_target(
+                &self.create.placer().node_facts(),
+                crate::policy::virt_of(policy),
+            ));
+        }
+        let children: Vec<internal::InternalOperationChild> = laid
+            .into_iter()
+            .zip(0..)
+            .map(|(nodes, slot)| internal::InternalOperationChild {
+                slot,
+                state: if nodes.is_empty() {
+                    internal::OperationChildState::Rejected
+                } else {
+                    internal::OperationChildState::Pending
+                },
+                sandbox_id: None,
+                node_operation_id: None,
+                error: nodes.is_empty().then(|| internal::InternalError {
+                    code: internal::InternalErrorCode::CapacityUnavailable,
+                    message: "no node had room for the child when the fork was planned".to_owned(),
+                    retryable: true,
+                    ..internal::InternalError::default()
+                }),
+                nodes: nodes
+                    .into_iter()
+                    .map(|key| internal::NodeInstanceKey {
+                        node_id: key.node_id.to_string(),
+                        instance_uid: key.incarnation.uuid(),
+                    })
+                    .collect(),
+                labels: request.labels.clone(),
+                remote_memory: remote_memory.clone(),
+                rootfs: rootfs.clone(),
+                archive_target: policy.archive_target,
+                replica_period_secs: policy.replica_period_secs,
             })
-            .collect::<Result<_>>()?;
+            .collect();
         let plan_digest = format!(
             "sha256:{:x}",
             <sha2::Sha256 as sha2::Digest>::digest(
@@ -1253,9 +1288,8 @@ impl ApiService {
     }
 
     /// An archived resume: the anchor's resume is written before any node restores. The targets
-    /// are the admitted nodes with room for the start, a memory restore's for the larger of its
-    /// paused size and the size it is resized to, ranked by [`restore_targets`]; at most
-    /// [`crate::targets::RESTORE_TARGETS`] are tried. Each attempt
+    /// are the planner's, with room for the start, a memory restore's for the larger of its
+    /// paused size and the size it is resized to. Each attempt
     /// writes `Resume` on the anchor at the archived tenancy plus one, under an attempt operation
     /// derived from the request's and the tenancy, then sends the restore. On ready the anchor is
     /// confirmed (best effort; the admin worker settles a pending one); a target that refuses
@@ -1325,7 +1359,6 @@ impl ApiService {
             ApiError::refused(PublicCode::Internal, "the anchor's tenancy is not a number")
         })?;
         let view = self.nodes.view();
-        let artifact_id = agentrun_identity::ArtifactId::parse(&anchor.artifact_id).ok();
         let reverted: Vec<agentrun_identity::Uuid> = anchor
             .reverted_owner
             .iter()
@@ -1337,35 +1370,33 @@ impl ApiService {
             request.vcpus,
             request.mem_mib,
         );
-        // A start from the disk alone takes a node of any class.
-        let class =
-            (anchor.resume_mode == internal::ResumeMode::MemoryRestore).then(|| MemoryClass {
-                cpu_template: &anchor.restore_spec.cpu_template,
-                restore_format: artifact
-                    .restore_format
-                    .as_ref()
-                    .map(|format| (format.family.as_str(), format.revision)),
-            });
-        let targets = restore_targets(
-            view.nodes().cloned(),
-            &self.create.placer().node_facts(),
-            &RestorePlacement {
-                source: Some(&anchor.source.node_id),
-                excluded: &reverted,
-                artifact: artifact_id.as_ref(),
-                room: Room {
-                    vcpus,
-                    mem_mib,
-                    disk_mib: anchor.restore_spec.resources.disk_mib,
-                },
-                class,
+        let virt = crate::policy::virt_of(&caller.policy);
+        let mut start = Restore {
+            operation: request_operation,
+            room: Room {
+                vcpus,
+                mem_mib,
+                disk_mib: anchor.restore_spec.resources.disk_mib,
             },
-        );
+            virt,
+            template_ref: &anchor.restore_spec.template_ref,
+            mounts: anchor.restore_spec.mounts.as_deref().unwrap_or_default(),
+            rootfs: &resume.rootfs,
+            remote_memory: &resume.remote_memory,
+            // A start from the disk alone takes a node of any class.
+            memory: (anchor.resume_mode == internal::ResumeMode::MemoryRestore)
+                .then(|| Memory::of_checkpoint(&anchor.restore_spec.cpu_template, &artifact)),
+        }
+        .start()?;
+        if let Ok(source) = NodeId::parse(&anchor.source.node_id) {
+            start = start.from_node(source);
+        }
+        let placer = self.create.placer().as_ref();
+        let targets = targets::targets(placer, &view, &start, |node| {
+            !reverted.contains(&node.instance)
+        });
         if targets.is_empty() {
-            return Err(ApiError::refused(
-                PublicCode::CapacityUnavailable,
-                "no admitted node can restore the sandbox",
-            ));
+            return Err(targets::no_target(&placer.node_facts(), virt));
         }
         let mut expect_artifact = anchor.artifact_id.clone();
         let mut last = None;
@@ -1390,6 +1421,8 @@ impl ApiService {
                     replica_of: None,
                 });
             self.anchor_write(sandbox, &command).await?;
+            let node = targets::key_of(&target);
+            placer.start_sent(&start, &node);
             let restore = internal::NodeRestoreRequest {
                 restart_application: request.restart_application,
                 request_id: request_uuid(),
@@ -1431,6 +1464,7 @@ impl ApiService {
                     deadline,
                 )
                 .await;
+            placer.start_answered(&start, &node, targets::said(&answered));
             match answered {
                 Ok(ready) => {
                     let confirm = internal::AnchorCommand::ConfirmAnchorCommand(

@@ -5,14 +5,20 @@
 //! read from the node table's admissions at each dial ([`AdmittedTokens`]). A create it does not
 //! place carries its attempt ledger, so the boundary names every attempt's sandbox.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_cp_placement::client::{Keyring, NodeDialer, NodeTarget};
 use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Reason, Unplaceable};
-pub use agentrun_cp_placement::worker::WarmHeld;
+use agentrun_cp_placement::nodes::NodeList;
+use agentrun_cp_placement::planner::{Children, Start, StartAnswer};
+use agentrun_cp_placement::takes::{Reservation, StockCount, TakeAnswer};
+use agentrun_cp_placement::view::RangeInventory;
 use agentrun_cp_placement::worker::{Membership, PlacementWorker, Strays};
 use agentrun_identity::{InstanceId, OperationId, SandboxId, TenantId};
-use agentrun_scheduling::{NodeKey, NodeSnapshot, TenantTerms};
+use agentrun_scheduling::{NodeKey, StockKey, TenantTerms};
+use parking_lot::Mutex;
 
 use crate::error::{ApiError, Result};
 use crate::nodes::{NodeClient, NodeTable};
@@ -21,8 +27,9 @@ use crate::transport::BoxFuture;
 /// The placement step.
 pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
     /// Queues a create and answers the placed sandbox, or why it was not placed with every node
-    /// an attempt of it went to. Dropping the future cancels the operation.
-    fn place(&self, request: PlaceRequest) -> BoxFuture<'_, Outcome>;
+    /// an attempt of it went to. Past `wait` the create ends, and the answer says whether an
+    /// attempt may have left a sandbox. Dropping the future cancels the operation.
+    fn place(&self, request: PlaceRequest, wait: Duration) -> BoxFuture<'_, Outcome>;
 
     /// Whether the engine can run a round: it turned lately and one admitted node is live.
     fn is_ready(&self) -> bool;
@@ -30,17 +37,64 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
     /// Installs a tenant's fairness terms.
     fn set_terms(&self, tenant: TenantId, terms: TenantTerms) -> Result<()>;
 
-    /// The warm stock of `tenant` the live nodes last reported; none where the step reads no
-    /// facts.
-    fn warm_stock(&self, tenant: TenantId) -> Vec<WarmHeld> {
-        let _ = tenant;
+    /// Reserves one idle sandbox of `key` for the take of `operation`, at the best node that
+    /// holds one and is not among `asked`; none where the step reads no facts. No other take is
+    /// given it, and the replacement of a take goes where the take left the stock short.
+    fn reserve_stock(
+        &self,
+        key: &StockKey,
+        operation: OperationId,
+        asked: &[NodeKey],
+    ) -> Option<Reservation> {
+        let _ = (key, operation, asked);
+        None
+    }
+
+    /// What the node of `reservation` answered.
+    fn take_answered(&self, reservation: Reservation, answer: TakeAnswer) {
+        let _ = (reservation, answer);
+    }
+
+    /// The idle stock of `key` the live nodes last reported.
+    fn stock_count(&self, key: &StockKey) -> StockCount {
+        let _ = key;
+        StockCount::default()
+    }
+
+    /// The live nodes that report any stock of `key`.
+    fn stock_nodes(&self, key: &StockKey) -> Vec<NodeKey> {
+        let _ = key;
         Vec::new()
     }
 
-    /// Counts one sandbox taken of `held`, stock of `tenant` the step answered, until its node
-    /// reports it gone: the replacement of a take goes where the take left the stock short.
-    fn stock_taken(&self, tenant: TenantId, held: &WarmHeld) {
-        let _ = (tenant, held);
+    /// The nodes `start` is tried on, best first, of those `among` admits; none where the step
+    /// reads no facts. Its room at the first is held until [`Placer::start_answered`] says what
+    /// became of it, or the node's report shows it.
+    fn plan_start(&self, start: &Start, among: &dyn Fn(&NodeKey) -> bool) -> Vec<NodeKey> {
+        let _ = (start, among);
+        Vec::new()
+    }
+
+    /// The nodes each child of a fork is tried on, best first, of those `among` admits; none for
+    /// a child that fits nowhere.
+    fn plan_children(
+        &self,
+        start: &Start,
+        children: Children,
+        among: &dyn Fn(&NodeKey) -> bool,
+    ) -> Vec<Vec<NodeKey>> {
+        let _ = (start, among);
+        (0..children.count).map(|_| Vec::new()).collect()
+    }
+
+    /// `start` is sent to `node`: its room there is held as the plan's first is.
+    fn start_sent(&self, start: &Start, node: &NodeKey) {
+        let _ = (start, node);
+    }
+
+    /// What became of `start` at `node`.
+    fn start_answered(&self, start: &Start, node: &NodeKey, answer: StartAnswer) {
+        let _ = (start, node, answer);
     }
 
     /// Whether the operator's drain of `node` holds, as its live fact stream last stated; none
@@ -52,14 +106,14 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
 
     /// The facts of each node the step's view holds (liveness, free room, origins, holdings);
     /// none where the step reads no facts.
-    fn node_facts(&self) -> Vec<Arc<NodeSnapshot>> {
-        Vec::new()
+    fn node_facts(&self) -> NodeList {
+        NodeList::default()
     }
 
     /// The provider inventory each node the step's view holds last stated; none where the step
     /// reads no facts.
-    fn range_inventories(&self) -> Vec<agentrun_cp_placement::view::RangeInventory> {
-        Vec::new()
+    fn range_inventories(&self) -> Arc<[Arc<RangeInventory>]> {
+        Arc::from([])
     }
 }
 
@@ -84,32 +138,66 @@ impl<D: NodeDialer> WorkerPlacer<D> {
 }
 
 impl<D: NodeDialer> Placer for WorkerPlacer<D> {
-    fn place(&self, request: PlaceRequest) -> BoxFuture<'_, Outcome> {
+    fn place(&self, request: PlaceRequest, wait: Duration) -> BoxFuture<'_, Outcome> {
         // The worker's answer carries its attempt ledger: a failed create names each attempt.
-        Box::pin(self.worker.place(request))
+        Box::pin(self.worker.place_within(request, wait))
     }
 
     fn is_ready(&self) -> bool {
         self.worker.is_ready()
     }
 
-    fn warm_stock(&self, tenant: TenantId) -> Vec<WarmHeld> {
-        self.worker.warm_stock(tenant)
+    fn reserve_stock(
+        &self,
+        key: &StockKey,
+        operation: OperationId,
+        asked: &[NodeKey],
+    ) -> Option<Reservation> {
+        self.worker.reserve_stock(key, operation, asked)
     }
 
-    fn stock_taken(&self, tenant: TenantId, held: &WarmHeld) {
-        self.worker.stock_taken(tenant, held);
+    fn take_answered(&self, reservation: Reservation, answer: TakeAnswer) {
+        self.worker.take_answered(reservation, answer);
+    }
+
+    fn stock_count(&self, key: &StockKey) -> StockCount {
+        self.worker.stock_count(key)
+    }
+
+    fn stock_nodes(&self, key: &StockKey) -> Vec<NodeKey> {
+        self.worker.stock_nodes(key)
+    }
+
+    fn plan_start(&self, start: &Start, among: &dyn Fn(&NodeKey) -> bool) -> Vec<NodeKey> {
+        self.worker.plan_start(start, among)
+    }
+
+    fn plan_children(
+        &self,
+        start: &Start,
+        children: Children,
+        among: &dyn Fn(&NodeKey) -> bool,
+    ) -> Vec<Vec<NodeKey>> {
+        self.worker.plan_children(start, children, among)
+    }
+
+    fn start_sent(&self, start: &Start, node: &NodeKey) {
+        self.worker.start_sent(start, node);
+    }
+
+    fn start_answered(&self, start: &Start, node: &NodeKey, answer: StartAnswer) {
+        self.worker.start_answered(start, node, answer);
     }
 
     fn operator_drain(&self, node: &NodeKey) -> Option<bool> {
         self.worker.operator_drain(node)
     }
 
-    fn node_facts(&self) -> Vec<Arc<NodeSnapshot>> {
+    fn node_facts(&self) -> NodeList {
         self.worker.node_facts()
     }
 
-    fn range_inventories(&self) -> Vec<agentrun_cp_placement::view::RangeInventory> {
+    fn range_inventories(&self) -> Arc<[Arc<RangeInventory>]> {
         self.worker.range_inventories()
     }
 
@@ -129,7 +217,7 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
 pub struct NoPlacement;
 
 impl Placer for NoPlacement {
-    fn place(&self, _request: PlaceRequest) -> BoxFuture<'_, Outcome> {
+    fn place(&self, _request: PlaceRequest, _wait: Duration) -> BoxFuture<'_, Outcome> {
         Box::pin(async {
             Err(Unplaceable::before_any_attempt(Reason::Unplaced(
                 agentrun_scheduling::Unplaced::NoCapacity,
@@ -147,18 +235,62 @@ impl Placer for NoPlacement {
 }
 
 /// The stray reaper: a ready sandbox an operation went on without (its caller left, or another
-/// attempt answered first) is killed at its node. Each kill is a task of its own that asks
-/// again with a backoff until the node answers, and gives up where the incarnation is no longer
-/// admitted, since its runs died with it.
+/// attempt answered first) is killed at its node. A kill is asked again with a backoff until the
+/// node answers, and given up where the incarnation is no longer admitted, since its runs died
+/// with it. A bounded number of kills runs at once, the oldest strays first; past a bounded
+/// backlog the oldest is left to its TTL.
 #[derive(Debug)]
 pub struct StrayReaper {
     nodes: Arc<NodeTable>,
     client: Arc<NodeClient>,
     runtime: tokio::runtime::Handle,
+    backlog: Arc<Mutex<Backlog>>,
 }
 
 /// How many times a stray's kill is asked before it is left to its TTL.
 pub const STRAY_KILL_ATTEMPTS: u32 = 8;
+
+/// The kills that run at once: a node that answers none holds its own strays and few others'.
+const KILLS_AT_ONCE: usize = 256;
+
+/// The strays that wait for a kill.
+const STRAYS_WAITING: usize = 4_096;
+
+/// A sandbox to kill.
+#[derive(Debug)]
+struct Stray {
+    node: NodeKey,
+    operation: OperationId,
+    sandbox: SandboxId,
+}
+
+/// The strays that wait, oldest first, and the tasks that kill them.
+#[derive(Debug, Default)]
+struct Backlog {
+    waiting: VecDeque<Stray>,
+    killing: usize,
+}
+
+impl Backlog {
+    /// Files a stray: whether a task is to be started for the backlog, and the stray it leaves
+    /// to its TTL where it is full.
+    fn push(&mut self, stray: Stray) -> (bool, Option<Stray>) {
+        let left = (self.waiting.len() >= STRAYS_WAITING)
+            .then(|| self.waiting.pop_front())
+            .flatten();
+        self.waiting.push_back(stray);
+        let start = self.killing < KILLS_AT_ONCE;
+        self.killing += usize::from(start);
+        (start, left)
+    }
+
+    /// The next stray of a task that finished its last; the task ends where there is none.
+    fn next(&mut self) -> Option<Stray> {
+        let next = self.waiting.pop_front();
+        self.killing -= usize::from(next.is_none());
+        next
+    }
+}
 
 impl StrayReaper {
     /// The reaper over the node table and its control client, spawning on the current runtime.
@@ -169,6 +301,7 @@ impl StrayReaper {
             nodes,
             client,
             runtime,
+            backlog: Arc::default(),
         })
     }
 
@@ -180,7 +313,7 @@ impl StrayReaper {
         node: &NodeKey,
         operation: OperationId,
         sandbox: SandboxId,
-        backoff: std::time::Duration,
+        backoff: Duration,
     ) -> bool {
         let instance = node.incarnation.uuid();
         let Ok(key) = agentrun_domain::IdempotencyKey::parse(&format!("stray-{operation}")) else {
@@ -240,7 +373,7 @@ impl StrayReaper {
                 }
             }
             tokio::time::sleep(wait).await;
-            wait = (wait * 2).min(std::time::Duration::from_secs(2));
+            wait = (wait * 2).min(Duration::from_secs(2));
         }
         false
     }
@@ -249,19 +382,41 @@ impl StrayReaper {
 impl Strays for StrayReaper {
     fn stray(&self, node: &NodeKey, operation: OperationId, sandbox: SandboxId) {
         tracing::info!(%node, %operation, %sandbox, "a stray sandbox to kill");
+        let (start, left) = self.backlog.lock().push(Stray {
+            node: node.clone(),
+            operation,
+            sandbox,
+        });
+        if let Some(Stray {
+            node,
+            operation,
+            sandbox,
+        }) = left
+        {
+            tracing::warn!(%node, %operation, %sandbox, "too many strays wait: this one is left to its TTL");
+        }
+        if !start {
+            return;
+        }
         let nodes = Arc::clone(&self.nodes);
         let client = Arc::clone(&self.client);
-        let node = node.clone();
+        let backlog = Arc::clone(&self.backlog);
         self.runtime.spawn(async move {
-            let _ = StrayReaper::kill(
-                &nodes,
-                &client,
-                &node,
-                operation,
-                sandbox,
-                std::time::Duration::from_millis(200),
-            )
-            .await;
+            loop {
+                let next = backlog.lock().next();
+                let Some(stray) = next else {
+                    return;
+                };
+                let _ = StrayReaper::kill(
+                    &nodes,
+                    &client,
+                    &stray.node,
+                    stray.operation,
+                    stray.sandbox,
+                    Duration::from_millis(200),
+                )
+                .await;
+            }
         });
     }
 }

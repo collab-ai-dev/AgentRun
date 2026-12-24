@@ -161,6 +161,13 @@ pub fn try_create(
     operation: OperationId,
 ) -> Result<wire::TryCreateRequest> {
     let startup = checkpoint.startup()?;
+    let resources = resource_entries(args.vcpus, args.mem_mib, startup.disk_mib.max(1));
+    let names = resources.iter().map(|entry| entry.name.as_str());
+    let meanings = agentrun_scheduling::standard_meanings(names)
+        .map_err(|error| error::node("a placed create's resources", error))?
+        .iter()
+        .map(agentrun_placement_wire::convert::wire_meaning)
+        .collect();
     Ok(wire::TryCreateRequest {
         version: Some(agentrun_placement_wire::PLACEMENT),
         operation_id: operation.to_string(),
@@ -169,11 +176,9 @@ pub fn try_create(
         generation: 1,
         not_after_unix_ms: 0,
         domain_id: target.domain.clone(),
-        resource_request: Some(ResourceVector {
-            entries: resource_entries(args.vcpus, args.mem_mib, startup.disk_mib.max(1)),
-        }),
+        resource_request: Some(ResourceVector { entries: resources }),
         workload: workload(args, template, checkpoint)?,
-        meanings: Vec::new(),
+        meanings,
         constraints: None,
         scheduler_instance_id: target.scheduler.clone(),
         budget_ms: budget_ms(args),

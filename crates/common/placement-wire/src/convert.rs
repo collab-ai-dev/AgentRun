@@ -8,14 +8,15 @@ use agentrun_fact_wire::convert::{
     memory_backend_name, root_realization_name, wire_memory_backend, wire_resource_vector,
     wire_root_realization,
 };
+use agentrun_fact_wire::limits;
 use agentrun_fact_wire::node::v1 as facts;
 use agentrun_identity::{
     ArtifactId, InstanceId, NodeId, OfferId, OperationId, SandboxId, TemplateVersion, TenantId,
 };
 use agentrun_scheduling::{
     AdmissionGeneration, FailureClass, MountDemand, NodeErrorCode, NodeKey, PlacementConstraints,
-    RejectionCode, RejectionPhase, ResourceMeaning, ResourceName, Subject, TicketTerminalReason,
-    VirtRequirement, WaitTicket,
+    RejectionCode, RejectionPhase, ResourceMeaning, ResourceName, RestoreFormat, Subject,
+    TicketTerminalReason, VirtRequirement, WaitTicket,
 };
 use snafu::ResultExt;
 
@@ -74,6 +75,11 @@ pub fn constraints(wire: Option<&wire::PlacementConstraints>) -> Result<Placemen
     let Some(wire) = wire else {
         return Ok(PlacementConstraints::default());
     };
+    if wire.required_capabilities.len() > limits::CAPABILITIES
+        || wire.mounts.len() > limits::MOUNT_PROVIDERS
+    {
+        return malformed("placement constraints", "more than a create may ask for");
+    }
     let pinned_node = if wire.pinned_node_id.is_empty() {
         None
     } else {
@@ -103,10 +109,12 @@ pub fn constraints(wire: Option<&wire::PlacementConstraints>) -> Result<Placemen
         required_capabilities: wire.required_capabilities.clone(),
         pinned_node,
         cpu_template: optional(&wire.cpu_template),
-        restore_format: wire
-            .restore_format
-            .as_ref()
-            .and_then(|format| optional(&format.family)),
+        restore_format: wire.restore_format.as_ref().and_then(|format| {
+            optional(&format.family).map(|family| RestoreFormat {
+                family,
+                revision: format.revision,
+            })
+        }),
         template,
         origin: optional(&wire.origin),
         memory_backends: wire
@@ -138,8 +146,8 @@ pub fn constraints(wire: Option<&wire::PlacementConstraints>) -> Result<Placemen
     constraints.normalize().context(SchedulingSnafu)
 }
 
-/// Placement constraints for the wire. A restore format names its family; any revision of it
-/// is read.
+/// Placement constraints for the wire. A restore format names its family and the revision a
+/// node must read at least.
 pub fn wire_constraints(constraints: &PlacementConstraints) -> Result<wire::PlacementConstraints> {
     Ok(wire::PlacementConstraints {
         required_capabilities: constraints.required_capabilities.clone(),
@@ -152,9 +160,9 @@ pub fn wire_constraints(constraints: &PlacementConstraints) -> Result<wire::Plac
         restore_format: constraints
             .restore_format
             .as_ref()
-            .map(|family| facts::RestoreFormat {
-                family: family.clone(),
-                revision: 0,
+            .map(|format| facts::RestoreFormat {
+                family: format.family.clone(),
+                revision: format.revision,
             }),
         template: constraints
             .template
@@ -348,7 +356,7 @@ pub fn rejection(wire: &wire::Rejection, phase: RejectionPhase) -> NodeRejection
 }
 
 /// A node's sandbox, accepted for a create.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Accepted {
     /// The node's operation.
     pub node_operation: String,
@@ -358,6 +366,18 @@ pub struct Accepted {
     pub sandbox: SandboxId,
     /// The node's sandbox record as JSON; present when ready.
     pub record: Vec<u8>,
+}
+
+/// The record holds what the tenant wrote, its labels among it: only its length is printed.
+impl std::fmt::Debug for Accepted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Accepted")
+            .field("node_operation", &self.node_operation)
+            .field("capacity_revision", &self.capacity_revision)
+            .field("sandbox", &self.sandbox)
+            .field("record_bytes", &self.record.len())
+            .finish()
+    }
 }
 
 /// A node's answer to a create.

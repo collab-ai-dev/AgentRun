@@ -5,16 +5,11 @@
 
 mod support;
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use agentrun_cp_placement::planner::StartAnswer;
 use agentrun_identity::SandboxId;
-use agentrun_scheduling::{
-    DISK, DomainId, MEMORY, NATIVE_NETWORK_SLOTS, NodeSnapshot, PressureLevel, ResourceVector,
-    SANDBOX, VCPU,
-};
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
 use support::*;
@@ -73,47 +68,6 @@ async fn holds(node: &FakeNode, count: usize) {
         node.node_id,
         node.inbound.lock().len()
     );
-}
-
-/// What the placement step states of `node`, with `disk_mib` of its disk free.
-fn stated(node: &FakeNode, disk_mib: u64) -> Arc<NodeSnapshot> {
-    let vector = |disk_mib: u64| {
-        ResourceVector::of(&[
-            (SANDBOX, 100),
-            (NATIVE_NETWORK_SLOTS, 100),
-            (VCPU, 16_000),
-            (MEMORY, 64 << 30),
-            (DISK, disk_mib << 20),
-        ])
-        .unwrap()
-    };
-    Arc::new(NodeSnapshot {
-        key: node.key(),
-        domain: DomainId::default_domain(),
-        kind: None,
-        placeable: true,
-        capabilities: Vec::new(),
-        cpu_templates: Vec::new(),
-        restore_formats: Vec::new(),
-        origins: Vec::new(),
-        memory_backends: Vec::new(),
-        withdrawn_memory_backends: Vec::new(),
-        root_realizations: Vec::new(),
-        withdrawn_root_realizations: Vec::new(),
-        agent_wire_majors: Vec::new(),
-        mounts: Vec::new(),
-        catalog: Vec::new(),
-        allocatable: vector(1 << 20),
-        free: vector(disk_mib),
-        pressure: PressureLevel::Normal,
-        traffic_degraded: false,
-        holdings: None,
-        holdings_revision: 1,
-        images: BTreeMap::new(),
-        capacity_revision: 1,
-        host_memory: None,
-        warm_stock: BTreeMap::new(),
-    })
 }
 
 #[tokio::test]
@@ -186,6 +140,9 @@ async fn a_full_node_is_asked_only_where_the_migrator_names_it() {
     let placed = migrate(&cell, &sandbox, "one", None).await;
     assert_eq!(placed["target_node_id"], "nodeb");
     holds(target, 1).await;
+    // The placement step was told of the room it asked and of the answer.
+    let asked = cell.placer.starts.lock().clone();
+    assert_eq!(asked, [(target.key(), Some(StartAnswer::Started))]);
 }
 
 /// Whether the source was sent the handoff's pause: the node ran it.

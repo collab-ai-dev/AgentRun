@@ -25,9 +25,7 @@ use crate::auth::Credentials;
 use crate::boundary::BODY_LIMIT;
 use crate::control::ControlVerbs;
 use crate::error::{NodeApiError, NotServingSnafu, Result, StoreSnafu};
-use crate::facts::{
-    CatalogIndex, FactStreamServer, Published, RosterFeed, StatePublisher, StateSnapshot,
-};
+use crate::facts::{CatalogIndex, FactStreamServer, RosterFeed, StatePublisher};
 use crate::placement::{PlacementServer, PlacementState};
 use crate::public::PublicRoutes;
 use crate::record::Owner;
@@ -44,7 +42,7 @@ pub(crate) struct Shared<D: Driver + 'static> {
     pub(crate) roster: Arc<RosterFeed>,
     pub(crate) publisher: StatePublisher,
     pub(crate) placement: PlacementState,
-    pub(crate) actor: Arc<agentrun_node::PlacementActor<D>>,
+    pub(crate) actor: Arc<agentrun_node::PlacementActor<Engine<D>>>,
     pub(crate) streams: Arc<AtomicUsize>,
     pub(crate) inventory_revision: u64,
     /// The inventory's moves within the process, as the remote process starts or stops serving.
@@ -61,8 +59,6 @@ pub(crate) struct Shared<D: Driver + 'static> {
     pub(crate) templates: Arc<crate::distribution::PushedTemplates>,
     /// The owner of the pushed tools, kernels and toolkit images.
     pub(crate) tools: Arc<crate::tools_push::PushedTools>,
-    /// Counts the asks for a report at once, which every fact stream follows.
-    pub(crate) reports_asked: tokio::sync::watch::Sender<u64>,
 }
 
 impl<D: Driver + 'static> Shared<D> {
@@ -76,14 +72,6 @@ impl<D: Driver + 'static> Shared<D> {
         self.engine.lanes().run(lane, move || call(&engine)).await?
     }
 
-    /// Reports the node's state at once on every stream that carries it, so a change the cell
-    /// places by (a drain held or ended) is not left to the next beat.
-    pub(crate) fn report_now(&self) {
-        self.placement.report_now();
-        self.reports_asked
-            .send_modify(|asked| *asked = asked.wrapping_add(1));
-    }
-
     /// Refuses every call while the engine takes inventory.
     pub(crate) fn serving(&self) -> Result<()> {
         match self.engine.phase() {
@@ -93,11 +81,9 @@ impl<D: Driver + 'static> Shared<D> {
         }
     }
 
-    /// The node's state now, published.
-    pub(crate) async fn published(&self) -> Result<Published> {
-        let catalog = Arc::clone(&self.catalog);
-        let sources = crate::facts::ReportSources {
-            actor: Some(Arc::clone(&self.actor)),
+    /// What the node's vitals are read from.
+    pub(crate) fn report_sources(&self) -> crate::facts::ReportSources {
+        crate::facts::ReportSources {
             mount_plane: self.settings.mount_plane.clone(),
             holdings: self.settings.templates.clone(),
             startups: Some(Arc::clone(&self.startups)),
@@ -106,13 +92,7 @@ impl<D: Driver + 'static> Shared<D> {
                 .range_inventory
                 .clone()
                 .map(|source| (source, self.settings.peer_endpoint.clone())),
-        };
-        let snapshot = self
-            .run(LaneKind::Reads, move |engine| {
-                StateSnapshot::read_with(engine, &catalog, &sources)
-            })
-            .await?;
-        Ok(self.publisher.publish(snapshot))
+        }
     }
 
     /// The node's inventory, stating what the remote process serves now.
@@ -131,16 +111,6 @@ impl<D: Driver + 'static> Shared<D> {
             self.inventory_moves.at(self.inventory_revision, serves),
             serves,
         )
-    }
-
-    /// The inventory where it moved past `sent`, the revision a stream sent last: a stream
-    /// sends it again at its beat. None where it stands where it was.
-    pub(crate) async fn inventory_moved(&self, sent: u64) -> Result<Option<facts::NodeInventory>> {
-        if !crate::facts::inventory::states_remote(&self.settings) {
-            return Ok(None);
-        }
-        let inventory = self.inventory().await?;
-        Ok((inventory.inventory_revision > sent).then_some(inventory))
     }
 }
 
@@ -247,7 +217,7 @@ impl<D: Driver + 'static> NodeApi<D> {
             engine.clone(),
             agentrun_node::ActorSettings {
                 offers_per_turn: settings.placement.workers.clamp(1, 16),
-                ..agentrun_node::ActorSettings::default()
+                ..settings.placement.queue
             },
         ));
         Ok(NodeApi {
@@ -258,9 +228,9 @@ impl<D: Driver + 'static> NodeApi<D> {
                 credentials,
                 tickets,
                 owner,
+                publisher: StatePublisher::new(Arc::clone(&catalog)),
                 catalog,
                 roster,
-                publisher: StatePublisher::default(),
                 placement,
                 streams: Arc::new(AtomicUsize::new(0)),
                 inventory_revision,
@@ -271,7 +241,6 @@ impl<D: Driver + 'static> NodeApi<D> {
                 startups: crate::startups::PushedStartups::new(),
                 templates: crate::distribution::PushedTemplates::new(),
                 tools: crate::tools_push::PushedTools::new(),
-                reports_asked: tokio::sync::watch::Sender::new(0),
             }),
         })
     }
@@ -304,7 +273,7 @@ impl<D: Driver + 'static> NodeApi<D> {
     }
 
     /// The engine's placement actor, which the placement channel drives.
-    pub fn placement_actor(&self) -> &Arc<agentrun_node::PlacementActor<D>> {
+    pub fn placement_actor(&self) -> &Arc<agentrun_node::PlacementActor<Engine<D>>> {
         &self.shared.actor
     }
 

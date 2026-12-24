@@ -30,6 +30,9 @@ pub struct PlacementBounds {
     /// `node.placement.event_capacity`: the events a channel's frames queue holds beside one
     /// place for each create the node can have in flight.
     pub event_capacity: usize,
+    /// The bounds of the wait queue: `node.placement`'s tickets, live offers and scheduling
+    /// classes. The offers of a turn follow the workers.
+    pub queue: agentrun_node::ActorSettings,
 }
 
 impl Default for PlacementBounds {
@@ -38,6 +41,7 @@ impl Default for PlacementBounds {
             workers: 32,
             worker_queue_capacity: 256,
             event_capacity: 1_024,
+            queue: agentrun_node::ActorSettings::default(),
         }
     }
 }
@@ -230,7 +234,7 @@ impl Default for NodeApiSettings {
             agent_wires: vec!["1.0".to_owned()],
             cpu_template: String::new(),
             host: HostFacts::default(),
-            beat_interval: Duration::from_secs(5),
+            beat_interval: agentrun_domain::NODE_BEAT,
             fact_streams: 64,
             placement: PlacementBounds::default(),
             opening_wait: Duration::from_secs(10),

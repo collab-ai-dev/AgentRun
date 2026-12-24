@@ -15918,11 +15918,6 @@ fn check_node_take_outcome(v: &Value, at: &At<'_>) -> R {
 fn check_node_take_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "request_id"), at, "missing field request_id")?;
-    refuse(
-        missing(v, "expected_instance"),
-        at,
-        "missing field expected_instance",
-    )?;
     refuse(missing(v, "operation_id"), at, "missing field operation_id")?;
     refuse(missing(v, "tenant_id"), at, "missing field tenant_id")?;
     refuse(missing(v, "key"), at, "missing field key")?;

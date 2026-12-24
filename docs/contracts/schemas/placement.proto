@@ -179,6 +179,7 @@ message TakeWarmRequest {
   // The take: canonical JSON of schemas/node-control.yaml NodeTake, carried byte for byte.
   bytes take = 5;
   string sandbox_id = 6;             // an offered warm sandbox, or empty for any idle stock of the key
+  uint64 budget_ms = 7;              // what the caller has left as the take is sent; 0: the budget the take names
 }
 
 message QueryOperationRequest {
@@ -260,6 +261,7 @@ message Rejection {
   RejectionSubject subject = 5;       // optional
   uint64 holdings_revision = 6;
   uint64 retry_after_ms = 7;          // node_busy only
+  string ticket_id = 8;               // a refused ticket's; empty for the refusal of a create
 }
 
 message RejectionSubject {

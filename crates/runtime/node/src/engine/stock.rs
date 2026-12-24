@@ -5,9 +5,10 @@
 
 use agentrun_identity::{OperationId, SandboxId, TenantId};
 use agentrun_launch::{Charge, Resource};
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use parking_lot::Mutex;
 
+use crate::engine::Moves;
 use crate::metrics::NoWarmReason;
 
 /// What claims a sandbox of stock: it is not idle while claimed.
@@ -81,8 +82,8 @@ struct Inner {
     order: AHashMap<(TenantId, String), Vec<SandboxId>>,
     /// Builds in flight, with their key and charge.
     building: AHashMap<SandboxId, (TenantId, String, Charge)>,
-    /// Takes in flight.
-    takes: AHashSet<OperationId>,
+    /// Takes in flight, each with the sandbox it picked.
+    takes: AHashMap<OperationId, Option<SandboxId>>,
     /// Ready offers' holds.
     offers: AHashMap<OperationId, SandboxId>,
     takes_total: u64,
@@ -123,6 +124,10 @@ impl Inner {
 #[derive(Debug, Default)]
 pub struct WarmStock {
     inner: Mutex<Inner>,
+    /// Told of each change of what the index counts.
+    moves: Moves,
+    /// Rises with each such change.
+    version: std::sync::atomic::AtomicU64,
 }
 
 /// A take in flight; dropping it ends the take.
@@ -147,7 +152,10 @@ pub(crate) struct BuildGuard<'a> {
 
 impl Drop for BuildGuard<'_> {
     fn drop(&mut self) {
-        self.stock.inner.lock().building.remove(&self.sandbox);
+        let built = self.stock.inner.lock().building.remove(&self.sandbox);
+        if built.is_some() {
+            self.stock.moved();
+        }
     }
 }
 
@@ -155,6 +163,26 @@ impl WarmStock {
     /// An empty index.
     pub fn new() -> Self {
         WarmStock::default()
+    }
+
+    /// An empty index that tells `moves` of each change of its counts.
+    pub(crate) fn telling(moves: Moves) -> Self {
+        WarmStock {
+            inner: Mutex::default(),
+            moves,
+            version: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The number of the counts: they stand as they were read while it does.
+    pub fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn moved(&self) {
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.moves.note();
     }
 
     /// Reserves room for a build of `sandbox` under the warm ceiling: idle and building stock,
@@ -185,6 +213,8 @@ impl WarmStock {
         inner
             .building
             .insert(sandbox, (tenant, key.to_owned(), charge));
+        drop(inner);
+        self.moved();
         Some(BuildGuard {
             stock: self,
             sandbox,
@@ -250,19 +280,25 @@ impl WarmStock {
         let order = inner.order.entry((tenant, key.to_owned())).or_default();
         order.push(sandbox);
         order.sort_by_key(|held| (ready.get(held).copied().unwrap_or(i64::MAX), *held));
+        drop(inner);
+        self.moved();
     }
 
     /// Removes a sandbox from the index: taken, ended or destroyed.
     pub(crate) fn remove(&self, sandbox: &SandboxId) {
-        self.inner.lock().remove(sandbox);
+        let removed = self.inner.lock().remove(sandbox);
+        if removed.is_some() {
+            self.moved();
+        }
     }
 
     /// Marks a take's operation running. A second delivery in flight is refused.
     pub(crate) fn begin_take(&self, operation: OperationId) -> Option<TakeGuard<'_>> {
         let mut inner = self.inner.lock();
-        if !inner.takes.insert(operation) {
+        if inner.takes.contains_key(&operation) {
             return None;
         }
+        inner.takes.insert(operation, None);
         inner.takes_total += 1;
         if inner.takes.len() > inner.takes_peak {
             inner.takes_peak = inner.takes.len();
@@ -326,6 +362,11 @@ impl WarmStock {
             if let Some(held) = entry.held_for.take() {
                 inner.offers.remove(&held);
             }
+            if let Some(picked) = inner.takes.get_mut(&operation) {
+                *picked = Some(sandbox);
+            }
+            drop(inner);
+            self.moved();
             return Pick::Taken(sandbox);
         }
         if probed && only.is_none() {
@@ -341,8 +382,13 @@ impl WarmStock {
 
     /// Gives a taken or claimed sandbox back to idle.
     pub(crate) fn unclaim(&self, sandbox: &SandboxId) {
-        if let Some(entry) = self.inner.lock().entries.get_mut(sandbox) {
-            entry.claim = None;
+        let claimed = match self.inner.lock().entries.get_mut(sandbox) {
+            Some(entry) => entry.claim.take(),
+            None => None,
+        };
+        // A probe's stock is counted as idle all along.
+        if claimed.is_some_and(|claim| claim != StockClaim::Probe) {
+            self.moved();
         }
     }
 
@@ -392,6 +438,8 @@ impl WarmStock {
             if entry.claim.is_none() && entry.held_for.is_none() && !entry.frozen {
                 entry.held_for = Some(operation);
                 inner.offers.insert(operation, sandbox);
+                drop(inner);
+                self.moved();
                 return Some(sandbox);
             }
         }
@@ -405,6 +453,8 @@ impl WarmStock {
         if let Some(entry) = inner.entries.get_mut(&sandbox) {
             entry.held_for = None;
         }
+        drop(inner);
+        self.moved();
         Some(sandbox)
     }
 
@@ -479,6 +529,11 @@ impl WarmStock {
         let mut counts: Vec<_> = counts.into_iter().collect();
         counts.sort_by(|a, b| a.0.cmp(&b.0));
         counts
+    }
+
+    /// Whether a take of `operation` runs, and the sandbox it picked last.
+    pub fn taking(&self, operation: &OperationId) -> Option<Option<SandboxId>> {
+        self.inner.lock().takes.get(operation).copied()
     }
 
     /// The takes in flight now.

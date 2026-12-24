@@ -1,0 +1,227 @@
+//! The door of the engine: what a caller touches. A create is let in, its caller waits here, and
+//! the engine takes what came in at its next turn. Every lock is held for one insert or one
+//! read, so a caller never waits for a round, nor a round for a caller.
+//!
+//! A tenant's limits are read against the load the engine last told, with what came in since.
+//! The engine reads them again when it queues the create, so a count that is a turn old lets
+//! nothing through that does not fit.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use agentrun_identity::{OperationId, TenantId};
+use agentrun_scheduling::{EnqueueRefusal, TenantLoad, TenantTerms, Unplaced};
+use ahash::{AHashMap, RandomState};
+use crossbeam_utils::CachePadded;
+use parking_lot::Mutex;
+use tokio::sync::{Notify, oneshot};
+
+use crate::create::Create;
+use crate::engine::{Outcome, Reason};
+
+/// The parts the callers are kept in: a table that grows stalls one part of it.
+const PARTS: usize = 64;
+
+/// How a caller left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Left {
+    /// It stopped waiting.
+    Cancelled,
+    /// Its time ended, and it waits to hear what its create left.
+    Expired,
+}
+
+#[derive(Debug)]
+struct Caller {
+    waiter: Option<oneshot::Sender<Outcome>>,
+    left: bool,
+}
+
+/// What came in since the engine last took it.
+#[derive(Debug, Default)]
+pub(crate) struct CameIn {
+    /// Terms installed, in order.
+    pub(crate) terms: Vec<(TenantId, TenantTerms)>,
+    /// Creates let in, in order.
+    pub(crate) creates: Vec<Arc<Create>>,
+    /// Callers that left. The create of each is among `creates`, or was before.
+    pub(crate) left: Vec<(OperationId, Left)>,
+}
+
+#[derive(Debug, Default)]
+struct Desk {
+    came_in: CameIn,
+    terms: AHashMap<TenantId, TenantTerms>,
+    /// The load of each tenant that has one, as the engine last told.
+    loads: AHashMap<TenantId, TenantLoad>,
+    /// How many creates of each tenant came in since the engine last took them.
+    waiting: AHashMap<TenantId, u32>,
+    /// How many it took and has not told of.
+    taken: AHashMap<TenantId, u32>,
+}
+
+/// The door.
+#[derive(Debug)]
+pub(crate) struct Door {
+    callers: Vec<CachePadded<Mutex<AHashMap<OperationId, Caller>>>>,
+    hasher: RandomState,
+    desk: Mutex<Desk>,
+    /// A create came in.
+    pub(crate) arrival: Notify,
+    /// A caller left.
+    pub(crate) leaving: Notify,
+    closed: AtomicBool,
+}
+
+impl Door {
+    pub(crate) fn new() -> Self {
+        Door {
+            callers: (0..PARTS).map(|_| CachePadded::default()).collect(),
+            hasher: RandomState::new(),
+            desk: Mutex::default(),
+            arrival: Notify::new(),
+            leaving: Notify::new(),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn part(&self, operation: OperationId) -> &Mutex<AHashMap<OperationId, Caller>> {
+        let hash = self.hasher.hash_one(operation);
+        &self.callers[usize::try_from(hash % PARTS as u64).unwrap_or(0)]
+    }
+
+    /// Lets `create` in, or refuses it with nothing changed; the caller waits on the answer.
+    pub(crate) fn submit(&self, create: Create) -> Result<oneshot::Receiver<Outcome>, Reason> {
+        let (operation, tenant) = (create.operation, create.tenant);
+        let (sender, receiver) = oneshot::channel();
+        {
+            // The caller enters with its operation: a second submission of the operation is
+            // refused before it can touch the first one's.
+            let mut callers = self.part(operation).lock();
+            if self.closed.load(Ordering::Acquire) {
+                // Nothing would ever take it. Another replica may.
+                return Err(Reason::Unplaced(Unplaced::NoCapacity));
+            }
+            if callers.contains_key(&operation) {
+                return Err(Reason::Duplicate);
+            }
+            let mut desk = self.desk.lock();
+            desk.admits(tenant)?;
+            *desk.waiting.entry(tenant).or_insert(0) += 1;
+            desk.came_in.creates.push(Arc::new(create));
+            drop(desk);
+            callers.insert(
+                operation,
+                Caller {
+                    waiter: Some(sender),
+                    left: false,
+                },
+            );
+        }
+        self.arrival.notify_one();
+        Ok(receiver)
+    }
+
+    /// The caller of `operation` left.
+    pub(crate) fn leave(&self, operation: OperationId, how: Left) {
+        {
+            let mut callers = self.part(operation).lock();
+            let Some(caller) = callers.get_mut(&operation) else {
+                return;
+            };
+            caller.left = true;
+            if how == Left::Cancelled {
+                caller.waiter = None;
+            }
+        }
+        self.desk.lock().came_in.left.push((operation, how));
+        self.leaving.notify_one();
+    }
+
+    /// Whether the caller of `operation` left: nothing more is sent for it.
+    pub(crate) fn has_left(&self, operation: OperationId) -> bool {
+        self.part(operation)
+            .lock()
+            .get(&operation)
+            .is_none_or(|caller| caller.left)
+    }
+
+    /// Installs a tenant's terms, for the next create on.
+    pub(crate) fn set_terms(&self, tenant: TenantId, terms: TenantTerms) {
+        let mut desk = self.desk.lock();
+        if desk.terms.insert(tenant, terms) != Some(terms) {
+            desk.came_in.terms.push((tenant, terms));
+        }
+    }
+
+    /// Takes what came in, for the engine.
+    pub(crate) fn take(&self) -> CameIn {
+        let mut desk = self.desk.lock();
+        let waiting = std::mem::take(&mut desk.waiting);
+        for (tenant, creates) in waiting {
+            *desk.taken.entry(tenant).or_insert(0) += creates;
+        }
+        std::mem::take(&mut desk.came_in)
+    }
+
+    /// The engine tells the loads that moved: they count everything it took.
+    pub(crate) fn tell_loads(&self, loads: Vec<(TenantId, TenantLoad)>) {
+        let mut desk = self.desk.lock();
+        desk.taken.clear();
+        for (tenant, load) in loads {
+            if load == TenantLoad::default() {
+                desk.loads.remove(&tenant);
+            } else {
+                desk.loads.insert(tenant, load);
+            }
+        }
+    }
+
+    /// Answers the caller of `operation`. The operation stays known until it is forgotten.
+    pub(crate) fn settle(&self, operation: OperationId, outcome: Outcome) {
+        let waiter = self
+            .part(operation)
+            .lock()
+            .get_mut(&operation)
+            .and_then(|caller| caller.waiter.take());
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(outcome);
+        }
+    }
+
+    /// Forgets operations: their IDs name nothing any more.
+    pub(crate) fn forget(&self, operations: &[OperationId]) {
+        for operation in operations {
+            self.part(*operation).lock().remove(operation);
+        }
+    }
+
+    /// The engine ended: nobody is let in any more, and whoever waits is told so.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        for part in &self.callers {
+            // Dropping a waiter tells its caller.
+            drop(std::mem::take(&mut *part.lock()));
+        }
+    }
+}
+
+impl Desk {
+    fn admits(&self, tenant: TenantId) -> Result<(), EnqueueRefusal> {
+        let mut load = self.loads.get(&tenant).copied().unwrap_or_default();
+        for counted in [&self.waiting, &self.taken] {
+            load.queued = load
+                .queued
+                .saturating_add(counted.get(&tenant).copied().unwrap_or(0));
+        }
+        self.terms
+            .get(&tenant)
+            .copied()
+            .unwrap_or_default()
+            .admits(load)
+    }
+}
+
+#[cfg(test)]
+#[path = "door.test.rs"]
+mod tests;

@@ -115,7 +115,7 @@ impl<D: Driver + 'static> Engine<D> {
                 ));
             }
             let sealing = self.fetch_unheld(&request, remote, disks, options.roots)?;
-            let created = self.create_with(&request, None, None, &options);
+            let created = self.create_with(&request, None, &options);
             drop(sealing);
             created
         };
@@ -123,7 +123,7 @@ impl<D: Driver + 'static> Engine<D> {
             Some((remote, disks)) if !self.holds_checkpoint(&artifact_id) => {
                 from_remote(&remote, &disks)
             }
-            Some((remote, disks)) => match self.create_with(&request, None, None, &options) {
+            Some((remote, disks)) => match self.create_with(&request, None, &options) {
                 // The kept copy went between the check and the attempt, which holds it from
                 // then on (a relief or the sweep of kept copies took it first): the restore
                 // takes the publication it was handed.
@@ -140,7 +140,7 @@ impl<D: Driver + 'static> Engine<D> {
                 }
                 created => created,
             },
-            None => self.create_with(&request, None, None, &options),
+            None => self.create_with(&request, None, &options),
         }?;
         if !activation_pause || created.sandbox.state() != NodeState::Running {
             return Ok(created);

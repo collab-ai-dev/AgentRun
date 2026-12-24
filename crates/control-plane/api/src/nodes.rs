@@ -12,6 +12,7 @@ use std::time::Duration;
 use agentrun_identity::{NodeId, NodeTag};
 use agentrun_internal_api::models::{NodeRecord, NodeRegistrySnapshot};
 use agentrun_internal_api::validate::Validated;
+use agentrun_scheduling::NodeKind;
 use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use http::{Method, StatusCode};
@@ -69,6 +70,8 @@ pub struct NodeEntry {
     pub peer: Option<StatedPeer>,
     /// The restore format it reads, where it stated one: its family and revision.
     pub restore_format: Option<(String, u64)>,
+    /// The kind of virtualization its restore format names, where it names one.
+    pub kind: Option<NodeKind>,
     /// The CPU templates it presents: its current one first, then the others it qualifies for.
     pub cpu_templates: Vec<String>,
     /// The memory it sells, in bytes.
@@ -102,6 +105,10 @@ impl NodeEntry {
                 .restore_format
                 .as_ref()
                 .map(|f| (f.family.clone(), f.revision)),
+            kind: record
+                .restore_format
+                .as_ref()
+                .and_then(|format| kind_of(format.virt)),
             cpu_templates: std::iter::once(record.cpu.current_template.clone())
                 .chain(
                     record
@@ -120,6 +127,14 @@ impl NodeEntry {
     pub fn peer(&self) -> Peer {
         Peer::Node(self.node_id.to_string())
     }
+}
+
+/// The kind of node a restore format's `virt` names.
+pub fn kind_of(virt: Option<agentrun_internal_api::models::Virt>) -> Option<NodeKind> {
+    virt.map(|virt| match virt {
+        agentrun_internal_api::models::Virt::Hardware => NodeKind::Hardware,
+        agentrun_internal_api::models::Virt::Pvm => NodeKind::Pvm,
+    })
 }
 
 /// The origin of a control address: an address with a scheme as it is, `host:port` over TLS.

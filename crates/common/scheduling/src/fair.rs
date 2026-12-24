@@ -8,6 +8,11 @@
 //! filed. A tenant is filed again when its usage or its queue changes, and every tenant when the
 //! capacity changes.
 //!
+//! A round costs what changed since the last one: the tenants that reached their running limit
+//! with creates queued, the creates larger than every node and the sum of the charges no report
+//! shows are kept as they change, never looked for. The kept sums are derived from the charges;
+//! one found wrong is made again from them ([`FairScheduler::rebuild`]).
+//!
 //! Each tenant's queue is in arrival order; a create requeued after a refusal returns to its
 //! place. When the head does not fit, the first entry within [`FIT_SCAN_LIMIT`] after it that
 //! fits is admitted instead: a head that no room holds stops no request behind it, and nothing
@@ -131,8 +136,8 @@ impl TenantBook {
     fn load(&self) -> TenantLoad {
         TenantLoad {
             queued: u32::try_from(self.queue.len()).unwrap_or(u32::MAX),
-            admitted: self.admitted,
-            running: self.observed_running.saturating_add(self.creating),
+            running: self.observed_running,
+            under_way: self.admitted.saturating_add(self.creating),
         }
     }
 
@@ -163,6 +168,21 @@ pub struct FairScheduler {
     places: BTreeMap<OperationId, Place>,
     filed: BTreeSet<FairKey>,
     queued: usize,
+    /// Tenants at their running limit with creates still queued: the next round ends those.
+    limited: BTreeSet<TenantId>,
+    /// Creates queued again after the bound shrank below them: the next round ends those.
+    oversized: BTreeSet<OperationId>,
+    /// How many charges are in each phase, in the order of [`ChargePhase`].
+    phases: [usize; 3],
+    /// The sum of the `admitted` and `creating` charges of every tenant.
+    unreported: ResourceVector,
+    /// Tenants whose terms, load or usage moved since they were last taken.
+    moved: BTreeSet<TenantId>,
+}
+
+/// Whether a charge in `phase` is part of what this replica admitted that no report shows.
+fn is_unreported(phase: ChargePhase) -> bool {
+    matches!(phase, ChargePhase::Admitted | ChargePhase::Creating)
 }
 
 impl FairScheduler {
@@ -213,6 +233,21 @@ impl FairScheduler {
         };
         self.bound = bound;
         if !shrank {
+            // A bound that grew may hold again what waited for its end.
+            let bound = self.bound.as_ref();
+            let held: Vec<OperationId> = self
+                .oversized
+                .iter()
+                .filter(|operation| {
+                    self.queued_entry(**operation).is_ok_and(|entry| {
+                        bound.is_none_or(|bound| entry.create.request.fits_in(bound))
+                    })
+                })
+                .copied()
+                .collect();
+            for operation in held {
+                self.oversized.remove(&operation);
+            }
             return Vec::new();
         }
         let Some(bound) = self.bound.clone() else {
@@ -314,15 +349,49 @@ impl FairScheduler {
         self.charges.get(&operation).map(|charge| charge.phase)
     }
 
+    /// How many charges are in `phase`.
+    pub fn charges_in(&self, phase: ChargePhase) -> usize {
+        self.phases[phase as usize]
+    }
+
     /// The sum of the `admitted` and `creating` charges: what this replica has admitted that no
     /// report shows yet. A round's room is the live headroom less this.
-    pub fn unreported_charges(&self) -> Result<ResourceVector> {
+    pub fn unreported_charges(&self) -> &ResourceVector {
+        &self.unreported
+    }
+
+    /// [`FairScheduler::unreported_charges`] added up from the charges: what the kept sum always
+    /// equals.
+    pub fn unreported_by_scan(&self) -> Result<ResourceVector> {
         self.charges
             .values()
-            .filter(|charge| matches!(charge.phase, ChargePhase::Admitted | ChargePhase::Creating))
+            .filter(|charge| is_unreported(charge.phase))
             .try_fold(ResourceVector::new(), |sum, charge| {
                 sum.checked_add(&charge.entry.create.request)
             })
+    }
+
+    /// Makes every sum the scheduler keeps again from the charges it holds, and files every
+    /// tenant again. The charges and the queues are the state; everything else follows from them.
+    pub fn rebuild(&mut self) -> Result<()> {
+        self.unreported = self.unreported_by_scan()?;
+        for book in self.tenants.values_mut() {
+            book.charged = ResourceVector::new();
+            book.admitted = 0;
+            book.creating = 0;
+        }
+        self.phases = [0; 3];
+        for charge in self.charges.values() {
+            let create = &charge.entry.create;
+            let book = self.tenants.entry(create.tenant).or_default();
+            book.charged.checked_add_assign(&create.request)?;
+            count_phase(&mut self.phases, book, charge.phase, true);
+        }
+        let tenants: Vec<TenantId> = self.tenants.keys().copied().collect();
+        for tenant in tenants {
+            self.refile(tenant)?;
+        }
+        Ok(())
     }
 
     /// Queues a create behind the tenant's queue at its arrival.
@@ -333,13 +402,8 @@ impl FairScheduler {
         if create.request.is_zero() {
             return invalid("queued create", "the request asks for nothing");
         }
-        let terms = self.terms(create.tenant);
-        let load = self.load(create.tenant);
-        if !terms.accepts_queued(load.queued) {
-            return Ok(Some(EnqueueRefusal::QueueFull));
-        }
-        if terms.standing(load) == TenantStanding::AtRunningLimit {
-            return Ok(Some(EnqueueRefusal::RunningLimit));
+        if let Err(refusal) = self.terms(create.tenant).admits(self.load(create.tenant)) {
+            return Ok(Some(refusal));
         }
         if let Some(bound) = &self.bound
             && !create.request.fits_in(bound)
@@ -357,6 +421,11 @@ impl FairScheduler {
         let tenant = entry.create.tenant;
         let arrival = entry.create.arrival;
         let operation = entry.create.operation;
+        if let Some(bound) = &self.bound
+            && !entry.create.request.fits_in(bound)
+        {
+            self.oversized.insert(operation);
+        }
         self.tenants
             .entry(tenant)
             .or_default()
@@ -383,6 +452,7 @@ impl FairScheduler {
                 what: "queued create",
             })?;
         self.places.remove(&operation);
+        self.oversized.remove(&operation);
         self.queued -= 1;
         self.refile(tenant)?;
         Ok(entry)
@@ -442,21 +512,31 @@ impl FairScheduler {
         let tenant = charge.entry.create.tenant;
         let request = charge.entry.create.request.clone();
         let book = self.tenants.entry(tenant).or_default();
-        count_phase(book, before, false);
+        count_phase(&mut self.phases, book, before, false);
+        let mut sums_hold = true;
         match after {
             Some(phase) => {
-                count_phase(book, phase, true);
+                count_phase(&mut self.phases, book, phase, true);
                 if let Some(charge) = self.charges.get_mut(&operation) {
                     charge.phase = phase;
                 }
             }
             None => {
-                book.charged = book.charged.saturating_sub(&request);
+                sums_hold &= book.charged.checked_sub_assign(&request).is_ok();
                 self.charges.remove(&operation);
                 self.places.remove(&operation);
             }
         }
-        self.refile(tenant)?;
+        sums_hold &= match (is_unreported(before), after.is_some_and(is_unreported)) {
+            (true, false) => self.unreported.checked_sub_assign(&request).is_ok(),
+            (false, true) => self.unreported.checked_add_assign(&request).is_ok(),
+            _ => true,
+        };
+        if sums_hold {
+            self.refile(tenant)?;
+        } else {
+            self.rebuild()?;
+        }
         if after.is_none() {
             self.forget_if_idle(tenant);
         }
@@ -502,7 +582,11 @@ impl FairScheduler {
     /// Admits a queued operation: it leaves the queue with an `admitted` charge, and the grant
     /// is its first, or the next of its last.
     pub fn admit(&mut self, operation: OperationId) -> Result<AdmissionGrant> {
-        let mut entry = self.take_queued(operation)?;
+        // Everything that can fail is worked out before anything changes, so an error leaves no
+        // charge without a request and no request without its count.
+        let entry = self.queued_entry(operation)?;
+        let request = entry.create.request.clone();
+        let tenant = entry.create.tenant;
         let grant = match &entry.grant {
             Some(previous) => previous.readmit()?,
             None => AdmissionGrant::first(
@@ -512,11 +596,17 @@ impl FairScheduler {
                 entry.create.domain.clone(),
             ),
         };
+        let charged = self.tenants.get(&tenant).map_or_else(
+            || Ok(request.clone()),
+            |book| book.charged.checked_add(&request),
+        )?;
+        let unreported = self.unreported.checked_add(&request)?;
+        let mut entry = self.take_queued(operation)?;
         entry.grant = Some(grant.clone());
-        let tenant = entry.create.tenant;
         let book = self.tenants.entry(tenant).or_default();
-        book.charged = book.charged.checked_add(&entry.create.request)?;
-        count_phase(book, ChargePhase::Admitted, true);
+        book.charged = charged;
+        self.unreported = unreported;
+        count_phase(&mut self.phases, book, ChargePhase::Admitted, true);
         self.charges.insert(
             operation,
             Charge {
@@ -527,6 +617,19 @@ impl FairScheduler {
         self.places.insert(operation, Place::Charged(tenant));
         self.refile(tenant)?;
         Ok(grant)
+    }
+
+    fn queued_entry(&self, operation: OperationId) -> Result<&Entry> {
+        match self.places.get(&operation) {
+            Some(Place::Queued(tenant, arrival)) => self
+                .tenants
+                .get(tenant)
+                .and_then(|book| book.queue.get(&(*arrival, operation))),
+            _ => None,
+        }
+        .context(UnknownOperationSnafu {
+            what: "queued create",
+        })
     }
 
     /// The next decision for `room`, read from the filed order.
@@ -588,20 +691,25 @@ impl FairScheduler {
         Ok(None)
     }
 
-    /// One round: withdraws what no live node holds, ends the queued creates of tenants at
-    /// their running limit, then admits until the round's room is spent.
+    /// One round: withdraws what no live node holds, admits until the round's room is spent, then
+    /// ends the queued creates of tenants at their running limit, also of those that reached it
+    /// in this round.
     pub fn round(&mut self, round: &mut Round) -> Result<RoundGrants> {
         let mut out = RoundGrants::default();
-        let at_limit: Vec<TenantId> = self
-            .tenants
-            .iter()
-            .filter(|(_, book)| {
-                !book.queue.is_empty()
-                    && book.terms.standing(book.load()) == TenantStanding::AtRunningLimit
-            })
-            .map(|(tenant, _)| *tenant)
-            .collect();
-        for tenant in at_limit {
+        for operation in std::mem::take(&mut self.oversized) {
+            let entry = self.take_queued(operation)?;
+            self.forget_if_idle(entry.create.tenant);
+            out.unsupported.push(operation);
+        }
+        while let Some(decision) = self.decide(round.room())? {
+            let request = &self.queued_entry(decision.operation)?.create.request;
+            if !round.try_admit(request) {
+                // `decide` only answers entries the room holds.
+                break;
+            }
+            out.grants.push(self.admit(decision.operation)?);
+        }
+        for tenant in std::mem::take(&mut self.limited) {
             let operations: Vec<OperationId> = self
                 .tenants
                 .get(&tenant)
@@ -613,42 +721,17 @@ impl FairScheduler {
             }
             self.forget_if_idle(tenant);
         }
-        if let Some(bound) = self.bound.clone() {
-            let oversized: Vec<OperationId> = self
-                .tenants
-                .values()
-                .flat_map(|book| book.queue.values())
-                .filter(|entry| !entry.create.request.fits_in(&bound))
-                .map(|entry| entry.create.operation)
-                .collect();
-            for operation in oversized {
-                let entry = self.take_queued(operation)?;
-                self.forget_if_idle(entry.create.tenant);
-                out.unsupported.push(operation);
-            }
-        }
-        while let Some(decision) = self.decide(round.room())? {
-            let request = match self.places.get(&decision.operation) {
-                Some(Place::Queued(tenant, arrival)) => self
-                    .tenants
-                    .get(tenant)
-                    .and_then(|book| book.queue.get(&(*arrival, decision.operation)))
-                    .map(|entry| entry.create.request.clone()),
-                _ => None,
-            }
-            .context(UnknownOperationSnafu {
-                what: "queued create",
-            })?;
-            if !round.try_admit(&request) {
-                // `decide` only answers entries the room holds.
-                break;
-            }
-            out.grants.push(self.admit(decision.operation)?);
-        }
         Ok(out)
     }
 
+    /// Takes the tenants whose terms, load or usage moved since the last call: whoever keeps
+    /// their standing elsewhere reads these again and no other.
+    pub fn take_moved(&mut self) -> BTreeSet<TenantId> {
+        std::mem::take(&mut self.moved)
+    }
+
     fn refile(&mut self, tenant: TenantId) -> Result<()> {
+        self.moved.insert(tenant);
         let Some(book) = self.tenants.get_mut(&tenant) else {
             return Ok(());
         };
@@ -656,9 +739,16 @@ impl FairScheduler {
             self.filed.remove(&old);
         }
         let Some(((arrival, _), _)) = book.queue.first_key_value() else {
+            self.limited.remove(&tenant);
             return Ok(());
         };
-        if book.terms.standing(book.load()) != TenantStanding::Open {
+        let standing = book.terms.standing(book.load());
+        if standing == TenantStanding::AtRunningLimit {
+            self.limited.insert(tenant);
+        } else {
+            self.limited.remove(&tenant);
+        }
+        if standing != TenantStanding::Open {
             return Ok(());
         }
         let share = FairShare::of(&book.usage()?, &self.capacity, book.terms.weight);
@@ -674,7 +764,13 @@ impl FairScheduler {
     }
 }
 
-fn count_phase(book: &mut TenantBook, phase: ChargePhase, enter: bool) {
+fn count_phase(phases: &mut [usize; 3], book: &mut TenantBook, phase: ChargePhase, enter: bool) {
+    let all = &mut phases[phase as usize];
+    *all = if enter {
+        all.saturating_add(1)
+    } else {
+        all.saturating_sub(1)
+    };
     let counter = match phase {
         ChargePhase::Admitted => &mut book.admitted,
         ChargePhase::Creating => &mut book.creating,

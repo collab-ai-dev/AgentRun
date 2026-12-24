@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agentrun_cp_placement::client::{Keyring, NodeDialer, NodeTarget};
@@ -55,15 +56,24 @@ pub enum OnCreate {
     Slow(Duration),
 }
 
+/// The idle sandbox of the stock a fake node offers.
+pub fn idle_stock() -> SandboxId {
+    SandboxId::new(tenant(), 77, NodeTag::parse("node0001").unwrap())
+}
+
 /// What a fake node does with a wait ticket.
 #[derive(Clone, Debug)]
 pub enum OnTicket {
     /// Acknowledge it and offer room after the delay.
     Offer(Duration),
+    /// Acknowledge it and offer the idle sandbox [`idle_stock`].
+    OfferStock,
     /// Refuse it.
     Reject(wire::RejectionCode),
     /// Acknowledge it and never offer.
     Hold,
+    /// Answer it with the create the node committed for it, ready, after the delay.
+    Commit(Duration),
 }
 
 /// What a fake node saw.
@@ -73,11 +83,14 @@ pub struct Seen {
     pub tokens: Vec<Option<String>>,
     pub try_creates: Vec<wire::TryCreateRequest>,
     pub redeems: Vec<wire::CreateWithOfferRequest>,
+    pub takes: Vec<wire::TakeWarmRequest>,
     pub tickets: Vec<wire::WaitTicket>,
     pub cancelled_tickets: Vec<wire::CancelTicket>,
     pub declines: Vec<wire::OfferDisposition>,
     pub queries: Vec<String>,
     pub cancels: Vec<wire::CancelCreateRequest>,
+    /// The bound each unary call told the node, by the call.
+    pub bounds: Vec<(&'static str, Option<String>)>,
 }
 
 struct State {
@@ -89,6 +102,7 @@ struct State {
     records: Mutex<BTreeMap<String, wire::CreateReply>>,
     channel: Mutex<Option<mpsc::Sender<Result<wire::NodeFrame, Status>>>>,
     sequence: Mutex<u64>,
+    deaf: AtomicBool,
 }
 
 /// A scripted node.
@@ -110,6 +124,7 @@ impl FakeNode {
                 records: Mutex::new(BTreeMap::new()),
                 channel: Mutex::new(None),
                 sequence: Mutex::new(0),
+                deaf: AtomicBool::new(false),
             }),
         }
     }
@@ -136,6 +151,11 @@ impl FakeNode {
             .records
             .lock()
             .insert(operation.to_string(), reply);
+    }
+
+    /// Handles no frame of the channel from now on; the channel stays open.
+    pub fn stop_reading(&self) {
+        self.state.deaf.store(true, Ordering::Relaxed);
     }
 
     /// Ends the channel from the node's side.
@@ -166,6 +186,14 @@ impl FakeNode {
             };
             let _ = sender.send(Ok(frame)).await;
         }
+    }
+
+    fn bound<T>(&self, call: &'static str, request: &Request<T>) {
+        let bound = request.metadata().get("grpc-timeout");
+        let bound = bound
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        self.state.seen.lock().bounds.push((call, bound));
     }
 
     fn token<T>(&self, request: &Request<T>) -> Option<String> {
@@ -219,6 +247,7 @@ fn rejection(
         subject: None,
         holdings_revision: 0,
         retry_after_ms: 0,
+        ticket_id: String::new(),
     }
 }
 
@@ -381,20 +410,32 @@ impl NodePlacement for FakeNode {
         let node = self.clone();
         tokio::spawn(async move {
             while let Ok(Some(frame)) = inbound.message().await {
+                if node.state.deaf.load(Ordering::Relaxed) {
+                    std::future::pending::<()>().await;
+                }
                 match frame.payload {
                     Some(wire::scheduler_frame::Payload::EnqueueTicket(ticket)) => {
                         node.state.seen.lock().tickets.push(ticket.clone());
                         let behavior = node.state.on_ticket.lock().clone();
                         match behavior {
                             OnTicket::Reject(code) => {
-                                node.push(wire::node_frame::Payload::TicketRejected(rejection(
-                                    &ticket.operation_id,
-                                    code,
-                                    wire::RejectionPhase::TicketAdmission,
-                                )))
+                                node.push(wire::node_frame::Payload::TicketRejected(
+                                    wire::Rejection {
+                                        ticket_id: ticket.ticket_id.clone(),
+                                        ..rejection(
+                                            &ticket.operation_id,
+                                            code,
+                                            wire::RejectionPhase::TicketAdmission,
+                                        )
+                                    },
+                                ))
                                 .await;
                             }
-                            OnTicket::Offer(delay) => {
+                            OnTicket::Offer(_) | OnTicket::OfferStock => {
+                                let (delay, stock) = match behavior {
+                                    OnTicket::Offer(delay) => (delay, String::new()),
+                                    _ => (Duration::ZERO, idle_stock().to_string()),
+                                };
                                 node.push(wire::node_frame::Payload::TicketAck(wire::TicketAck {
                                     operation_id: ticket.operation_id.clone(),
                                     ticket_id: ticket.ticket_id.clone(),
@@ -414,10 +455,17 @@ impl NodePlacement for FakeNode {
                                         resource_digest: vec![0; 32],
                                         generation: ticket.generation,
                                         remaining_ttl_ms: 5_000,
-                                        warm_sandbox_id: String::new(),
+                                        warm_sandbox_id: stock,
                                     },
                                 ))
                                 .await;
+                            }
+                            OnTicket::Commit(delay) => {
+                                tokio::time::sleep(delay).await;
+                                let sandbox = idle_stock();
+                                let reply = accepted(&ticket.operation_id, true, &sandbox);
+                                node.push(wire::node_frame::Payload::TicketCommitted(reply))
+                                    .await;
                             }
                             OnTicket::Hold => {
                                 node.push(wire::node_frame::Payload::TicketAck(wire::TicketAck {
@@ -454,6 +502,7 @@ impl NodePlacement for FakeNode {
         &self,
         request: Request<wire::TryCreateRequest>,
     ) -> Result<Response<wire::CreateReply>, Status> {
+        self.bound("try_create", &request);
         let token = self.token(&request);
         let request = request.into_inner();
         {
@@ -529,6 +578,7 @@ impl NodePlacement for FakeNode {
         &self,
         request: Request<wire::CreateWithOfferRequest>,
     ) -> Result<Response<wire::CreateReply>, Status> {
+        self.bound("create_with_offer", &request);
         let request = request.into_inner();
         self.state.seen.lock().redeems.push(request.clone());
         let Some(offer) = request.offer else {
@@ -555,7 +605,16 @@ impl NodePlacement for FakeNode {
         &self,
         request: Request<wire::TakeWarmRequest>,
     ) -> Result<Response<wire::CreateReply>, Status> {
+        self.bound("take_warm", &request);
         let request = request.into_inner();
+        self.state.seen.lock().takes.push(request.clone());
+        if request.sandbox_id == idle_stock().to_string() {
+            let mut reply = self.ready(&request.operation_id);
+            if let Some(wire::create_reply::Outcome::Ready(ready)) = &mut reply.outcome {
+                ready.sandbox_id = request.sandbox_id;
+            }
+            return Ok(Response::new(reply));
+        }
         Ok(Response::new(wire::CreateReply {
             operation_id: request.operation_id,
             outcome: Some(wire::create_reply::Outcome::NoWarm(wire::TakeNoWarm {
@@ -568,6 +627,7 @@ impl NodePlacement for FakeNode {
         &self,
         request: Request<wire::QueryOperationRequest>,
     ) -> Result<Response<wire::QueryOperationReply>, Status> {
+        self.bound("query_operation", &request);
         let request = request.into_inner();
         self.state
             .seen
@@ -590,6 +650,7 @@ impl NodePlacement for FakeNode {
         &self,
         request: Request<wire::CancelCreateRequest>,
     ) -> Result<Response<wire::CancelCreateReply>, Status> {
+        self.bound("cancel_create", &request);
         let request = request.into_inner();
         self.state.seen.lock().cancels.push(request.clone());
         let ready = self

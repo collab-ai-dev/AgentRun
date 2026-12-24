@@ -16,7 +16,10 @@ use agentrun_cp_api::placement::Placer;
 use agentrun_cp_api::server::{ApiServer, MapSecrets, Parts};
 use agentrun_cp_api::transport::{BoxFuture, RouterTransport};
 use agentrun_cp_derived::MemoryBackend;
+use agentrun_cp_placement::board::FaultBoard;
+use agentrun_cp_placement::claims::InFlightClaims;
 use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Placed, Reason, Unplaceable};
+use agentrun_cp_placement::planner::{Children, Planner, PlannerSettings, Start, StartAnswer};
 use agentrun_cp_store::backend::Database;
 use agentrun_cp_store::backend::sqlite::SqliteDatabase;
 use agentrun_cp_store::http::{AppState, Tokens};
@@ -24,7 +27,10 @@ use agentrun_cp_store::{CallBounds, Store};
 use agentrun_identity::{InstanceId, NodeId, NodeTag, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_metrics::Registry;
-use agentrun_scheduling::{AdmissionGeneration, NodeKey, NodeSnapshot, TenantTerms};
+use agentrun_scheduling::{
+    AdmissionGeneration, DISK, DomainId, MEMORY, NATIVE_NETWORK_SLOTS, NodeKey, NodeSnapshot,
+    NodeTraits, ResourceVector, SANDBOX, TenantTerms, UnixMs, VCPU,
+};
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{Path, Query, State};
@@ -661,6 +667,8 @@ type Change = Box<dyn FnOnce(&mut internal::NodeSandboxRecord) + Send>;
 pub enum Script {
     /// Ready on node `on` (an index of the cell's nodes).
     Ready { on: usize },
+    /// Served by idle stock of node `on`.
+    Stock { on: usize },
     /// Not placed after attempts on `attempts` (indexes of the cell's nodes).
     Fail { attempts: Vec<usize>, why: Reason },
 }
@@ -674,8 +682,13 @@ pub struct FakePlacer {
     pub terms: Mutex<Vec<(TenantId, TenantTerms)>>,
     /// What each node's live stream states of its operator's drain.
     pub drains: Mutex<BTreeMap<NodeKey, bool>>,
-    /// What the placement step states of each node.
+    /// What the placement step states of each node; every node, with room, unless a test says
+    /// otherwise.
     pub facts: Mutex<Vec<Arc<NodeSnapshot>>>,
+    board: FaultBoard,
+    claims: InFlightClaims,
+    /// Each start that was sent, and what its node's answer said.
+    pub starts: Mutex<Vec<(NodeKey, Option<StartAnswer>)>>,
 }
 
 impl std::fmt::Debug for FakePlacer {
@@ -688,10 +701,69 @@ impl FakePlacer {
     pub fn push(&self, script: Script) {
         self.script.lock().push_back(script);
     }
+
+    /// Changes what is stated of `node`.
+    pub fn restate(&self, node: &FakeNode, change: impl FnOnce(&mut NodeSnapshot)) {
+        let mut facts = self.facts.lock();
+        let fact = facts.iter_mut().find(|fact| fact.key == node.key());
+        change(Arc::make_mut(fact.unwrap()));
+    }
+
+    fn planner<T>(&self, ask: impl FnOnce(&Planner<'_>) -> T) -> T {
+        ask(&Planner {
+            nodes: &self.node_facts(),
+            board: &self.board,
+            claims: &self.claims,
+            settings: &PlannerSettings::default(),
+            domain: &DomainId::default_domain(),
+            now: UnixMs(1_000_000),
+        })
+    }
+}
+
+/// Room of `vcpus` and `mem_mib` and plenty of the rest.
+pub fn room_of(vcpus: u64, mem_mib: u64) -> ResourceVector {
+    ResourceVector::of(&[
+        (SANDBOX, 100),
+        (NATIVE_NETWORK_SLOTS, 100),
+        (VCPU, vcpus * 1_000),
+        (MEMORY, mem_mib << 20),
+        (DISK, 1 << 40),
+    ])
+    .unwrap()
+}
+
+/// `node` with plenty of room, `disk_mib` of it on its disk, that reads memory and roots remotely.
+pub fn stated(node: &FakeNode, disk_mib: u64) -> Arc<NodeSnapshot> {
+    let vector = |disk_mib: u64| {
+        ResourceVector::of(&[
+            (SANDBOX, 100),
+            (NATIVE_NETWORK_SLOTS, 100),
+            (VCPU, 16_000),
+            (MEMORY, 64 << 30),
+            (DISK, disk_mib << 20),
+        ])
+        .unwrap()
+    };
+    Arc::new(NodeSnapshot {
+        free: vector(disk_mib),
+        free_disk_mib: Some(1 << 20),
+        ..NodeSnapshot::open(
+            node.key(),
+            NodeTag::parse(&node.tag).unwrap(),
+            Arc::new(NodeTraits {
+                cpu_templates: vec!["t2".to_owned()],
+                memory_backends: vec!["device".to_owned()],
+                root_realizations: vec!["assembled".to_owned(), "served".to_owned()],
+                ..NodeTraits::default()
+            }),
+            vector(1 << 20),
+        )
+    })
 }
 
 impl Placer for FakePlacer {
-    fn place(&self, request: PlaceRequest) -> BoxFuture<'_, Outcome> {
+    fn place(&self, request: PlaceRequest, _wait: std::time::Duration) -> BoxFuture<'_, Outcome> {
         Box::pin(async move {
             self.requests.lock().push(request.clone());
             let script = self
@@ -700,7 +772,8 @@ impl Placer for FakePlacer {
                 .pop_front()
                 .unwrap_or(Script::Ready { on: 0 });
             match script {
-                Script::Ready { on } => {
+                Script::Ready { on } | Script::Stock { on } => {
+                    let from_stock = matches!(script, Script::Stock { .. });
                     let node = &self.nodes[on];
                     let sandbox = node.attempt(request.tenant, request.operation);
                     let record = node.record(&sandbox);
@@ -711,11 +784,13 @@ impl Placer for FakePlacer {
                         sandbox,
                         record: serde_json::to_vec(&record).unwrap(),
                         generation: AdmissionGeneration::FIRST,
+                        from_stock,
                     })
                 }
                 Script::Fail { attempts, why } => Err(Unplaceable {
                     reason: why,
                     attempts: attempts.iter().map(|i| self.nodes[*i].key()).collect(),
+                    taken: Vec::new(),
                 }),
             }
         })
@@ -730,12 +805,37 @@ impl Placer for FakePlacer {
         Ok(())
     }
 
+    fn plan_start(&self, start: &Start, among: &dyn Fn(&NodeKey) -> bool) -> Vec<NodeKey> {
+        self.planner(|planner| planner.targets(start, among))
+    }
+
+    fn plan_children(
+        &self,
+        start: &Start,
+        children: Children,
+        among: &dyn Fn(&NodeKey) -> bool,
+    ) -> Vec<Vec<NodeKey>> {
+        self.planner(|planner| planner.children(start, children, among))
+    }
+
+    fn start_sent(&self, start: &Start, node: &NodeKey) {
+        self.starts.lock().push((node.clone(), None));
+        self.planner(|planner| planner.claim(start, node, 1));
+    }
+
+    fn start_answered(&self, start: &Start, node: &NodeKey, answer: StartAnswer) {
+        let mut starts = self.starts.lock();
+        let sent = starts.iter_mut().rev().find(|(sent, _)| sent == node);
+        sent.expect("an answer to a start that was sent").1 = Some(answer);
+        self.planner(|planner| planner.answered(start, node, answer));
+    }
+
     fn operator_drain(&self, node: &NodeKey) -> Option<bool> {
         self.drains.lock().get(node).copied()
     }
 
-    fn node_facts(&self) -> Vec<Arc<NodeSnapshot>> {
-        self.facts.lock().clone()
+    fn node_facts(&self) -> agentrun_cp_placement::nodes::NodeList {
+        self.facts.lock().iter().cloned().collect()
     }
 }
 
@@ -920,7 +1020,10 @@ impl Cell {
             requests: Mutex::new(Vec::new()),
             terms: Mutex::new(Vec::new()),
             drains: Mutex::new(BTreeMap::new()),
-            facts: Mutex::new(Vec::new()),
+            facts: Mutex::new(nodes.iter().map(|node| stated(node, 1 << 20)).collect()),
+            board: FaultBoard::new(),
+            claims: InFlightClaims::new(),
+            starts: Mutex::new(Vec::new()),
         });
         let config = ServerConfig::parse(&config_text(dir.path(), extra_tenant)).unwrap();
         let server = Self::boot(config, &transport, &secrets, &placer)

@@ -283,6 +283,8 @@ pub(crate) struct WorkloadStart {
     pub(crate) options: StartOptions,
     pub(crate) registered: Option<Registered>,
     pub(crate) warm: Option<StockBuild>,
+    /// The closure of the published checkpoint it restores, where it was resolved already.
+    pub(crate) closure: Option<crate::control::Closure>,
 }
 
 /// The stock a boot's warm specification builds: its key, egress open where it runs under its
@@ -1013,6 +1015,7 @@ pub(crate) fn workload_start(
         },
         registered,
         warm,
+        closure: None,
     })
 }
 

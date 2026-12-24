@@ -117,8 +117,8 @@ certificates ([contracts/peer-transport.md](../contracts/peer-transport.md)).
 **Listener and client bounds.** A TLS listener runs each handshake in a task of its own, at most 256 at once, with 10 s to
 finish (the same 10 s bounds the first byte of a `permissive` listener), and queues at most 1,024 handshaken connections; an
 accept error backs off 50 ms. It offers ALPN `h2` then `http/1.1` and issues stateless session tickets, keeping no session
-state. A client keeps at most 32 idle connections to a peer, pings every 20 s with a 10 s timeout (idle connections too), and
-speaks TLS 1.3 only.
+state. A client keeps at most 32 idle connections to a peer, pings every 20 s with a 10 s timeout (idle connections too; an API server's placement connections every 10 s with a 5 s
+timeout), and speaks TLS 1.3 only.
 
 **No Nagle on a relay.** Every accepted connection of the owner ingress, the public ingress and every internal TLS listener,
 every internal HTTP client connection, the egress worker's streams and the peer range transport set `TCP_NODELAY`; a failure

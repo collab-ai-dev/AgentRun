@@ -15,7 +15,7 @@ use agentrun_cp_admin::facts::FactView;
 use agentrun_identity::{OperationId, SandboxId, TenantId};
 use agentrun_scheduling::{QuotaMode, ResourceVector, UnixMs};
 
-use crate::client::{Charge, ClientOutcome};
+use crate::client::{Charge, ClientOutcome, CreateRecord};
 use crate::node::{Life, SandboxState};
 use crate::sim::{Simulation, millis};
 
@@ -25,6 +25,8 @@ pub const ORPHAN_GRACE_MS: u64 = 10_000;
 /// How long after its answer a create's local charge may still be held: every report that
 /// can end it arrives well within it.
 pub const CHARGE_GRACE_MS: u64 = 20_000;
+/// The oldest operation an engine may hold.
+pub const OPERATION_LIFE_MS: u64 = 600_000;
 /// How far past its timeout a caller may wait for its answer.
 pub const ANSWER_SLACK_MS: u64 = 50;
 
@@ -104,6 +106,10 @@ pub struct Checks {
     pub quota_excused: u64,
     /// When the time-bound checks last ran.
     pub timed_at: UnixMs,
+    /// When each create not looked at yet must have its answer, soonest first.
+    pub answers_due: BTreeSet<(UnixMs, OperationId)>,
+    /// When each replica process that crashed ended, by replica and start.
+    pub replica_ends: BTreeMap<(usize, u64), UnixMs>,
     /// Sandboxes already reported, so a sandbox breaks an invariant once in a report.
     pub reported: BTreeSet<SandboxId>,
 }
@@ -154,11 +160,7 @@ impl Simulation {
         // must have left with the reports, or the fairness counts sandboxes no node holds.
         let mut leaks = Vec::new();
         for replica in self.replicas.iter().filter(|r| r.up) {
-            let held = replica
-                .engine()
-                .fairness()
-                .unreported_charges()
-                .unwrap_or_default();
+            let held = replica.engine().fairness().unreported_charges();
             if !held.is_zero() {
                 let fairness = replica.engine().fairness();
                 // A charge of a create answered long ago, every fault healed since: nothing
@@ -178,7 +180,12 @@ impl Simulation {
                     })
                     .take(4)
                     .collect();
-                if holders.is_empty() {
+                // Some create may still be under way; where none is, nothing may be held.
+                let settled = self.creates.values().all(|c| {
+                    c.answered_at
+                        .is_some_and(|at| now.since(at) >= CHARGE_GRACE_MS)
+                });
+                if holders.is_empty() && !settled {
                     continue;
                 }
                 leaks.push(format!(
@@ -190,6 +197,40 @@ impl Simulation {
         }
         for detail in leaks {
             self.violate(ViolationKind::Fairness, detail);
+        }
+        // An engine forgets every operation, whatever became of the nodes it asked.
+        let mut kept = Vec::new();
+        for replica in self.replicas.iter().filter(|r| r.up) {
+            for c in self.creates.values() {
+                if c.replica == (replica.index, replica.generation)
+                    && now.since(c.arrival) >= OPERATION_LIFE_MS
+                    && let Some(state) = replica.engine().state(c.operation)
+                {
+                    kept.push(format!(
+                        "replica {} still holds operation {} {state:?}, {} ms old",
+                        replica.index,
+                        c.operation,
+                        now.since(c.arrival)
+                    ));
+                }
+            }
+        }
+        for detail in kept {
+            self.violate(ViolationKind::Unresolved, detail);
+        }
+        // Room offered goes back when its offer ends.
+        let mut offered = Vec::new();
+        for node in self.nodes.iter().filter(|n| n.runs()) {
+            let late = node.offers_past(now);
+            if late > 0 {
+                offered.push(format!(
+                    "{} holds room for {late} ended offers",
+                    node.node_id
+                ));
+            }
+        }
+        for detail in offered {
+            self.violate(ViolationKind::Unresolved, detail);
         }
     }
 
@@ -331,6 +372,7 @@ impl Simulation {
     /// answer lists, or a stray being killed.
     fn check_sandboxes(&mut self) {
         let now = self.clock.now();
+        let mut left = Vec::new();
         let mut found = Vec::new();
         for id in &self.alive {
             let Some(life) = self.lives.get(id) else {
@@ -344,6 +386,10 @@ impl Simulation {
                 continue;
             };
             let op = life.taken_by.unwrap_or(life.operation);
+            if self.unsettled_takes.contains(&op) {
+                continue;
+            }
+            let op = self.create_of(op);
             let Some(record) = self.creates.get(&op) else {
                 continue;
             };
@@ -352,7 +398,8 @@ impl Simulation {
             };
             let settled = sandbox.state == SandboxState::Running
                 && life
-                    .ready
+                    .taken_at
+                    .or(life.ready)
                     .is_some_and(|at| now.since(at) >= ORPHAN_GRACE_MS)
                 && node.life == Life::Up
                 && now.since(node.life_since) >= ORPHAN_GRACE_MS
@@ -361,6 +408,10 @@ impl Simulation {
                 ClientOutcome::Placed { sandbox: given, .. }
                 | ClientOutcome::Taken { sandbox: given, .. } => {
                     if given != id && settled {
+                        if self.died_untold(record, life.node) {
+                            left.push(*id);
+                            continue;
+                        }
                         found.push((
                             *id,
                             ViolationKind::Orphan,
@@ -401,36 +452,67 @@ impl Simulation {
                 }
             }
         }
+        for id in left {
+            self.checks.reported.insert(id);
+            self.stats.orphans_of_dead_replicas += 1;
+        }
         for (id, kind, detail) in found {
             self.checks.reported.insert(id);
             self.violate(kind, detail);
         }
     }
 
-    /// Every create is answered by its timeout.
+    /// Whether the process that sent an attempt to node `n` ended before it could tell the node
+    /// that the create went on without it. Nobody else knows of the attempt: its sandbox lives
+    /// until its expiry. A node that was up long enough in between was told.
+    fn died_untold(&self, record: &CreateRecord, n: usize) -> bool {
+        let (Some(answered), Some(ended)) = (
+            record.answered_at,
+            self.checks.replica_ends.get(&record.replica),
+        ) else {
+            return false;
+        };
+        self.longest_up(n, answered, *ended) < ORPHAN_GRACE_MS
+    }
+
+    /// The longest stretch of `[from, to]` through which node `n` was up.
+    fn longest_up(&self, n: usize, from: UnixMs, to: UnixMs) -> u64 {
+        let mut longest = 0;
+        let (mut life, mut since) = (Life::Up, self.start);
+        let changes = self.checks.history.get(&n).into_iter().flatten().copied();
+        for (at, next) in changes.chain([(to.max(self.start), Life::Down)]) {
+            if life == Life::Up {
+                longest = longest.max(at.min(to).since(since.max(from)));
+            }
+            (life, since) = (next, at);
+        }
+        longest
+    }
+
+    /// A create that arrived must be answered by `timeout_ms` from now.
+    pub(crate) fn answer_due(&mut self, operation: OperationId, timeout_ms: u64) {
+        let due = self.clock.now().plus(timeout_ms + ANSWER_SLACK_MS);
+        self.checks.answers_due.insert((due, operation));
+    }
+
+    /// Every create is answered by its timeout. Each is looked at once, when its answer is due, so
+    /// the check costs a long run no more a second than a short one.
     fn check_answers(&mut self) {
         let now = self.clock.now();
-        let late: Vec<OperationId> = self
-            .creates
-            .values()
-            .filter(|c| {
-                let timeout = if c.stock.is_some() {
-                    crate::client::STOCK_BUILD_TIMEOUT_MS
-                } else {
-                    self.config.create_timeout_ms
-                };
-                c.outcome.is_none() && now > c.arrival.plus(timeout + ANSWER_SLACK_MS)
-            })
-            .map(|c| c.operation)
-            .collect();
-        for op in late {
-            self.violate(
-                ViolationKind::Unresolved,
-                format!("create {op} is unanswered past its timeout"),
-            );
-            if let Some(record) = self.creates.get_mut(&op) {
-                // Reported once.
-                record.arrival = UnixMs(u64::MAX / 4);
+        while let Some((due, operation)) = self.checks.answers_due.first().copied()
+            && due < now
+        {
+            self.checks.answers_due.pop_first();
+            let operation = self.create_of(operation);
+            if self
+                .creates
+                .get(&operation)
+                .is_some_and(|c| c.outcome.is_none())
+            {
+                self.violate(
+                    ViolationKind::Unresolved,
+                    format!("create {operation} is unanswered past its timeout"),
+                );
             }
         }
     }
@@ -488,9 +570,9 @@ impl Simulation {
         let fairness = self.replicas[r].engine().fairness();
         let capacity = fairness.capacity().clone();
         let headroom = self.replicas[r].view().totals().headroom.clone();
-        let unreported = fairness.unreported_charges().unwrap_or_default();
+        let unreported = fairness.unreported_charges();
         let rooms = [
-            headroom.saturating_sub(&unreported),
+            headroom.saturating_sub(unreported),
             capacity.clone(),
             ResourceVector::new(),
         ];

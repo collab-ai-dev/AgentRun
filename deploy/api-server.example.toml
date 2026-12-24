@@ -38,6 +38,10 @@ evict_after_secs = 3600
 directory_batch_max = 512
 directory_pending_max = 16384
 resizable_vcpus_max = 32
+# A restore of a checkpoint goes to no node with this many starts under way, nor to one with less
+# free disk, in MiB, in either of its trees.
+max_starting_per_node = 16
+min_free_disk_mib = 1
 
 [placement]
 domain = "eu-west"

@@ -243,7 +243,7 @@ fn build<D: Driver + 'static>(
     order: BuildOrder,
     start: WorkloadStart,
 ) -> Result<internal::NodeForkSourceSealed> {
-    let created = crate::control::start_workload(engine, resolver, start, None)?;
+    let created = crate::control::start_workload(engine, resolver, start)?;
     let Some(execution) = created.sandbox.execution_id() else {
         engine.end_build(order.sandbox, order.operation);
         return Err(NodeApiError::invalid(

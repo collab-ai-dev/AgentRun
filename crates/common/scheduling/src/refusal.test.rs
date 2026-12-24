@@ -75,8 +75,7 @@ fn only_four_codes_are_remembered() {
     let mut memory = RefusalMemory::new();
     assert!(!memory.remember(
         &refusal(RejectionCode::NodeBusy, None),
-        SHAPE,
-        WORKLOAD,
+        &query(&[]),
         revisions(1, 1),
         UnixMs(0)
     ));
@@ -88,8 +87,7 @@ fn a_capacity_refusal_lasts_until_the_capacity_revision_moves() {
     let mut memory = RefusalMemory::new();
     memory.remember(
         &refusal(RejectionCode::CapacityUnavailable, None),
-        SHAPE,
-        WORKLOAD,
+        &query(&[]),
         revisions(5, 0),
         UnixMs(1_000),
     );
@@ -107,8 +105,7 @@ fn a_shape_verdict_takes_the_node_out_for_its_incarnation() {
     let mut memory = RefusalMemory::new();
     memory.remember(
         &refusal(RejectionCode::StaticInfeasible, None),
-        SHAPE,
-        WORKLOAD,
+        &query(&[]),
         revisions(5, 0),
         UnixMs(0),
     );
@@ -132,15 +129,13 @@ fn a_subject_refusal_applies_to_creates_carrying_it_until_holdings_move() {
             subject: Some(template.clone()),
             holdings_revision: 4,
         },
-        SHAPE,
-        WORKLOAD,
+        &query(&[]),
         revisions(1, 2),
         UnixMs(0),
     );
     memory.remember(
         &refusal(RejectionCode::NodeInfeasible, Some(origin.clone())),
-        SHAPE,
-        WORKLOAD,
+        &query(&[]),
         revisions(1, 2),
         UnixMs(0),
     );
@@ -170,8 +165,7 @@ fn a_memory_backend_refusal_ends_once_the_image_is_held() {
     let backend = Subject::MemoryBackend("device".to_owned());
     memory.remember(
         &refusal(RejectionCode::NodeInfeasible, Some(backend.clone())),
-        SHAPE,
-        WORKLOAD,
+        &query(&[]),
         revisions(1, 1),
         UnixMs(0),
     );
@@ -188,8 +182,7 @@ fn a_mount_provider_refusal_ends_when_capacity_moves() {
     let provider = Subject::MountProvider("fuse".to_owned());
     memory.remember(
         &refusal(RejectionCode::NodeInfeasible, Some(provider.clone())),
-        SHAPE,
-        WORKLOAD,
+        &query(&[]),
         revisions(3, 1),
         UnixMs(0),
     );
@@ -203,8 +196,7 @@ fn a_workload_refusal_with_no_subject_is_kept_by_workload() {
     let mut memory = RefusalMemory::new();
     memory.remember(
         &refusal(RejectionCode::NodeInfeasible, None),
-        SHAPE,
-        WORKLOAD,
+        &query(&[]),
         revisions(1, 1),
         UnixMs(0),
     );
@@ -221,15 +213,13 @@ fn prune_and_clear_forget() {
     let mut memory = RefusalMemory::new();
     memory.remember(
         &refusal(RejectionCode::CatalogIncompatible, None),
-        SHAPE,
-        WORKLOAD,
+        &query(&[]),
         revisions(1, 1),
         UnixMs(0),
     );
     memory.remember(
         &refusal(RejectionCode::NodeInfeasible, None),
-        SHAPE,
-        WORKLOAD,
+        &query(&[]),
         revisions(1, 1),
         UnixMs(30_000),
     );
@@ -248,8 +238,7 @@ fn a_warm_ceiling_marks_the_node_for_five_seconds_or_until_its_next_inventory() 
     let refuse = |memory: &mut RefusalMemory, at: u64| {
         memory.remember(
             &refusal(RejectionCode::WarmCeiling, None),
-            SHAPE,
-            WORKLOAD,
+            &query(&[]),
             revisions(1, 1),
             UnixMs(at),
         )
@@ -271,4 +260,127 @@ fn subjects_with_scores_of_their_own() {
     assert!(!Subject::CpuTemplate(String::new()).keeps_fault_score());
     assert!(!Subject::Origin(String::new()).follows_holdings());
     assert!(Subject::Template(String::new()).follows_holdings());
+}
+
+/// A verdict about one workload leaves the node open to every other, and room that comes free
+/// does not end it: only time does.
+#[test]
+fn a_workload_verdict_ends_with_time_and_with_nothing_else() {
+    let mut memory = RefusalMemory::new();
+    let asked = query(&[]);
+    memory.remember(
+        &refusal(RejectionCode::NodeInfeasible, None),
+        &asked,
+        revisions(1, 1),
+        UnixMs(0),
+    );
+    let other = RefusalQuery {
+        workload: WorkloadDigest([9; 16]),
+        ..asked
+    };
+    let last = UnixMs(REFUSAL_MEMORY_MS - 1);
+    assert!(memory.excludes(&asked, &revisions(9, 9), last));
+    assert!(!memory.excludes(&other, &revisions(1, 1), last));
+    assert!(!memory.excludes(&asked, &revisions(1, 1), UnixMs(REFUSAL_MEMORY_MS)));
+}
+
+/// A node that reads a resource differently goes on doing so whatever it reports.
+#[test]
+fn a_catalog_verdict_outlasts_a_report() {
+    let mut memory = RefusalMemory::new();
+    let asked = query(&[]);
+    memory.remember(
+        &refusal(RejectionCode::CatalogIncompatible, None),
+        &asked,
+        revisions(1, 1),
+        UnixMs(0),
+    );
+    assert!(memory.excludes(&asked, &revisions(2, 2), UnixMs(10)));
+}
+
+/// What a node cannot present for its own reasons is not about its holdings.
+#[test]
+fn a_cpu_template_s_refusal_outlasts_the_holdings() {
+    let mut memory = RefusalMemory::new();
+    let cpu = [Subject::CpuTemplate("t3".to_owned())];
+    let base = [Subject::Template("aaaaaaaa/base@1".to_owned())];
+    for subject in [&cpu[0], &base[0]] {
+        let refused = refusal(RejectionCode::NodeInfeasible, Some(subject.clone()));
+        let asked = query(&[]);
+        memory.remember(&refused, &asked, revisions(1, 1), UnixMs(0));
+    }
+    assert!(memory.excludes(&query(&base), &revisions(1, 1), UnixMs(10)));
+    assert!(!memory.excludes(&query(&base), &revisions(1, 9), UnixMs(10)));
+    assert!(memory.excludes(&query(&cpu), &revisions(1, 9), UnixMs(10)));
+}
+
+/// The refusals that say nothing of the room of a node, and those that must reach it again.
+#[test]
+fn codes_say_no_more_than_they_mean() {
+    use RejectionPhase::{CreateWithOffer, DirectCreate, TicketAdmission};
+    // A verdict about one workload is legal wherever a node judges one.
+    for phase in [DirectCreate, CreateWithOffer, TicketAdmission] {
+        assert!(RejectionCode::NodeInfeasible.legal_in(phase));
+        assert!(RejectionCode::NodeBusy.legal_in(phase));
+        assert!(RejectionCode::RequestDeadlineExceeded.legal_in(phase));
+    }
+    for code in [
+        RejectionCode::WarmCeiling,
+        RejectionCode::SnapshotNotReady,
+        RejectionCode::CreateCancelled,
+    ] {
+        assert!(!code.legal_in(TicketAdmission), "{code}");
+    }
+    for code in [RejectionCode::NodeBusy, RejectionCode::SnapshotNotReady] {
+        assert_eq!(code.remembered(), None, "{code}");
+        assert!(!refusal(code, None).is_remembered());
+    }
+}
+
+/// A node that refuses a create for its root names one realization, and has none of those the
+/// create allows. A create that allows another too may still go there.
+#[test]
+fn a_wider_create_does_not_inherit_a_narrower_refusal() {
+    let root = |name: &str| Subject::RootRealization(name.to_owned());
+    let (served, assembled) = ([root("served")], [root("assembled")]);
+    let both = [root("served"), root("assembled")];
+    let after = |asked: &[Subject]| {
+        let mut memory = RefusalMemory::new();
+        memory.remember(
+            &refusal(RejectionCode::NodeInfeasible, Some(root("served"))),
+            &query(asked),
+            revisions(1, 1),
+            UnixMs(0),
+        );
+        [&served[..], &assembled[..], &both[..]]
+            .map(|asked| memory.excludes(&query(asked), &revisions(1, 1), UnixMs(1)))
+    };
+    assert_eq!(after(&served), [true, false, false]);
+    assert_eq!(after(&both), [true, true, true]);
+    // Another kind of subject is no alternative to these.
+    let mut memory = RefusalMemory::new();
+    memory.remember(
+        &refusal(RejectionCode::NodeInfeasible, Some(root("served"))),
+        &query(&served),
+        revisions(1, 1),
+        UnixMs(0),
+    );
+    let mixed = [root("served"), Subject::MemoryBackend("device".to_owned())];
+    assert!(memory.excludes(&query(&mixed), &revisions(1, 1), UnixMs(1)));
+}
+
+#[test]
+fn a_refused_template_spares_the_creates_of_another() {
+    let mut memory = RefusalMemory::new();
+    let template = |name: &str| Subject::Template(format!("aaaaaaaa/{name}@1"));
+    memory.remember(
+        &refusal(RejectionCode::NodeInfeasible, Some(template("base"))),
+        &query(&[]),
+        revisions(1, 1),
+        UnixMs(0),
+    );
+    let on = |name: &str, cpu: &str| [template(name), Subject::CpuTemplate(cpu.to_owned())];
+    let now = UnixMs(1);
+    assert!(memory.excludes(&query(&on("base", "t9")), &revisions(1, 1), now));
+    assert!(!memory.excludes(&query(&on("other", "t2")), &revisions(1, 1), now));
 }

@@ -357,15 +357,19 @@ pub fn policy_of(section: &TenantSection, tenant: TenantId, now_ms: u64) -> inte
 
 /// A tenant's fairness terms: its weight and limits, no guaranteed share, the whole cell at most.
 pub fn terms_of(section: &TenantSection) -> Result<TenantTerms> {
-    Ok(TenantTerms {
-        weight: Weight::new(section.scheduling_weight)
-            .map_err(|e| ApiError::config(format!("tenant {}: {e}", section.name)))?,
+    let refused = |e: agentrun_scheduling::SchedulingError| {
+        ApiError::config(format!("tenant {}: {e}", section.name))
+    };
+    TenantTerms {
+        weight: Weight::new(section.scheduling_weight).map_err(refused)?,
         max_queued_operations: section.max_queued_operations,
         max_admitted_operations: section.max_admitted_operations,
         max_running_sandboxes: section.max_running_sandboxes,
         guaranteed_share: None,
         max_share: Share::WHOLE,
-    })
+    }
+    .validate()
+    .map_err(refused)
 }
 
 /// What a boot snapshot file holds: the store's answers at its last refresh.

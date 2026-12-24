@@ -197,15 +197,44 @@ fn a_take_s_node_answers_before_its_caller_stops_listening() {
     }
 }
 
+#[test]
+fn a_take_waits_no_longer_than_its_create() {
+    use std::time::Duration;
+
+    use super::take_wait;
+    let ms = Duration::from_millis;
+    for (wait, hook, take) in [
+        (120_000, 0, 3_000),
+        (8_000, 0, 2_000),
+        (0, 0, 0),
+        (120_000, 2_000, 5_000),
+        (8_000, 2_000, 4_000),
+        (2_000, 5_000, 2_000),
+        (0, 5_000, 0),
+    ] {
+        assert_eq!(
+            take_wait(ms(wait), ms(hook)),
+            ms(take),
+            "{wait} ms and a hook of {hook} ms"
+        );
+    }
+}
+
 mod lost {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use std::sync::Arc;
     use std::time::Duration;
 
+    use agentrun_cp_placement::board::FaultBoard;
+    use agentrun_cp_placement::takes::{Reservation, TakeBoard};
+    use agentrun_cp_placement::view::Pulse;
     use agentrun_identity::{InstanceId, NodeId, NodeTag, OperationId, SandboxId, TenantId, Uuid};
+    use agentrun_scheduling::{NodeKey, UnixMs, WarmKeyText};
 
-    use super::super::{LostTake, handed_over, lost_looks, settle_lost_take};
+    use agentrun_internal_api::models as internal;
+
+    use super::super::{Ask, Handed, LostTake, handed_over, lost_looks, settle_lost_take};
     use crate::nodes::{NodeAdmissions, NodeClient, NodeEntry, NodeTable};
     use crate::testkit::Scripted;
 
@@ -259,6 +288,28 @@ mod lost {
             InstanceId::from_uuid(instance()),
             NodeTag::parse("node0001").unwrap(),
         )
+    }
+
+    /// A sandbox of stock reserved for the take of `operation`.
+    fn reserved(operation: OperationId) -> Reservation {
+        let node = NodeKey::new(
+            NodeId::parse("nodea").unwrap(),
+            InstanceId::from_uuid(instance()),
+        );
+        let key = (
+            TenantId::parse(crate::testkit::TENANT).unwrap(),
+            WarmKeyText::parse("k1").unwrap(),
+        );
+        let board = TakeBoard::new();
+        let pulse = Pulse::new(UnixMs(0));
+        board.open(node.clone(), pulse.clone());
+        board.publish(
+            &node,
+            crate::testkit::stock_of(&pulse, [(key.clone(), 1, 0)]),
+        );
+        board
+            .reserve(&FaultBoard::new(), &key, &operation, &[], UnixMs(0))
+            .unwrap()
     }
 
     fn disposition_path(operation: OperationId) -> String {
@@ -351,6 +402,35 @@ mod lost {
     }
 
     #[tokio::test]
+    async fn a_take_whose_time_is_over_before_it_is_sent_is_not_sent() {
+        const TAKE: &str = "/internal/v1/warm:take";
+        let transport = Arc::new(Scripted::default());
+        let (table, client, entry) = node(&transport);
+        transport.refuse(ORIGIN, "POST", TAKE, 409, "no_warm", false);
+        let ask = |deadline| {
+            let operation = OperationId::new_create();
+            handed_over(Ask {
+                nodes: Arc::clone(&table),
+                client: Arc::clone(&client),
+                placer: Arc::new(crate::placement::NoPlacement),
+                node: Arc::clone(&entry),
+                operation,
+                reserved: reserved(operation),
+                take: internal::NodeTakeRequest::default(),
+                deadline,
+            })
+        };
+        let now = tokio::time::Instant::now();
+        assert!(matches!(ask(now).await, Handed::Late));
+        assert_eq!(transport.count(ORIGIN, "POST", TAKE), 0);
+        assert!(matches!(
+            ask(now + Duration::from_secs(5)).await,
+            Handed::Refused
+        ));
+        assert_eq!(transport.count(ORIGIN, "POST", TAKE), 1);
+    }
+
+    #[tokio::test]
     async fn a_lost_take_not_found_yet_is_asked_again_and_a_refused_one_not_at_all() {
         let transport = Arc::new(Scripted::default());
         let (table, client, entry) = node(&transport);
@@ -372,17 +452,18 @@ mod lost {
             "no_warm",
             false,
         );
-        let answer = handed_over(
-            Arc::clone(&table),
-            Arc::clone(&client),
-            Arc::clone(&entry),
-            refused,
-            b"{}".to_vec(),
-            Duration::from_millis(200),
-            Duration::from_millis(150),
-        )
+        let answer = handed_over(Ask {
+            nodes: Arc::clone(&table),
+            client: Arc::clone(&client),
+            placer: Arc::new(crate::placement::NoPlacement),
+            node: Arc::clone(&entry),
+            operation: refused,
+            reserved: reserved(refused),
+            take: internal::NodeTakeRequest::default(),
+            deadline: tokio::time::Instant::now() + Duration::from_millis(200),
+        })
         .await;
-        assert!(answer.is_none());
+        assert!(matches!(answer, Handed::Refused));
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(
             transport.count(ORIGIN, "GET", &disposition_path(refused)),
@@ -400,7 +481,10 @@ mod restore {
 
     use agentrun_api::models as public;
     use agentrun_cp_derived::{DerivedConfig, MemoryBackend, QuotaCounter};
+    use agentrun_cp_placement::board::FaultBoard;
     use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Placed};
+    use agentrun_cp_placement::takes::{Reservation, StockCount, TakeAnswer, TakeBoard};
+    use agentrun_cp_placement::view::Pulse;
     use agentrun_domain::{
         GuestNetworkShape, ReturnMargin, SandboxClass, SandboxLimits, TokenRate, WarmKey, WarmScope,
     };
@@ -409,7 +493,9 @@ mod restore {
         ArtifactId, InstanceId, NodeId, NodeTag, OperationId, SandboxId, TenantId, Uuid,
     };
     use agentrun_internal_api::models as internal;
-    use agentrun_scheduling::{AdmissionGeneration, NodeKey, TenantTerms};
+    use agentrun_scheduling::{
+        AdmissionGeneration, NodeKey, StockKey, TenantTerms, UnixMs, WarmKeyText,
+    };
     use parking_lot::Mutex;
     use serde_json::json;
 
@@ -421,7 +507,7 @@ mod restore {
     use crate::derived::{AnyBackend, Derived};
     use crate::nodes::{NodeAdmissions, NodeClient, NodeTable};
     use crate::owner::OwnerResolution;
-    use crate::placement::{Placer, WarmHeld};
+    use crate::placement::Placer;
     use crate::policy::{PolicyHolder, TenantCaller};
     use crate::quota::QuotaGate;
     use crate::store::StoreClient;
@@ -441,31 +527,96 @@ mod restore {
     const SEED: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
     fn instance() -> Uuid {
-        Uuid::from_bytes(u128::to_be_bytes(1))
+        instance_of(0)
+    }
+
+    fn instance_of(n: usize) -> Uuid {
+        Uuid::from_bytes(u128::to_be_bytes(n as u128 + 1))
+    }
+
+    fn letter(n: usize) -> char {
+        char::from(b'a' + u8::try_from(n).unwrap())
     }
 
     fn node_key() -> NodeKey {
+        node_key_of(0)
+    }
+
+    fn node_key_of(n: usize) -> NodeKey {
         NodeKey::new(
-            NodeId::parse("nodea").unwrap(),
-            InstanceId::from_uuid(instance()),
+            NodeId::parse(&format!("node{}", letter(n))).unwrap(),
+            InstanceId::from_uuid(instance_of(n)),
         )
     }
 
-    /// A placement step that records what it places, places it on `nodea`, and answers the
-    /// stock it is told the nodes hold.
+    /// Where the node `n` is asked.
+    fn origin_of(n: usize) -> String {
+        format!("https://node-{}.test:8443", letter(n))
+    }
+
+    /// A placement step that records what it places, places it on `nodea`, and has takes reserve
+    /// the stock it is told the nodes hold.
     #[derive(Debug, Default)]
     struct Recorder {
-        held: Mutex<Vec<WarmHeld>>,
+        takes: TakeBoard,
+        faults: FaultBoard,
         placed: Mutex<Vec<PlaceRequest>>,
-        /// The takes counted, each with how many placements came before it.
-        taken: Mutex<Vec<(WarmHeld, usize)>>,
+        /// The idle sandbox an offer of stock answers the next caller's create with.
+        offered: Mutex<Option<SandboxId>>,
+        /// What the nodes answered the takes, each with how many placements came before it.
+        answers: Mutex<Vec<(NodeKey, TakeAnswer, usize)>>,
+    }
+
+    impl Recorder {
+        /// `node` reports this stock of the tenant: key, ready, being built.
+        fn holds(&self, node: NodeKey, stock: &[(&str, u64, u64)]) {
+            let pulse = Pulse::new(UnixMs(0));
+            self.takes.open(node.clone(), pulse.clone());
+            let stock = stock
+                .iter()
+                .map(|(key, ready, creating)| (stock_key(key), *ready, *creating));
+            self.takes
+                .publish(&node, crate::testkit::stock_of(&pulse, stock));
+        }
+
+        fn answers(&self) -> Vec<(NodeKey, TakeAnswer)> {
+            let answers = self.answers.lock();
+            answers
+                .iter()
+                .map(|(node, answer, _)| (node.clone(), *answer))
+                .collect()
+        }
+    }
+
+    fn stock_key(text: &str) -> StockKey {
+        (
+            TenantId::parse(TENANT).unwrap(),
+            WarmKeyText::parse(text).unwrap(),
+        )
     }
 
     impl Placer for Recorder {
-        fn place(&self, request: PlaceRequest) -> BoxFuture<'_, Outcome> {
+        fn place(
+            &self,
+            request: PlaceRequest,
+            _wait: std::time::Duration,
+        ) -> BoxFuture<'_, Outcome> {
             Box::pin(async move {
                 self.placed.lock().push(request.clone());
                 let node = node_key();
+                if request.stock().is_some()
+                    && let Some(sandbox) = self.offered.lock().take()
+                {
+                    let record = record(&sandbox.to_string(), "nodea", instance());
+                    return Ok(Placed {
+                        operation: request.operation,
+                        node,
+                        sandbox,
+                        record: serde_json::to_vec(&record).unwrap(),
+                        generation: AdmissionGeneration::FIRST,
+                        from_stock: true,
+                    });
+                }
                 Ok(Placed {
                     operation: request.operation,
                     sandbox: SandboxId::create_attempt(
@@ -477,6 +628,7 @@ mod restore {
                     node,
                     record: Vec::new(),
                     generation: AdmissionGeneration::FIRST,
+                    from_stock: false,
                 })
             })
         }
@@ -489,13 +641,31 @@ mod restore {
             Ok(())
         }
 
-        fn warm_stock(&self, _tenant: TenantId) -> Vec<WarmHeld> {
-            self.held.lock().clone()
+        fn reserve_stock(
+            &self,
+            key: &StockKey,
+            operation: OperationId,
+            asked: &[NodeKey],
+        ) -> Option<Reservation> {
+            self.takes
+                .reserve(&self.faults, key, &operation, asked, UnixMs(1))
         }
 
-        fn stock_taken(&self, _tenant: TenantId, held: &WarmHeld) {
+        fn take_answered(&self, reservation: Reservation, answer: TakeAnswer) {
             let placed = self.placed.lock().len();
-            self.taken.lock().push((held.clone(), placed));
+            self.answers
+                .lock()
+                .push((reservation.node().clone(), answer, placed));
+            self.takes
+                .answered(&self.faults, reservation, answer, UnixMs(1));
+        }
+
+        fn stock_count(&self, key: &StockKey) -> StockCount {
+            self.takes.count(key, UnixMs(1))
+        }
+
+        fn stock_nodes(&self, key: &StockKey) -> Vec<NodeKey> {
+            self.takes.nodes(key, UnixMs(1))
         }
     }
 
@@ -510,6 +680,11 @@ mod restore {
     /// answering from one script, the tenant's `profiles`, and a class whose disk limit is
     /// 10 MiB/s a vCPU.
     fn fixture(profiles: Vec<internal::StoreWarmProfile>) -> Fixture {
+        fixture_of(profiles, 1)
+    }
+
+    /// The same over `count` nodes, `nodea` on.
+    fn fixture_of(profiles: Vec<internal::StoreWarmProfile>, count: usize) -> Fixture {
         let transport = Arc::new(Scripted::default());
         let clock = ManualClock::new(1_000);
         let store = Arc::new(StoreClient::new(
@@ -518,22 +693,30 @@ mod restore {
             Arc::from("store-token-0123456789"),
         ));
         let mut admissions = NodeAdmissions::new();
-        admissions.admit(
-            NodeId::parse("nodea").unwrap(),
-            instance(),
-            Arc::from("control-token-a-0123456789"),
-        );
-        let mut node = node_record("nodea", instance(), "node0001", "node-a.test:8443");
-        node.restore_format = Some(internal::RestoreFormat {
-            family: "fc".to_owned(),
-            revision: 1,
-            virt: None,
-        });
+        let records = (0..count)
+            .map(|n| {
+                let key = node_key_of(n);
+                let token = format!("control-token-{}-0123456789", letter(n));
+                admissions.admit(key.node_id.clone(), instance_of(n), Arc::from(token));
+                let mut node = node_record(
+                    key.node_id.as_str(),
+                    instance_of(n),
+                    &format!("node{:04}", n + 1),
+                    &format!("node-{}.test:8443", letter(n)),
+                );
+                node.restore_format = Some(internal::RestoreFormat {
+                    family: "fc".to_owned(),
+                    revision: 1,
+                    virt: None,
+                });
+                node
+            })
+            .collect();
         let nodes = Arc::new(NodeTable::new());
         nodes.install(
             &internal::NodeRegistrySnapshot {
                 revision: 1,
-                nodes: vec![node],
+                nodes: records,
             },
             &admissions,
         );
@@ -841,17 +1024,14 @@ mod restore {
 
         // The profile counts the stock of its keys.
         let running = restore_key(&checkpoint(1), 1, None);
-        let held = |key: String, ready, creating| WarmHeld {
-            node: node_key(),
-            key,
-            ready,
-            creating,
-        };
-        fixture.placer.held.lock().extend([
-            held(running.clone(), 2, 1),
-            held(frozen_of(&running), 1, 0),
-            held(restore_key(&checkpoint(2), 2, Some(&wide)), 5, 5),
-        ]);
+        fixture.placer.holds(
+            node_key(),
+            &[
+                (&running, 2, 1),
+                (&frozen_of(&running), 1, 0),
+                (&restore_key(&checkpoint(2), 2, Some(&wide)), 5, 5),
+            ],
+        );
         let counts = fixture
             .boundary
             .profile_counts(&fixture.caller, &plain)
@@ -1023,7 +1203,7 @@ mod restore {
         assert_eq!(placed.len(), 1);
         assert_eq!(placed[0].operation, operation);
         assert_eq!(
-            placed[0].warm_key.as_ref().map(|key| key.as_str()),
+            placed[0].build_key().map(|key| key.as_str()),
             Some(keys.frozen.as_str())
         );
         let workload: internal::NodeWorkload = serde_json::from_slice(&placed[0].workload).unwrap();
@@ -1112,12 +1292,7 @@ mod restore {
             version(&[(1, 1, class("t2"), true)]),
         );
         let running = restore_key(&checkpoint(1), 1, None);
-        fixture.placer.held.lock().push(WarmHeld {
-            node: node_key(),
-            key: running.clone(),
-            ready: 1,
-            creating: 0,
-        });
+        fixture.placer.holds(node_key(), &[(&running, 1, 0)]);
         let taken = SandboxId::create_attempt(
             fixture.caller.tenant,
             OperationId::new_create(),
@@ -1174,15 +1349,15 @@ mod restore {
         let placed = fixture.placer.placed.lock().clone();
         assert_eq!(placed.len(), 1, "one replacement");
         assert_eq!(
-            *fixture.placer.taken.lock(),
-            [(fixture.placer.held.lock()[0].clone(), 0)],
+            *fixture.placer.answers.lock(),
+            [(node_key(), TakeAnswer::Taken, 0)],
             "the take is counted before its replacement is placed"
         );
         let operation =
             OperationId::from_uuid(Uuid::parse(take["operation_id"].as_str().unwrap()).unwrap());
         assert_eq!(placed[0].operation, OperationId::warm_refill(operation, 0));
         assert_eq!(
-            placed[0].warm_key.as_ref().map(|key| key.as_str()),
+            placed[0].build_key().map(|key| key.as_str()),
             Some(running.as_str())
         );
     }
@@ -1199,12 +1374,8 @@ mod restore {
             200,
             version(&[(1, 1, class("t2"), true)]),
         );
-        fixture.placer.held.lock().push(WarmHeld {
-            node: node_key(),
-            key: restore_key(&checkpoint(1), 1, None),
-            ready: 1,
-            creating: 1,
-        });
+        let running = restore_key(&checkpoint(1), 1, None);
+        fixture.placer.holds(node_key(), &[(&running, 1, 1)]);
         let taken = SandboxId::create_attempt(
             fixture.caller.tenant,
             OperationId::new_create(),
@@ -1226,5 +1397,378 @@ mod restore {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(fixture.placer.placed.lock().is_empty());
+    }
+
+    /// A cell whose node reports one running and one frozen sandbox of the stock a startup
+    /// restore takes.
+    fn stocked() -> Fixture {
+        let fixture = fixture(vec![restore_profile(None)]);
+        fixture.transport.answer(
+            STORE,
+            "GET",
+            LATEST,
+            200,
+            version(&[(1, 1, class("t2"), true)]),
+        );
+        let running = restore_key(&checkpoint(1), 1, None);
+        fixture.placer.holds(
+            node_key(),
+            &[(&running, 1, 0), (&frozen_of(&running), 1, 0)],
+        );
+        fixture
+    }
+
+    /// `count` nodes that report `ready` running sandboxes each of the stock a startup restore
+    /// takes.
+    fn stocked_cell(count: usize, ready: u64) -> Fixture {
+        let mut source = restore_profile(None);
+        // Its takes leave it short of nothing: no replacement is built beside them.
+        source.count = 1;
+        let fixture = fixture_of(vec![source], count);
+        fixture.transport.answer(
+            STORE,
+            "GET",
+            LATEST,
+            200,
+            version(&[(1, 1, class("t2"), true)]),
+        );
+        let running = restore_key(&checkpoint(1), 1, None);
+        for n in 0..count {
+            fixture
+                .placer
+                .holds(node_key_of(n), &[(&running, ready, 9)]);
+        }
+        fixture
+    }
+
+    impl Fixture {
+        async fn create(&self) -> crate::error::Result<public::Sandbox> {
+            self.boundary
+                .create(&self.caller, create(startup_restore()))
+                .await
+        }
+
+        /// How many takes each of `count` nodes was asked for.
+        fn asked(&self, count: usize) -> Vec<usize> {
+            (0..count)
+                .map(|n| self.transport.count(&origin_of(n), "POST", TAKE))
+                .collect()
+        }
+
+        /// The node `n` hands over a sandbox to every take.
+        fn hands_over(&self, n: usize) -> SandboxId {
+            let taken = SandboxId::create_attempt(
+                self.caller.tenant,
+                OperationId::new_create(),
+                InstanceId::from_uuid(instance_of(n)),
+                NodeTag::parse(&format!("node{:04}", n + 1)).unwrap(),
+            );
+            let node = node_key_of(n);
+            let record = record(&taken.to_string(), node.node_id.as_str(), instance_of(n));
+            self.transport.answer(
+                &origin_of(n),
+                "POST",
+                TAKE,
+                200,
+                json!({"outcome": "taken", "sandbox": record, "error": null}),
+            );
+            taken
+        }
+
+        fn has_none(&self, n: usize) {
+            self.transport.answer(
+                &origin_of(n),
+                "POST",
+                TAKE,
+                200,
+                json!({"outcome": "no_warm", "sandbox": null, "error": null}),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn takes_of_one_instant_ask_a_node_each() {
+        let fixture = stocked_cell(4, 1);
+        let held: std::collections::BTreeSet<String> =
+            (0..4).map(|n| fixture.hands_over(n).to_string()).collect();
+        let created = tokio::join!(
+            fixture.create(),
+            fixture.create(),
+            fixture.create(),
+            fixture.create(),
+            fixture.create()
+        );
+        let served: Vec<_> = <[_; 5]>::from(created)
+            .into_iter()
+            .flatten()
+            .filter(|sandbox| sandbox.served_from == Some(public::ServedFrom::Warm))
+            .map(|sandbox| sandbox.sandbox_id)
+            .collect();
+        assert_eq!(served.len(), 4);
+        assert_eq!(
+            served
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            held
+        );
+        assert_eq!(fixture.asked(4), [1, 1, 1, 1]);
+        assert_eq!(fixture.placer.placed.lock().len(), 1, "the fifth is placed");
+    }
+
+    #[tokio::test]
+    async fn a_take_asks_three_nodes_and_none_twice_until_they_report() {
+        let fixture = stocked_cell(5, 9);
+        (0..5).for_each(|n| fixture.has_none(n));
+        let _ = fixture.create().await;
+        let asked = fixture.asked(5);
+        assert_eq!(asked.iter().sum::<usize>(), 3, "{asked:?}");
+        assert!(asked.iter().all(|asks| *asks <= 1), "{asked:?}");
+        // What it learned holds for the next takes: two nodes are left to ask, then none.
+        let _ = fixture.create().await;
+        assert_eq!(fixture.asked(5), [1; 5]);
+        let _ = fixture.create().await;
+        assert_eq!(fixture.asked(5), [1; 5]);
+        assert_eq!(fixture.placer.placed.lock().len(), 3);
+        // One that reports is asked again.
+        let running = restore_key(&checkpoint(1), 1, None);
+        fixture.placer.holds(node_key_of(2), &[(&running, 9, 9)]);
+        fixture.hands_over(2);
+        let served = fixture.create().await.unwrap();
+        assert_eq!(served.served_from, Some(public::ServedFrom::Warm));
+        assert_eq!(fixture.asked(5), [1, 1, 2, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn holders_that_left_the_node_table_do_not_end_a_take() {
+        let fixture = stocked_cell(1, 1);
+        fixture.hands_over(0);
+        let running = restore_key(&checkpoint(1), 1, None);
+        // More of them than a take asks, all better than the one that is left.
+        for n in 1..6 {
+            fixture.placer.holds(node_key_of(n), &[(&running, 1, 0)]);
+        }
+        fixture.placer.faults.weigh(
+            &node_key(),
+            agentrun_scheduling::Answer::TakeFault,
+            &[],
+            0,
+            UnixMs(1),
+        );
+        let served = fixture.create().await.unwrap();
+        assert_eq!(served.served_from, Some(public::ServedFrom::Warm));
+        let answers = fixture.placer.answers();
+        assert_eq!(answers.len(), 6);
+        assert_eq!(answers[5], (node_key(), TakeAnswer::Taken));
+        assert!(
+            answers[..5]
+                .iter()
+                .all(|(_, said)| *said == TakeAnswer::NotSent)
+        );
+    }
+
+    #[tokio::test]
+    async fn what_a_node_answers_is_told_of_the_stock_and_of_the_node() {
+        let said = |answers: &str, status| {
+            let body = json!({"code": answers, "message": "", "retryable": false,
+                "request_id": instance()});
+            async move {
+                let fixture = stocked_cell(1, 9);
+                fixture.transport.answer(NODE, "POST", TAKE, status, body);
+                let _ = fixture.create().await;
+                fixture.placer.answers()
+            }
+        };
+        for (code, status, told) in [
+            ("no_warm", 409, TakeAnswer::NoneLeft),
+            ("capacity_unavailable", 503, TakeAnswer::Busy),
+            ("internal", 500, TakeAnswer::Fault),
+            ("snapshot_not_ready", 409, TakeAnswer::Refused),
+        ] {
+            assert_eq!(said(code, status).await, [(node_key(), told)], "{code}");
+        }
+        // A take that was lost makes the next ones pass the node over.
+        let fixture = stocked_cell(1, 9);
+        fixture.transport.lose(NODE, "POST", TAKE);
+        let _ = fixture.create().await;
+        let _ = fixture.create().await;
+        assert_eq!(fixture.asked(1), [1]);
+        assert_eq!(
+            fixture.placer.answers(),
+            [(node_key(), TakeAnswer::Unanswered)]
+        );
+    }
+
+    fn idle_sandbox(fixture: &Fixture) -> SandboxId {
+        SandboxId::create_attempt(
+            fixture.caller.tenant,
+            OperationId::new_create(),
+            InstanceId::from_uuid(instance()),
+            NodeTag::parse("node0001").unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_create_with_no_stock_in_view_is_served_by_an_offer_of_it() {
+        let fixture = fixture(vec![restore_profile(None)]);
+        fixture.transport.answer(
+            STORE,
+            "GET",
+            LATEST,
+            200,
+            version(&[(1, 1, class("t2"), true)]),
+        );
+        let running = restore_key(&checkpoint(1), 1, None);
+        let idle = idle_sandbox(&fixture);
+        *fixture.placer.offered.lock() = Some(idle);
+        let mut request = startup_restore();
+        request["env"] = json!({"A": "1"});
+        request["restart_application"] = json!(true);
+        let sandbox = fixture
+            .boundary
+            .create(&fixture.caller, create(request))
+            .await
+            .unwrap();
+        assert_eq!(sandbox.served_from, Some(public::ServedFrom::Warm));
+        assert_eq!(sandbox.sandbox_id, idle.to_string());
+        assert_eq!(fixture.transport.count(NODE, "POST", TAKE), 0);
+
+        // The step held all a take of the running key says, but its node and its time.
+        let placed = fixture.placer.placed.lock()[0].clone();
+        let stock = placed.stock().unwrap();
+        assert_eq!(stock.key.as_str(), running);
+        let take: internal::NodeTakeRequest = serde_json::from_slice(&stock.take).unwrap();
+        assert_eq!(take.key, running);
+        assert_eq!(take.operation_id, placed.operation.uuid());
+        assert_eq!(take.tenant_id, TENANT);
+        assert!(take.env.is_some());
+        assert_eq!(take.expected_instance, None);
+        assert_eq!(take.budget_ms, None);
+
+        // The profile keeps two and one went: a replacement is built.
+        for _ in 0..200 {
+            if fixture.placer.placed.lock().len() > 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let built = fixture.placer.placed.lock()[1].clone();
+        assert_eq!(
+            built.build_key().map(|key| key.as_str()),
+            Some(running.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forbidden_take_ends_the_create_with_its_error() {
+        let fixture = stocked();
+        fixture.transport.answer(
+            NODE,
+            "POST",
+            TAKE,
+            403,
+            json!({"code": "forbidden", "message": "not this tenant's", "retryable": false,
+                "request_id": instance()}),
+        );
+        let error = fixture
+            .boundary
+            .create(&fixture.caller, create(startup_restore()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.public_code(agentrun_error::OperationKind::Create),
+            PublicCode::Forbidden
+        );
+        assert_eq!(fixture.transport.count(NODE, "POST", TAKE), 1);
+        assert!(fixture.placer.placed.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_create_after_an_unanswered_take_keeps_its_sandbox_and_the_taken_one_is_killed() {
+        let fixture = stocked();
+        fixture.transport.lose(NODE, "POST", TAKE);
+        // The create lands on the node that may hold the taken sandbox.
+        let sandbox = fixture
+            .boundary
+            .create(&fixture.caller, create(startup_restore()))
+            .await;
+        assert_eq!(
+            fixture.transport.count(NODE, "POST", TAKE),
+            1,
+            "an unanswered take is not sent again, for the other tier neither"
+        );
+        let take = fixture.transport.last_body(NODE, "POST", TAKE).unwrap();
+        let take =
+            OperationId::from_uuid(Uuid::parse(take["operation_id"].as_str().unwrap()).unwrap());
+        let placed = fixture.placer.placed.lock().clone();
+        assert_eq!(placed.len(), 1);
+        assert_ne!(placed[0].operation, take, "an operation of its own");
+
+        // The node says what the take's operation took: that sandbox alone is killed.
+        let taken = SandboxId::create_attempt(
+            fixture.caller.tenant,
+            take,
+            InstanceId::from_uuid(instance()),
+            NodeTag::parse("node0001").unwrap(),
+        );
+        let disposition = format!("/internal/v1/operations/{}/disposition", take.uuid());
+        fixture.transport.answer(
+            NODE,
+            "GET",
+            &disposition,
+            200,
+            json!({"operation_id": take.uuid(), "disposition": "applied", "phase": "applied",
+                "sandbox": record(&taken.to_string(), "nodea", instance()),
+                "execution_id": null, "pause_sealed": null, "fork_source_sealed": null,
+                "checkpoint_failure": null, "error": null, "template_published": null,
+                "updated_at": 5}),
+        );
+        let kill = |sandbox: &str| format!("/internal/v1/sandboxes/{sandbox}:kill");
+        let killed = kill(&taken.to_string());
+        fixture
+            .transport
+            .answer(NODE, "POST", &killed, 200, json!({}));
+        for _ in 0..400 {
+            if fixture.transport.count(NODE, "POST", &killed) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(fixture.transport.count(NODE, "POST", &killed), 1);
+        if let Ok(sandbox) = sandbox {
+            assert_eq!(
+                fixture
+                    .transport
+                    .count(NODE, "POST", &kill(&sandbox.sandbox_id)),
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_take_that_never_left_goes_on_to_the_next_stock_and_keeps_its_operation() {
+        // No script answers the take: no connection stood for it.
+        let fixture = stocked();
+        let _ = fixture
+            .boundary
+            .create(&fixture.caller, create(startup_restore()))
+            .await;
+        assert_eq!(fixture.transport.count(NODE, "POST", TAKE), 2, "both tiers");
+        let take = fixture.transport.last_body(NODE, "POST", TAKE).unwrap();
+        let placed = fixture.placer.placed.lock().clone();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(
+            take["operation_id"].as_str(),
+            Some(placed[0].operation.uuid().to_string().as_str())
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let disposition = format!(
+            "/internal/v1/operations/{}/disposition",
+            placed[0].operation.uuid()
+        );
+        assert_eq!(
+            fixture.transport.count(NODE, "GET", &disposition),
+            0,
+            "nothing to look for"
+        );
     }
 }

@@ -78,13 +78,13 @@ fn exponential_waits_have_their_mean_and_bounds() {
     let n = 50_000u64;
     let mut sum = 0u64;
     for _ in 0..n {
-        let w = rng.exponential_ms(100);
+        let w = rng.exponential(100);
         assert!((1..=2_000).contains(&w));
         sum += w;
     }
     let mean = sum / n;
     assert!((90..=110).contains(&mean), "{mean}");
-    assert_eq!(rng.exponential_ms(0), 0);
+    assert_eq!(rng.exponential(0), 0);
 }
 
 #[test]

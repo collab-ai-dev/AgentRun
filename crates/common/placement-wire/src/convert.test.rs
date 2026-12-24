@@ -20,12 +20,33 @@ fn vectors(file: &str) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn constraints_past_a_node_s_limits_are_refused() {
+    let of = |capabilities: usize, mounts: usize| wire::PlacementConstraints {
+        required_capabilities: (0..capabilities).map(|n| format!("cap.{n}")).collect(),
+        mounts: (0..mounts)
+            .map(|n| wire::MountDemand {
+                provider: format!("p{n:02}"),
+                count: 1,
+            })
+            .collect(),
+        ..wire::PlacementConstraints::default()
+    };
+    let (capabilities, mounts) = (limits::CAPABILITIES, limits::MOUNT_PROVIDERS);
+    assert!(constraints(Some(&of(capabilities, mounts))).is_ok());
+    assert!(constraints(Some(&of(capabilities + 1, 0))).is_err());
+    assert!(constraints(Some(&of(0, mounts + 1))).is_err());
+}
+
+#[test]
 fn constraints_round_trip() {
     let expected = PlacementConstraints {
         required_capabilities: vec!["virt.hardware".to_owned(), "net.v6".to_owned()],
         pinned_node: Some(NodeId::parse("node-a").unwrap()),
         cpu_template: Some("t2".to_owned()),
-        restore_format: Some("firecracker".to_owned()),
+        restore_format: Some(RestoreFormat {
+            family: "firecracker".to_owned(),
+            revision: 3,
+        }),
         template: Some("aaaaaaaa/base@3".parse().unwrap()),
         origin: Some("s3-main".to_owned()),
         memory_backends: vec!["device".to_owned()],
@@ -290,4 +311,26 @@ fn ticket_reasons_and_tenants_are_checked() {
     assert!(ticket_terminal_reason(0).is_err());
     assert!(tenant("aaaaaaaa").is_ok());
     assert!(tenant("AAAAAAAA").is_err());
+}
+
+/// A ready answer names its sandbox and carries a record of at most 64 KiB, and what the tenant
+/// wrote into it is printed nowhere.
+#[test]
+fn a_ready_record_is_bounded_and_not_printed() {
+    let read = |reply_: &wire::CreateReply| {
+        reply(reply_, operation(), RejectionPhase::DirectCreate).map_err(|error| error.to_string())
+    };
+    let whole = vec![b'x'; MAX_BODY_BYTES];
+    assert!(read(&accepted_reply(true, &whole)).is_ok());
+    let more = vec![b'x'; MAX_BODY_BYTES + 1];
+    assert!(read(&accepted_reply(true, &more)).is_err());
+    let mut nameless = accepted_reply(true, b"{}");
+    if let Some(wire::create_reply::Outcome::Ready(ready)) = &mut nameless.outcome {
+        ready.sandbox_id.clear();
+    }
+    assert!(read(&nameless).is_err());
+    let label = br#"{"labels":{"owner":"a secret"}}"#;
+    let printed = format!("{:?}", read(&accepted_reply(true, label)).unwrap());
+    assert!(printed.contains(&format!("record_bytes: {}", label.len())));
+    assert!(!printed.contains("secret") && !printed.contains(&format!("{}", label[0])));
 }

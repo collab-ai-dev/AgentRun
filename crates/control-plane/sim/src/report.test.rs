@@ -7,6 +7,7 @@ fn report() -> Report {
         simulated_ms: 1_000,
         digest: "00000000000000ff".to_owned(),
         steps: 10,
+        reports: Reports::OnChange,
         nodes_up_silent_down: (3, 1, 0),
         stats: Stats::default(),
         fairness: FairnessSampler::default(),

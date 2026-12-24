@@ -11,12 +11,13 @@
 //! provider has room for the start's mounts.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use agentrun_identity::{ArtifactId, ContentDigest, OperationId};
+use agentrun_identity::{ArtifactId, ContentDigest, NodeTag, OperationId, TenantId};
 
 use crate::candidate::{
-    AttemptSummary, Candidate, MemoryDistance, RANK_WHOLE_LIST_AT_MOST, RankKey, SELECTOR_KEEP,
-    Standing, TemplateDistance, Unplaced, stable_tie,
+    AttemptSummary, Candidate, FNV_OFFSET, MemoryDistance, RANK_WHOLE_LIST_AT_MOST, RankKey,
+    SELECTOR_KEEP, Score, Standing, TemplateDistance, Unplaced, fnv1a, mix64, stable_tie,
 };
 use crate::catalog::catalog_agrees;
 use crate::fairness::PPM;
@@ -25,6 +26,7 @@ use crate::node::{NodeKind, PressureLevel, VirtRequirement};
 use crate::refusal::{NodeRevisions, RefusalMemory, RefusalQuery, ShapeDigest, WorkloadDigest};
 use crate::resource::{ResourceMeaning, ResourceVector};
 use crate::settings::PlacementSettings;
+use crate::shared_map::SharedMap;
 use crate::ticket::PlacementConstraints;
 use crate::value::{DomainId, NodeKey, UnixMs, WarmKeyText};
 
@@ -62,15 +64,36 @@ impl HoldingFlags {
     }
 }
 
-/// A live-mount provider of a node and its room.
+/// One template a node holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Holding {
+    /// Its readiness.
+    pub flags: HoldingFlags,
+    /// What it adds to the digest of the node's holdings: the identity of its bytes is in it.
+    pub hash: u64,
+}
+
+/// Warm stock of one tenant and key at a node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WarmStock {
+    /// Idle stock ready to take.
+    pub ready: u64,
+    /// Stock being built.
+    pub creating: u64,
+    /// The age of the oldest ready stock.
+    pub oldest_ready_age_secs: Option<u64>,
+}
+
+/// Whose warm stock, and under which key.
+pub type StockKey = (TenantId, WarmKeyText);
+
+/// A live-mount provider of a node.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct MountRoom {
+pub struct MountProvider {
     /// The provider.
-    pub provider: String,
+    pub name: String,
     /// The most mounts it holds.
     pub max_mounts: u32,
-    /// Mounts it holds now.
-    pub held: u32,
     /// Withdrawn while its process is down.
     pub withdrawn: bool,
 }
@@ -84,6 +107,14 @@ pub struct RestoreFormat {
     pub revision: u64,
 }
 
+impl RestoreFormat {
+    /// Whether a node that reads this format restores a checkpoint `saved` in: the same family,
+    /// at the same or an older revision.
+    pub fn reads(&self, saved: &RestoreFormat) -> bool {
+        self.family == saved.family && self.revision >= saved.revision
+    }
+}
+
 /// A node's measured host memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HostMemory {
@@ -93,18 +124,15 @@ pub struct HostMemory {
     pub used_mib: u64,
 }
 
-/// A node as one round's analysis reads it: the traits of its inventory and the condition of
-/// its last report. Lists are sorted.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NodeSnapshot {
-    /// The node.
-    pub key: NodeKey,
+/// What a node states of itself that has nothing to do with its room, its name or what it holds.
+/// Nodes of one kind state the same, so a cell keeps one copy for all of them, and what one node
+/// of them can serve all of them can. Lists are sorted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct NodeTraits {
     /// Its placement domain.
     pub domain: DomainId,
     /// Its kind, where its capabilities name exactly one.
     pub kind: Option<NodeKind>,
-    /// Live, opened, fresh, not draining: a target for new creates.
-    pub placeable: bool,
     /// Its capabilities.
     pub capabilities: Vec<String>,
     /// The CPU templates it runs: its current one and those it qualified.
@@ -124,9 +152,31 @@ pub struct NodeSnapshot {
     /// The agent wire majors it restores.
     pub agent_wire_majors: Vec<u32>,
     /// Its live-mount providers, by name.
-    pub mounts: Vec<MountRoom>,
+    pub mounts: Vec<MountProvider>,
     /// The meanings of its catalog, by name.
     pub catalog: Vec<ResourceMeaning>,
+}
+
+/// A node as one round's analysis reads it: the traits of its inventory and the condition of
+/// its last report. A copy shares everything but its room.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeSnapshot {
+    /// The node.
+    pub key: NodeKey,
+    /// Its tag, which the sandboxes it makes carry.
+    pub tag: NodeTag,
+    /// What it states of itself.
+    pub traits: Arc<NodeTraits>,
+    /// Heard within its silent beats, on an open stream.
+    pub live: bool,
+    /// Live, opened, fresh, not draining: a target for new creates.
+    pub placeable: bool,
+    /// Its beat is overdue. It may be late or gone: a create sent to it now may be in doubt for
+    /// as long as it takes to know, so it gets wait tickets, which leave no doubt, and no direct
+    /// attempt, and it ranks behind the nodes that speak.
+    pub quiet: bool,
+    /// Its operator drains it.
+    pub operator_drain: bool,
     /// What it sells.
     pub allocatable: ResourceVector,
     /// Allocatable less committed and offered.
@@ -135,21 +185,62 @@ pub struct NodeSnapshot {
     pub pressure: PressureLevel,
     /// Its network is degraded.
     pub traffic_degraded: bool,
+    /// The creates and starts it has under way, as it last reported.
+    pub starting: u32,
+    /// The free disk of the fuller of its two trees, its sandboxes' and its artifacts', in MiB;
+    /// none until it states it.
+    pub free_disk_mib: Option<u64>,
+    /// The mounts each provider of its traits holds now, in their order; one left out holds none.
+    pub mounts_held: Vec<u32>,
     /// The templates it holds, by reference; `None` until it publishes its holdings.
-    pub holdings: Option<BTreeMap<String, HoldingFlags>>,
+    pub holdings: Option<SharedMap<Arc<str>, Holding>>,
     /// Its holdings revision.
     pub holdings_revision: u64,
     /// The memory images it holds decoded, and whether each is mapped.
-    pub images: BTreeMap<ArtifactId, bool>,
+    pub images: Arc<BTreeMap<ArtifactId, bool>>,
     /// Its capacity revision.
     pub capacity_revision: u64,
     /// Its measured host memory.
     pub host_memory: Option<HostMemory>,
-    /// Warm stock of each key, idle and creating.
-    pub warm_stock: BTreeMap<WarmKeyText, u64>,
+    /// Its warm stock, by tenant and key.
+    pub warm_stock: SharedMap<StockKey, WarmStock>,
+    /// What this replica remembers of its refusals.
+    pub refusals: Arc<RefusalMemory>,
 }
 
 impl NodeSnapshot {
+    /// An open and empty node of `traits` that sells `allocatable` and stated nothing else yet.
+    pub fn open(
+        key: NodeKey,
+        tag: NodeTag,
+        traits: Arc<NodeTraits>,
+        allocatable: ResourceVector,
+    ) -> Self {
+        NodeSnapshot {
+            key,
+            tag,
+            traits,
+            live: true,
+            placeable: true,
+            quiet: false,
+            operator_drain: false,
+            free: allocatable.clone(),
+            allocatable,
+            pressure: PressureLevel::Normal,
+            traffic_degraded: false,
+            starting: 0,
+            free_disk_mib: None,
+            mounts_held: Vec::new(),
+            holdings: None,
+            holdings_revision: 0,
+            images: Arc::default(),
+            capacity_revision: 0,
+            host_memory: None,
+            warm_stock: SharedMap::new(),
+            refusals: Arc::default(),
+        }
+    }
+
     /// The node's revisions, as refusal memory reads them.
     pub fn revisions(&self) -> NodeRevisions {
         NodeRevisions {
@@ -159,25 +250,63 @@ impl NodeSnapshot {
         }
     }
 
+    /// Whether each mount provider that `constraints` name has room now.
+    pub fn mounts_have_room(&self, constraints: &PlacementConstraints) -> bool {
+        constraints.mounts.iter().all(|mount| {
+            self.traits
+                .provider(&mount.provider)
+                .is_some_and(|(index, room)| {
+                    let held = self.mounts_held.get(index).copied().unwrap_or(0);
+                    held.saturating_add(mount.count) <= room.max_mounts
+                })
+        })
+    }
+
+    /// How near the node is to the template it holds under `key`.
+    pub fn template_distance(&self, key: Option<&str>) -> TemplateDistance {
+        key.zip(self.holdings.as_ref())
+            .and_then(|(key, holdings)| holdings.get(key))
+            .map_or(TemplateDistance::NotHeld, |holding| {
+                holding.flags.distance()
+            })
+    }
+
+    /// How near the node is to the memory `constraints` name: the image itself, or its base.
+    pub fn memory_distance(&self, constraints: &PlacementConstraints) -> MemoryDistance {
+        [&constraints.memory_image, &constraints.memory_base]
+            .into_iter()
+            .flatten()
+            .map(|image| match self.images.get(image) {
+                Some(true) => MemoryDistance::Mapped,
+                Some(false) => MemoryDistance::Decoded,
+                None => MemoryDistance::None,
+            })
+            .min()
+            .unwrap_or(MemoryDistance::None)
+    }
+
     /// Whether the node holds `image` decoded.
     pub fn holds_image(&self, image: Option<&ArtifactId>) -> bool {
         image.is_some_and(|image| self.images.contains_key(image))
     }
 
-    /// The use of the node after placing `request` beside `claims`, in parts per million: the
-    /// larger of the dominant sold-resource use and the measured host memory use.
+    /// The use of the node after placing `request` beside `claims`, in parts per million and at
+    /// most a million: the larger of the busiest resource `request` names and the measured host
+    /// memory use. A resource the request does not name is left out: a node with no network slot
+    /// left is not full for a create that needs none.
     pub fn use_after_ppm(&self, claims: &ResourceVector, request: &ResourceVector) -> u64 {
-        let sold = self
-            .allocatable
+        let sold = request
             .iter()
-            .filter(|(_, total)| *total > 0)
-            .map(|(name, total)| {
-                let name = name.as_str();
-                let used = u128::from(total.saturating_sub(self.free.get(name)))
-                    + u128::from(claims.get(name))
-                    + u128::from(request.get(name));
-                let ppm = used * u128::from(PPM) / u128::from(total);
-                u64::try_from(ppm).unwrap_or(u64::MAX)
+            .map(|(name, asked)| {
+                let total = self.allocatable.quantity(name);
+                let room = self
+                    .free
+                    .quantity(name)
+                    .saturating_sub(claims.quantity(name));
+                share_ppm(
+                    u128::from(total.saturating_sub(room)) + u128::from(asked),
+                    total,
+                )
             })
             .max()
             .unwrap_or(0);
@@ -185,12 +314,38 @@ impl NodeSnapshot {
             .host_memory
             .filter(|memory| memory.total_mib > 0)
             .map_or(0, |memory| {
-                let ppm =
-                    u128::from(memory.used_mib) * u128::from(PPM) / u128::from(memory.total_mib);
-                u64::try_from(ppm).unwrap_or(u64::MAX)
+                share_ppm(u128::from(memory.used_mib), memory.total_mib)
             });
         sold.max(host)
     }
+
+    /// The band the node ranks by where its faults give it `faults`.
+    pub fn band(&self, faults: FaultBand) -> FaultBand {
+        if self.quiet { FaultBand::WORST } else { faults }
+    }
+
+    /// How much of `request` the node has no room for beside `claims`, of the resource it lacks
+    /// most of: in parts per million of what is asked.
+    pub fn lacking_ppm(&self, claims: &ResourceVector, request: &ResourceVector) -> u64 {
+        request
+            .iter()
+            .map(|(name, asked)| {
+                let held = claims.quantity(name);
+                let room = self.free.quantity(name).saturating_sub(held);
+                share_ppm(u128::from(asked.saturating_sub(room)), asked)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// `used` of `total` in parts per million, at most a million; of nothing, all of it is used.
+fn share_ppm(used: u128, total: u64) -> u64 {
+    if total == 0 {
+        return u64::from(PPM);
+    }
+    let ppm = used * u128::from(PPM) / u128::from(total);
+    u64::try_from(ppm).map_or(u64::from(PPM), |ppm| ppm.min(u64::from(PPM)))
 }
 
 /// One create as the analysis reads it.
@@ -210,8 +365,8 @@ pub struct CreateDemand<'a> {
     pub template_key: Option<&'a str>,
     /// What refusals may name of it.
     pub refusal: RefusalQuery<'a>,
-    /// The warm key of a stock build.
-    pub stock_key: Option<&'a WarmKeyText>,
+    /// The stock a stock build adds to.
+    pub stock_key: Option<&'a StockKey>,
 }
 
 /// What this replica knows of a node beyond its snapshot, for one create.
@@ -260,13 +415,14 @@ pub enum Infeasibility {
     TooSmall,
 }
 
-/// A node's standing for one create.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// A node's standing for one create. It names no node and holds no pointer: a walk looks at many
+/// nodes and keeps a few.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Assessment {
     /// The node cannot take it.
     Infeasible(Infeasibility),
-    /// The node counts as feasible, with its standing and rank.
-    Feasible(Candidate),
+    /// The node counts as feasible, with its standing and score.
+    Feasible(Standing, Score),
 }
 
 fn contains(list: &[String], item: &str) -> bool {
@@ -274,152 +430,218 @@ fn contains(list: &[String], item: &str) -> bool {
         .is_ok()
 }
 
+impl NodeTraits {
+    /// Whether the node offered one of `backends` until its remote process stopped serving it.
+    pub fn withdrew_memory(&self, backends: &[String]) -> bool {
+        any_offered(backends, &self.withdrawn_memory_backends)
+    }
+}
+
 fn any_offered(wanted: &[String], offered: &[String]) -> bool {
     wanted.iter().any(|item| contains(offered, item))
 }
 
-/// The static checks of the constraints.
-fn constraints_hold(node: &NodeSnapshot, demand: &CreateDemand<'_>) -> Result<(), Infeasibility> {
-    let constraints = demand.constraints;
-    if constraints
-        .pinned_node
-        .as_ref()
-        .is_some_and(|pinned| *pinned != node.key.node_id)
-    {
-        return Err(Infeasibility::Pinned);
-    }
-    if constraints.virt != VirtRequirement::Any
-        && !node.kind.is_some_and(|kind| constraints.virt.admits(kind))
-    {
-        return Err(Infeasibility::Kind);
-    }
-    if !constraints
-        .required_capabilities
-        .iter()
-        .all(|capability| contains(&node.capabilities, capability))
-    {
-        return Err(Infeasibility::Constraint);
-    }
-    if constraints
-        .cpu_template
-        .as_ref()
-        .is_some_and(|template| !contains(&node.cpu_templates, template))
-    {
-        return Err(Infeasibility::Constraint);
-    }
-    if constraints.restore_format.as_ref().is_some_and(|family| {
-        !node
-            .restore_formats
-            .iter()
-            .any(|format| format.family == *family)
-    }) {
-        return Err(Infeasibility::Constraint);
-    }
-    if constraints.template.is_some()
-        && let (Some(holdings), Some(key)) = (&node.holdings, demand.template_key)
-        && !holdings.contains_key(key)
-    {
-        return Err(Infeasibility::Constraint);
-    }
-    if constraints
-        .origin
-        .as_ref()
-        .is_some_and(|origin| !contains(&node.origins, origin))
-    {
-        return Err(Infeasibility::Constraint);
-    }
-    let holds_image = node.holds_image(constraints.memory_image.as_ref());
-    if !constraints.memory_backends.is_empty()
-        && !holds_image
-        && !any_offered(&constraints.memory_backends, &node.memory_backends)
-    {
-        return Err(
-            if any_offered(
-                &constraints.memory_backends,
-                &node.withdrawn_memory_backends,
-            ) {
+/// The constraint a node does not meet, and what the create asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Unmet<'a> {
+    /// The create is pinned to another node.
+    Pinned,
+    /// The node is of another kind.
+    Kind(VirtRequirement),
+    /// A capability the node does not have.
+    Capability(&'a str),
+    /// A CPU template it does not run.
+    CpuTemplate(&'a str),
+    /// A restore format it does not read.
+    RestoreFormat(&'a RestoreFormat),
+    /// A template it published its holdings without.
+    Template(&'a str),
+    /// An origin it does not read.
+    Origin(&'a str),
+    /// Memory backends it serves none of; whether it withdrew one while its remote process is
+    /// down.
+    MemoryBackends(&'a [String], bool),
+    /// Root realizations it serves none of; whether it withdrew one.
+    RootRealizations(&'a [String], bool),
+    /// An agent wire major it does not restore.
+    AgentWire(u32),
+    /// A mount provider it does not have, or that holds fewer mounts than the start needs.
+    MountProvider(&'a str),
+}
+
+impl From<Unmet<'_>> for Infeasibility {
+    fn from(unmet: Unmet<'_>) -> Self {
+        match unmet {
+            Unmet::Pinned => Infeasibility::Pinned,
+            Unmet::Kind(_) => Infeasibility::Kind,
+            Unmet::MemoryBackends(_, true) | Unmet::RootRealizations(_, true) => {
                 Infeasibility::WithdrawnBackend
-            } else {
-                Infeasibility::Constraint
-            },
-        );
-    }
-    if !constraints.root_realizations.is_empty()
-        && !any_offered(&constraints.root_realizations, &node.root_realizations)
-    {
-        return Err(
-            if any_offered(
-                &constraints.root_realizations,
-                &node.withdrawn_root_realizations,
-            ) {
-                Infeasibility::WithdrawnBackend
-            } else {
-                Infeasibility::Constraint
-            },
-        );
-    }
-    if constraints
-        .agent_wire_major
-        .is_some_and(|major| !node.agent_wire_majors.contains(&major))
-    {
-        return Err(Infeasibility::Constraint);
-    }
-    for mount in &constraints.mounts {
-        let room = node
-            .mounts
-            .binary_search_by(|room| room.provider.as_str().cmp(&mount.provider))
-            .ok()
-            .and_then(|index| node.mounts.get(index));
-        match room {
-            Some(room) if !room.withdrawn && room.max_mounts >= mount.count => {}
-            _ => return Err(Infeasibility::Constraint),
+            }
+            _ => Infeasibility::Constraint,
         }
     }
-    Ok(())
 }
 
-/// Whether each mount provider the create needs has room now.
-fn mounts_have_room(node: &NodeSnapshot, constraints: &PlacementConstraints) -> bool {
-    constraints.mounts.iter().all(|mount| {
-        node.mounts
-            .binary_search_by(|room| room.provider.as_str().cmp(&mount.provider))
-            .ok()
-            .and_then(|index| node.mounts.get(index))
-            .is_some_and(|room| room.held.saturating_add(mount.count) <= room.max_mounts)
-    })
+/// The first of `constraints` that `node` does not meet, whatever its room; `template_key` is
+/// the holdings reference of the create's template. The scheduler filters the nodes by it, and
+/// a node judges by it what it is sent.
+pub fn unmet_constraint<'a>(
+    node: &NodeSnapshot,
+    constraints: &'a PlacementConstraints,
+    template_key: Option<&'a str>,
+) -> Option<Unmet<'a>> {
+    unmet(&node.traits, Some(node), constraints, template_key)
 }
 
-/// The fill rank of a node whose use after placement is `use_ppm`; less ranks better. Between
-/// the fill levels the fullest node ranks best, so other nodes keep the room a large create
-/// needs; below the low level the emptiest ranks next; above the high level the emptiest after
-/// that; a node without room now ranks last.
-pub fn fill_rank(use_ppm: u64, room_now: bool, settings: &PlacementSettings) -> u32 {
-    let use_ppm = u32::try_from(use_ppm.min(u64::from(PPM))).unwrap_or(PPM);
-    let low = u32::from(settings.fill_low_percent) * (PPM / 100);
-    let high = u32::from(settings.fill_high_percent) * (PPM / 100);
-    const TIER: u32 = 1 << 21;
-    if !room_now {
-        3 * TIER + use_ppm
-    } else if use_ppm < low {
-        TIER + use_ppm
-    } else if use_ppm <= high {
-        PPM - use_ppm
-    } else {
-        2 * TIER + use_ppm
+/// Whether the traits of a node settle by themselves whether it meets `constraints`: every node
+/// of those traits then answers alike.
+pub fn settled_by_traits(constraints: &PlacementConstraints) -> bool {
+    constraints.pinned_node.is_none()
+        && constraints.template.is_none()
+        && constraints.memory_image.is_none()
+}
+
+/// The first of `constraints`, which [traits settle](settled_by_traits), that a node of `traits`
+/// does not meet.
+pub fn unmet_trait<'a>(
+    traits: &NodeTraits,
+    constraints: &'a PlacementConstraints,
+) -> Option<Unmet<'a>> {
+    unmet(traits, None, constraints, None)
+}
+
+/// The checks in their one order, which a refusal's subject depends on. What a node's name and
+/// holdings decide is asked of `node`.
+fn unmet<'a>(
+    traits: &NodeTraits,
+    node: Option<&NodeSnapshot>,
+    constraints: &'a PlacementConstraints,
+    template_key: Option<&'a str>,
+) -> Option<Unmet<'a>> {
+    if let (Some(node), Some(pinned)) = (node, &constraints.pinned_node)
+        && *pinned != node.key.node_id
+    {
+        return Some(Unmet::Pinned);
+    }
+    if constraints.virt != VirtRequirement::Any
+        && !traits
+            .kind
+            .is_some_and(|kind| constraints.virt.admits(kind))
+    {
+        return Some(Unmet::Kind(constraints.virt));
+    }
+    if let Some(capability) = constraints
+        .required_capabilities
+        .iter()
+        .find(|capability| !contains(&traits.capabilities, capability))
+    {
+        return Some(Unmet::Capability(capability));
+    }
+    if let Some(template) = &constraints.cpu_template
+        && !contains(&traits.cpu_templates, template)
+    {
+        return Some(Unmet::CpuTemplate(template));
+    }
+    if let Some(saved) = &constraints.restore_format
+        && !traits.restore_formats.iter().any(|read| read.reads(saved))
+    {
+        return Some(Unmet::RestoreFormat(saved));
+    }
+    if constraints.template.is_some()
+        && let (Some(holdings), Some(key)) =
+            (node.and_then(|node| node.holdings.as_ref()), template_key)
+        && !holdings.contains_key(key)
+    {
+        return Some(Unmet::Template(key));
+    }
+    if let Some(origin) = &constraints.origin
+        && !contains(&traits.origins, origin)
+    {
+        return Some(Unmet::Origin(origin));
+    }
+    let backends = &constraints.memory_backends;
+    if !backends.is_empty()
+        && !node.is_some_and(|node| node.holds_image(constraints.memory_image.as_ref()))
+        && !any_offered(backends, &traits.memory_backends)
+    {
+        let withdrawn = traits.withdrew_memory(backends);
+        return Some(Unmet::MemoryBackends(backends, withdrawn));
+    }
+    let roots = &constraints.root_realizations;
+    if !roots.is_empty() && !any_offered(roots, &traits.root_realizations) {
+        let withdrawn = any_offered(roots, &traits.withdrawn_root_realizations);
+        return Some(Unmet::RootRealizations(roots, withdrawn));
+    }
+    if let Some(major) = constraints.agent_wire_major
+        && !traits.agent_wire_majors.contains(&major)
+    {
+        return Some(Unmet::AgentWire(major));
+    }
+    constraints
+        .mounts
+        .iter()
+        .find(|mount| {
+            traits
+                .provider(&mount.provider)
+                .is_none_or(|(_, room)| room.withdrawn || room.max_mounts < mount.count)
+        })
+        .map(|mount| Unmet::MountProvider(&mount.provider))
+}
+
+impl AsRef<NodeTraits> for NodeTraits {
+    fn as_ref(&self) -> &NodeTraits {
+        self
     }
 }
 
-fn memory_distance(node: &NodeSnapshot, constraints: &PlacementConstraints) -> MemoryDistance {
-    [&constraints.memory_image, &constraints.memory_base]
-        .into_iter()
-        .flatten()
-        .map(|image| match node.images.get(image) {
-            Some(true) => MemoryDistance::Mapped,
-            Some(false) => MemoryDistance::Decoded,
-            None => MemoryDistance::None,
-        })
-        .min()
-        .unwrap_or(MemoryDistance::None)
+impl NodeTraits {
+    /// The live-mount provider of a name, and its place in the list.
+    fn provider(&self, name: &str) -> Option<(usize, &MountProvider)> {
+        let index = self
+            .mounts
+            .binary_search_by(|provider| provider.name.as_str().cmp(name))
+            .ok()?;
+        Some((index, self.mounts.get(index)?))
+    }
+}
+
+/// Buckets of use: a node's use after a placement is read to 1/64 of the node, so nodes about
+/// as full as each other tie and the stable tie of the operation and the node spreads a burst
+/// among them.
+const FILL_BUCKETS: u64 = 64;
+
+/// The first fill rank of a node without room now: past every node with some.
+const FILL_NO_ROOM: u32 = 3 * (FILL_BUCKETS as u32 + 1);
+
+/// The fill rank of a node whose use after placement is `use_ppm`; less ranks better. Below the
+/// low level the emptiest node ranks first, so every node reaches that level before one is
+/// filled past it; between the levels the fullest, so other nodes keep the room a large create
+/// needs; above the high level the emptiest again.
+pub fn fill_rank(use_ppm: u64, settings: &PlacementSettings) -> u32 {
+    let use_ppm = use_ppm.min(u64::from(PPM));
+    let level = |percent: u8| u64::from(percent) * (u64::from(PPM) / 100);
+    let tier = FILL_BUCKETS as u32 + 1;
+    let bucket = bucket_of(use_ppm);
+    if use_ppm < level(settings.fill_low_percent) {
+        bucket
+    } else if use_ppm <= level(settings.fill_high_percent) {
+        tier + (FILL_BUCKETS as u32 - bucket)
+    } else {
+        2 * tier + bucket
+    }
+}
+
+/// The fill rank of a node that lacks room now for `lacking_ppm` of what a create asks: past
+/// every node with room, and the one that lacks least first, since that much has to end there
+/// before the create can start.
+pub fn no_room_rank(lacking_ppm: u64) -> u32 {
+    FILL_NO_ROOM + bucket_of(lacking_ppm)
+}
+
+/// The bucket of a use, rounded down.
+fn bucket_of(use_ppm: u64) -> u32 {
+    let bucket = use_ppm.saturating_mul(FILL_BUCKETS) / u64::from(PPM);
+    u32::try_from(bucket.min(FILL_BUCKETS)).unwrap_or(FILL_BUCKETS as u32)
 }
 
 /// Assesses one node for one create.
@@ -432,11 +654,11 @@ pub fn assess(
     if !node.placeable {
         return Assessment::Infeasible(Infeasibility::NotPlaceable);
     }
-    if node.domain != *demand.domain {
+    if node.traits.domain != *demand.domain {
         return Assessment::Infeasible(Infeasibility::OtherDomain);
     }
-    if let Err(why) = constraints_hold(node, demand) {
-        return Assessment::Infeasible(why);
+    if let Some(unmet) = unmet_constraint(node, demand.constraints, demand.template_key) {
+        return Assessment::Infeasible(unmet.into());
     }
     let revisions = node.revisions();
     let mut query = demand.refusal;
@@ -444,23 +666,23 @@ pub fn assess(
     if context.refusals.excludes(&query, &revisions, context.now) {
         return Assessment::Infeasible(Infeasibility::Refused);
     }
-    if !catalog_agrees(&node.catalog, demand.meanings) {
+    if !catalog_agrees(&node.traits.catalog, demand.meanings) {
         return Assessment::Infeasible(Infeasibility::Catalog);
     }
     if !demand.request.fits_in(&node.allocatable) {
         return Assessment::Infeasible(Infeasibility::TooSmall);
     }
-    let room = node.free.saturating_sub(context.claims);
-    let room_now = demand.request.fits_in(&room);
+    let room_now = demand.request.fits_in_less(&node.free, context.claims);
     let standing = if context.tried {
         Standing::Tried
     } else if context.gate == Gate::Shut {
         Standing::Shut
     } else if room_now
+        && !node.quiet
         && !context
             .refusals
             .capacity_refused(demand.refusal.shape, &revisions, context.now)
-        && mounts_have_room(node, demand.constraints)
+        && node.mounts_have_room(demand.constraints)
     {
         Standing::Immediate
     } else {
@@ -468,23 +690,23 @@ pub fn assess(
     };
     let use_ppm = node.use_after_ppm(context.claims, demand.request);
     let far = use_ppm.saturating_mul(64) / u64::from(PPM) > LOCALITY_BUCKET_LIMIT;
-    let template = match (demand.template_key, &node.holdings) {
-        _ if far => TemplateDistance::NotHeld,
-        (Some(key), Some(holdings)) => holdings
-            .get(key)
-            .map_or(TemplateDistance::NotHeld, |flags| flags.distance()),
-        _ => TemplateDistance::NotHeld,
+    let template = if far {
+        TemplateDistance::NotHeld
+    } else {
+        node.template_distance(demand.template_key)
     };
     let memory = if far {
         MemoryDistance::None
     } else {
-        memory_distance(node, demand.constraints)
+        node.memory_distance(demand.constraints)
     };
     let (at_warm_ceiling, stock_of_key) = match demand.stock_key {
         Some(key) => {
-            let held = node.warm_stock.get(key).copied().unwrap_or(0);
+            let held = node.warm_stock.get(key).copied().unwrap_or_default();
             let stock = held
+                .ready
                 .saturating_sub(context.stock_taken)
+                .saturating_add(held.creating)
                 .saturating_add(context.stock_sent);
             (
                 context.at_warm_ceiling,
@@ -493,21 +715,23 @@ pub fn assess(
         }
         None => (false, 0),
     };
-    Assessment::Feasible(Candidate {
+    Assessment::Feasible(
         standing,
-        rank: RankKey {
+        Score {
             traffic_degraded: node.traffic_degraded,
-            fault_band: context.band,
+            fault_band: node.band(context.band),
             pressure: node.pressure,
             at_warm_ceiling,
             stock_of_key,
             template,
             memory,
-            fill: fill_rank(use_ppm, room_now, settings),
-            tie: stable_tie(&demand.operation, &node.key.node_id),
-            node: node.key.clone(),
+            fill: if room_now {
+                fill_rank(use_ppm, settings)
+            } else {
+                no_room_rank(node.lacking_ppm(context.claims, demand.request))
+            },
         },
-    })
+    )
 }
 
 /// The best `SELECTOR_KEEP` candidates of a set, best first.
@@ -517,16 +741,40 @@ pub struct BestOf {
 }
 
 impl BestOf {
-    /// Offers a candidate; it is kept while it is among the best.
-    pub fn offer(&mut self, candidate: Candidate) {
+    /// Offers `node`, which stands at `standing` with `score` for `operation`; it is kept while
+    /// it is among the best. Nothing of a node is copied, and no tie is worked out, before the
+    /// score alone lets it in.
+    pub fn offer(
+        &mut self,
+        operation: &OperationId,
+        node: &NodeKey,
+        standing: Standing,
+        score: Score,
+    ) {
+        if self.kept.len() >= SELECTOR_KEEP
+            && self.kept.last().is_some_and(|last| last.rank.score < score)
+        {
+            return;
+        }
+        let tie = stable_tie(operation, &node.node_id);
         let index = self
             .kept
-            .partition_point(|kept| kept.rank <= candidate.rank);
+            .partition_point(|kept| kept.rank.order(&score, tie, node).is_le());
         if index >= SELECTOR_KEEP {
             return;
         }
-        self.kept.insert(index, candidate);
-        self.kept.truncate(SELECTOR_KEEP);
+        self.kept.truncate(SELECTOR_KEEP - 1);
+        self.kept.insert(
+            index,
+            Candidate {
+                standing,
+                rank: RankKey {
+                    score,
+                    tie,
+                    node: node.clone(),
+                },
+            },
+        );
     }
 
     /// The kept candidates, best first.
@@ -547,6 +795,7 @@ pub struct Selector {
     immediate: BestOf,
     feasible: BestOf,
     immediate_seen: usize,
+    usable_seen: usize,
     feasible_seen: usize,
     shut_seen: usize,
     placeable_seen: usize,
@@ -581,8 +830,8 @@ impl Selector {
         Selector::default()
     }
 
-    /// Takes one node's assessment.
-    pub fn offer(&mut self, assessment: Assessment) {
+    /// Takes the assessment of `node` for `operation`.
+    pub fn offer(&mut self, operation: &OperationId, node: &NodeKey, assessment: Assessment) {
         match assessment {
             Assessment::Infeasible(why) => {
                 if why != Infeasibility::NotPlaceable {
@@ -592,16 +841,20 @@ impl Selector {
                     self.withdrawn_seen += 1;
                 }
             }
-            Assessment::Feasible(candidate) => {
+            Assessment::Feasible(standing, score) => {
                 self.placeable_seen += 1;
                 self.feasible_seen += 1;
-                match candidate.standing {
+                match standing {
                     Standing::Immediate => {
                         self.immediate_seen += 1;
-                        self.immediate.offer(candidate.clone());
-                        self.feasible.offer(candidate);
+                        self.usable_seen += 1;
+                        self.immediate.offer(operation, node, standing, score);
+                        self.feasible.offer(operation, node, standing, score);
                     }
-                    Standing::Feasible => self.feasible.offer(candidate),
+                    Standing::Feasible => {
+                        self.usable_seen += 1;
+                        self.feasible.offer(operation, node, standing, score);
+                    }
                     Standing::Shut => self.shut_seen += 1,
                     Standing::Tried | Standing::Infeasible => {}
                 }
@@ -614,9 +867,10 @@ impl Selector {
         self.immediate_seen
     }
 
-    /// How many feasible nodes the walk found.
-    pub fn feasible_found(&self) -> usize {
-        self.feasible_seen
+    /// How many candidates the walk found, with room now or without: not the nodes the operation
+    /// tried, nor those whose trial is out.
+    pub fn usable_found(&self) -> usize {
+        self.usable_seen
     }
 
     /// What the create does, given what its attempts showed.
@@ -642,21 +896,26 @@ impl Selector {
     }
 }
 
+/// How many rounds the network of a [`SampleWalk`] has.
+const WALK_ROUNDS: usize = 4;
+
+/// The step between two keys of a walk, and between the seeds of two walks of one operation.
+const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
 /// A pseudo-random walk of a node list picked by the operation: every index once, in an order
 /// the operation fixes, with no allocation.
+///
+/// The order is a keyed permutation (a Feistel network over the next power of four, whose
+/// indexes past the list are walked over), so neighbours in the walk have no relation. The node
+/// list is sorted by name and names follow racks and host types: a walk with one fixed distance
+/// between its steps could look at one place of every rack only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SampleWalk {
-    start: u64,
-    stride: u64,
     len: u64,
     step: u64,
-}
-
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
+    /// Bits of each half of an index.
+    half: u32,
+    keys: [u64; WALK_ROUNDS],
 }
 
 impl SampleWalk {
@@ -664,35 +923,29 @@ impl SampleWalk {
     /// operation apart.
     pub fn new(operation: &OperationId, salt: u64, len: usize) -> Self {
         let len = len as u64;
-        let mut seed = [0u8; 24];
-        seed[..16].copy_from_slice(operation.as_bytes());
-        seed[16..].copy_from_slice(&salt.to_le_bytes());
-        let digest = ContentDigest::of_bytes(&seed);
-        let bytes = digest.as_bytes();
-        let word = |offset: usize| {
-            let mut out = [0u8; 8];
-            out.copy_from_slice(&bytes[offset..offset + 8]);
-            u64::from_le_bytes(out)
-        };
-        if len == 0 {
-            return SampleWalk {
-                start: 0,
-                stride: 1,
-                len,
-                step: 0,
-            };
-        }
-        let start = word(0) % len;
-        let mut stride = if len > 1 { 1 + word(8) % (len - 1) } else { 1 };
-        while gcd(stride, len) != 1 {
-            stride = stride % len + 1;
-        }
+        let bits = u64::BITS - len.saturating_sub(1).leading_zeros();
+        let mut seed =
+            fnv1a(FNV_OFFSET, operation.as_bytes()).wrapping_add(salt.wrapping_mul(mix64(GOLDEN)));
+        let keys = std::array::from_fn(|_| {
+            seed = seed.wrapping_add(GOLDEN);
+            mix64(seed)
+        });
         SampleWalk {
-            start,
-            stride,
             len,
             step: 0,
+            half: bits.div_ceil(2).max(1),
+            keys,
         }
+    }
+
+    /// One pass of the network: a bijection of the indexes of two halves.
+    fn permute(&self, index: u64) -> u64 {
+        let mask = (1u64 << self.half) - 1;
+        let (mut left, mut right) = (index >> self.half, index & mask);
+        for key in self.keys {
+            (left, right) = (right, left ^ (mix64(right.wrapping_add(key)) & mask));
+        }
+        left << self.half | right
     }
 }
 
@@ -703,8 +956,12 @@ impl Iterator for SampleWalk {
         if self.step >= self.len {
             return None;
         }
-        let index = (u128::from(self.start) + u128::from(self.step) * u128::from(self.stride))
-            % u128::from(self.len);
+        // The cycle through an index inside the list comes back inside it, at that index at the
+        // latest, and two starts end at two indexes.
+        let mut index = self.permute(self.step);
+        while index >= self.len {
+            index = self.permute(index);
+        }
         self.step += 1;
         usize::try_from(index).ok()
     }
@@ -713,6 +970,25 @@ impl Iterator for SampleWalk {
         let left = usize::try_from(self.len - self.step).unwrap_or(usize::MAX);
         (left, Some(left))
     }
+}
+
+/// `count` places of a list of `len` nodes for `operation`, in order: one in each of `count`
+/// equal parts of the list, picked at random. Counting what stands there tells of the whole list
+/// what a random sample of the size does, and names that follow racks and host types make no
+/// kind of node rarer in it than in the list. A list of `count` nodes or fewer is walked whole.
+pub fn spread_places(
+    operation: &OperationId,
+    len: usize,
+    count: usize,
+) -> impl Iterator<Item = usize> {
+    let seed = fnv1a(FNV_OFFSET, operation.as_bytes());
+    let count = count.min(len);
+    let start = move |part: usize| (part as u128 * len as u128 / count as u128) as usize;
+    (0..count).map(move |part| {
+        let (first, past) = (start(part), start(part + 1));
+        let drawn = mix64(seed.wrapping_add((part as u64).wrapping_mul(GOLDEN)));
+        first + ((u128::from(drawn) * (past - first) as u128) >> 64) as usize
+    })
 }
 
 /// Whether a create ranks the whole node list rather than a sample: a list of at most 16
@@ -771,7 +1047,12 @@ pub fn shape_digest(
     put_list(&mut out, &c.required_capabilities);
     put_option(&mut out, c.pinned_node.as_ref().map(ToString::to_string));
     put_option(&mut out, c.cpu_template.clone());
-    put_option(&mut out, c.restore_format.clone());
+    put_option(
+        &mut out,
+        c.restore_format
+            .as_ref()
+            .map(|format| format!("{}@{}", format.family, format.revision)),
+    );
     put_option(&mut out, c.template.as_ref().map(ToString::to_string));
     put_option(&mut out, c.origin.clone());
     put_list(&mut out, &c.memory_backends);

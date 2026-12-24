@@ -19,12 +19,13 @@ fn entry(n: u8) -> NodeEntry {
         }),
         restore_format: None,
         cpu_templates: Vec::new(),
+        kind: None,
         memory_bytes: 0,
     }
 }
 
-fn inventory(n: u8, manifests: &[[u8; 32]]) -> RangeInventory {
-    RangeInventory {
+fn inventory(n: u8, manifests: &[[u8; 32]]) -> Arc<RangeInventory> {
+    Arc::new(RangeInventory {
         key: key_of(&entry(n)),
         manifests: manifests.iter().copied().collect(),
         roots: Default::default(),
@@ -36,7 +37,7 @@ fn inventory(n: u8, manifests: &[[u8; 32]]) -> RangeInventory {
         generation: 1,
         sequence: 2,
         valid_until_ms: 100_000,
-    }
+    })
 }
 
 fn interest(digest: [u8; 32]) -> internal::RangeDiscoveryInterest {
@@ -64,7 +65,7 @@ fn an_interest_is_answered_with_the_peers_whose_inventory_holds_it_less_the_call
     let (wanted, other) = ([1u8; 32], [2u8; 32]);
     let nodes = vec![entry(1), entry(2), entry(3)];
     let mut draining = inventory(3, &[wanted]);
-    draining.draining = true;
+    Arc::make_mut(&mut draining).draining = true;
     let inventories = vec![
         inventory(1, &[wanted]),
         inventory(2, &[wanted, other]),
@@ -104,7 +105,7 @@ fn an_interest_is_answered_with_the_peers_whose_inventory_holds_it_less_the_call
         .is_empty()
     );
     let mut full = inventory(2, &[wanted]);
-    full.read_permits = 0;
+    Arc::make_mut(&mut full).read_permits = 0;
     assert!(
         hints(&[interest(wanted)], &[full], &nodes, &caller, 10_000, 0)[0]
             .providers
@@ -116,7 +117,7 @@ fn an_interest_is_answered_with_the_peers_whose_inventory_holds_it_less_the_call
 fn at_most_eight_are_hinted_and_equal_providers_take_turns() {
     let wanted = [1u8; 32];
     let nodes: Vec<NodeEntry> = (1..=10).map(entry).collect();
-    let inventories: Vec<RangeInventory> = (1..=10).map(|n| inventory(n, &[wanted])).collect();
+    let inventories: Vec<Arc<RangeInventory>> = (1..=10).map(|n| inventory(n, &[wanted])).collect();
     let caller = key_of(&entry(11));
     let first = hints(&[interest(wanted)], &inventories, &nodes, &caller, 0, 0);
     let second = hints(&[interest(wanted)], &inventories, &nodes, &caller, 0, 1);
@@ -131,11 +132,15 @@ fn a_root_and_a_document_are_hinted_from_the_lists_that_hold_them_and_a_provider
     let artifact = "art1-tenant01-01a24c54c214721caed0b9ffaba4d93b".to_owned();
     let nodes = vec![entry(1), entry(2), entry(3), entry(4)];
     let mut holder = inventory(2, &[manifest]);
-    holder.roots.insert(root);
-    holder.documents.insert(document);
-    holder.bindings.insert(artifact.clone(), manifest);
+    Arc::make_mut(&mut holder).roots.insert(root);
+    Arc::make_mut(&mut holder).documents.insert(document);
+    Arc::make_mut(&mut holder)
+        .bindings
+        .insert(artifact.clone(), manifest);
     let mut rebound = inventory(3, &[manifest]);
-    rebound.bindings.insert(artifact.clone(), elsewhere);
+    Arc::make_mut(&mut rebound)
+        .bindings
+        .insert(artifact.clone(), elsewhere);
     let unbound = inventory(4, &[manifest]);
     let inventories = vec![holder, rebound, unbound];
     let caller = key_of(&entry(1));

@@ -85,7 +85,7 @@ impl Default for NodeSettings {
             max_sandboxes: 4_096,
             max_concurrent_restores: 1_024,
             stop_drain_secs: 10,
-            heartbeat_interval_secs: 5,
+            heartbeat_interval_secs: agentrun_domain::NODE_BEAT.as_secs(),
             consumer_replicas: 3,
             landlock: Choice::Off,
             control_request_timeout_secs: 5,
@@ -252,15 +252,16 @@ pub struct PlacementSettings {
 
 impl Default for PlacementSettings {
     fn default() -> Self {
+        let of = agentrun_domain::TicketBounds::DEFAULT;
         PlacementSettings {
             worker_queue_capacity: 256,
             mailbox_capacity: 256,
             event_capacity: 1_024,
-            tickets: 256,
-            tickets_per_scheduler: 128,
-            tickets_per_tenant: 64,
-            live_offers: 256,
-            scheduling_classes: 256,
+            tickets: of.tickets.into(),
+            tickets_per_scheduler: of.tickets_per_scheduler.into(),
+            tickets_per_tenant: of.tickets_per_tenant.into(),
+            live_offers: of.live_offers.into(),
+            scheduling_classes: of.scheduling_classes.into(),
         }
     }
 }

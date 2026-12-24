@@ -134,6 +134,32 @@ type CallKey = (String, String, String);
 type Call = (String, String, String, Option<Vec<u8>>);
 
 /// A scripted answer: its status, body and headers.
+/// What a node of the channel `pulse` reports of its idle stock: key, ready, being built.
+pub(crate) fn stock_of(
+    pulse: &agentrun_cp_placement::view::Pulse,
+    stock: impl IntoIterator<Item = (agentrun_scheduling::StockKey, u64, u64)>,
+) -> agentrun_cp_placement::takes::StockView {
+    agentrun_cp_placement::takes::StockView {
+        pulse: pulse.clone(),
+        quiet_after_ms: 7_500,
+        silent_after_ms: 15_000,
+        stock: stock
+            .into_iter()
+            .map(|(key, ready, creating)| {
+                let held = agentrun_scheduling::WarmStock {
+                    ready,
+                    creating,
+                    oldest_ready_age_secs: None,
+                };
+                (key, held)
+            })
+            .collect(),
+        draining: false,
+        pressure: agentrun_scheduling::PressureLevel::Normal,
+        traffic_degraded: false,
+    }
+}
+
 type ScriptedAnswer = (http::StatusCode, Vec<u8>, Vec<(String, String)>);
 
 /// A transport that answers from a script, by origin, method and path (the query included), and
@@ -143,6 +169,7 @@ pub(crate) struct Scripted {
     answers: parking_lot::Mutex<HashMap<CallKey, ScriptedAnswer>>,
     calls: parking_lot::Mutex<Vec<Call>>,
     delay: parking_lot::Mutex<Option<std::time::Duration>>,
+    lost: parking_lot::Mutex<std::collections::HashSet<CallKey>>,
 }
 
 impl Scripted {
@@ -210,6 +237,13 @@ impl Scripted {
         *self.delay.lock() = Some(wait);
     }
 
+    /// Makes `method path` reach `origin` and lose its answer.
+    pub(crate) fn lose(&self, origin: &str, method: &str, path: &str) {
+        self.lost
+            .lock()
+            .insert((origin.to_owned(), method.to_owned(), path.to_owned()));
+    }
+
     /// The calls of `method path` at `origin` so far.
     pub(crate) fn count(&self, origin: &str, method: &str, path: &str) -> usize {
         self.calls
@@ -257,6 +291,9 @@ impl crate::transport::PeerTransport for Scripted {
                 key.2.clone(),
                 request.body.clone(),
             ));
+            if self.lost.lock().contains(&key) {
+                return Err(crate::transport::NoAnswer::Lost("reset".to_owned()));
+            }
             // The answer is what the peer held as the call reached it, however late it arrives.
             let answer = self.answers.lock().get(&key).cloned();
             let delay = *self.delay.lock();

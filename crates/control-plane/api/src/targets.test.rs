@@ -1,209 +1,275 @@
-use std::collections::BTreeMap;
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use agentrun_identity::{InstanceId, NodeId, NodeTag, TenantId};
-use agentrun_scheduling::{DomainId, NodeKey, ResourceVector};
+use agentrun_identity::{NodeId, NodeTag, TenantId, Uuid};
+use agentrun_scheduling::NodeTraits;
 
 use super::*;
+use crate::error::Peer;
 
-fn admitted(name: &str) -> Arc<NodeEntry> {
-    Arc::new(NodeEntry {
-        node_id: NodeId::parse(name).unwrap(),
-        instance: Uuid::now_v7(),
-        tag: NodeTag::parse("node0001").unwrap(),
-        control_origin: format!("https://{name}.test"),
-        data_plane_address: format!("https://{name}.data.test:443"),
-        fact_address: None,
-        peer: None,
-        restore_format: None,
-        cpu_templates: Vec::new(),
-        memory_bytes: 64 << 30,
-    })
+fn tenant() -> TenantId {
+    TenantId::parse("tenant01").unwrap()
 }
 
-/// A size of room: vCPUs, and MiB of memory and disk.
-fn room(vcpus: u32, mem_mib: u64, disk_mib: u64) -> Room {
-    Room {
-        vcpus,
-        mem_mib,
-        disk_mib,
+/// A restore of 2 vCPUs, 2,048 MiB of memory and 4,096 MiB of disk that asks nothing more.
+fn restore<'a>() -> Restore<'a> {
+    Restore {
+        operation: OperationId::mutation(tenant(), "resume", "one"),
+        room: Room {
+            vcpus: 2,
+            mem_mib: 2_048,
+            disk_mib: 4_096,
+        },
+        virt: VirtRequirement::Any,
+        template_ref: "base",
+        mounts: &[],
+        rootfs: &[],
+        remote_memory: &[],
+        memory: None,
     }
 }
 
-/// The placement step's facts of `node`: `free` of 16 vCPUs, 64 GiB of memory and 1 TiB of
-/// disk, at `pressure`, holding the decoded images `images`.
-fn stated(
-    node: &NodeEntry,
-    free: Room,
-    pressure: PressureLevel,
-    images: &[ArtifactId],
-) -> Arc<NodeSnapshot> {
-    let vector = |room: Room, slots: u64| {
-        let mut entries = room.needs();
-        entries[0].1 = slots;
-        entries[1].1 = slots;
-        ResourceVector::of(&entries).unwrap()
-    };
-    Arc::new(NodeSnapshot {
-        key: NodeKey::new(node.node_id.clone(), InstanceId::from_uuid(node.instance)),
-        domain: DomainId::default_domain(),
-        kind: None,
-        placeable: true,
-        capabilities: Vec::new(),
-        cpu_templates: Vec::new(),
-        restore_formats: Vec::new(),
-        origins: Vec::new(),
-        memory_backends: Vec::new(),
-        withdrawn_memory_backends: Vec::new(),
-        root_realizations: Vec::new(),
-        withdrawn_root_realizations: Vec::new(),
-        agent_wire_majors: Vec::new(),
-        mounts: Vec::new(),
-        catalog: Vec::new(),
-        allocatable: vector(room(16, 65_536, 1 << 20), 100),
-        free: vector(free, 50),
-        pressure,
-        traffic_degraded: false,
-        holdings: None,
-        holdings_revision: 1,
-        images: images.iter().map(|image| (*image, false)).collect(),
-        capacity_revision: 1,
-        host_memory: None,
-        warm_stock: BTreeMap::new(),
-    })
-}
-
-fn placement(room: Room) -> RestorePlacement<'static> {
-    RestorePlacement {
-        source: None,
-        excluded: &[],
-        artifact: None,
-        room,
-        class: None,
+fn mount(name: &str, provider: Option<&str>) -> internal::NodeMountDeclaration {
+    internal::NodeMountDeclaration {
+        name: name.to_owned(),
+        source: internal::NodeMountSource {
+            provider: provider.map(ToOwned::to_owned),
+            ..internal::NodeMountSource::default()
+        },
+        ..internal::NodeMountDeclaration::default()
     }
 }
 
-fn names(targets: &[Arc<NodeEntry>]) -> Vec<String> {
-    targets
-        .iter()
-        .map(|node| node.node_id.to_string())
-        .collect()
-}
-
 #[test]
-fn nodes_with_room_rank_calm_first_then_the_image_then_the_source() {
-    use PressureLevel::{Elevated, Normal};
-    let artifact = ArtifactId::new_v7(false, TenantId::parse("tenant01").unwrap());
-    let [source, imaged, calm, pressed, small] =
-        ["node-a", "node-b", "node-c", "node-d", "node-e"].map(admitted);
-    let free = room(8, 8_192, 65_536);
-    let facts = vec![
-        stated(&source, free, Normal, &[]),
-        stated(&imaged, free, Normal, &[artifact]),
-        stated(&calm, free, Normal, &[]),
-        stated(&pressed, free, Elevated, &[artifact]),
-        // Room for the paused size, not for the size it is resized to.
-        stated(&small, room(2, 1_024, 65_536), Normal, &[artifact]),
-    ];
-    let nodes = [&small, &pressed, &calm, &imaged, &source].map(Arc::clone);
-    let wanted = RestorePlacement {
-        source: Some("node-a"),
-        artifact: Some(&artifact),
-        ..placement(room(2, 2_048, 1_024))
+fn a_memory_restore_asks_what_its_record_states() {
+    let (image, base) = (
+        ArtifactId::new_v7(false, tenant()),
+        ArtifactId::new_v7(false, tenant()),
+    );
+    let record = internal::InternalArtifactRecord {
+        artifact_id: image.to_string(),
+        memory_base: Some(base.to_string()),
+        agent_wire: Some("2.4".to_owned()),
+        restore_format: Some(internal::RestoreFormat {
+            family: "firecracker".to_owned(),
+            revision: 3,
+            virt: Some(internal::Virt::Pvm),
+        }),
+        ..internal::InternalArtifactRecord::default()
     };
-    let targets = restore_targets(nodes.clone(), &facts, &wanted);
-    assert_eq!(names(&targets), ["node-b", "node-a", "node-c"]);
-
-    // An incarnation left out is not asked; a node not placeable is passed over.
-    let mut unplaceable = (*facts[1]).clone();
-    unplaceable.placeable = false;
-    let mut facts_now = facts.clone();
-    facts_now[1] = Arc::new(unplaceable);
-    let excluded = [source.instance];
-    let without_source = RestorePlacement {
-        excluded: &excluded,
-        ..wanted
-    };
-    let targets = restore_targets(nodes.clone(), &facts_now, &without_source);
-    assert_eq!(names(&targets), ["node-c", "node-d"]);
-
-    // A node the facts do not name yet comes after every node they do.
-    let mut with_unseen = nodes.to_vec();
-    with_unseen.push(admitted("node-f"));
-    let targets = restore_targets(with_unseen, &facts[..1], &wanted);
-    assert_eq!(names(&targets), ["node-a", "node-b", "node-c"]);
-}
-
-#[test]
-fn with_no_facts_the_node_the_sandbox_left_is_first() {
-    let nodes = ["node-c", "node-b", "node-a"].map(admitted);
-    let excluded = [nodes[0].instance];
-    let wanted = RestorePlacement {
-        source: Some("node-b"),
-        excluded: &excluded,
-        ..placement(room(64, 1 << 30, 1 << 30))
+    let start = Restore {
+        remote_memory: &[internal::RemoteMemoryBackend::Device],
+        memory: Some(Memory::of_checkpoint("T2", &record)),
+        ..restore()
+    }
+    .start()
+    .unwrap();
+    assert_eq!(
+        *start.constraints(),
+        PlacementConstraints {
+            // Only the kind of node it was taken on reads it.
+            virt: VirtRequirement::Pvm,
+            cpu_template: Some("T2".to_owned()),
+            restore_format: Some(RestoreFormat {
+                family: "firecracker".to_owned(),
+                revision: 3,
+            }),
+            agent_wire_major: Some(2),
+            memory_backends: vec!["device".to_owned()],
+            memory_image: Some(image),
+            memory_base: Some(base),
+            ..PlacementConstraints::default()
+        }
+    );
+    let request = start.request();
+    assert_eq!(
+        [SANDBOX, VCPU, MEMORY, DISK].map(|resource| request.get(resource)),
+        [1, 2_000, 2_048 * MIB, 4_096 * MIB]
+    );
+    // What a record does not state is not asked.
+    let silent = Memory::of_checkpoint("", &internal::InternalArtifactRecord::default());
+    let start = Restore {
+        memory: Some(silent),
+        ..restore()
     };
     assert_eq!(
-        names(&restore_targets(nodes, &[], &wanted)),
-        ["node-b", "node-a"]
+        *start.start().unwrap().constraints(),
+        PlacementConstraints::default()
     );
 }
 
 #[test]
-fn a_node_full_in_any_resource_is_passed_over_and_the_emptiest_is_first() {
-    let nodes = ["node-a", "node-b", "node-c", "node-d"].map(admitted);
-    let normal = PressureLevel::Normal;
-    let mut slotless = (*stated(&nodes[3], room(16, 65_536, 1 << 20), normal, &[])).clone();
-    slotless.free = ResourceVector::of(&[
-        (VCPU, 16_000),
-        (MEMORY, 65_536 * MIB),
-        (DISK, (1 << 20) * MIB),
-    ])
-    .unwrap();
-    let facts = vec![
-        // The most memory and vCPUs, and no disk left: rooms held for moves took it.
-        stated(&nodes[0], room(16, 65_536, 1_000), normal, &[]),
-        stated(&nodes[1], room(4, 4_096, 65_536), normal, &[]),
-        stated(&nodes[2], room(8, 16_384, 65_536), normal, &[]),
-        // No sandbox slot left.
-        Arc::new(slotless),
+fn a_start_from_the_disk_alone_is_held_to_the_disk_alone() {
+    let template = ArtifactId::new_v7(false, tenant());
+    let mounts = [
+        mount("data", Some("s3")),
+        mount("cache", Some("nfs")),
+        mount("models", Some("s3")),
+        mount("scratch", None),
     ];
-    let targets = restore_targets(nodes, &facts, &placement(room(2, 512, 2_048)));
-    assert_eq!(names(&targets), ["node-c", "node-b"]);
+    let start = Restore {
+        template_ref: &template.to_string(),
+        mounts: &mounts,
+        rootfs: &[
+            internal::RootfsRealization::Served,
+            internal::RootfsRealization::Assembled,
+        ],
+        remote_memory: &[internal::RemoteMemoryBackend::Device],
+        ..restore()
+    }
+    .start()
+    .unwrap();
+    let demand = |provider: &str, count| MountDemand {
+        provider: provider.to_owned(),
+        count,
+    };
+    assert_eq!(
+        *start.constraints(),
+        PlacementConstraints {
+            registered_template: Some(template),
+            root_realizations: vec!["assembled".to_owned(), "served".to_owned()],
+            mounts: vec![demand("nfs", 1), demand("s3", 2)],
+            ..PlacementConstraints::default()
+        }
+    );
 }
 
 #[test]
-fn a_memory_restore_passes_over_a_node_of_another_class() {
-    let of = |name: &str, templates: &[&str], format: Option<(&str, u64)>| {
-        let mut node = (*admitted(name)).clone();
-        node.cpu_templates = templates.iter().map(|t| (*t).to_owned()).collect();
-        node.restore_format = format.map(|(family, revision)| (family.to_owned(), revision));
-        Arc::new(node)
+fn memory_of_the_other_kind_of_node_is_refused_with_both_named() {
+    use VirtRequirement::{Any, Hardware, Pvm};
+    let of = |virt, kind| {
+        Restore {
+            virt,
+            memory: Some(Memory {
+                kind,
+                ..Memory::default()
+            }),
+            ..restore()
+        }
+        .start()
+        .map(|start| start.constraints().virt)
     };
-    let nodes = [
-        of("node-a", &["T2A"], Some(("firecracker", 3))),
-        of("node-b", &["T2CL", "T2"], Some(("firecracker", 3))),
-        of("node-c", &["T2"], Some(("firecracker", 1))),
-        of("node-d", &["T2"], Some(("cloud-hypervisor", 3))),
-        // States no class: it refuses what it cannot restore.
-        of("node-e", &[], None),
-    ];
-    let class = |restore_format| {
-        Some(MemoryClass {
-            cpu_template: "T2",
-            restore_format,
-        })
+    assert_eq!(of(Any, Some(NodeKind::Hardware)).unwrap(), Hardware);
+    assert_eq!(of(Pvm, Some(NodeKind::Pvm)).unwrap(), Pvm);
+    // Memory that names no kind goes where the tenant's sandboxes do.
+    assert_eq!(of(Pvm, None).unwrap(), Pvm);
+    assert_eq!(of(Any, None).unwrap(), Any);
+    let refused = of(Hardware, Some(NodeKind::Pvm)).unwrap_err();
+    let ApiError::Refused {
+        answer, message, ..
+    } = &refused
+    else {
+        panic!("{refused}");
     };
-    let wanted = RestorePlacement {
-        class: class(Some(("firecracker", 2))),
-        ..placement(room(1, 512, 512))
+    assert_eq!(answer.code, PublicCode::UnsupportedCombination);
+    assert!(
+        message.contains("pvm") && message.contains("hardware"),
+        "{message}"
+    );
+}
+
+fn answered(code: internal::InternalErrorCode, retryable: bool) -> ApiError {
+    ApiError::Answered {
+        peer: Peer::Node("node-a".to_owned()),
+        code,
+        message: "refused".to_owned(),
+        retryable,
+        retry_after: None,
+        location: snafu::location!(),
+    }
+}
+
+#[test]
+fn an_answer_says_whether_the_start_may_have_run_and_what_the_node_is_worth() {
+    use internal::InternalErrorCode as Code;
+    let unreached = |sent| ApiError::Unreachable {
+        peer: Peer::Node("node-a".to_owned()),
+        reason: "timed out".to_owned(),
+        sent,
+        location: snafu::location!(),
     };
-    let of_class = restore_targets(nodes.clone(), &[], &wanted);
-    assert_eq!(names(&of_class), ["node-b", "node-e"]);
-    // A format that is not known bounds nothing; the template still does.
-    let wanted = RestorePlacement {
-        class: class(None),
-        ..wanted
+    for (error, expected) in [
+        (unreached(false), StartAnswer::NotSent),
+        (unreached(true), StartAnswer::Unanswered),
+        (answered(Code::OwnerUnavailable, true), StartAnswer::NotSent),
+        (answered(Code::CapacityUnavailable, true), StartAnswer::Busy),
+        (answered(Code::Internal, false), StartAnswer::Fault),
+        (
+            answered(Code::OperationOutcomeAmbiguous, true),
+            StartAnswer::Fault,
+        ),
+        (answered(Code::Forbidden, false), StartAnswer::Refused),
+    ] {
+        let text = error.to_string();
+        assert_eq!(said::<()>(&Err(error)), expected, "{text}");
+    }
+    assert_eq!(said(&Ok(())), StartAnswer::Started);
+}
+
+/// The placement step's fact of a node of `kind`.
+fn fact(name: &str, kind: Option<NodeKind>) -> Arc<NodeSnapshot> {
+    Arc::new(NodeSnapshot {
+        traits: Arc::new(NodeTraits {
+            kind,
+            ..NodeTraits::default()
+        }),
+        ..NodeSnapshot::open(
+            NodeKey::new(
+                NodeId::parse(name).unwrap(),
+                InstanceId::from_uuid(Uuid::from_bytes([1; 16])),
+            ),
+            NodeTag::from_value(1).unwrap(),
+            Arc::default(),
+            ResourceVector::default(),
+        )
+    })
+}
+
+#[test]
+fn a_cell_with_no_node_of_the_kind_never_takes_the_restore() {
+    use VirtRequirement::{Any, Hardware, Pvm};
+    let cell: NodeList = [
+        fact("node-a", Some(NodeKind::Hardware)),
+        fact("node-b", None),
+    ]
+    .into_iter()
+    .collect();
+    let code = |facts: &NodeList, virt| {
+        let ApiError::Refused { answer, .. } = no_target(facts, virt) else {
+            panic!("a refusal");
+        };
+        answer.code
     };
-    let of_template = restore_targets(nodes, &[], &wanted);
-    assert_eq!(names(&of_template), ["node-b", "node-c", "node-d"]);
+    assert_eq!(code(&cell, Pvm), PublicCode::UnsupportedCombination);
+    assert_eq!(code(&cell, Hardware), PublicCode::CapacityUnavailable);
+    assert_eq!(code(&cell, Any), PublicCode::CapacityUnavailable);
+    // Nothing is known yet of the cell.
+    let unknown = NodeList::default();
+    assert_eq!(code(&unknown, Pvm), PublicCode::CapacityUnavailable);
+}
+
+#[test]
+fn a_node_is_of_the_kind_its_facts_state_and_else_its_registration() {
+    use VirtRequirement::{Any, Hardware, Pvm};
+    let entry = |kind| NodeEntry {
+        node_id: NodeId::parse("node-a").unwrap(),
+        instance: Uuid::from_bytes([1; 16]),
+        tag: NodeTag::parse("node0001").unwrap(),
+        control_origin: "https://node-a.test".to_owned(),
+        data_plane_address: "https://node-a.data.test:443".to_owned(),
+        fact_address: None,
+        peer: None,
+        restore_format: None,
+        kind,
+        cpu_templates: Vec::new(),
+        memory_bytes: 64 << 30,
+    };
+    let stated: NodeList = [fact("node-a", Some(NodeKind::Pvm))].into_iter().collect();
+    let none = NodeList::default();
+    let registered = entry(Some(NodeKind::Hardware));
+    let of = |facts, virt| is_of_kind(&registered, facts, virt);
+    assert!(of(&stated, Pvm) && !of(&stated, Hardware) && of(&stated, Any));
+    assert!(of(&none, Hardware) && !of(&none, Pvm) && of(&none, Any));
+    // One that names no kind is of none.
+    let unnamed = entry(None);
+    assert!(is_of_kind(&unnamed, &none, Any) && !is_of_kind(&unnamed, &none, Hardware));
 }

@@ -27,7 +27,7 @@ use agentrun_node::{
     EnvironmentUpdate, FenceOutcome, JobPhase, KillOutcome, LaneKind, Mutation, PatchRequest,
     PauseRequest, PublicationKind, PublicationOrder, PublicationStatus, RemoteCheckpoint,
     RemoteDisk, ResizeRequest, RestoreStatus, ResumeRequest, RollbackRequest, SandboxView,
-    StartOptions, StartSource, TakeRequest, WarmKillOutcome,
+    StartOptions, StartSource, WarmKillOutcome,
 };
 use agentrun_node_store::{NodeState, OperationPhase};
 use agentrun_vmm_driver::Driver;
@@ -377,7 +377,7 @@ async fn create_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -> R
     let restarted = start.options.restart_application;
     let (response, replayed) = shared
         .run(LaneKind::Starts, move |engine| {
-            let outcome = start_workload(engine, resolver.as_deref(), start, None)?;
+            let outcome = start_workload(engine, resolver.as_deref(), start)?;
             let view = &outcome.sandbox;
             let record = created_record(view, &owner, disk_mib(engine, view), restarted)?;
             Ok((
@@ -476,22 +476,20 @@ fn deadline_of(budget: std::time::Duration) -> u64 {
 }
 
 /// Runs a workload's start: a create with what it binds beside its request, a pull of the
-/// registered template it boots, or a fetch of the published snapshot it restores. Where
-/// `offer` names a ready offer of the placement actor, the start redeems it.
+/// registered template it boots, or a fetch of the published snapshot it restores.
 pub(crate) fn start_workload<D: Driver + 'static>(
     engine: &Engine<D>,
     resolver: Option<&dyn ArtifactResolver>,
     start: WorkloadStart,
-    offer: Option<OperationId>,
 ) -> Result<CreateOutcome> {
     let WorkloadStart {
         mut create,
         options,
         registered,
         warm,
+        closure,
     } = start;
     if let Some(build) = warm {
-        // Stock is placed best effort: it redeems no offer.
         let pull = match registered {
             None => None,
             Some(Registered::Template(template)) => boot_pull(
@@ -510,14 +508,21 @@ pub(crate) fn start_workload<D: Driver + 'static>(
                 if engine.holds_artifact(artifact_id) {
                     return Ok(engine.build_stock(create, build, None, options)?);
                 }
-                let (remote, disks) = published_restore(
-                    engine,
-                    resolver,
-                    &source,
-                    template.as_deref(),
-                    &mut create,
-                    &options,
-                )?;
+                let Closure {
+                    remote,
+                    disks,
+                    held: _held,
+                } = match closure {
+                    Some(closure) => closure,
+                    None => published_restore(
+                        engine,
+                        resolver,
+                        &source,
+                        template.as_deref(),
+                        &mut create,
+                        &options,
+                    )?,
+                };
                 return Ok(
                     engine.build_stock_from_published(create, build, remote, disks, options)?
                 );
@@ -526,7 +531,7 @@ pub(crate) fn start_workload<D: Driver + 'static>(
         return Ok(engine.build_stock(create, build, pull, options)?);
     }
     match registered {
-        None => Ok(engine.create_placed(create, offer, options)?),
+        None => Ok(engine.create_placed(create, options)?),
         Some(Registered::Template(template)) => {
             let pulled = boot_pull(
                 engine,
@@ -536,34 +541,49 @@ pub(crate) fn start_workload<D: Driver + 'static>(
                 options.start.as_ref(),
             )?;
             match pulled {
-                Some(pull) => Ok(engine.create_pulling_with(create, pull, offer, options)?),
-                None => Ok(engine.create_placed(create, offer, options)?),
+                Some(pull) => Ok(engine.create_pulling_with(create, pull, options)?),
+                None => Ok(engine.create_placed(create, options)?),
             }
         }
         Some(Registered::Snapshot(source, template)) => {
             if let StartSource::Checkpoint { artifact_id } = &create.source
                 && engine.holds_artifact(artifact_id)
             {
-                return Ok(engine.create_placed(create, offer, options)?);
+                return Ok(engine.create_placed(create, options)?);
             }
-            let (remote, disks) = published_restore(
-                engine,
-                resolver,
-                &source,
-                template.as_deref(),
-                &mut create,
-                &options,
-            )?;
-            Ok(engine.create_from_published_with(create, remote, disks, offer, options)?)
+            let Closure {
+                remote,
+                disks,
+                held: _held,
+            } = match closure {
+                Some(closure) => closure,
+                None => published_restore(
+                    engine,
+                    resolver,
+                    &source,
+                    template.as_deref(),
+                    &mut create,
+                    &options,
+                )?,
+            };
+            Ok(engine.create_from_published_with(create, remote, disks, options)?)
         }
     }
 }
 
+/// What a restore fetches of a published checkpoint.
+#[derive(Clone, Debug)]
+pub(crate) struct Closure {
+    /// The checkpoint, by its files.
+    pub(crate) remote: RemoteCheckpoint,
+    /// Its chained disks.
+    pub(crate) disks: Vec<RemoteDisk>,
+    /// What keeps the closure on the node, where it was laid out before its restore.
+    pub(crate) held: Option<Arc<agentrun_node_store::SealGuard>>,
+}
+
 /// Resolves the published checkpoint `source` names for a restore on a node that does not hold
-/// it, and readies its template within the start's budget, which it spends: the checkpoint lies
-/// over its template's images and tools image, so a node that does not hold the template holds
-/// its tools image and maps each image from the device that serves it while the template's pull
-/// runs in the background, where it serves the images; otherwise it pulls the template first.
+/// it, and readies its template within the start's budget, which it spends.
 fn published_restore<D: Driver + 'static>(
     engine: &Engine<D>,
     resolver: Option<&dyn ArtifactResolver>,
@@ -571,35 +591,67 @@ fn published_restore<D: Driver + 'static>(
     template: Option<&internal::RegisteredTemplateRef>,
     create: &mut CreateRequest,
     options: &StartOptions,
-) -> Result<(RemoteCheckpoint, Vec<RemoteDisk>)> {
+) -> Result<Closure> {
     let started = std::time::Instant::now();
+    let budget = create.budget;
+    let (closure, pull) =
+        resolve_published(engine, resolver, source, template, create, options, budget)?;
+    if let Some(pull) = pull {
+        engine.pull_for_restore(&pull, budget.saturating_sub(started.elapsed()))?;
+    }
+    if template.is_some() {
+        create.budget = budget.saturating_sub(started.elapsed());
+        if create.budget.is_zero() {
+            return Err(NodeApiError::from(
+                agentrun_node::EngineError::BudgetExhausted {
+                    what: "the template's pull spent the attempt's budget".to_owned(),
+                    location: snafu::location!(),
+                },
+            ));
+        }
+    }
+    Ok(closure)
+}
+
+/// Resolves the published checkpoint `source` names for the restore `create`, within `budget`:
+/// its closure, and the pull of its template the restore waits for, where it waits for one. The
+/// checkpoint lies over its template's images and tools image, so a node that does not hold the
+/// template holds its tools image and maps each image from the device that serves it while the
+/// template's pull runs in the background, where it serves the images; otherwise it pulls the
+/// template first.
+pub(crate) fn resolve_published<D: Driver + 'static>(
+    engine: &Engine<D>,
+    resolver: Option<&dyn ArtifactResolver>,
+    source: &internal::AuthorizedArtifactDescriptor,
+    template: Option<&internal::RegisteredTemplateRef>,
+    create: &CreateRequest,
+    options: &StartOptions,
+    budget: std::time::Duration,
+) -> Result<(Closure, Option<agentrun_node::TemplatePull>)> {
+    let started = std::time::Instant::now();
+    let left = || budget.saturating_sub(started.elapsed());
     let (mut remote, disks) = resolver_of(resolver)?
-        .checkpoint(source, create.sandbox_id, deadline_of(create.budget))
+        .checkpoint(source, create.sandbox_id, deadline_of(budget))
         .context(crate::error::ResolveSnafu {
             what: "a published snapshot",
         })?;
+    let mut waits = None;
     if let Some(template) = template {
         let reference = template.artifact_id.clone();
-        let left = create.budget.saturating_sub(started.elapsed());
-        if let Some(pull) = registered_pull(engine, resolver, template, &reference, left, None)? {
-            let left = create.budget.saturating_sub(started.elapsed());
-            if engine.serve_images_for_restore(&pull, remote.served.as_mut(), options, left)? {
+        if let Some(pull) = registered_pull(engine, resolver, template, &reference, left(), None)? {
+            if engine.serve_images_for_restore(&pull, remote.served.as_mut(), options, left())? {
                 engine.pull_in_background(pull, crate::distribution::PULL_BUDGET);
             } else {
-                engine.pull_for_restore(&pull, left)?;
-            }
-            create.budget = create.budget.saturating_sub(started.elapsed());
-            if create.budget.is_zero() {
-                return Err(NodeApiError::from(
-                    agentrun_node::EngineError::BudgetExhausted {
-                        what: "the template's pull spent the attempt's budget".to_owned(),
-                        location: snafu::location!(),
-                    },
-                ));
+                waits = Some(pull);
             }
         }
     }
-    Ok((remote, disks))
+    let closure = Closure {
+        remote,
+        disks,
+        held: None,
+    };
+    Ok((closure, waits))
 }
 
 async fn query<D: Driver + 'static>(State(shared): State<Arc<Shared<D>>>, body: Bytes) -> Response {
@@ -1477,109 +1529,35 @@ async fn warm_take<D: Driver + 'static>(
 
 async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -> Result<Response> {
     let request: internal::NodeTakeRequest = decode(body)?;
-    let identity = shared.engine.identity();
-    if request.expected_instance.node_id != identity.node_id().as_str()
-        || request.expected_instance.instance_uid != identity.instance().uuid()
-    {
+    let Some(named) = &request.expected_instance else {
+        return Err(NodeApiError::invalid("a take names the node it asks"));
+    };
+    if !crate::take::names_this_node(shared, named) {
         // A take at another incarnation is retried once the owner is known again.
         return Err(crate::error::NotServingSnafu {
             phase: "another incarnation",
         }
         .build());
     }
-    let diagnostics = crate::start::diagnostics_of(request.diagnostics.as_ref())?;
-    if request
-        .replica_period_secs
-        .is_some_and(|period| period < crate::mobility::MIN_REPLICA_PERIOD_SECS)
-    {
-        return Err(NodeApiError::invalid(
-            "a replica period is at least 30 seconds",
-        ));
-    }
-    let source_policy = request
-        .source_policy
-        .as_ref()
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(|error| NodeApiError::invalid(format!("a source policy: {error}")))?;
-    let tenant = TenantId::parse(&request.tenant_id).context(IdentitySnafu { what: "tenant" })?;
-    let max = shared.engine.settings().max_create_budget;
-    crate::start::ensure_policies(
-        &shared.settings.native(),
-        shared.settings.policy_sync.as_ref(),
-        &tenant,
-        &request.network,
-        request
-            .budget_ms
-            .map_or(max, |ms| Duration::from_millis(ms.max(1)).min(max)),
-    )
-    .await?;
-    let take = TakeRequest {
-        operation_id: OperationId::from_uuid(request.operation_id),
-        target_instance: Some(identity.instance()),
-        tenant,
-        key: request.key.clone(),
-        offered: None,
-        budget: request
-            .budget_ms
-            .map_or(max, |ms| Duration::from_millis(ms.max(1)).min(max)),
-        lifecycle: lifecycle_policy(&request.effective_lifecycle),
-        labels: request.labels.clone().into_iter().collect(),
-        metadata: std::collections::BTreeMap::new(),
-        restart_application: request.restart_application.unwrap_or(false),
+    let answer = match crate::take::run(shared, &request, None, None).await? {
+        crate::take::Took::Sandbox { record, .. } => internal::NodeTakeResponse {
+            outcome: internal::NodeTakeOutcome::Taken,
+            sandbox: Some(*record),
+            error: None,
+        },
+        // Stock held by a probe is named, so the caller asks this node again at once; a plain
+        // `no_warm` carries no error.
+        crate::take::Took::NoWarm { stock_held } => internal::NodeTakeResponse {
+            outcome: internal::NodeTakeOutcome::NoWarm,
+            sandbox: None,
+            error: stock_held.then(|| internal::InternalError {
+                code: internal::InternalErrorCode::StockHeld,
+                message: "a probe holds the idle stock of the key".to_owned(),
+                retryable: true,
+                request_id: crate::answer::request_id(),
+            }),
+        },
     };
-    let options = StartOptions {
-        mounts: live_mounts(request.mounts.as_ref(), request.live_fs.as_ref())?,
-        network: network_binding(&request.network, &tenant, &shared.settings.native())?,
-        environment: request
-            .env
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .collect(),
-        toolkits: crate::start::toolkit_start(
-            request.toolkit_mounts.as_ref(),
-            request.export_path.as_ref(),
-        ),
-        early_kill: request.memory_guard.as_ref().map(|guard| guard.early_kill),
-        diagnostics,
-        replica_period_secs: request.replica_period_secs,
-        source_policy,
-        ..StartOptions::default()
-    };
-    let owner = shared.owner.clone();
-    let restarted = options.restart_application;
-    let answer = shared
-        .run(LaneKind::Starts, move |engine| {
-            match engine.take_with(take, options) {
-                Ok(outcome) => Ok(internal::NodeTakeResponse {
-                    outcome: internal::NodeTakeOutcome::Taken,
-                    sandbox: Some(created_record(
-                        &outcome.sandbox,
-                        &owner,
-                        disk_mib(engine, &outcome.sandbox),
-                        restarted,
-                    )?),
-                    error: None,
-                }),
-                // Stock held by a probe is named, so the caller asks this node again at once; a
-                // plain `no_warm` carries no error.
-                Err(error @ agentrun_node::EngineError::NoWarm { stock_held, .. }) => {
-                    Ok(internal::NodeTakeResponse {
-                        outcome: internal::NodeTakeOutcome::NoWarm,
-                        sandbox: None,
-                        error: stock_held.then(|| internal::InternalError {
-                            code: internal::InternalErrorCode::StockHeld,
-                            message: error.to_string(),
-                            retryable: true,
-                            request_id: crate::answer::request_id(),
-                        }),
-                    })
-                }
-                Err(error) => Err(error.into()),
-            }
-        })
-        .await?;
     Ok(json(StatusCode::OK, &answer))
 }
 
@@ -2097,12 +2075,13 @@ async fn materialize_inner<D: Driver + 'static>(
         },
         registered: Some(Registered::Snapshot(Box::new(request.source.clone()), None)),
         warm: None,
+        closure: None,
     };
     let resolver = shared.settings.resolver.clone();
     let owner = shared.owner.clone();
     let started = shared
         .run(LaneKind::Starts, move |engine| {
-            let outcome = start_workload(engine, resolver.as_deref(), start, None)?;
+            let outcome = start_workload(engine, resolver.as_deref(), start)?;
             record_of(engine, &outcome.sandbox, &owner)
         })
         .await;

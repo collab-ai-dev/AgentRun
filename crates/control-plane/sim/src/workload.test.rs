@@ -103,3 +103,29 @@ fn episodes_are_off_unless_they_have_a_period() {
     assert!(!Episodes::NONE.enabled());
     assert!(Episodes::new(Duration::from_secs(1), Duration::ZERO, Duration::ZERO).enabled());
 }
+
+#[test]
+fn creates_arrive_at_the_rate_asked_for() {
+    let start = UnixMs(1_000);
+    for (rate, secs) in [(300u64, 200u64), (5_000, 60), (3, 20_000)] {
+        let mut arrivals = Arrivals::new(rate, start, SimRng::new(rate));
+        let end = start.plus(secs * 1_000);
+        let mut last = start;
+        let mut came = 0u64;
+        loop {
+            let at = arrivals.next_at();
+            assert!(at >= last);
+            last = at;
+            if at >= end {
+                break;
+            }
+            came += 1;
+        }
+        let expected = rate * secs;
+        let deviation = (expected as f64).sqrt();
+        assert!(
+            (came as f64 - expected as f64).abs() <= 3.0 * deviation,
+            "{rate}/s for {secs} s brought {came}, not {expected}"
+        );
+    }
+}

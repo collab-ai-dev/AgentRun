@@ -286,6 +286,7 @@ fn view_of(node: &NodeIdentity, beat_ms: i64, s: &Shared) -> NodeView {
         .map(|c| {
             c.state()
                 .warm()
+                .iter()
                 .map(|((tenant, key), stock)| WarmHolding {
                     tenant_id: tenant.as_str().to_owned(),
                     key: key.as_str().to_owned(),

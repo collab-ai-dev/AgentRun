@@ -127,17 +127,17 @@ fn change_reports_apply_on_the_full_one_without_a_gap() {
     let state = consumer.state();
     assert_eq!(
         state.tenant(&tenant(1)).unwrap(),
-        &one(512).checked_add(&one(256)).unwrap()
+        one(512).checked_add(&one(256)).unwrap()
     );
-    assert_eq!(state.tenant(&tenant(2)).unwrap(), &one(1_024));
-    assert_eq!(state.warm().count(), 1);
+    assert_eq!(state.tenant(&tenant(2)).unwrap(), one(1_024));
+    assert_eq!(state.warm().len(), 1);
     assert!(state.check(&traits().allocatable).is_none());
     // A tenant leaves, warm stock goes: removals by ordinal.
     let third = report(&[(tenant(2), 1_024)], &[]);
     applied(&mut consumer, reporter.change(&third, &catalog));
     let state = consumer.state();
     assert!(state.tenant(&tenant(1)).is_none());
-    assert_eq!(state.warm().count(), 0);
+    assert_eq!(state.warm().len(), 0);
     assert_eq!(state.state_seq(), reporter.state_seq());
     // Nothing moved: totals only.
     applied(&mut consumer, reporter.change(&third, &catalog));
@@ -164,7 +164,7 @@ fn a_report_on_another_base_is_a_gap_and_a_full_report_heals_it() {
     ));
     assert_eq!(
         consumer.state().tenant(&tenant(1)).unwrap(),
-        &one(512),
+        one(512),
         "a gap applies nothing"
     );
     applied(
@@ -174,8 +174,8 @@ fn a_report_on_another_base_is_a_gap_and_a_full_report_heals_it() {
             &catalog,
         ),
     );
-    assert_eq!(consumer.state().tenant(&tenant(1)).unwrap(), &one(1_024));
-    assert_eq!(consumer.state().warm().count(), 1);
+    assert_eq!(consumer.state().tenant(&tenant(1)).unwrap(), one(1_024));
+    assert_eq!(consumer.state().warm().len(), 1);
 }
 
 #[test]

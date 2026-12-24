@@ -119,7 +119,7 @@ pub use register::{
 pub use registered::{
     PinnedTools, PoolPin, RegisteredRoot, RegisteredTemplate, read_reference, read_registered,
 };
-pub use relief::ReliefReport;
+pub use relief::{FreeDisk, ReliefReport};
 pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk};
 pub use replica::{ReplicaReport, ReplicaStage};
 pub use resume::{ResumeRequest, resume_size};

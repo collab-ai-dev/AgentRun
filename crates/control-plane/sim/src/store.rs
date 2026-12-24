@@ -33,6 +33,7 @@ use agentrun_internal_api::models::{
     StoreWarmProfile, StoreWarmProfileSet, TenantPolicy, TenantPolicySnapshot, TenantRecord,
     ToolkitFailRequest, ToolkitReadyRequest, ToolsReleases,
 };
+use agentrun_scheduling::NodeKey;
 use parking_lot::Mutex;
 use snafu::ResultExt;
 
@@ -249,6 +250,20 @@ impl SimStore {
     pub fn register_node(&self, record: &NodeRecord) -> CallResult<NodeRecord> {
         self.call("register a node", Access::Write, &|tx| {
             nodes::register(tx, record)
+        })
+    }
+
+    /// Retires a node incarnation, as an operator does: past faults, tried until it took.
+    pub fn retire_node(&self, node: &NodeKey) -> Result<NodeRecord> {
+        self.direct(Access::Write, &|tx| {
+            nodes::retire(
+                tx,
+                node.node_id.as_str(),
+                &node.incarnation.uuid().to_string(),
+            )
+        })
+        .context(StoreSnafu {
+            what: "a node's retirement",
         })
     }
 

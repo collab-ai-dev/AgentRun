@@ -155,14 +155,21 @@ commit whose CI and privileged Linux suites passed.
 The scheduling harness and the origin models are **diagnostic, never a ceiling**. The harness's mock nodes run the production
 placement actor with the production limits, not copies of them (tickets 256, 128 a scheduler and 64 a tenant; offers live
 2,000 ± 200 ms; the mailbox and event capacities), because a run with other bounds measures another system; its defaults are
-32 nodes, 3 schedulers and an oversubscription of 1.0 (at most 8). What still differs from production: the node ledger counts
-vCPU and memory only, and nodes answer from memory, with no VMM. A result bound to one origin's latencies (the startup floor's
+32 nodes, 3 schedulers and an oversubscription of 1.0 (at most 8), and a report names each bound a run widens. What still differs
+from production: the node ledger counts vCPU, memory and sandboxes only, and nodes answer from memory, with no VMM.
+
+A run in **virtual time** (`--virtual-time`) answers what a policy does over long times: computing costs no time in it, so it shows
+no rate and no saturation. A run in wall time shows both, with the nodes on the same host as the replicas. Before a figure is read:
+the shortest live list, the largest backlog, the arrivals not sent, and the checks the report ends with (each create ended once, no
+node oversold, what was admitted and not released is what the nodes hold). `--broken` breaks one part of the harness at a time, and
+a test sees the check fail that must. A laptop lowers its clock when little runs, which reads as a slower scheduler: hold it up with
+one busy process beside a wall-time run. A result bound to one origin's latencies (the startup floor's
 adaptive figures) does not generalize to another origin.
 
 ## Catalog
 
 What each bench measures, the host it needs, and the parameters its runs decided. Bench names are AgentRun's; the M-rows hold the
-source's runs.
+source's runs, and AgentRun's own where a row names its commit.
 
 ### Node lifecycle levels and bursts
 
@@ -186,10 +193,10 @@ source's runs.
 | Bench | Measures | Decided |
 |---|---|---|
 | Scheduling harness | Production engines against mock nodes; offers on or off; virtual or wall time | Large creates (M-27), offers (M-66), fill levels and the large path (M-65), admitted operations (M-67), applier batches (M-28, M-68) |
-| Placement | A rank over every node against a sample | Sampling (M-25) |
+| Placement | A choice over a sample against a look at every node, on one thread and on many | Sampling (M-25) |
 | Placement concurrency | Threads, replicas, ingest, view and list | The view's memory (M-100) |
-| Placement rounds | Whole engine rounds over simulated nodes | One call a create; fairness inside the engine (M-26) |
-| Fact plane | Encoded sizes, journal coalescing; exits non-zero when a claim misses | State reports (M-16, M-24) |
+| Placement rounds | Whole engine rounds over simulated nodes; the time inside `place()` before its first wait | One call a create; fairness inside the engine (M-26) |
+| Fact plane | Encoded sizes, the cost of a report, and the memory a replica keeps of a node | State reports (M-16, M-24) |
 | Control store calls | The store router over loopback on a real disk, SQLite and PostgreSQL | M-1, M-22, tombstone retention |
 | Node store, node store burst | A commit beside readers; writer holds and waits | A shard a boot (M-42), the store build and background steps (M-52) |
 | Owner lookup | The proxy's caches, born and moved, 1 to 64 threads | Padded shards (M-17) |
@@ -302,11 +309,29 @@ host; M-22 compares SQLite and PostgreSQL on one disk).
 
 ## Scheduling scale harness
 
-A single-process cell: independent production placement engines compete against production node actors with mock execution
-ledgers and local channels (state encoding and decoding, delayed views, asynchronous readiness, capacity release), at 1,000 to
-10,000 nodes and several replicas. It measures delivered creates per second, queue waits, replica skew and the engine's turn time,
-and decides the scheduler's concurrency ([decisions/open-questions.md](../decisions/open-questions.md#scheduler-concurrency)). Its
-results are diagnostic ([Simulation](#simulation)).
+`agentrun-bench-scheduling` has five commands, each of which writes a JSON report with its arguments, commit, binary hash and host:
+
+| Command | What it runs |
+|---|---|
+| `cell` | A single-process cell: independent production placement workers compete against production node actors with mock execution ledgers and local channels (state encoding and decoding, delayed views, asynchronous readiness, capacity release), at up to 5,000 nodes and 10 replicas, under an open-loop load. Faults: nodes that go silent with their connections open, all at once or one by one, for a while or for good; nodes that answer no call; nodes that join; late answers; faults; a broken change report |
+| `round` | One replica's engine at a steady rate, with one node that never answers and one answer in a hundred ten times late: the engine's share of a core, the time inside `place()` before its first wait, and the messages |
+| `placement` | One placement's parts on one thread: the choice of a node, the census, a report applied, the node list, a round beside 500,000 ended operations, a restore's plan, a fork's layout |
+| `threads` | Choices, takes and reports of many threads at once |
+| `facts` | What a replica keeps of each node, the size of a report, and its cost |
+
+The workloads that count, each a set of `cell` arguments:
+
+| Workload | Finds | Passes when |
+|---|---|---|
+| Turnover: 100 nodes turned over many times in virtual time, loads 0.94 to 5, offers on and off | Whether tickets, offers and fill levels help | Above load 1 offers place more than without them |
+| Large creates: the same at 1,000 nodes and 1,000 tenants, loads 0.9 and 0.95 | Starvation of the largest shape | No create times out |
+| Production shape: 5,000 nodes, 10,000 creates a second for 360 s, 1 % of nodes lost for good | What a lost node costs | At most 1 of 3,600,000 creates fails |
+| Correlated loss: the same with 20 % of nodes silent at once for 60 s | Recovery | At most 11 fail; at least 8,000 ready a second in the worst 5 s |
+| One tenant near its limit: 5,000 nodes, 1,300 creates a second of one tenant with 128 admitted, 20 % of nodes silent for 60 s | Charges that leak | Every create is ready |
+| Fragmentation: 384 creates of 1 vCPU, then two of 48, on 8 nodes of 64 | Fill levels | Levels 100/100 place neither large create, 0/90 one, 20/100 both |
+| Burst: far more creates than the cell takes, for a few seconds | The view collapse | Every node stays live |
+
+Its results are diagnostic ([Simulation](#simulation)).
 
 ## Sentry performance comparison
 

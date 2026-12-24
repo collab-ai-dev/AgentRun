@@ -86,9 +86,8 @@ replica refuses a start or reload that finds two identities holding one secret.
 with a reason); at `evict_after_secs` (3,600) the node is `evicted` and its sandboxes stop counting against quota. A server
 refuses to start unless evict is at least lost and at least 600 (the deadline bucket), and evict must equal the admin worker's.
 Placement uses a node's facts for at most `placement_max_staleness_secs` (15, three 5 s beats). **Measured scale of one
-replica**: one engine kept pace with 20,000 creates a second on 1,000 and 5,000 simulated nodes at 0.38 to 0.49 of a core,
-p99 8 to 10 ms (M-326, measured before resource vectors were interned); ten replicas delivered 100,000 a second on 5,000 nodes with nothing refused (M-67, M-68); the view and each
-channel's reader keep 23.4 KiB a node a replica at 200 tenants and 100 templates (simulation and benches, diagnostic).
+replica** (Evidence (AgentRun), M-24, M-26, M-28; simulation and benches on a laptop, diagnostic): the engine takes 0.26 of a core at 10,000 creates a second on 5,000
+nodes, and one core places 40,000 to 50,000 a second; the view and each channel's reader keep 15.6 KiB a node at 200 tenants and 100 templates.
 
 **Call deadlines.** Every call to a node or the store takes one of these:
 
@@ -151,7 +150,10 @@ it; `archived_resume_timeout_secs` (1 to 3,600); `tag_question_timeout_ms` (1 to
 `directory_batch_max` (1 to 65,536) and `directory_pending_max` (1 to 1,048,576); `ticket_ttl_secs` 300; `resizable_vcpus_max`
 (1 to 32).
 
-- `placement`: `round_interval_ms` 100; `offer_budget_ms` 50 (above 0 and below the round interval); node connect and request
+- What the artifact planner gives a node: `max_starting_per_node` 16 (1 to 65,536) and `min_free_disk_mib` 1 (1 to 2^30)
+([scheduling.md](scheduling.md#settings)).
+
+- `placement`: `round_interval_ms` 100; node connect and request
 timeouts 5,000 ms each (the request timeout at most the create wait); `node_keep_alive_interval_ms` 10,000 and
 `node_keep_alive_timeout_ms` 5,000 on the placement channels; `create_return_margin_ms` below `create_return_margin_from_ms`.
 

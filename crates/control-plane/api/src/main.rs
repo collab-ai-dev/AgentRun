@@ -23,6 +23,7 @@ use agentrun_cp_api::server::{ApiServer, FileSecrets, Parts};
 use agentrun_cp_api::transport::HttpTransport;
 use agentrun_cp_derived::{DerivedConfig, MemoryBackend};
 use agentrun_cp_placement::client::TlsDialer;
+use agentrun_cp_placement::planner::PlannerSettings;
 use agentrun_cp_placement::worker::{
     PlacementWorker, SystemClock as WorkerClock, WorkerConfig, WorkerParts,
 };
@@ -187,7 +188,12 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     }
     .validate()
     .map_err(|e| format!("placement: {e}"))?;
+    let planner = PlannerSettings {
+        max_starting_per_node: config.api_server.max_starting_per_node,
+        min_free_disk_mib: config.api_server.min_free_disk_mib,
+    };
     let grpc_identity = identity.clone();
+    let node_connections = config.placement.connector();
     let placer: agentrun_cp_api::server::PlacerFactory = Box::new(move |nodes, client| {
         let Some(identity) = grpc_identity else {
             tracing::warn!(
@@ -195,11 +201,11 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
             );
             return Ok(Arc::new(NoPlacement) as Arc<dyn Placer>);
         };
-        let pool =
-            PooledConnector::<tonic::body::Body>::new(identity, ConnectorSettings::default());
+        let pool = PooledConnector::<tonic::body::Body>::new(identity, node_connections);
         let worker = PlacementWorker::start(
             WorkerConfig {
                 settings: placement_settings,
+                planner,
                 ..WorkerConfig::new(SchedulerInstanceId::new_v7(), domain)
             },
             WorkerParts {

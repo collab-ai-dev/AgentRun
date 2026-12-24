@@ -18,15 +18,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_api::models as public;
-use agentrun_cp_placement::engine::{PlaceRequest, Reason, Unplaceable};
+use agentrun_cp_placement::engine::{CreateKind, PlaceRequest, Reason};
+use agentrun_cp_placement::nodes::NodeList;
 use agentrun_domain::{Budget, ReturnMargin, TemplatePin};
 use agentrun_error::{Condition, PublicCode};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_scheduling::{
-    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, NodeKey, NodeSnapshot, PlacementConstraints,
-    ResourceMeaning, ResourceVector, SANDBOX, TemplateDistance, UnixMs, Unplaced, VCPU,
-    VirtRequirement, standard_catalog,
+    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, NodeKey, PlacementConstraints,
+    ResourceMeaning, ResourceVector, RestoreFormat, SANDBOX, TemplateDistance, UnixMs, Unplaced,
+    VCPU, standard_catalog,
 };
 
 use crate::answer::same_shape;
@@ -530,32 +531,46 @@ impl CreateBoundary {
             return Err(invalid("the start is larger than 64 KiB"));
         }
         let mut constraints = start.constraints.clone();
-        constraints.virt = match policy.virt {
-            internal::TenantVirt::Any => VirtRequirement::Any,
-            internal::TenantVirt::Hardware => VirtRequirement::Hardware,
-            internal::TenantVirt::Pvm => VirtRequirement::Pvm,
-        };
+        constraints.virt = crate::policy::virt_of(policy);
         let constraints = constraints
             .normalize()
             .map_err(|e| invalid(format!("the placement constraints: {e}")))?;
         let (resources, meanings) = self.resources(&start, network.native)?;
-        let operation = mode.operation.unwrap_or_else(OperationId::new_create);
-        if mode.warm.is_none()
-            && let Some(profile) = &covering
-            && let Some(taken) = self
-                .take_first(
-                    caller,
-                    &request,
-                    &start,
-                    profile,
-                    &workload,
-                    operation,
-                    Duration::from_millis(timeout_ms.saturating_sub(spent_ms)),
-                )
+        let mut operation = mode.operation.unwrap_or_else(OperationId::new_create);
+        let plan = match &covering {
+            Some(profile) if mode.warm.is_none() => self
+                .take_plan(caller, &request, &start, profile, &workload, operation)
                 .await
-        {
-            return Ok(Created::Sandbox(Box::new(taken)));
+                .map(|plan| (profile, plan)),
+            _ => None,
+        };
+        if let Some((profile, plan)) = &plan {
+            let left = Duration::from_millis(timeout_ms.saturating_sub(spent_ms));
+            match self.take_first(caller, profile, plan, left).await {
+                warm::TakeEnd::Taken(sandbox) => return Ok(Created::Sandbox(sandbox)),
+                warm::TakeEnd::NotTaken => {}
+                // Its node may hold a sandbox of the take, which is looked for by the take's
+                // operation and killed: the create goes on under one of its own, so what it
+                // starts on the same node is never taken for the take's.
+                warm::TakeEnd::Unanswered => {
+                    let take = std::mem::replace(&mut operation, OperationId::new_create());
+                    tracing::info!(%take, %operation, "a take went unanswered; the create goes on under an operation of its own");
+                }
+                warm::TakeEnd::Forbidden(error) => return Err(error),
+            }
         }
+        let kind = match &mode.warm {
+            Some(spec) => CreateKind::Build {
+                key: agentrun_scheduling::WarmKeyText::parse(&spec.key)
+                    .map_err(|error| invalid(format!("the warm key: {error}")))?,
+            },
+            // A create that waits by ticket is served by stock that becomes idle meanwhile.
+            None => CreateKind::Create {
+                stock: plan
+                    .as_ref()
+                    .and_then(|(_, plan)| plan.for_offers(operation)),
+            },
+        };
         let place = PlaceRequest {
             operation,
             tenant: caller.tenant,
@@ -569,32 +584,35 @@ impl CreateBoundary {
             meanings,
             constraints,
             workload: encoded,
-            warm_key: mode
-                .warm
-                .as_ref()
-                .and_then(|spec| agentrun_scheduling::WarmKeyText::parse(&spec.key).ok()),
+            kind,
         };
         let charge = self.quota.acquire(caller.tenant, &caller.policy).await?;
         let wait = Duration::from_millis(timeout_ms.saturating_sub(spent_ms));
-        let why = match tokio::time::timeout(wait, self.placer.place(place)).await {
+        let why = match self.placer.place(place, wait).await {
             // Stock is not a public sandbox: its build answers the ID it built.
-            Ok(Ok(placed)) if mode.warm.is_some() => return Ok(Created::Stock(placed.sandbox)),
-            Ok(Ok(placed)) => {
+            Ok(placed) if mode.warm.is_some() => return Ok(Created::Stock(placed.sandbox)),
+            Ok(placed) if placed.from_stock => {
+                // The build of the stock holds its quota.
+                self.quota.release(charge).await;
+                if let Some((profile, plan)) = &plan {
+                    self.offer_taken(caller, profile, plan, operation);
+                }
+                return self
+                    .ready(placed, public::ServedFrom::Warm)
+                    .map(|sandbox| Created::Sandbox(Box::new(sandbox)));
+            }
+            Ok(placed) => {
                 return self
                     .ready(placed, start.served_from)
                     .map(|sandbox| Created::Sandbox(Box::new(sandbox)));
             }
-            Ok(Err(why)) => why,
-            // The step was dropped with its operation: what it dispatched is not known here, and
-            // the charge waits for the next reconcile.
-            Err(_) => {
-                return Err(refusal(&Reason::DeadlineExceeded));
-            }
+            Err(why) => why,
         };
-        if leaves_no_sandbox(&why) {
+        if why.leaves_no_sandbox() {
             self.quota.release(charge).await;
         }
-        let attempts = self.attempt_ids(caller.tenant, operation, &why.attempts);
+        let mut attempts = self.attempt_ids(caller.tenant, operation, &why.attempts);
+        attempts.extend(&why.taken);
         tracing::info!(%operation, reason = ?why.reason, attempts = why.attempts.len(), "a create was not placed");
         Err(refusal(&why.reason).with_sandbox_ids(attempts))
     }
@@ -822,7 +840,10 @@ impl CreateBoundary {
             registered_template: Some(artifact),
             origin: Some(record.origin.clone()),
             cpu_template: Some(startup.class.cpu_template.clone()),
-            restore_format: Some(startup.class.restore_format.family.clone()),
+            restore_format: Some(RestoreFormat {
+                family: startup.class.restore_format.family.clone(),
+                revision: startup.class.restore_format.revision,
+            }),
             ..PlacementConstraints::default()
         };
         Ok(Start {
@@ -1499,7 +1520,7 @@ fn class_of(node: &crate::nodes::NodeEntry) -> Option<(&str, u64, &str)> {
 pub fn pick_build_node<'a>(
     record: &internal::StoreTemplateRecord,
     nodes: &[&'a crate::nodes::NodeEntry],
-    facts: &[Arc<NodeSnapshot>],
+    facts: &NodeList,
     memory_bytes: u64,
 ) -> Result<&'a crate::nodes::NodeEntry> {
     let mut distinct: Vec<(&str, u64, &str)> = record
@@ -1558,7 +1579,7 @@ pub fn pick_build_node<'a>(
 fn nearest_build_node<'a>(
     record: &internal::StoreTemplateRecord,
     classed: Vec<&'a crate::nodes::NodeEntry>,
-    facts: &[Arc<NodeSnapshot>],
+    facts: &NodeList,
     memory_bytes: u64,
 ) -> Result<&'a crate::nodes::NodeEntry> {
     // A node holds a registered template under its artifact ID's text.
@@ -1568,17 +1589,16 @@ fn nearest_build_node<'a>(
     classed
         .into_iter()
         .filter_map(|node| {
-            let fact = facts.iter().find(|fact| {
-                fact.key.node_id == node.node_id && fact.key.incarnation.uuid() == node.instance
-            })?;
+            let fact = crate::targets::fact_of(facts, node)?;
             let free = fact.free.get(MEMORY);
-            let usable =
-                fact.placeable && free >= memory_bytes && fact.origins.contains(&record.origin);
+            let usable = fact.placeable
+                && free >= memory_bytes
+                && fact.traits.origins.contains(&record.origin);
             let distance = fact
                 .holdings
                 .as_ref()
-                .and_then(|holdings| holdings.get(&key))
-                .map_or(TemplateDistance::NotHeld, |flags| flags.distance());
+                .and_then(|holdings| holdings.get(key.as_str()))
+                .map_or(TemplateDistance::NotHeld, |held| held.flags.distance());
             usable.then_some((node, distance, free))
         })
         .min_by_key(|(node, distance, free)| {
@@ -1706,21 +1726,6 @@ pub fn registered_ref(record: &internal::StoreTemplateRecord) -> internal::Regis
         copies: record.copies.clone(),
         lower_manifests: record.lower_manifests.clone(),
     }
-}
-
-/// Whether a create the placement step did not place left no sandbox: it dispatched nothing, or
-/// every attempt it dispatched ended for sure. Only then is its quota charge given back.
-pub fn leaves_no_sandbox(why: &Unplaceable) -> bool {
-    why.attempts.is_empty()
-        || !matches!(
-            why.reason,
-            Reason::Unplaced(Unplaced::OutcomeAmbiguous)
-                | Reason::Failed {
-                    class: FailureClass::Ambiguous,
-                    ..
-                }
-                | Reason::Cancelled
-        )
 }
 
 /// The public refusal of a create the placement step did not place.

@@ -6112,7 +6112,7 @@ components:
       type: object
       x-canonical-json: true
       additionalProperties: false
-      required: [request_id, expected_instance, operation_id, tenant_id, key, resources, effective_lifecycle, network, labels]
+      required: [request_id, operation_id, tenant_id, key, resources, effective_lifecycle, network, labels]
       properties:
         restart_application: {type: boolean, default: false}
         env:
@@ -6121,7 +6121,9 @@ components:
           additionalProperties: {type: string, maxLength: 32768}
         budget_ms: {type: integer, format: int64, minimum: 1}
         request_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
-        expected_instance: {$ref: "#/components/schemas/NodeInstanceKey"}
+        expected_instance:
+          description: The node and the incarnation asked. Required of a take on this route; absent in a take the placement channel carries, whose request names them.
+          $ref: "#/components/schemas/NodeInstanceKey"
         operation_id: {$ref: "#/components/schemas/OperationId"}
         tenant_id: {$ref: "#/components/schemas/TenantId"}
         key: {$ref: "#/components/schemas/WarmKey"}

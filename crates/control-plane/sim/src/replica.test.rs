@@ -1,5 +1,6 @@
 use agentrun_cp_placement::client::CallOutcome;
 use agentrun_identity::{InstanceId, NodeId, NodeTag, Uuid};
+use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{MEMORY, PlacementConstraints, SANDBOX, VCPU};
 
 use super::*;
@@ -46,18 +47,21 @@ fn open(r: &mut Replica, catalog: &WireCatalog, reporter: &mut ChannelReporter) 
         beat_secs: 1,
     };
     assert_eq!(
-        r.apply_fact(
+        r.read_fact(
             &key(),
             &FactPayload::inventory(inventory(&traits, catalog)),
             NOW
         ),
-        FactOutcome::Applied
+        FactOutcome::Read
     );
     let full = reporter.full(&NodeReport::default(), catalog);
     assert_eq!(
-        r.apply_fact(&key(), &FactPayload::state(full), NOW),
-        FactOutcome::Applied
+        r.read_fact(&key(), &FactPayload::state(full), NOW),
+        FactOutcome::Read
     );
+    // Both wait as one.
+    assert_eq!(r.facts_waiting(), 1);
+    assert!(r.take_facts(NOW) && !r.take_facts(NOW));
     assert!(r.view().is_live(&key()));
 }
 
@@ -76,7 +80,7 @@ fn place(operation: OperationId) -> PlaceRequest {
             warm_key: None,
         }
         .encode(),
-        warm_key: None,
+        kind: agentrun_cp_placement::engine::CreateKind::Create { stock: None },
     }
 }
 
@@ -170,7 +174,7 @@ fn a_report_the_scheduler_refuses_ends_the_channel_and_a_detach_tells_the_engine
     bad.tenants.insert(tenant(), bad.committed.clone());
     let change = reporter.change(&bad, &catalog);
     assert_eq!(
-        r.apply_fact(&key(), &FactPayload::state(change), NOW),
+        r.read_fact(&key(), &FactPayload::state(change), NOW),
         FactOutcome::End
     );
     r.detached(&key());

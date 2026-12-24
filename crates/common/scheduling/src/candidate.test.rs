@@ -9,19 +9,27 @@ fn node(id: &str) -> NodeKey {
     )
 }
 
-fn best(id: &str) -> RankKey {
+const BEST: Score = Score {
+    traffic_degraded: false,
+    fault_band: FaultBand::CLEAR,
+    pressure: PressureLevel::Normal,
+    at_warm_ceiling: false,
+    stock_of_key: 0,
+    template: TemplateDistance::Realized,
+    memory: MemoryDistance::Mapped,
+    fill: 0,
+};
+
+fn ranked(id: &str, score: Score) -> RankKey {
     RankKey {
-        traffic_degraded: false,
-        fault_band: FaultBand::CLEAR,
-        pressure: PressureLevel::Normal,
-        at_warm_ceiling: false,
-        stock_of_key: 0,
-        template: TemplateDistance::Realized,
-        memory: MemoryDistance::Mapped,
-        fill: 0,
+        score,
         tie: 0,
         node: node(id),
     }
+}
+
+fn best(id: &str) -> RankKey {
+    ranked(id, BEST)
 }
 
 #[test]
@@ -39,35 +47,36 @@ fn standing_tells_feasible_from_candidate() {
 
 #[test]
 fn rank_keys_compare_in_the_table_order() {
-    let degraded = RankKey {
+    let a = |score| ranked("a", score);
+    let degraded = a(Score {
         traffic_degraded: true,
-        ..best("a")
-    };
-    let faulty = RankKey {
+        ..BEST
+    });
+    let faulty = a(Score {
         fault_band: FaultBand::of_level(crate::fault::LEVEL_ONE / 2),
-        ..best("a")
-    };
-    let pressed = RankKey {
+        ..BEST
+    });
+    let pressed = a(Score {
         pressure: PressureLevel::Critical,
-        ..best("a")
-    };
-    let far = RankKey {
+        ..BEST
+    });
+    let far = a(Score {
         template: TemplateDistance::NotHeld,
         memory: MemoryDistance::None,
-        ..best("a")
-    };
-    let full = RankKey {
-        fill: 99,
-        ..best("a")
-    };
+        ..BEST
+    });
+    let full = a(Score { fill: 99, ..BEST });
     let other_node = best("b");
     // A degraded network outranks every other key; then the fault band; then pressure.
-    let worst_but_degraded = RankKey {
-        fault_band: FaultBand::WORST,
-        pressure: PressureLevel::Critical,
-        template: TemplateDistance::NotHeld,
-        ..best("z")
-    };
+    let worst_but_degraded = ranked(
+        "z",
+        Score {
+            fault_band: FaultBand::WORST,
+            pressure: PressureLevel::Critical,
+            template: TemplateDistance::NotHeld,
+            ..BEST
+        },
+    );
     assert!(worst_but_degraded < degraded);
     assert!(pressed < faulty);
     assert!(far < pressed);

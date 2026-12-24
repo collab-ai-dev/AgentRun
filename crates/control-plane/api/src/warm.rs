@@ -12,9 +12,13 @@
 //! node builds and takes it under the key the cell names, and no node of another cell reads it.
 //!
 //! The take goes before quota and placement: on the live nodes that report ready stock of the
-//! create's key (running first, then frozen), most stock first, at most three asks within a
-//! quarter of the caller's wait and 3 s. A taken sandbox is answered `served_from: warm`; any
-//! other outcome goes on as an ordinary create under the same operation.
+//! create's key (running first, then frozen), at most three asks within a quarter of the caller's
+//! wait and 3 s. The placement step reserves one sandbox before each ask, so takes of one instant
+//! ask for different ones, and hears what the node answered: one with none left is not asked again
+//! before it reports, one that did not answer not for 2 s. A taken sandbox is answered
+//! `served_from: warm`. A take
+//! that took nothing goes on as an ordinary create under the same operation; one that went
+//! unanswered asks no further node, and its create goes on under an operation of its own.
 //!
 //! The node's budget keeps back a quarter of the take's wait, at most 1 s, for the answer's way
 //! back, so a node that spends its budget still answers while its caller listens. A take whose
@@ -35,11 +39,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentrun_api::models as public;
+use agentrun_cp_placement::engine::StockTake;
+use agentrun_cp_placement::metrics::{PLACEMENT_METRICS, Take};
+use agentrun_cp_placement::takes::{Reservation, TakeAnswer};
 use agentrun_domain::{GuestNetworkShape, SandboxClass, SandboxLimits, Size, StartDigest};
 use agentrun_domain::{WarmKey, WarmScope};
 use agentrun_error::PublicCode;
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
+use agentrun_scheduling::{NodeKey, StockKey, VirtRequirement, WarmKeyText};
 use ahash::AHashMap;
 use http::Method;
 use parking_lot::Mutex;
@@ -49,6 +57,7 @@ use super::{CreateBoundary, Start, invalid};
 use crate::answer::same_shape;
 use crate::error::{ApiError, Result};
 use crate::nodes::NodeClient;
+use crate::placement::Placer;
 use crate::policy::{PolicyHolder, TenantCaller};
 use crate::transport::BoxFuture;
 
@@ -68,6 +77,13 @@ const ANSWER_KEPT_MAX: Duration = Duration::from_secs(1);
 fn budget(left: Duration) -> Duration {
     left.saturating_sub((left / 4).min(ANSWER_KEPT_MAX))
         .max(Duration::from_millis(1))
+}
+
+/// How long the take of a create that waits `wait` may take: a quarter of it, at most
+/// [`TAKE_WAIT_MAX`], and what a synchronous hook the take runs may add, never more than the
+/// caller waits.
+fn take_wait(wait: Duration, hook: Duration) -> Duration {
+    (wait / 4).min(TAKE_WAIT_MAX).saturating_add(hook).min(wait)
 }
 
 /// A take's budget in milliseconds, as the node reads it.
@@ -92,6 +108,62 @@ fn lost_looks(budget: Duration) -> [Duration; 3] {
         Duration::from_secs(1),
         Duration::from_secs(3).max(budget.saturating_add(Duration::from_secs(1))),
     ]
+}
+
+/// How a take ended.
+#[derive(Debug)]
+pub(crate) enum TakeEnd {
+    /// A node handed over a sandbox.
+    Taken(Box<public::Sandbox>),
+    /// No node took one: nothing runs of the take.
+    NotTaken,
+    /// A node was sent the take and did not answer: it may hold a sandbox of the take's
+    /// operation, which a search looks for and kills.
+    Unanswered,
+    /// A node forbids the caller what it asks: so would every node, of the create too.
+    Forbidden(ApiError),
+}
+
+/// What a create asks of a node that holds idle stock its profile keeps for it.
+#[derive(Debug, Clone)]
+pub(crate) struct TakePlan {
+    /// The keys the stock is built under.
+    keys: StockKeys,
+    /// The take. Each sending says of which operation and key, at which node, and for how long.
+    take: internal::NodeTakeRequest,
+    /// What a synchronous hook the take runs may add to it.
+    hook: Duration,
+}
+
+impl TakePlan {
+    /// The take that redeems an offer of running stock for the wait tickets of `operation`: the
+    /// request that carries it names the node and the time left.
+    pub(super) fn for_offers(&self, operation: OperationId) -> Option<StockTake> {
+        let take = internal::NodeTakeRequest {
+            request_id: agentrun_identity::Uuid::now_v7(),
+            operation_id: operation.uuid(),
+            key: self.keys.running.clone(),
+            ..self.take.clone()
+        };
+        Some(StockTake {
+            key: agentrun_scheduling::WarmKeyText::parse(&self.keys.running).ok()?,
+            take: crate::store::encode("warm take", &take).ok()?,
+        })
+    }
+}
+
+/// What a node answered to a take sent to it.
+enum Handed {
+    /// Its answer.
+    Answer(Box<crate::nodes::NodeAnswer<internal::NodeTakeResponse>>),
+    /// It refused, or the take never reached it: it took nothing.
+    Refused,
+    /// The take's time was over before it was sent: it took nothing.
+    Late,
+    /// It forbids the caller what the take asks.
+    Forbidden(ApiError),
+    /// No answer to a take that may have reached it.
+    Unanswered,
 }
 
 /// What a search for a lost take found.
@@ -463,6 +535,16 @@ fn hook_allowance(start: &internal::NodeStart) -> Duration {
 }
 
 impl CreateBoundary {
+    /// The kind of node the policy of `tenant` asks for, as the held snapshot states it.
+    pub(crate) fn tenant_virt(&self, tenant: TenantId) -> VirtRequirement {
+        self.warm
+            .as_ref()
+            .and_then(|parts| parts.policies.get(tenant))
+            .map_or(VirtRequirement::Any, |policy| {
+                crate::policy::virt_of(&policy)
+            })
+    }
+
     /// The boundary reading `parts` for warm stock.
     pub fn with_warm(mut self, parts: WarmParts) -> Self {
         self.warm = Some(parts);
@@ -745,14 +827,13 @@ impl CreateBoundary {
             return StockCounts::default();
         };
         let mut counts = StockCounts::default();
-        for held in self.placer.warm_stock(caller.tenant) {
-            if held.key == keys.running {
-                counts.ready += held.ready;
-                counts.creating += held.creating;
-            } else if held.key == keys.frozen {
-                counts.frozen_ready += held.ready;
-                counts.frozen_creating += held.creating;
-            }
+        if let Some(key) = stock_key(caller.tenant, &keys.running) {
+            let held = self.placer.stock_count(&key);
+            (counts.ready, counts.creating) = (held.ready, held.creating);
+        }
+        if let Some(key) = stock_key(caller.tenant, &keys.frozen) {
+            let held = self.placer.stock_count(&key);
+            (counts.frozen_ready, counts.frozen_creating) = (held.ready, held.creating);
         }
         counts
     }
@@ -890,12 +971,11 @@ impl CreateBoundary {
         let view = self.nodes.view();
         let mut sandboxes = Vec::new();
         let mut truncated = false;
-        let mut asked = std::collections::BTreeSet::new();
-        for held in self.placer.warm_stock(caller.tenant) {
-            if held.key != key || !asked.insert(held.node.node_id.to_string()) {
-                continue;
-            }
-            let Some(node) = view.get(&held.node.node_id) else {
+        let holders = stock_key(caller.tenant, key)
+            .map(|key| self.placer.stock_nodes(&key))
+            .unwrap_or_default();
+        for holder in holders {
+            let Some(node) = view.get(&holder.node_id) else {
                 continue;
             };
             let body = crate::store::encode(
@@ -995,22 +1075,19 @@ impl CreateBoundary {
             })
     }
 
-    /// The take of a create its profile covers: answered where a node handed over a sandbox of
-    /// the create's key, none where the create goes on. A startup restore's key is that of the
-    /// checkpoint its resolved start restores, and its take waits longer by the synchronous
-    /// `after_restore` hook the take runs.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn take_first(
-        self: &Arc<Self>,
+    /// What the create asks of a holder of stock of `profile`, which covers it; none where no
+    /// stock serves it. A startup restore's keys are those of the checkpoint its resolved start
+    /// restores, and its take waits longer by the synchronous `after_restore` hook the take runs.
+    pub(super) async fn take_plan(
+        &self,
         caller: &TenantCaller,
         request: &public::CreateSandboxRequest,
         start: &Start,
         profile: &internal::StoreWarmProfile,
         workload: &internal::NodeWorkload,
         operation: OperationId,
-        wait: Duration,
-    ) -> Option<public::Sandbox> {
-        let client = self.warm.as_ref()?.client.clone();
+    ) -> Option<TakePlan> {
+        self.warm.as_ref()?;
         let class: public::SandboxClass = same_shape("class", &workload.class).ok()?;
         let profile_network: Option<public::NetworkInput> = profile
             .network
@@ -1042,105 +1119,170 @@ impl CreateBoundary {
             .ok()
             .flatten()?,
         };
-        let mut held = self.placer.warm_stock(caller.tenant);
-        held.retain(|held| held.key == keys.running || held.key == keys.frozen);
-        // The stock of each key before the take, what is being built included.
-        let (mut running, mut frozen) = (0u64, 0u64);
-        for held in &held {
-            let of = if held.key == keys.running {
-                &mut running
-            } else {
-                &mut frozen
-            };
-            *of = of.saturating_add(held.ready).saturating_add(held.creating);
-        }
-        held.retain(|held| held.ready > 0);
-        if held.is_empty() {
-            tracing::debug!(running = %keys.running, frozen = %keys.frozen,
-                "a take finds no ready stock of its keys");
-            return None;
-        }
-        held.sort_by_key(|held| (held.key != keys.running, std::cmp::Reverse(held.ready)));
-        let deadline = tokio::time::Instant::now()
-            + (wait / 4)
-                .min(TAKE_WAIT_MAX)
-                .saturating_add(hook_allowance(&start.start))
-                .min(wait);
         let (toolkit_mounts, export_path) = super::toolkits_of(&start.start);
         let (mounts, live_fs) = super::live_mounts_of(&start.start);
+        let take = internal::NodeTakeRequest {
+            restart_application: request.restart_application,
+            env: request.env.clone(),
+            budget_ms: None,
+            request_id: agentrun_telemetry::request_id_or_new().uuid(),
+            expected_instance: None,
+            operation_id: operation.uuid(),
+            tenant_id: caller.tenant.to_string(),
+            key: keys.running.clone(),
+            resources: internal::ResourceRequest {
+                vcpus: start.vcpus,
+                mem_mib: start.mem_mib,
+                disk_mib: start.disk_mib.max(1),
+            },
+            effective_lifecycle: workload.effective_lifecycle.clone(),
+            network: workload.network.clone(),
+            labels: workload.labels.clone(),
+            // A policy that does not convert takes no stock: the create places instead.
+            source_policy: match &request.source_policy {
+                Some(policy) => Some(same_shape("source policy", policy).ok()?),
+                None => None,
+            },
+            replica_period_secs: workload.replica_period_secs,
+            diagnostics: workload.diagnostics.clone(),
+            memory_guard: workload.memory_guard.clone(),
+            mounts,
+            live_fs,
+            toolkit_mounts,
+            export_path,
+        };
+        Some(TakePlan {
+            keys,
+            take,
+            hook: hook_allowance(&start.start),
+        })
+    }
+
+    /// Asks the holders of the plan's stock for a sandbox, before the create is placed.
+    pub(super) async fn take_first(
+        self: &Arc<Self>,
+        caller: &TenantCaller,
+        profile: &internal::StoreWarmProfile,
+        plan: &TakePlan,
+        wait: Duration,
+    ) -> TakeEnd {
+        self.try_take(caller, profile, plan, wait)
+            .await
+            .unwrap_or(TakeEnd::NotTaken)
+    }
+
+    /// The stock of `key` the nodes report, what is being built included.
+    fn reported_stock(&self, tenant: TenantId, key: &str) -> u64 {
+        stock_key(tenant, key).map_or(0, |key| {
+            let held = self.placer.stock_count(&key);
+            held.ready.saturating_add(held.creating)
+        })
+    }
+
+    /// An offer of running stock served the create `operation`: its replacement is built where
+    /// the profile is left short.
+    pub(super) fn offer_taken(
+        self: &Arc<Self>,
+        caller: &TenantCaller,
+        profile: &internal::StoreWarmProfile,
+        plan: &TakePlan,
+        operation: OperationId,
+    ) {
+        // No node reports a sandbox an offer holds.
+        let reported = self
+            .reported_stock(caller.tenant, &plan.keys.running)
+            .saturating_add(1);
+        self.seed_refill(
+            caller,
+            profile,
+            &plan.keys,
+            &plan.keys.running,
+            reported,
+            operation,
+        );
+    }
+
+    /// [`Self::take_first`], none where nothing was taken.
+    async fn try_take(
+        self: &Arc<Self>,
+        caller: &TenantCaller,
+        profile: &internal::StoreWarmProfile,
+        plan: &TakePlan,
+        wait: Duration,
+    ) -> Option<TakeEnd> {
+        let client = self.warm.as_ref()?.client.clone();
+        let keys = &plan.keys;
+        let operation = OperationId::from_uuid(plan.take.operation_id);
+        let deadline = tokio::time::Instant::now() + take_wait(wait, plan.hook);
+        // Running stock first, then frozen stock.
+        let mut tiers: Vec<Tier<'_>> = [&keys.running, &keys.frozen]
+            .into_iter()
+            .filter_map(|text| Tier::of(caller.tenant, text))
+            .collect();
         let view = self.nodes.view();
-        for held in held.into_iter().take(TAKE_ASKS) {
-            let node = view.get(&held.node.node_id)?.clone();
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() {
-                return None;
-            }
-            let mut take = internal::NodeTakeRequest {
-                restart_application: request.restart_application,
-                env: request.env.clone(),
-                budget_ms: Some(budget_ms(left)),
-                request_id: agentrun_telemetry::request_id_or_new().uuid(),
-                expected_instance: internal::NodeInstanceKey {
-                    node_id: node.node_id.to_string(),
-                    instance_uid: node.instance,
-                },
-                operation_id: operation.uuid(),
-                tenant_id: caller.tenant.to_string(),
-                key: held.key.clone(),
-                resources: internal::ResourceRequest {
-                    vcpus: start.vcpus,
-                    mem_mib: start.mem_mib,
-                    disk_mib: start.disk_mib.max(1),
-                },
-                effective_lifecycle: workload.effective_lifecycle.clone(),
-                network: workload.network.clone(),
-                labels: workload.labels.clone(),
-                // A policy that does not convert takes no stock: the create places instead.
-                source_policy: match &request.source_policy {
-                    Some(policy) => Some(same_shape("source policy", policy).ok()?),
-                    None => None,
-                },
-                replica_period_secs: workload.replica_period_secs,
-                diagnostics: workload.diagnostics.clone(),
-                memory_guard: workload.memory_guard.clone(),
-                mounts: mounts.clone(),
-                live_fs: live_fs.clone(),
-                toolkit_mounts: toolkit_mounts.clone(),
-                export_path: export_path.clone(),
-            };
-            // A node whose stock a probe holds is asked again at once, within the take's wait.
-            let mut left = left;
-            let mut asks = 0;
-            let answer = loop {
-                asks += 1;
-                let Ok(body) = crate::store::encode("warm take", &take) else {
-                    return None;
-                };
-                let answer = handed_over(
-                    Arc::clone(&self.nodes),
-                    Arc::clone(&client),
-                    node.clone(),
-                    operation,
-                    body,
-                    left,
-                    budget(left),
-                )
-                .await;
-                let again = deadline.saturating_duration_since(tokio::time::Instant::now());
-                match answer {
-                    Some(answer)
-                        if asks < HELD_ASKS && !again.is_zero() && stock_held(&answer.body) =>
-                    {
-                        left = again;
-                        take.budget_ms = Some(budget_ms(left));
-                        take.request_id = agentrun_identity::Uuid::now_v7();
-                    }
-                    other => break other,
+        let mut asks = 0;
+        while asks < TAKE_ASKS {
+            let reserved = tiers.iter_mut().find_map(|tier| {
+                let reserved = self
+                    .placer
+                    .reserve_stock(&tier.key, operation, &tier.asked)?;
+                Some((tier, reserved))
+            });
+            let Some((tier, reserved)) = reserved else {
+                if asks == 0 {
+                    PLACEMENT_METRICS.takes_total.with(Take::NoneHeld).inc();
+                    tracing::debug!(running = %keys.running, frozen = %keys.frozen,
+                        "a take finds no ready stock of its keys");
                 }
+                return None;
             };
-            let Some(answer) = answer else {
-                tracing::debug!(node = %node.node_id, "a take's node did not answer");
+            let holder = reserved.node().clone();
+            tier.asked.push(holder.clone());
+            // The stock of the key before the take, what is being built included.
+            let reported = *tier
+                .reported
+                .get_or_insert_with(|| self.reported_stock(caller.tenant, tier.text));
+            // A holder that left the node table is passed.
+            let Some(node) = view
+                .get(&holder.node_id)
+                .filter(|node| node.instance == holder.incarnation.uuid())
+                .cloned()
+            else {
+                self.placer.take_answered(reserved, TakeAnswer::NotSent);
                 continue;
+            };
+            asks += 1;
+            let ask = Ask {
+                nodes: Arc::clone(&self.nodes),
+                client: Arc::clone(&client),
+                placer: Arc::clone(&self.placer),
+                node: Arc::clone(&node),
+                operation,
+                reserved,
+                take: internal::NodeTakeRequest {
+                    expected_instance: Some(internal::NodeInstanceKey {
+                        node_id: node.node_id.to_string(),
+                        instance_uid: node.instance,
+                    }),
+                    key: tier.text.to_owned(),
+                    ..plan.take.clone()
+                },
+                deadline,
+            };
+            let answer = match handed_over(ask).await {
+                Handed::Answer(answer) => answer,
+                Handed::Refused => {
+                    tracing::debug!(node = %node.node_id, "a take's node refused it");
+                    continue;
+                }
+                Handed::Late => return None,
+                Handed::Forbidden(error) => return Some(TakeEnd::Forbidden(error)),
+                // Asked of another node, or of this one's other stock, the take could end with
+                // two sandboxes of one operation.
+                Handed::Unanswered => {
+                    tracing::debug!(node = %node.node_id, "a take's node did not answer");
+                    return Some(TakeEnd::Unanswered);
+                }
             };
             let outcome = answer.body.outcome;
             let refused = answer.body.error.clone();
@@ -1157,13 +1299,7 @@ impl CreateBoundary {
                 continue;
             }
             self.owner.publish(&node, &record);
-            self.placer.stock_taken(caller.tenant, &held);
-            let reported = if held.key == keys.running {
-                running
-            } else {
-                frozen
-            };
-            self.seed_refill(caller, profile, &keys, &held.key, reported, operation);
+            self.seed_refill(caller, profile, keys, tier.text, reported, operation);
             let Ok(mut sandbox) = crate::convert::record(&record, Some(&node.data_plane_address))
             else {
                 continue;
@@ -1175,7 +1311,7 @@ impl CreateBoundary {
             sandbox.served_from = Some(public::ServedFrom::Warm);
             sandbox.connect_ticket = Some(ticket.token);
             sandbox.ticket_expires_at = Some(ticket.expires_at_ms);
-            return Some(sandbox);
+            return Some(TakeEnd::Taken(Box::new(sandbox)));
         }
         None
     }
@@ -1248,43 +1384,147 @@ pub fn stock_carries(mounts: Option<&[public::MountDeclaration]>) -> bool {
     })
 }
 
+/// The stock of one key a take may be served from.
+struct Tier<'a> {
+    text: &'a str,
+    key: StockKey,
+    /// The nodes asked for it.
+    asked: Vec<NodeKey>,
+    /// What the nodes reported of it when it was first reserved.
+    reported: Option<u64>,
+}
+
+impl<'a> Tier<'a> {
+    fn of(tenant: TenantId, text: &'a str) -> Option<Self> {
+        Some(Tier {
+            text,
+            key: stock_key(tenant, text)?,
+            asked: Vec::new(),
+            reported: None,
+        })
+    }
+}
+
+/// The stock of `tenant` under the warm key `text`; none where it is no warm key.
+fn stock_key(tenant: TenantId, text: &str) -> Option<StockKey> {
+    Some((tenant, WarmKeyText::parse(text).ok()?))
+}
+
+/// One node asked for the sandbox a take reserved there.
+struct Ask {
+    nodes: Arc<crate::nodes::NodeTable>,
+    client: Arc<NodeClient>,
+    placer: Arc<dyn Placer>,
+    node: Arc<crate::nodes::NodeEntry>,
+    operation: OperationId,
+    reserved: Reservation,
+    /// The take; each sending says for how long.
+    take: internal::NodeTakeRequest,
+    deadline: tokio::time::Instant,
+}
+
+/// What a node's answer to a take says of its stock and of itself.
+fn said(answer: &Result<crate::nodes::NodeAnswer<internal::NodeTakeResponse>>) -> TakeAnswer {
+    match answer {
+        Ok(answer) => match answer.body.outcome {
+            internal::NodeTakeOutcome::Taken => TakeAnswer::Taken,
+            // A probe holds what it has.
+            internal::NodeTakeOutcome::NoWarm if stock_held(&answer.body) => TakeAnswer::Refused,
+            internal::NodeTakeOutcome::NoWarm => TakeAnswer::NoneLeft,
+            internal::NodeTakeOutcome::Rejected => TakeAnswer::Refused,
+        },
+        Err(error) if error.never_began() => TakeAnswer::NotSent,
+        Err(error) if error.is_unreachable() => TakeAnswer::Unanswered,
+        Err(error) => match error.peer_code() {
+            Some(internal::InternalErrorCode::NoWarm) => TakeAnswer::NoneLeft,
+            Some(internal::InternalErrorCode::CapacityUnavailable) => TakeAnswer::Busy,
+            Some(internal::InternalErrorCode::Internal) => TakeAnswer::Fault,
+            _ => TakeAnswer::Refused,
+        },
+    }
+}
+
 /// Sends a take to its node on a task of its own, so the take outlives its caller: a take is never
 /// cancelled at its node, since from its exchange the sandbox is the caller's. Where the caller
 /// left before the answer came, nobody receives it, and the sandbox the take took is killed.
 /// Where no answer came (a transport error or a timeout, not a refusal), the take is looked for
 /// at its node, and a sandbox it took is killed.
-async fn handed_over(
-    nodes: Arc<crate::nodes::NodeTable>,
-    client: Arc<NodeClient>,
-    node: Arc<crate::nodes::NodeEntry>,
-    operation: OperationId,
-    body: Vec<u8>,
-    left: Duration,
-    budget: Duration,
-) -> Option<crate::nodes::NodeAnswer<internal::NodeTakeResponse>> {
+async fn handed_over(ask: Ask) -> Handed {
     let (answer, received) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let taken = match client
-            .verb::<internal::NodeTakeResponse>(
-                &node,
-                Method::POST,
-                "/internal/v1/warm:take",
-                Some(body),
-                left,
-            )
-            .await
-        {
+        let Ask {
+            nodes,
+            client,
+            placer,
+            node,
+            operation,
+            reserved,
+            mut take,
+            deadline,
+        } = ask;
+        let mut asks = 0;
+        let (taken, budget) = loop {
+            asks += 1;
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                placer.take_answered(reserved, TakeAnswer::NotSent);
+                let _ = answer.send(Handed::Late);
+                return;
+            }
+            take.budget_ms = Some(budget_ms(left));
+            take.request_id = agentrun_identity::Uuid::now_v7();
+            let body = match crate::store::encode("warm take", &take) {
+                Ok(body) => body,
+                Err(error) => {
+                    tracing::warn!(?error, "a take cannot be sent");
+                    placer.take_answered(reserved, TakeAnswer::NotSent);
+                    let _ = answer.send(Handed::Refused);
+                    return;
+                }
+            };
+            let taken = client
+                .verb::<internal::NodeTakeResponse>(
+                    &node,
+                    Method::POST,
+                    "/internal/v1/warm:take",
+                    Some(body),
+                    left,
+                )
+                .await;
+            // A node whose stock a probe holds is asked again at once, within the take's wait.
+            let again = asks < HELD_ASKS
+                && !answer.is_closed()
+                && tokio::time::Instant::now() < deadline
+                && taken.as_ref().is_ok_and(|answer| stock_held(&answer.body));
+            if !again {
+                break (taken, budget(left));
+            }
+        };
+        placer.take_answered(reserved, said(&taken));
+        let taken = match taken {
             Ok(taken) => taken,
-            Err(error) if error.is_unreachable() => {
+            Err(error) if error.is_unreachable() && !error.never_began() => {
                 // The caller hears of no answer at once; the take is settled meanwhile.
                 drop(answer);
                 settle_lost_take(&nodes, &client, &node, operation, lost_looks(budget)).await;
                 return;
             }
-            // A refusal: the node took nothing.
-            Err(_) => return,
+            // A refusal, or a take that never left: the node took nothing.
+            Err(error) => {
+                let _ = answer.send(
+                    if error.peer_code() == Some(internal::InternalErrorCode::Forbidden) {
+                        Handed::Forbidden(ApiError::refused(
+                            PublicCode::Forbidden,
+                            error.public_message(agentrun_error::OperationKind::Create),
+                        ))
+                    } else {
+                        Handed::Refused
+                    },
+                );
+                return;
+            }
         };
-        let Err(unreceived) = answer.send(taken) else {
+        let Err(Handed::Answer(unreceived)) = answer.send(Handed::Answer(Box::new(taken))) else {
             return;
         };
         // The caller went away: what the take took is a stray of its operation.
@@ -1311,7 +1551,7 @@ async fn handed_over(
         )
         .await;
     });
-    received.await.ok()
+    received.await.unwrap_or(Handed::Unanswered)
 }
 
 fn kill_outcome(outcome: internal::NodeWarmKillOutcome) -> internal::WarmStockKillOutcome {

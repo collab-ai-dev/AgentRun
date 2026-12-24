@@ -12,23 +12,47 @@
 //!   `capacity_unavailable` and 0 at each successful placement;
 //! - **immediate**: immediate candidates over feasible ones.
 //!
-//! A shape goes `high` at once when any danger signal holds; `high` falls to `suspect` after
-//! 5 s without danger, and `suspect` to `low` after 1 s in which every recovery condition held
-//! over at least two observations. An untracked shape is `suspect`. Pressure changes the
-//! mechanism only, never order or charge.
+//! An observation reads as danger (any danger signal holds), recovered (every recovery condition
+//! holds) or between the two. Danger raises a shape to `high` at once. `high` falls to `suspect`
+//! after 5 s in which every observation was recovered, and `suspect` to `low` after 1 s more.
+//! One observation between the two stops that clock, and takes `low` back to `suspect`: a cell
+//! that is not short of room but not free of doubt builds no stock. An untracked shape is
+//! `suspect`. Pressure changes the mechanism only, never order or charge.
 
+use crate::candidate::SAMPLE_IMMEDIATE;
 use crate::fairness::PPM;
 use crate::settings::PlacementSettings;
 use crate::value::UnixMs;
 
-/// How long a shape stays `high` after its last danger.
+/// How long every observation must be recovered before `high` falls to `suspect`.
 pub const HIGH_HOLD_MS: u64 = 5_000;
 
-/// How long every recovery condition must hold before `suspect` falls to `low`.
+/// How long every observation must be recovered before `suspect` falls to `low`.
 pub const RECOVERY_HOLD_MS: u64 = 1_000;
 
-/// How many observations recovery needs.
+/// How many observations of a shape recovery needs.
 pub const RECOVERY_OBSERVATIONS: u32 = 2;
+
+/// Demand per fit slot from which a shape is in danger, and up to which it recovers.
+const DEMAND_PPM: (u64, u64) = (2_000_000, 500_000);
+
+/// Capacity refusals from which a shape is in danger, and up to which it recovers.
+const REFUSED_PPM: (u64, u64) = (300_000, 50_000);
+
+/// Immediate over feasible candidates up to which a shape is in danger, and from which it
+/// recovers.
+const IMMEDIATE_PPM: (u64, u64) = (200_000, 600_000);
+
+/// Coverage up to which a shape is in danger, and from which it recovers.
+const COVERAGE_PPM: (u64, u64) = (500_000, 900_000);
+
+// Danger starts beyond where recovery ends, or a shape would swing between the two.
+const _: () = assert!(
+    DEMAND_PPM.0 > DEMAND_PPM.1
+        && REFUSED_PPM.0 > REFUSED_PPM.1
+        && IMMEDIATE_PPM.0 < IMMEDIATE_PPM.1
+        && COVERAGE_PPM.0 < COVERAGE_PPM.1
+);
 
 /// The most shapes a replica tracks.
 pub const MAX_TRACKED_SHAPES: usize = 4_096;
@@ -134,20 +158,20 @@ impl Signals {
     /// at most 50 %.
     pub fn danger(&self) -> bool {
         (self.fit_slots == 0 && self.parked > 0)
-            || self.demand_per_slot_ppm >= 2 * u64::from(PPM)
-            || self.refusals_ppm >= 300_000
-            || self.immediate_ppm <= 200_000
-            || self.coverage_ppm <= 500_000
+            || self.demand_per_slot_ppm >= DEMAND_PPM.0
+            || self.refusals_ppm >= REFUSED_PPM.0
+            || self.immediate_ppm <= IMMEDIATE_PPM.0
+            || self.coverage_ppm <= COVERAGE_PPM.0
     }
 
     /// Whether every recovery condition holds: a fit slot, demand per slot at most 0.5,
     /// refusals at most 5 %, immediate at least 60 %, coverage at least 90 %.
     pub fn recovered(&self) -> bool {
         self.fit_slots >= 1
-            && self.demand_per_slot_ppm <= 500_000
-            && self.refusals_ppm <= 50_000
-            && self.immediate_ppm >= 600_000
-            && self.coverage_ppm >= 900_000
+            && self.demand_per_slot_ppm <= DEMAND_PPM.1
+            && self.refusals_ppm <= REFUSED_PPM.1
+            && self.immediate_ppm >= IMMEDIATE_PPM.1
+            && self.coverage_ppm >= COVERAGE_PPM.1
     }
 }
 
@@ -155,11 +179,13 @@ impl Signals {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShapePressure {
     pressure: Pressure,
-    last_danger: Option<UnixMs>,
+    /// Since when every observation was recovered, in the present pressure.
     recovering_since: Option<UnixMs>,
-    recovery_observations: u32,
+    observations: u32,
     refusals_ppm: u64,
     last_seen: UnixMs,
+    /// An observation fell short of recovery, and the shape was not `low` since.
+    strained: bool,
 }
 
 impl ShapePressure {
@@ -167,17 +193,27 @@ impl ShapePressure {
     pub const fn new(now: UnixMs) -> Self {
         ShapePressure {
             pressure: Pressure::Suspect,
-            last_danger: None,
             recovering_since: None,
-            recovery_observations: 0,
+            observations: 0,
             refusals_ppm: 0,
             last_seen: now,
+            strained: false,
         }
     }
 
     /// The pressure now.
     pub const fn pressure(&self) -> Pressure {
         self.pressure
+    }
+
+    /// Whether nothing says that room is scarce: the pressure is `low`, or the shape was observed
+    /// and no observation since it is known fell short of recovery. Stock is built only then.
+    pub const fn is_calm(&self) -> bool {
+        match self.pressure {
+            Pressure::Low => true,
+            Pressure::Suspect => self.observations > 0 && !self.strained,
+            Pressure::High => false,
+        }
     }
 
     /// The capacity refusal average.
@@ -202,33 +238,34 @@ impl ShapePressure {
     /// Observes `census` at `now`; answers the pressure after it.
     pub fn observe(&mut self, census: &Census, now: UnixMs) -> Pressure {
         self.last_seen = self.last_seen.max(now);
+        self.observations = self.observations.saturating_add(1);
         let signals = Signals::of(census, self.refusals_ppm);
+        let recovered = signals.recovered();
+        self.strained |= !recovered;
         if signals.danger() {
             self.pressure = Pressure::High;
-            self.last_danger = Some(now);
             self.recovering_since = None;
-            self.recovery_observations = 0;
             return self.pressure;
         }
-        if self.pressure == Pressure::High
-            && self
-                .last_danger
-                .is_none_or(|last| now.since(last) >= HIGH_HOLD_MS)
-        {
-            self.pressure = Pressure::Suspect;
-        }
-        if signals.recovered() {
-            let since = *self.recovering_since.get_or_insert(now);
-            self.recovery_observations = self.recovery_observations.saturating_add(1);
-            if self.pressure == Pressure::Suspect
-                && self.recovery_observations >= RECOVERY_OBSERVATIONS
-                && now.since(since) >= RECOVERY_HOLD_MS
-            {
-                self.pressure = Pressure::Low;
-            }
-        } else {
+        if self.observations < RECOVERY_OBSERVATIONS || !recovered {
             self.recovering_since = None;
-            self.recovery_observations = 0;
+            if self.pressure == Pressure::Low {
+                self.pressure = Pressure::Suspect;
+            }
+            return self.pressure;
+        }
+        let held = now.since(*self.recovering_since.get_or_insert(now));
+        match self.pressure {
+            Pressure::High if held >= HIGH_HOLD_MS => {
+                self.pressure = Pressure::Suspect;
+                // The second window starts here.
+                self.recovering_since = Some(now);
+            }
+            Pressure::Suspect if held >= RECOVERY_HOLD_MS => {
+                self.pressure = Pressure::Low;
+                self.strained = false;
+            }
+            _ => {}
         }
         self.pressure
     }
@@ -247,6 +284,11 @@ pub enum Mechanism {
         /// Whether nodes with room go first.
         room_first: bool,
     },
+    /// None now: no node is known to have room, and with no offers to wait for one the create
+    /// waits in the queue.
+    AwaitCapacity,
+    /// None: stock is built from room nobody waits for, and there is none to be sure of.
+    Declined,
 }
 
 /// What decides a grant's mechanism.
@@ -262,27 +304,30 @@ pub struct MechanismInput {
     pub memory_mib: u64,
     /// The create builds warm stock.
     pub stock_build: bool,
+    /// Nothing says that room for the shape is scarce ([`ShapePressure::is_calm`]).
+    pub calm: bool,
 }
 
 /// The mechanism of a grant.
 pub fn mechanism(input: &MechanismInput, settings: &PlacementSettings) -> Mechanism {
+    if input.stock_build {
+        return if input.calm && input.immediate > 0 {
+            Mechanism::Direct
+        } else {
+            Mechanism::Declined
+        };
+    }
     if !settings.offers_enabled {
-        return Mechanism::Direct;
+        return if input.immediate > 0 {
+            Mechanism::Direct
+        } else {
+            Mechanism::AwaitCapacity
+        };
     }
     if settings.is_large(input.vcpus, input.memory_mib) {
         return Mechanism::Tickets {
             fanout: settings.large_ticket_fanout,
             room_first: true,
-        };
-    }
-    if input.stock_build {
-        return if input.pressure == Pressure::Low && input.immediate > 0 {
-            Mechanism::Direct
-        } else {
-            Mechanism::Tickets {
-                fanout: 1,
-                room_first: false,
-            }
         };
     }
     match input.pressure {
@@ -295,6 +340,65 @@ pub fn mechanism(input: &MechanismInput, settings: &PlacementSettings) -> Mechan
             fanout: 1,
             room_first: false,
         },
+    }
+}
+
+/// How many nodes a large create's walk looks at before nodes without room are enough for it.
+pub const LARGE_WITHIN: usize = 256;
+
+/// How many nodes the walk of a create under high pressure looks at before nodes without room are
+/// enough for it: a ticket where there is room is an offer at once, and a full cell costs each
+/// create no more than this.
+pub const TICKETS_WITHIN: usize = 64;
+
+/// How many holders of a template a create that needs room now looks at before it goes on to the
+/// whole list.
+pub const HOLDERS_WITHIN: usize = 256;
+
+/// What a create looks for in the node list, by what it can use there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Need {
+    /// Nodes with room for it now.
+    Immediate,
+    /// Nodes with room for it now, or any that could ever hold it once the walk looked at so many.
+    ImmediateWithin(usize),
+}
+
+/// How far a create's walk of the node list goes: until it found `count` nodes of its need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Reach {
+    /// What it looks for.
+    pub need: Need,
+    /// How many of them.
+    pub count: usize,
+}
+
+/// How far the walk of a create goes that asks for `vcpus` and `memory_mib` under `pressure`: as
+/// far as the [`mechanism`] that follows has a use for.
+pub fn reach(
+    pressure: Pressure,
+    vcpus: u32,
+    memory_mib: u64,
+    settings: &PlacementSettings,
+) -> Reach {
+    let of = |need, asked: u32| Reach {
+        need,
+        count: SAMPLE_IMMEDIATE.max(asked as usize),
+    };
+    if !settings.offers_enabled {
+        of(Need::Immediate, 1)
+    } else if settings.is_large(vcpus, memory_mib) {
+        of(
+            Need::ImmediateWithin(LARGE_WITHIN),
+            settings.large_ticket_fanout,
+        )
+    } else if pressure == Pressure::High {
+        of(
+            Need::ImmediateWithin(TICKETS_WITHIN),
+            settings.ticket_fanout,
+        )
+    } else {
+        of(Need::Immediate, 1)
     }
 }
 

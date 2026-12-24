@@ -8,10 +8,11 @@ use agentrun_internal_api::models::{
     TemplateTargetAck, WarmCreated, WarmResolution, WarmStockKilled, WarmStockList,
 };
 use agentrun_placement_wire::placement::v1 as wire;
-use agentrun_scheduling::{NodeKey, WaitTicket, WarmKeyText};
+use agentrun_scheduling::{NodeKey, TicketTerminalReason, WaitTicket, WarmKeyText};
 
 use crate::admin::{AdminLoop, StreamFrame};
 use crate::exec::Slot;
+use crate::net::LostTake;
 use crate::node::NodeTimer;
 
 /// A message a replica sends a node over its placement channel, one-way.
@@ -35,7 +36,7 @@ pub enum NodePush {
     /// A ticket refused.
     TicketRejected(OperationId, Box<wire::Rejection>),
     /// A ticket ended.
-    TicketTerminated(OperationId),
+    TicketTerminated(OperationId, WaitTicketId, TicketTerminalReason),
 }
 
 /// A reply to a call.
@@ -49,6 +50,8 @@ pub enum CallReply {
     Cancel(agentrun_cp_placement::client::CancelAnswer),
     /// A take's answer.
     Take(Option<SandboxId>),
+    /// What an operation left at the node; none where the node knows nothing of it.
+    Disposition(Option<SandboxId>),
     /// A kill was done.
     Killed,
 }
@@ -86,6 +89,8 @@ pub enum Fault {
     Crash,
     /// A node drains.
     Drain,
+    /// A node leaves for good.
+    Leave,
     /// A replica crashes.
     ReplicaCrash,
     /// An admin worker crashes.
@@ -116,6 +121,13 @@ pub enum Event {
     },
     /// A replica turns for what arrived.
     ReplicaTurn {
+        /// The replica.
+        replica: usize,
+        /// Its process's start.
+        generation: u64,
+    },
+    /// A replica's engine let its state go, and what nodes stated meanwhile applies.
+    FactsDue {
         /// The replica.
         replica: usize,
         /// Its process's start.
@@ -284,19 +296,8 @@ pub enum Event {
     },
     /// A kill of a sandbox that its node did not hear is tried again.
     KillAgain(SandboxId),
-    /// A take not answered is asked again.
-    TakeAgain {
-        /// The create.
-        operation: OperationId,
-        /// Its tenant.
-        tenant: TenantId,
-        /// The key.
-        key: WarmKeyText,
-        /// Which ask.
-        ask: u8,
-        /// The node.
-        node: NodeKey,
-    },
+    /// A take that was not answered is looked for at its node.
+    LookForTake(LostTake, NodeKey),
     /// A silent node's connections reach their keepalive.
     Keepalive {
         /// The node.
@@ -337,6 +338,7 @@ impl Event {
             Event::ChannelOpened { .. } => "channel-opened",
             Event::ChannelEnded { .. } => "channel-ended",
             Event::Fact { .. } => "fact",
+            Event::FactsDue { .. } => "facts-due",
             Event::Resync { .. } => "resync",
             Event::Report { .. } => "report",
             Event::Beat { .. } => "beat",
@@ -352,7 +354,7 @@ impl Event {
             Event::AdminFrame { .. } => "admin-frame",
             Event::WarmCreate { .. } => "warm-create",
             Event::KillAgain(_) => "kill-again",
-            Event::TakeAgain { .. } => "take-again",
+            Event::LookForTake(..) => "look-for-take",
             Event::Keepalive { .. } => "keepalive",
             Event::FaultStart(_) => "fault-start",
             Event::FaultScripted(_) => "fault-scripted",

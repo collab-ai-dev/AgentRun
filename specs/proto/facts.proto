@@ -188,6 +188,7 @@ message StateReport {
   repeated TenantDictEntry tenant_dict = 15;   // additions, in the report that first uses them
   repeated WarmKeyDictEntry warm_keys = 16;
   bool warm_keys_reset = 17;                   // full reports only: the warm-key dictionary starts again
+  bool tenants_reset = 18;                     // full reports only: the tenant dictionary starts again
 }
 
 message StateTotals {

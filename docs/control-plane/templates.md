@@ -284,8 +284,8 @@ replica last heard the nodes) and `last_failure`.
 | Refill in the API server | Each successful take seeds one replacement while reported stock plus this replica's refills is below the count plus this replica's takes of the key in the last 5 s | Derived from the take's operation, a UUIDv7 layout carrying the take's time |
 | Warm controller in the admin worker | Each round, for a shortfall, a renewal or a retirement | Derived from the tenure epoch and a counter |
 
-A stock create acquires quota as any create does, is placed best effort (one direct attempt, never queued, only while the domain's pressure is
-low), ranked so that a node at its warm ceiling comes last and the least stock of the key first (counting this replica's own picks and takes that no
+A stock create acquires quota as any create does, is placed best effort (one direct attempt, never queued, only while its shape is
+[calm](scheduling.md#acquisition)), ranked so that a node at its warm ceiling comes last and the least stock of the key first (counting this replica's own picks and takes that no
 report shows yet), and a node past its ceiling refuses `warm_ceiling`. Under pressure a stock create answers `capacity_unavailable` (stock waits for a calm
 cell). The controller retires surplus by ID only, from a fresh listing (at most 1,024 a listing, 64 IDs a kill), and a node ends a sandbox only
 while it is unclaimed idle stock ([node/warm-stock.md](../node/warm-stock.md#warm-kill)).
@@ -314,8 +314,9 @@ application restart uses the caller's remaining budget).
 lowest pressure; a key many nodes hold is sampled); on `no_warm` or a refusal ask the next, twice at most.
 
 8. On success, check the handover (tenant, node tag, served from warm, running), publish the directory entry `taken`, seed a refill, and answer
-`served_from: warm`. On any other outcome, go on as an ordinary create under the same operation.
+`served_from: warm`. Where no node took a sandbox, go on as an ordinary create under the same operation.
 
-A take sent and not answered is asked again after 250 ms, 1 s and 3 s; a sandbox the node took is reaped by ID with its charge released; a node
-that answered unknown is skipped for 2 s. Under pressure, a queued create's wait ticket carries its warm key, and a node may offer an idle sandbox
-of the key instead of capacity; a take won there refunds the quota the create acquired, once.
+A take a node refuses as `forbidden` ends the create with that answer: nothing is placed. A take sent and not answered ends there: no other node and no other tier is asked. The create goes on under **an operation of its own**, and the
+node is asked after 250 ms, 1 s and 3 s what became of the take's; a sandbox it took is killed by ID. With one operation for both, a create that
+lands on the same node would answer the question with the sandbox its caller was given. A node that did not answer a take is skipped for 2 s. Under pressure, a queued create's wait ticket carries its warm key, and a node may offer an idle sandbox
+of the key instead of capacity; a take won there refunds the quota the create acquired, once, seeds a refill as any take does, and answers `served_from: warm`.

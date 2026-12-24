@@ -30,11 +30,9 @@ fn key(id: &str) -> NodeKey {
 }
 
 fn snapshot(id: &str) -> NodeSnapshot {
-    NodeSnapshot {
-        key: key(id),
+    let traits = NodeTraits {
         domain: DomainId::default_domain(),
         kind: Some(NodeKind::Hardware),
-        placeable: true,
         capabilities: vec!["backend.firecracker".to_owned(), "virt.hardware".to_owned()],
         cpu_templates: vec!["t2".to_owned()],
         restore_formats: vec![RestoreFormat {
@@ -47,23 +45,34 @@ fn snapshot(id: &str) -> NodeSnapshot {
         root_realizations: vec!["assembled".to_owned(), "served".to_owned()],
         withdrawn_root_realizations: Vec::new(),
         agent_wire_majors: vec![1],
-        mounts: vec![MountRoom {
-            provider: "fuse".to_owned(),
+        mounts: vec![MountProvider {
+            name: "fuse".to_owned(),
             max_mounts: 4,
-            held: 0,
             withdrawn: false,
         }],
         catalog: catalog(),
-        allocatable: vector(&[("vcpu", 100_000), ("memory", 1_000), ("sandbox", 100)]),
-        free: vector(&[("vcpu", 100_000), ("memory", 1_000), ("sandbox", 100)]),
-        pressure: PressureLevel::Normal,
-        traffic_degraded: false,
-        holdings: None,
-        holdings_revision: 0,
-        images: BTreeMap::new(),
+    };
+    NodeSnapshot {
         capacity_revision: 1,
-        host_memory: None,
-        warm_stock: BTreeMap::new(),
+        ..NodeSnapshot::open(
+            key(id),
+            agentrun_identity::NodeTag::from_value(1).unwrap(),
+            Arc::new(traits),
+            vector(&[("vcpu", 100_000), ("memory", 1_000), ("sandbox", 100)]),
+        )
+    }
+}
+
+/// The node's own copy of its traits, to change.
+fn traits(node: &mut NodeSnapshot) -> &mut NodeTraits {
+    Arc::make_mut(&mut node.traits)
+}
+
+/// The score `node` has for `demand`.
+fn score(node: &NodeSnapshot, demand: &Demand) -> Score {
+    match assess_with(node, &Context::new(), demand) {
+        Assessment::Feasible(_, score) => score,
+        Assessment::Infeasible(why) => panic!("not feasible: {why:?}"),
     }
 }
 
@@ -156,7 +165,7 @@ fn assess_with(node: &NodeSnapshot, context: &Context, demand: &Demand) -> Asses
 
 fn standing(assessment: &Assessment) -> Option<Standing> {
     match assessment {
-        Assessment::Feasible(candidate) => Some(candidate.standing),
+        Assessment::Feasible(standing, _) => Some(*standing),
         Assessment::Infeasible(_) => None,
     }
 }
@@ -164,7 +173,7 @@ fn standing(assessment: &Assessment) -> Option<Standing> {
 fn why(assessment: &Assessment) -> Option<Infeasibility> {
     match assessment {
         Assessment::Infeasible(why) => Some(*why),
-        Assessment::Feasible(_) => None,
+        Assessment::Feasible(..) => None,
     }
 }
 
@@ -209,7 +218,20 @@ fn each_static_check_takes_a_node_out() {
         ),
         (
             Box::new(|_, demand| {
-                demand.constraints.restore_format = Some("cloud-hypervisor".to_owned())
+                demand.constraints.restore_format = Some(RestoreFormat {
+                    family: "cloud-hypervisor".to_owned(),
+                    revision: 1,
+                })
+            }),
+            Infeasibility::Constraint,
+        ),
+        (
+            // The node reads revision 1: a newer checkpoint is not its to restore.
+            Box::new(|_, demand| {
+                demand.constraints.restore_format = Some(RestoreFormat {
+                    family: "firecracker".to_owned(),
+                    revision: 2,
+                })
             }),
             Infeasibility::Constraint,
         ),
@@ -219,15 +241,15 @@ fn each_static_check_takes_a_node_out() {
         ),
         (
             Box::new(|node, demand| {
-                node.withdrawn_memory_backends = vec!["device".to_owned()];
-                node.memory_backends.clear();
+                traits(node).withdrawn_memory_backends = vec!["device".to_owned()];
+                traits(node).memory_backends.clear();
                 demand.constraints.memory_backends = vec!["device".to_owned()];
             }),
             Infeasibility::WithdrawnBackend,
         ),
         (
             Box::new(|node, demand| {
-                node.root_realizations.clear();
+                traits(node).root_realizations.clear();
                 demand.constraints.root_realizations = vec!["served".to_owned()];
             }),
             Infeasibility::Constraint,
@@ -246,7 +268,7 @@ fn each_static_check_takes_a_node_out() {
             Infeasibility::Constraint,
         ),
         (
-            Box::new(|node, _| node.catalog[0].descriptor_digest[0] ^= 1),
+            Box::new(|node, _| traits(node).catalog[0].descriptor_digest[0] ^= 1),
             Infeasibility::Catalog,
         ),
         (
@@ -273,22 +295,22 @@ fn a_named_template_filters_only_a_node_that_published_holdings() {
     demand.template_key = Some("aaaaaaaa/base@1".to_owned());
     let mut node = snapshot("n1");
     assert!(standing(&assess_with(&node, &Context::new(), &demand)).is_some());
-    node.holdings = Some(BTreeMap::new());
+    node.holdings = Some(SharedMap::new());
     assert_eq!(
         why(&assess_with(&node, &Context::new(), &demand)),
         Some(Infeasibility::Constraint)
     );
     node.holdings.as_mut().unwrap().insert(
-        "aaaaaaaa/base@1".to_owned(),
-        HoldingFlags {
-            realized: true,
-            ..HoldingFlags::default()
+        "aaaaaaaa/base@1".into(),
+        Holding {
+            flags: HoldingFlags {
+                realized: true,
+                ..HoldingFlags::default()
+            },
+            hash: 0,
         },
     );
-    let Assessment::Feasible(candidate) = assess_with(&node, &Context::new(), &demand) else {
-        panic!("not feasible");
-    };
-    assert_eq!(candidate.rank.template, TemplateDistance::Realized);
+    assert_eq!(score(&node, &demand).template, TemplateDistance::Realized);
 }
 
 #[test]
@@ -297,7 +319,7 @@ fn a_held_image_relieves_the_memory_backend_filter() {
         .parse()
         .unwrap();
     let mut node = snapshot("n1");
-    node.memory_backends.clear();
+    traits(&mut node).memory_backends.clear();
     let mut demand = Demand::new();
     demand.constraints.memory_backends = vec!["device".to_owned()];
     demand.constraints.memory_image = Some(image);
@@ -305,11 +327,8 @@ fn a_held_image_relieves_the_memory_backend_filter() {
         why(&assess_with(&node, &Context::new(), &demand)),
         Some(Infeasibility::Constraint)
     );
-    node.images.insert(image, true);
-    let Assessment::Feasible(candidate) = assess_with(&node, &Context::new(), &demand) else {
-        panic!("not feasible");
-    };
-    assert_eq!(candidate.rank.memory, MemoryDistance::Mapped);
+    Arc::make_mut(&mut node.images).insert(image, true);
+    assert_eq!(score(&node, &demand).memory, MemoryDistance::Mapped);
 }
 
 #[test]
@@ -341,8 +360,7 @@ fn tried_shut_and_capacity_refused_nodes_stand_apart() {
             subject: None,
             holdings_revision: 0,
         },
-        demand.view().refusal.shape,
-        demand.view().refusal.workload,
+        &demand.view().refusal,
         node.revisions(),
         UnixMs(500),
     );
@@ -359,7 +377,7 @@ fn tried_shut_and_capacity_refused_nodes_stand_apart() {
     );
     // A full mount provider makes the node not immediate.
     let mut node = snapshot("n1");
-    node.mounts[0].held = 4;
+    node.mounts_held = vec![4];
     let mut demand = Demand::new();
     demand.constraints.mounts = vec![MountDemand {
         provider: "fuse".to_owned(),
@@ -383,8 +401,7 @@ fn a_refused_subject_takes_the_node_out() {
             subject: Some(Subject::Origin("s3-main".to_owned())),
             holdings_revision: 0,
         },
-        ShapeDigest([0; 16]),
-        WorkloadDigest([0; 16]),
+        &demand.view().refusal,
         node.revisions(),
         UnixMs(500),
     );
@@ -395,16 +412,24 @@ fn a_refused_subject_takes_the_node_out() {
 }
 
 #[test]
-fn the_fill_rank_prefers_the_fullest_between_the_levels() {
+fn the_fill_rank_fills_every_node_to_the_low_level_first() {
     let settings = PlacementSettings::default();
-    let rank = |percent: u64| fill_rank(percent * 10_000, true, &settings);
-    assert!(rank(80) < rank(50));
-    assert!(rank(50) < rank(20));
-    assert!(rank(20) < rank(10));
-    assert!(rank(5) < rank(10));
-    assert!(rank(10) < rank(95));
+    let rank = |percent: u64| fill_rank(percent * 10_000, &settings);
+    let order = [5, 10, 80, 30, 95].map(rank);
+    assert!(order.is_sorted(), "{order:?}");
+    assert!(rank(19) < rank(90));
+    assert!(rank(90) < rank(20));
     assert!(rank(91) < rank(99));
-    assert!(rank(99) < fill_rank(0, false, &settings));
+    assert!(rank(100) < no_room_rank(0));
+}
+
+#[test]
+fn nodes_within_one_bucket_of_use_tie() {
+    let settings = PlacementSettings::default();
+    let rank = |ppm: u64| fill_rank(ppm, &settings);
+    assert_eq!(rank(410_000), rank(410_001));
+    assert_eq!(rank(406_250), rank(421_874));
+    assert_ne!(rank(421_874), rank(421_875));
 }
 
 #[test]
@@ -413,20 +438,14 @@ fn distances_count_as_furthest_past_bucket_48() {
         .parse()
         .unwrap();
     let mut node = snapshot("n1");
-    node.images.insert(image, false);
+    Arc::make_mut(&mut node.images).insert(image, false);
     node.free = vector(&[("vcpu", 100_000), ("memory", 200), ("sandbox", 100)]);
     let mut demand = Demand::new();
     demand.constraints.memory_image = Some(image);
-    let Assessment::Feasible(candidate) = assess_with(&node, &Context::new(), &demand) else {
-        panic!("not feasible");
-    };
     // 900 of 1,000 memory in use after placement: bucket 57.
-    assert_eq!(candidate.rank.memory, MemoryDistance::None);
+    assert_eq!(score(&node, &demand).memory, MemoryDistance::None);
     node.free = vector(&[("vcpu", 100_000), ("memory", 900), ("sandbox", 100)]);
-    let Assessment::Feasible(candidate) = assess_with(&node, &Context::new(), &demand) else {
-        panic!("not feasible");
-    };
-    assert_eq!(candidate.rank.memory, MemoryDistance::Decoded);
+    assert_eq!(score(&node, &demand).memory, MemoryDistance::Decoded);
 }
 
 #[test]
@@ -451,15 +470,40 @@ fn use_counts_claims_and_host_memory() {
     );
 }
 
-fn candidate(id: &str, band: u8, standing: Standing) -> Candidate {
+#[test]
+fn a_resource_the_create_does_not_name_is_no_use_of_the_node() {
+    let mut node = snapshot("n1");
+    node.allocatable = vector(&[("memory", 1_000), ("native_network_slots", 4)]);
+    node.free = vector(&[("memory", 500)]);
+    let none = ResourceVector::new();
+    let plain = vector(&[("memory", 100)]);
+    assert_eq!(node.use_after_ppm(&none, &plain), 600_000);
+    let networked = vector(&[("memory", 100), ("native_network_slots", 1)]);
+    assert_eq!(node.use_after_ppm(&none, &networked), 1_000_000);
+    // A resource the node has none of counts as full.
+    assert_eq!(node.use_after_ppm(&none, &vector(&[("gpu", 1)])), 1_000_000);
+}
+
+#[test]
+fn a_checkpoint_restores_at_its_revision_or_a_newer_one() {
+    let format = |family: &str, revision| RestoreFormat {
+        family: family.to_owned(),
+        revision,
+    };
+    let saved = format("firecracker", 5);
+    let reads = [4, 5, 6].map(|revision| format("firecracker", revision).reads(&saved));
+    assert_eq!(reads, [false, true, true]);
+    assert!(!format("cloud-hypervisor", 9).reads(&saved));
+}
+
+fn standing_at(band: u8, standing: Standing) -> Assessment {
     let mut context = Context::new();
     context.band = FaultBand::of_level(u32::from(band) << 13);
-    let Assessment::Feasible(mut candidate) = assess_with(&snapshot(id), &context, &Demand::new())
+    let Assessment::Feasible(_, score) = assess_with(&snapshot("n1"), &context, &Demand::new())
     else {
         panic!("not feasible");
     };
-    candidate.standing = standing;
-    candidate
+    Assessment::Feasible(standing, score)
 }
 
 #[test]
@@ -471,11 +515,11 @@ fn the_selector_keeps_the_best_eight_of_each_set() {
         } else {
             Standing::Feasible
         };
-        selector.offer(Assessment::Feasible(candidate(
-            &format!("n{n}"),
-            n % 8,
-            standing,
-        )));
+        selector.offer(
+            &operation(1),
+            &key(&format!("n{n}")),
+            standing_at(n % 8, standing),
+        );
     }
     assert_eq!(selector.immediate_found(), 10);
     let Selection::Candidates {
@@ -494,7 +538,121 @@ fn the_selector_keeps_the_best_eight_of_each_set() {
     );
     assert!(feasible.windows(2).all(|pair| pair[0].rank <= pair[1].rank));
     assert!(immediate.iter().all(|c| c.standing == Standing::Immediate));
-    assert_eq!(feasible[0].rank.fault_band, FaultBand::CLEAR);
+    assert_eq!(feasible[0].rank.score.fault_band, FaultBand::CLEAR);
+}
+
+#[test]
+fn the_selector_keeps_what_sorting_every_candidate_keeps() {
+    // Few scores and many ties: the names decide most places.
+    for seed in 0..20u8 {
+        let mut selector = Selector::new();
+        let mut all = Vec::new();
+        for n in 0..60u8 {
+            let node = key(&format!("n{n:02}"));
+            let assessment = standing_at((n % 7 + seed) % 3, Standing::Immediate);
+            selector.offer(&operation(seed), &node, assessment);
+            let Assessment::Feasible(standing, score) = assessment else {
+                panic!("not feasible");
+            };
+            let tie = stable_tie(&operation(seed), &node.node_id);
+            all.push(Candidate {
+                standing,
+                rank: RankKey { score, tie, node },
+            });
+        }
+        all.sort_by(|left, right| left.rank.cmp(&right.rank));
+        all.truncate(SELECTOR_KEEP);
+        assert_eq!(
+            selector.finish(AttemptSummary::default()),
+            Selection::Candidates {
+                immediate: all.clone(),
+                feasible: all,
+            }
+        );
+    }
+}
+
+#[test]
+fn only_nodes_a_create_may_still_use_count_as_found() {
+    let mut selector = Selector::new();
+    for standing in [
+        Standing::Tried,
+        Standing::Shut,
+        Standing::Feasible,
+        Standing::Immediate,
+    ] {
+        selector.offer(&operation(1), &key("n1"), standing_at(0, standing));
+    }
+    assert_eq!(selector.usable_found(), 2);
+    assert_eq!(selector.immediate_found(), 1);
+}
+
+#[test]
+fn traits_settle_what_neither_a_name_nor_a_holding_decides() {
+    let node = snapshot("n1");
+    let mut demand = Demand::new();
+    assert!(settled_by_traits(&demand.constraints));
+    demand.constraints.cpu_template = Some("t9".to_owned());
+    assert!(settled_by_traits(&demand.constraints));
+    assert_eq!(
+        unmet_trait(&node.traits, &demand.constraints),
+        unmet_constraint(&node, &demand.constraints, None)
+    );
+    assert_eq!(
+        unmet_trait(&node.traits, &demand.constraints),
+        Some(Unmet::CpuTemplate("t9"))
+    );
+    let mut pinned = Demand::new();
+    pinned.constraints.pinned_node = Some(NodeId::parse("n2").unwrap());
+    assert!(!settled_by_traits(&pinned.constraints));
+    let mut held = Demand::new();
+    held.constraints.template = Some("aaaaaaaa/base@1".parse().unwrap());
+    assert!(!settled_by_traits(&held.constraints));
+}
+
+#[test]
+fn a_build_counts_the_stock_of_its_own_tenant_and_key() {
+    let mut node = snapshot("n1");
+    let of = |tenant: &str, key: &str| {
+        (
+            TenantId::parse(tenant).unwrap(),
+            WarmKeyText::parse(key).unwrap(),
+        )
+    };
+    let stock = |ready, creating| WarmStock {
+        ready,
+        creating,
+        oldest_ready_age_secs: None,
+    };
+    node.warm_stock = [
+        (of("aaaaaaaa", "k1"), stock(3, 2)),
+        (of("bbbbbbbb", "k1"), stock(9, 0)),
+        (of("aaaaaaaa", "k2"), stock(7, 0)),
+    ]
+    .into_iter()
+    .collect();
+    let demand = Demand::new();
+    let count = |key: &StockKey, sent, taken| {
+        let context = Context::new();
+        let context = NodeContext {
+            stock_sent: sent,
+            stock_taken: taken,
+            ..context.view()
+        };
+        let demand = CreateDemand {
+            stock_key: Some(key),
+            ..demand.view()
+        };
+        match assess(&node, &context, &demand, &PlacementSettings::default()) {
+            Assessment::Feasible(_, score) => score.stock_of_key,
+            Assessment::Infeasible(why) => panic!("not feasible: {why:?}"),
+        }
+    };
+    assert_eq!(count(&of("aaaaaaaa", "k1"), 0, 0), 5);
+    assert_eq!(count(&of("aaaaaaaa", "k1"), 4, 1), 8);
+    // What was taken leaves the stock that is ready, never what is being built.
+    assert_eq!(count(&of("aaaaaaaa", "k1"), 0, 9), 2);
+    assert_eq!(count(&of("cccccccc", "k1"), 1, 0), 1);
 }
 
 #[test]
@@ -502,7 +660,7 @@ fn a_walk_with_no_candidate_decides_what_the_create_does() {
     let finish = |assessments: Vec<Assessment>, summary| {
         let mut selector = Selector::new();
         for assessment in assessments {
-            selector.offer(assessment);
+            selector.offer(&operation(1), &key("n1"), assessment);
         }
         selector.finish(summary)
     };
@@ -537,8 +695,8 @@ fn a_walk_with_no_candidate_decides_what_the_create_does() {
     assert_eq!(
         finish(
             vec![
-                Assessment::Feasible(candidate("n1", 0, Standing::Tried)),
-                Assessment::Feasible(candidate("n2", 0, Standing::Shut)),
+                standing_at(0, Standing::Tried),
+                standing_at(0, Standing::Shut),
             ],
             AttemptSummary::default()
         ),
@@ -546,7 +704,7 @@ fn a_walk_with_no_candidate_decides_what_the_create_does() {
     );
     assert_eq!(
         finish(
-            vec![Assessment::Feasible(candidate("n1", 0, Standing::Tried))],
+            vec![standing_at(0, Standing::Tried)],
             AttemptSummary {
                 unanswered: true,
                 ..AttemptSummary::default()
@@ -590,6 +748,107 @@ fn the_whole_list_is_ranked_when_small_or_special() {
     assert!(ranks_whole_list(1_000, false, true));
 }
 
+#[test]
+fn a_walk_is_a_permutation_of_lists_of_every_size() {
+    for len in (0..70).chain([97, 127, 128, 129, 210, 1_000, 4_095, 4_096, 4_097, 5_000]) {
+        for seed in 0..8 {
+            let mut visited: Vec<usize> = SampleWalk::new(&operation(seed), 0, len).collect();
+            visited.sort_unstable();
+            assert!(visited.into_iter().eq(0..len), "{len} nodes, seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn spread_places_are_in_order_and_one_in_each_part_of_the_list() {
+    for (len, count) in [
+        (0, 256),
+        (1, 256),
+        (255, 256),
+        (256, 256),
+        (257, 256),
+        (5_000, 256),
+    ] {
+        for seed in 0..8 {
+            let places: Vec<usize> = spread_places(&operation(seed), len, count).collect();
+            assert_eq!(places.len(), count.min(len), "{len} nodes");
+            assert!(places.is_sorted_by(|before, after| before < after));
+            assert!(places.iter().all(|place| *place < len));
+            let parts = places.iter().enumerate();
+            assert!(
+                parts
+                    .clone()
+                    .all(|(part, place)| *place * count.min(len) / len >= part.saturating_sub(1))
+            );
+        }
+    }
+    // The list in runs of 16, as nodes named by their rack: each place of a run is drawn about
+    // as often as the others, and two operations draw otherwise.
+    let mut drawn = [0usize; 16];
+    for seed in 0..64 {
+        for place in spread_places(&operation(seed), 4_096, 256) {
+            drawn[place % 16] += 1;
+        }
+    }
+    assert!(
+        drawn.iter().all(|times| (900..1_150).contains(times)),
+        "{drawn:?}"
+    );
+    let first: Vec<usize> = spread_places(&operation(1), 5_000, 256).collect();
+    assert!(!spread_places(&operation(2), 5_000, 256).eq(first));
+}
+
+#[test]
+fn a_walk_keeps_no_distance_between_its_steps() {
+    // The list in runs of 16, as nodes named by their rack: the first nodes looked at stand at
+    // many places of a run.
+    for seed in 0..16 {
+        let places: BTreeSet<usize> = SampleWalk::new(&operation(seed), 0, 4_096)
+            .take(64)
+            .map(|index| index % 16)
+            .collect();
+        assert!(places.len() >= 12, "seed {seed}: {places:?}");
+        let steps: BTreeSet<isize> = SampleWalk::new(&operation(seed), 0, 4_096)
+            .take(64)
+            .map(|index| index as isize)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .collect();
+        assert!(steps.len() >= 60, "seed {seed}");
+    }
+    let samples: BTreeSet<Vec<usize>> = (0..200)
+        .map(|seed| {
+            let mut first: Vec<usize> = SampleWalk::new(&operation(seed), 0, 5_000)
+                .take(8)
+                .collect();
+            first.sort_unstable();
+            first
+        })
+        .collect();
+    assert!(samples.len() > 190);
+}
+
+#[test]
+fn equal_nodes_share_a_burst_of_creates() {
+    // Many operations over equal nodes: the tie alone chooses, and spreads them.
+    let nodes: Vec<_> = (0..16)
+        .map(|n| NodeId::parse(&format!("node-{n:02}")).unwrap())
+        .collect();
+    let mut taken = [0usize; 16];
+    for n in 0..1_000u64 {
+        let mut bytes = [0u8; 16];
+        bytes[8..].copy_from_slice(&n.to_be_bytes());
+        let operation = OperationId::from_uuid(Uuid::from_bytes(bytes));
+        let best = (0..16)
+            .min_by_key(|index| stable_tie(&operation, &nodes[*index]))
+            .unwrap();
+        taken[best] += 1;
+    }
+    // At most 1.5 times the mean.
+    assert!(taken.iter().all(|count| *count <= 93), "{taken:?}");
+}
+
 proptest! {
     #[test]
     fn a_walk_visits_every_node_once(n in 0..300usize, seed in any::<u8>(), salt in any::<u64>()) {
@@ -621,4 +880,218 @@ proptest! {
         let immediate = free_memory.saturating_sub(claims) >= 100;
         prop_assert_eq!(standing(&first) == Some(Standing::Immediate), immediate);
     }
+}
+
+/// What a node says it presents lets it take what asks for just that; a node that says nothing
+/// presents nothing.
+#[test]
+fn a_node_takes_what_it_presents() {
+    let present: Vec<(&str, Change)> = vec![
+        (
+            "one of several memory backends",
+            Box::new(|_, demand| {
+                demand.constraints.memory_backends = vec!["device".to_owned(), "map".to_owned()];
+            }),
+        ),
+        (
+            "one of several root realizations",
+            Box::new(|_, demand| {
+                demand.constraints.root_realizations = vec!["none".to_owned(), "served".to_owned()];
+            }),
+        ),
+        (
+            "its agent wire",
+            Box::new(|_, demand| demand.constraints.agent_wire_major = Some(1)),
+        ),
+        (
+            "its CPU template",
+            Box::new(|_, demand| demand.constraints.cpu_template = Some("t2".to_owned())),
+        ),
+        (
+            "its origin",
+            Box::new(|_, demand| demand.constraints.origin = Some("s3-main".to_owned())),
+        ),
+        (
+            "its restore format",
+            Box::new(|_, demand| {
+                demand.constraints.restore_format = Some(RestoreFormat {
+                    family: "firecracker".to_owned(),
+                    revision: 1,
+                });
+            }),
+        ),
+        (
+            "all the mounts of a provider",
+            Box::new(|_, demand| {
+                demand.constraints.mounts = vec![MountDemand {
+                    provider: "fuse".to_owned(),
+                    count: 4,
+                }];
+            }),
+        ),
+    ];
+    for (what, ask) in present {
+        let mut node = snapshot("n1");
+        let mut demand = Demand::new();
+        ask(&mut node, &mut demand);
+        assert_eq!(
+            standing(&assess_with(&node, &Context::new(), &demand)),
+            Some(Standing::Immediate),
+            "{what}"
+        );
+        let own = NodeTraits {
+            catalog: catalog(),
+            kind: Some(NodeKind::Hardware),
+            ..NodeTraits::default()
+        };
+        node.traits = Arc::new(own);
+        assert_eq!(
+            why(&assess_with(&node, &Context::new(), &demand)),
+            Some(Infeasibility::Constraint),
+            "{what}"
+        );
+    }
+}
+
+/// A provider a node withdrew serves no mount, whatever room it has.
+#[test]
+fn a_withdrawn_provider_serves_no_mount() {
+    let mut node = snapshot("n1");
+    let mut demand = Demand::new();
+    demand.constraints.mounts = vec![MountDemand {
+        provider: "fuse".to_owned(),
+        count: 1,
+    }];
+    assert!(standing(&assess_with(&node, &Context::new(), &demand)).is_some());
+    traits(&mut node).mounts[0].withdrawn = true;
+    assert_eq!(
+        why(&assess_with(&node, &Context::new(), &demand)),
+        Some(Infeasibility::Constraint)
+    );
+}
+
+/// The base of a checkpoint is near its memory and is not its memory: the rest still needs a
+/// backend.
+#[test]
+fn a_held_base_ranks_near_and_still_needs_a_backend() {
+    let image = |last: u8| -> ArtifactId {
+        format!("art1-aaaaaaaa-0190f5a87c3e7d4a9b2c1234567890{last:02x}")
+            .parse()
+            .unwrap()
+    };
+    let mut node = snapshot("n1");
+    Arc::make_mut(&mut node.images).insert(image(1), false);
+    let mut demand = Demand::new();
+    demand.constraints.memory_backends = vec!["device".to_owned()];
+    demand.constraints.memory_image = Some(image(2));
+    demand.constraints.memory_base = Some(image(1));
+    assert_eq!(score(&node, &demand).memory, MemoryDistance::Decoded);
+    traits(&mut node).memory_backends.clear();
+    assert_eq!(
+        why(&assess_with(&node, &Context::new(), &demand)),
+        Some(Infeasibility::Constraint)
+    );
+}
+
+/// The checks go in one order, so a node that lacks several things names the same one to
+/// everybody.
+#[test]
+fn the_first_constraint_a_node_lacks_is_the_one_named() {
+    let template = "aaaaaaaa/base@1";
+    let mut constraints = PlacementConstraints {
+        pinned_node: Some(NodeId::parse("n2").unwrap()),
+        virt: VirtRequirement::Pvm,
+        required_capabilities: vec!["gpu".to_owned()],
+        cpu_template: Some("t9".to_owned()),
+        restore_format: Some(RestoreFormat {
+            family: "other".to_owned(),
+            revision: 1,
+        }),
+        template: Some(template.parse().unwrap()),
+        origin: Some("gcs".to_owned()),
+        memory_backends: vec!["map".to_owned()],
+        root_realizations: vec!["none".to_owned()],
+        agent_wire_major: Some(9),
+        mounts: vec![MountDemand {
+            provider: "nfs".to_owned(),
+            count: 1,
+        }],
+        ..PlacementConstraints::default()
+    };
+    let mut node = snapshot("n1");
+    node.holdings = Some(SharedMap::new());
+    let name = |constraints: &PlacementConstraints| {
+        let unmet = unmet_constraint(&node, constraints, Some(template));
+        unmet.map(|unmet| {
+            let text = format!("{unmet:?}");
+            text.split(['(', ' ']).next().unwrap().to_owned()
+        })
+    };
+    type Cure = fn(&mut PlacementConstraints);
+    let cures: [(&str, Cure); 11] = [
+        ("Pinned", |of| of.pinned_node = None),
+        ("Kind", |of| of.virt = VirtRequirement::Any),
+        ("Capability", |of| of.required_capabilities.clear()),
+        ("CpuTemplate", |of| of.cpu_template = None),
+        ("RestoreFormat", |of| of.restore_format = None),
+        ("Template", |of| of.template = None),
+        ("Origin", |of| of.origin = None),
+        ("MemoryBackends", |of| of.memory_backends.clear()),
+        ("RootRealizations", |of| of.root_realizations.clear()),
+        ("AgentWire", |of| of.agent_wire_major = None),
+        ("MountProvider", |of| of.mounts.clear()),
+    ];
+    for (named, cure) in cures {
+        assert_eq!(name(&constraints).as_deref(), Some(named));
+        cure(&mut constraints);
+    }
+    assert_eq!(name(&constraints), None);
+}
+
+/// A restore needs a memory backend unless its own memory is decoded at the node, mapped or not.
+#[test]
+fn only_the_memory_itself_relieves_a_restore_of_its_backend() {
+    let image = |last: u8| -> ArtifactId {
+        format!("art1-aaaaaaaa-0190f5a87c3e7d4a9b2c1234567890{last:02x}")
+            .parse()
+            .unwrap()
+    };
+    let mut demand = Demand::new();
+    demand.constraints.memory_backends = vec!["device".to_owned()];
+    demand.constraints.memory_image = Some(image(1));
+    for (held, takes) in [
+        (None, false),
+        (Some((image(1), true)), true),
+        (Some((image(1), false)), true),
+        (Some((image(2), true)), false),
+    ] {
+        let mut node = snapshot("n1");
+        traits(&mut node).memory_backends.clear();
+        if let Some((image, mapped)) = held {
+            Arc::make_mut(&mut node.images).insert(image, mapped);
+        }
+        let assessed = assess_with(&node, &Context::new(), &demand);
+        assert_eq!(standing(&assessed).is_some(), takes, "{held:?}");
+    }
+}
+
+/// Of nodes without room the one that lacks least ranks first, whatever resource it lacks: it is
+/// the first where enough may end.
+#[test]
+fn a_node_that_nearly_has_room_ranks_before_one_that_has_none() {
+    let asked = vector(&[("memory", 1_000), ("vcpu", 100)]);
+    let lacking = |memory: u64, vcpu: u64, claimed: u64| {
+        let mut node = snapshot("n1");
+        node.free = vector(&[("memory", memory), ("vcpu", vcpu)]);
+        node.lacking_ppm(&vector(&[("vcpu", claimed)]), &asked)
+    };
+    assert_eq!(lacking(1_000, 100, 0), 0);
+    assert_eq!(lacking(900, 100, 0), 100_000);
+    assert_eq!(lacking(900, 40, 0), 600_000);
+    assert_eq!(lacking(900, 100, 50), 500_000);
+    assert_eq!(lacking(0, 100, 0), 1_000_000);
+    let settings = PlacementSettings::default();
+    let ranks = [0, 100_000, 600_000, 1_000_000].map(no_room_rank);
+    assert!(ranks.is_sorted_by(|a, b| a < b));
+    assert!((0..=100).all(|percent| fill_rank(percent * 10_000, &settings) < ranks[0]));
 }

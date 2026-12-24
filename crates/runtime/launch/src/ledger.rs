@@ -1,18 +1,21 @@
 //! The capacity ledger's arithmetic: one ledger for every path that starts a guest.
 //!
-//! The ledger keeps four kinds of room against one ceiling:
+//! The ledger keeps five kinds of room against one ceiling:
 //!
-//! - **committed**: the sum of every live row's charge, in total and per tenant;
+//! - **committed**: the sum of every live row's charge;
 //! - **offered**: room promised to live ready offers and inbound holds, at most one an operation;
+//! - **accepted**: room of placed creates the node answered for and did not admit yet;
 //! - **admitting**: room of admissions decided and not committed yet;
 //! - **exiting**: for each VMM a kill or pause ended that is still exiting, what its row gave up.
 //!
-//! Every decision checks that all four plus what it asks fit the ceiling. A refused decision
-//! leaves the ledger unchanged, and every release is idempotent. The ledger holds no lock and
-//! runs no statement: the store holds it under its own lock, below its writers.
+//! Every decision checks that all five plus what it asks fit the ceiling. A refused decision
+//! leaves the ledger unchanged, and every release is idempotent. All but the offered room is
+//! **held** by some tenant, and the ledger keeps each tenant's sum: the held room moves between
+//! kinds as a create is accepted, admitted, committed and ended, and its tenant's sum does not.
+//! The ledger holds no lock and runs no statement: the store holds it under its own lock, below
+//! its writers.
 
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::fmt;
 
 use agentrun_identity::{BackendId, OperationId, SandboxId, TenantId};
@@ -77,6 +80,13 @@ struct Offer {
     kind: OfferKind,
 }
 
+/// The room of a placed create the node accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Accepted {
+    tenant: TenantId,
+    room: Charge,
+}
+
 /// What the store knows, under the ledger, beside the ledger's own room.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct AdmitConditions {
@@ -113,6 +123,8 @@ pub struct LedgerView {
     pub committed: Charge,
     /// Room promised to live offers and inbound holds.
     pub offered: Charge,
+    /// Room of placed creates accepted and not admitted yet.
+    pub accepted: Charge,
     /// Room of admissions in flight.
     pub admitting: Charge,
     /// Room kept for VMMs still exiting.
@@ -121,17 +133,24 @@ pub struct LedgerView {
     pub rows: usize,
     /// The number of live offers and holds.
     pub offers: usize,
+    /// The number of placed creates accepted and not admitted yet.
+    pub accepts: usize,
     /// The number of admissions in flight.
     pub in_flight: usize,
 }
 
 impl LedgerView {
-    /// Everything the ledger holds against its ceiling.
-    pub fn used(&self) -> Option<Charge> {
+    /// The room tenants hold: everything but what is offered.
+    pub fn held(&self) -> Option<Charge> {
         self.committed
-            .checked_add(&self.offered)?
+            .checked_add(&self.accepted)?
             .checked_add(&self.admitting)?
             .checked_add(&self.exiting)
+    }
+
+    /// Everything the ledger holds against its ceiling.
+    pub fn used(&self) -> Option<Charge> {
+        self.held()?.checked_add(&self.offered)
     }
 
     /// What the ceiling has left, each resource at least 0.
@@ -142,11 +161,11 @@ impl LedgerView {
         }
     }
 
-    /// The placement actor's check after every turn: committed plus offered fits the ceiling.
-    pub fn committed_and_offered_fit(&self) -> bool {
-        self.committed
-            .checked_add(&self.offered)
-            .is_some_and(|sum| sum.fits_within(&self.ceiling))
+    /// The placement actor's check after every turn: the room held plus the room offered fits
+    /// the ceiling.
+    pub fn held_and_offered_fit(&self) -> bool {
+        self.used()
+            .is_some_and(|used| used.fits_within(&self.ceiling))
     }
 
     /// Whether some resource the node sells has reached its ceiling: the ledger's reading of
@@ -170,9 +189,12 @@ pub struct CapacityLedger {
     committed: Charge,
     offers: BTreeMap<OperationId, Offer>,
     offered: Charge,
+    accepts: BTreeMap<OperationId, Accepted>,
+    accepted: Charge,
     in_flight: BTreeMap<AdmissionId, InFlight>,
     admitting: Charge,
-    exiting_vmms: BTreeMap<BackendId, Charge>,
+    /// What each exiting VMM keeps, by the tenant whose row gave it up.
+    exiting_vmms: BTreeMap<BackendId, Vec<(TenantId, Charge)>>,
     exiting: Charge,
     next_admission: u64,
 }
@@ -187,6 +209,8 @@ impl CapacityLedger {
             committed: Charge::ZERO,
             offers: BTreeMap::new(),
             offered: Charge::ZERO,
+            accepts: BTreeMap::new(),
+            accepted: Charge::ZERO,
             in_flight: BTreeMap::new(),
             admitting: Charge::ZERO,
             exiting_vmms: BTreeMap::new(),
@@ -226,10 +250,12 @@ impl CapacityLedger {
             ceiling: self.ceiling,
             committed: self.committed,
             offered: self.offered,
+            accepted: self.accepted,
             admitting: self.admitting,
             exiting: self.exiting,
             rows: self.rows.len(),
             offers: self.offers.len(),
+            accepts: self.accepts.len(),
             in_flight: self.in_flight.len(),
         }
     }
@@ -239,12 +265,13 @@ impl CapacityLedger {
         self.rows.get(sandbox).copied()
     }
 
-    /// The sum of a tenant's rows.
+    /// What a tenant holds: its rows, its accepted creates, its admissions in flight and its
+    /// exiting VMMs.
     pub fn tenant_charge(&self, tenant: &TenantId) -> Charge {
         self.tenants.get(tenant).copied().unwrap_or(Charge::ZERO)
     }
 
-    /// Every tenant with a charge, and its sum.
+    /// Every tenant that holds room, and what it holds.
     pub fn tenants(&self) -> impl Iterator<Item = (&TenantId, &Charge)> {
         self.tenants.iter()
     }
@@ -256,6 +283,11 @@ impl CapacityLedger {
             .map(|offer| (offer.room, offer.kind))
     }
 
+    /// The room of the placed create of `operation`, if it is accepted and not admitted yet.
+    pub fn accepted(&self, operation: &OperationId) -> Option<Charge> {
+        self.accepts.get(operation).map(|accepted| accepted.room)
+    }
+
     /// The room an admission holds in flight, if it is in flight.
     pub fn in_flight(&self, admission: AdmissionId) -> Option<Charge> {
         self.in_flight.get(&admission).map(|entry| entry.room)
@@ -263,15 +295,27 @@ impl CapacityLedger {
 
     /// What a still-exiting VMM keeps charged, if anything.
     pub fn exiting(&self, vmm: &BackendId) -> Option<Charge> {
-        self.exiting_vmms.get(vmm).copied()
+        self.exiting_vmms.get(vmm).map(|kept| kept_by(kept))
     }
 
-    /// Everything the ledger holds against its ceiling.
-    fn used(&self) -> Option<Charge> {
-        self.committed
-            .checked_add(&self.offered)?
-            .checked_add(&self.admitting)?
-            .checked_add(&self.exiting)
+    /// Raises what `tenant` holds by `room`.
+    fn tenant_holds(&mut self, tenant: TenantId, room: &Charge) {
+        if room.is_zero() {
+            return;
+        }
+        let held = self.tenants.entry(tenant).or_insert(Charge::ZERO);
+        // A tenant's sum is part of a total that was added without overflow.
+        *held = held.checked_add(room).unwrap_or(*held);
+    }
+
+    /// Lowers what `tenant` holds by `room`; a tenant that holds nothing is not kept.
+    fn tenant_gives_back(&mut self, tenant: TenantId, room: &Charge) {
+        if let Some(held) = self.tenants.get_mut(&tenant) {
+            *held = held.saturating_sub(room);
+            if held.is_zero() {
+                self.tenants.remove(&tenant);
+            }
+        }
     }
 
     /// Refuses unless `demand` fits the ceiling beside everything held, less `freed` (room the
@@ -294,6 +338,7 @@ impl CapacityLedger {
             ));
         }
         let used = self
+            .view()
             .used()
             .map(|used| used.saturating_sub(freed))
             .unwrap_or(self.ceiling);
@@ -315,6 +360,7 @@ impl CapacityLedger {
             Refusal::capacity(format!("{LEDGER_SHORT}: the room in flight overflows"))
         })?;
         self.admitting = admitting;
+        self.tenant_holds(entry.sandbox.tenant(), &entry.room);
         let id = self.mint_admission();
         self.in_flight.insert(id, entry);
         Ok(id)
@@ -337,52 +383,109 @@ impl CapacityLedger {
         })
     }
 
-    /// A create that redeems a ready offer: its charge must equal the offer's, and the offer's
-    /// room moves into room in flight with no check of the ceiling, so a release that races it
-    /// finds no offer. A valid offer is never refused for the room it protects.
-    pub fn redeem_offer(
+    /// Takes `room` for a placed create of `tenant` before the node answers that it creates:
+    /// refused as [`CapacityLedger::admit_start`] refuses. The start that follows is admitted
+    /// into it with [`CapacityLedger::admit_accepted`].
+    pub fn accept(
         &mut self,
         operation: OperationId,
+        tenant: TenantId,
+        room: Charge,
+        conditions: AdmitConditions,
+    ) -> std::result::Result<(), Refusal> {
+        if self.accepts.contains_key(&operation) {
+            return Err(Refusal::new(
+                RefusalCode::DuplicateConflict,
+                "a create of the operation is already accepted",
+            ));
+        }
+        self.check_room(&room, &Charge::ZERO, conditions)?;
+        self.add_accepted(operation, tenant, room)
+    }
+
+    /// A create of `tenant` that redeems the ready offer of `operation`: the offer's room
+    /// becomes the create's with no check of the ceiling, so a release that races it finds no
+    /// offer. A valid offer is never refused for the room it protects.
+    pub fn accept_offer(
+        &mut self,
+        operation: OperationId,
+        tenant: TenantId,
+    ) -> std::result::Result<Charge, Refusal> {
+        let room = match self.offers.get(&operation) {
+            Some(offer) if offer.kind == OfferKind::Ready => offer.room,
+            Some(_) => {
+                return Err(Refusal::new(
+                    RefusalCode::OfferInvalidOrExpired,
+                    "the operation holds an inbound hold, not a ready offer",
+                ));
+            }
+            None => {
+                return Err(Refusal::new(
+                    RefusalCode::OfferInvalidOrExpired,
+                    "no live offer for the operation",
+                ));
+            }
+        };
+        if self.accepts.contains_key(&operation) {
+            return Err(Refusal::new(
+                RefusalCode::DuplicateConflict,
+                "a create of the operation is already accepted",
+            ));
+        }
+        self.release_offer(&operation);
+        self.add_accepted(operation, tenant, room)?;
+        Ok(room)
+    }
+
+    fn add_accepted(
+        &mut self,
+        operation: OperationId,
+        tenant: TenantId,
+        room: Charge,
+    ) -> std::result::Result<(), Refusal> {
+        self.accepted = self.accepted.checked_add(&room).ok_or_else(|| {
+            Refusal::capacity(format!("{LEDGER_SHORT}: the accepted room overflows"))
+        })?;
+        self.tenant_holds(tenant, &room);
+        self.accepts.insert(operation, Accepted { tenant, room });
+        Ok(())
+    }
+
+    /// Gives back the room of an accepted create that ended with no admission: the room, or
+    /// `None` when none is held. Idempotent.
+    pub fn release_accepted(&mut self, operation: &OperationId) -> Option<Charge> {
+        let accepted = self.accepts.remove(operation)?;
+        self.accepted = self.accepted.saturating_sub(&accepted.room);
+        self.tenant_gives_back(accepted.tenant, &accepted.room);
+        Some(accepted.room)
+    }
+
+    /// The start of an accepted create: its room becomes room in flight. The node answered for
+    /// that room, so neither the fence nor the ceiling is asked again for it; a start that is
+    /// charged more than was accepted is checked for the rest, and a refused one leaves the
+    /// room accepted. With no room accepted it is refused.
+    pub fn admit_accepted(
+        &mut self,
+        operation: &OperationId,
         sandbox: SandboxId,
         charge: Charge,
     ) -> std::result::Result<AdmissionId, Refusal> {
-        let Some(offer) = self.offers.get(&operation).copied() else {
+        let Some(room) = self.accepted(operation) else {
             return Err(Refusal::new(
                 RefusalCode::OfferInvalidOrExpired,
-                "no live offer for the operation",
+                "no room is held for the create",
             ));
         };
-        if offer.kind != OfferKind::Ready {
-            return Err(Refusal::new(
-                RefusalCode::OfferInvalidOrExpired,
-                "the operation holds an inbound hold, not a ready offer",
-            ));
+        let more = charge.saturating_sub(&room);
+        if !more.is_zero() {
+            self.check_room(&more, &Charge::ZERO, AdmitConditions::OPEN)?;
         }
-        if offer.room != charge {
-            return Err(Refusal::new(
-                RefusalCode::InvalidRequest,
-                format!(
-                    "the create's charge ({charge}) differs from its offer's ({})",
-                    offer.room
-                ),
-            ));
-        }
-        let admitting = self.admitting.checked_add(&charge).ok_or_else(|| {
-            Refusal::capacity(format!("{LEDGER_SHORT}: the room in flight overflows"))
-        })?;
-        self.offers.remove(&operation);
-        self.offered = self.offered.saturating_sub(&offer.room);
-        self.admitting = admitting;
-        let id = self.mint_admission();
-        self.in_flight.insert(
-            id,
-            InFlight {
-                sandbox,
-                room: charge,
-                kind: InFlightKind::Start,
-            },
-        );
-        Ok(id)
+        self.release_accepted(operation);
+        self.add_in_flight(InFlight {
+            sandbox,
+            room: charge,
+            kind: InFlightKind::Start,
+        })
     }
 
     /// A restore a migration brought, admitted under its target's inbound hold: the hold's room
@@ -402,24 +505,15 @@ impl CapacityLedger {
         };
         let freed = held.unwrap_or(Charge::ZERO);
         self.check_room(&charge, &freed, conditions)?;
-        let admitting = self.admitting.checked_add(&charge).ok_or_else(|| {
-            Refusal::capacity(format!("{LEDGER_SHORT}: the room in flight overflows"))
+        let admission = self.add_in_flight(InFlight {
+            sandbox,
+            room: charge,
+            kind: InFlightKind::Start,
         })?;
-        if let Some(room) = held {
-            self.offers.remove(&hold);
-            self.offered = self.offered.saturating_sub(&room);
+        if held.is_some() {
+            self.release_offer(&hold);
         }
-        self.admitting = admitting;
-        let id = self.mint_admission();
-        self.in_flight.insert(
-            id,
-            InFlight {
-                sandbox,
-                room: charge,
-                kind: InFlightKind::Start,
-            },
-        );
-        Ok(id)
+        Ok(admission)
     }
 
     /// Promises `room` to a ready offer or an inbound hold of `operation`. A node holds at most
@@ -507,6 +601,7 @@ impl CapacityLedger {
         }
         self.in_flight.remove(&admission);
         self.admitting = self.admitting.saturating_sub(&entry.room);
+        self.tenant_gives_back(entry.sandbox.tenant(), &entry.room);
         Ok(())
     }
 
@@ -515,6 +610,7 @@ impl CapacityLedger {
     pub fn abandon(&mut self, admission: AdmissionId) -> Option<Charge> {
         let entry = self.in_flight.remove(&admission)?;
         self.admitting = self.admitting.saturating_sub(&entry.room);
+        self.tenant_gives_back(entry.sandbox.tenant(), &entry.room);
         Some(entry.room)
     }
 
@@ -566,7 +662,7 @@ impl CapacityLedger {
         }
         let given_up = current.saturating_sub(&target);
         if let Some(vmm) = exiting {
-            self.add_exiting(vmm, &given_up)?;
+            self.add_exiting(vmm, sandbox.tenant(), &given_up)?;
         }
         self.replace_committed(sandbox, &current, &target)
     }
@@ -582,28 +678,23 @@ impl CapacityLedger {
             return Ok(None);
         };
         if let Some(vmm) = exiting {
-            self.add_exiting(vmm, &charge)?;
+            self.add_exiting(vmm, sandbox.tenant(), &charge)?;
         }
         self.rows.remove(sandbox);
         self.committed = self.committed.saturating_sub(&charge);
-        let tenant = sandbox.tenant();
-        if let Entry::Occupied(mut entry) = self.tenants.entry(tenant) {
-            let left = entry.get().saturating_sub(&charge);
-            if left.is_zero() {
-                entry.remove();
-            } else {
-                *entry.get_mut() = left;
-            }
-        }
+        self.tenant_gives_back(sandbox.tenant(), &charge);
         Ok(Some(charge))
     }
 
     /// The release after a VMM exited: what it kept charged, or `None` when it kept nothing.
     /// Idempotent.
     pub fn release_exited(&mut self, vmm: &BackendId) -> Option<Charge> {
-        let charge = self.exiting_vmms.remove(vmm)?;
-        self.exiting = self.exiting.saturating_sub(&charge);
-        Some(charge)
+        let kept = self.exiting_vmms.remove(vmm)?;
+        for (tenant, room) in &kept {
+            self.exiting = self.exiting.saturating_sub(room);
+            self.tenant_gives_back(*tenant, room);
+        }
+        Some(kept_by(&kept))
     }
 
     /// A VMM kept charged to its exit runs its row's guest again: what it kept becomes the room
@@ -616,7 +707,7 @@ impl CapacityLedger {
         sandbox: SandboxId,
         target: Charge,
     ) -> Option<AdmissionId> {
-        let kept = self.exiting_vmms.get(vmm).copied()?;
+        let kept = self.exiting(vmm)?;
         let current = self.rows.get(&sandbox).copied()?;
         let added = target.saturating_sub(&current);
         if added.is_zero() || !added.fits_within(&kept) {
@@ -633,42 +724,28 @@ impl CapacityLedger {
         Some(admission)
     }
 
-    fn add_exiting(&mut self, vmm: BackendId, charge: &Charge) -> Result<()> {
-        if charge.is_zero() {
+    fn add_exiting(&mut self, vmm: BackendId, tenant: TenantId, room: &Charge) -> Result<()> {
+        if room.is_zero() {
             return Ok(());
         }
-        let total = self.exiting.checked_add(charge).context(OverflowSnafu {
+        // Each VMM keeps a part of this total, so no part overflows where the total does not.
+        self.exiting = self.exiting.checked_add(room).context(OverflowSnafu {
             what: "exiting room",
         })?;
-        let kept = self
-            .exiting_vmms
-            .get(&vmm)
-            .copied()
-            .unwrap_or(Charge::ZERO)
-            .checked_add(charge)
-            .context(OverflowSnafu {
-                what: "exiting room",
-            })?;
-        self.exiting = total;
-        self.exiting_vmms.insert(vmm, kept);
+        let kept = self.exiting_vmms.entry(vmm).or_default();
+        match kept.iter_mut().find(|(held, _)| *held == tenant) {
+            Some((_, held)) => *held = held.checked_add(room).unwrap_or(*held),
+            None => kept.push((tenant, *room)),
+        }
+        self.tenant_holds(tenant, room);
         Ok(())
     }
 
     fn add_committed(&mut self, sandbox: SandboxId, charge: &Charge) -> Result<()> {
-        let committed = self.committed.checked_add(charge).context(OverflowSnafu {
+        self.committed = self.committed.checked_add(charge).context(OverflowSnafu {
             what: "committed room",
         })?;
-        let tenant = sandbox.tenant();
-        let tenant_total =
-            self.tenant_charge(&tenant)
-                .checked_add(charge)
-                .context(OverflowSnafu {
-                    what: "tenant's committed room",
-                })?;
-        self.committed = committed;
-        if !tenant_total.is_zero() {
-            self.tenants.insert(tenant, tenant_total);
-        }
+        self.tenant_holds(sandbox.tenant(), charge);
         self.rows.insert(sandbox, *charge);
         Ok(())
     }
@@ -679,30 +756,26 @@ impl CapacityLedger {
         current: &Charge,
         target: &Charge,
     ) -> Result<()> {
-        let tenant = sandbox.tenant();
-        let committed = self
+        self.committed = self
             .committed
             .saturating_sub(current)
             .checked_add(target)
             .context(OverflowSnafu {
                 what: "committed room",
             })?;
-        let tenant_total = self
-            .tenant_charge(&tenant)
-            .saturating_sub(current)
-            .checked_add(target)
-            .context(OverflowSnafu {
-                what: "tenant's committed room",
-            })?;
-        self.committed = committed;
-        if tenant_total.is_zero() {
-            self.tenants.remove(&tenant);
-        } else {
-            self.tenants.insert(tenant, tenant_total);
-        }
+        let tenant = sandbox.tenant();
+        self.tenant_holds(tenant, target);
+        self.tenant_gives_back(tenant, current);
         self.rows.insert(sandbox, *target);
         Ok(())
     }
+}
+
+/// The sum of what an exiting VMM keeps.
+fn kept_by(kept: &[(TenantId, Charge)]) -> Charge {
+    kept.iter().fold(Charge::ZERO, |sum, (_, room)| {
+        sum.checked_add(room).unwrap_or(sum)
+    })
 }
 
 #[cfg(test)]

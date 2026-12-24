@@ -2,6 +2,7 @@
 //! driver, the guest link, the node's identity, the ledgers) and the three primitives that order
 //! every change to a sandbox: the per-sandbox lock, the operation journal, and the start guards.
 
+mod accepted;
 mod attempts;
 mod book;
 mod chores;
@@ -12,6 +13,8 @@ mod journal;
 mod lanes;
 mod live;
 mod locks;
+mod moves;
+mod revisions;
 mod stock;
 mod unrecorded;
 
@@ -38,8 +41,9 @@ use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 use snafu::ResultExt;
 
+pub use accepted::{AcceptedCreate, HeldStock, PlacedCreate};
 pub use attempts::{AttemptGuard, AttemptJoin, Attempts, Entered};
-pub use book::{EngineBook, Intent};
+pub use book::{EngineBook, HostStanding, Intent, RoomStanding, RowTally};
 pub use chores::{Chores, Exit};
 pub use fence::{AdmissionFence, DrainProgress, FenceReason};
 pub use guards::{RestoreGates, RestorePlace, StartGuard};
@@ -51,6 +55,7 @@ pub use journal::{
 pub use lanes::{Lane, LaneError, LaneKind, Lanes};
 pub use live::{Launch, Live, LiveVm};
 pub use locks::{Access, GateState, RecoveryGate, SandboxGuard, SandboxLocks};
+pub use moves::Moves;
 pub(crate) use stock::{BuildGuard, Pick};
 pub use stock::{StockClaim, StockCount, StockView, WarmStock};
 pub use unrecorded::{UnrecordedKill, UnrecordedKills};
@@ -231,6 +236,13 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) launch_ledger: Mutex<LaunchLedger>,
     pub(crate) host_memory: HostMemoryAdmission,
     pub(crate) pressure: Mutex<HostPressure>,
+    /// The size of the host's memory, in bytes.
+    pub(crate) host_memory_bytes: std::sync::atomic::AtomicU64,
+    /// The host memory reserved for each placed create the node accepted and did not start yet.
+    pub(crate) accepted_memory: Mutex<AHashMap<OperationId, MemoryReservation>>,
+    /// Told of everything the node reports that moves.
+    pub(crate) moves: Moves,
+    pub(crate) revision_floor: revisions::RevisionFloor,
     /// The disk's last reading, in millionths used.
     pub(crate) disk_used_ppm: std::sync::atomic::AtomicU64,
     pub(crate) restore_gate: RestoreGates,
@@ -407,6 +419,11 @@ impl<D: Driver + 'static> Engine<D> {
             gate.kill_unrecorded(entry.sandbox_id);
         }
         let started_ms = clock.now_ms();
+        let moves = Moves::default();
+        let (first_revision, revision_floor) = revisions::RevisionFloor::open(&store, started_ms)?;
+        store
+            .ledger()
+            .with_book(|book: &mut EngineBook| book.count_from(first_revision, moves.clone()));
         let lanes = Lanes::new(settings.lanes);
         let shards = agentrun_chains::Shards::open(&settings.shard_dirs()).context(
             crate::error::ChainSnafu {
@@ -438,6 +455,9 @@ impl<D: Driver + 'static> Engine<D> {
             launch_ledger: Mutex::new(LaunchLedger::new(facts)),
             host_memory,
             pressure: Mutex::new(pressure),
+            host_memory_bytes: std::sync::atomic::AtomicU64::new(memory.total_bytes),
+            accepted_memory: Mutex::new(AHashMap::new()),
+            revision_floor,
             disk_used_ppm: std::sync::atomic::AtomicU64::new(0),
             restore_gate: RestoreGates::new(restore_gate),
             chores: Chores::new(),
@@ -454,7 +474,8 @@ impl<D: Driver + 'static> Engine<D> {
             unaccounted: Mutex::new(AHashSet::new()),
             lanes,
             started_ms,
-            stock: WarmStock::new(),
+            stock: WarmStock::telling(moves.clone()),
+            moves,
             warm_profiles: Mutex::new(Vec::new()),
             startup_builds: Mutex::new(AHashSet::new()),
             jobs: crate::entry::publish::JobTurns::new(),
@@ -607,6 +628,7 @@ impl<D: Driver + 'static> Engine<D> {
                 to = agentrun_launch::level_text(change.after),
                 "the node's disk pressure changes"
             );
+            core.moves.note();
         }
         Some(change)
     }
@@ -747,13 +769,63 @@ impl<D: Driver + 'static> Engine<D> {
     /// Records a reading of host memory: host memory admission reserves from it, and host
     /// pressure follows it.
     pub fn record_memory(&self, reading: &MemoryReading) {
-        self.core.host_memory.record_reading(reading);
-        self.core.pressure.lock().observe_memory(reading);
+        let core = &self.core;
+        core.host_memory.record_reading(reading);
+        core.host_memory_bytes
+            .store(reading.total_bytes, Ordering::Relaxed);
+        let moved = {
+            let mut pressure = core.pressure.lock();
+            let before = (pressure.level(), pressure.memory_step());
+            pressure.observe_memory(reading);
+            before != (pressure.level(), pressure.memory_step())
+        };
+        if moved {
+            core.moves.note();
+        }
     }
 
     /// The host's pressure level.
     pub fn pressure(&self) -> agentrun_launch::PressureLevel {
-        self.core.pressure.lock().level()
+        self.core.pressure_now(|pressure| pressure.level())
+    }
+
+    /// The signal of everything the node reports that moves.
+    pub fn moves(&self) -> &Moves {
+        &self.core.moves
+    }
+
+    /// The room of the node and what it states of its host, at one capacity revision. The node
+    /// takes no placement while the operator's drain holds, or where its placement `stopped`.
+    pub fn node_standing(&self, stopped: bool) -> (HostStanding, RoomStanding) {
+        let core = &self.core;
+        let total_mib = core.host_memory_bytes.load(Ordering::Relaxed) >> 20;
+        let (pressure, used_mib) =
+            core.pressure_now(|pressure| (pressure.level(), pressure.reported_used_mib(total_mib)));
+        let host = HostStanding {
+            pressure,
+            memory: used_mib
+                .filter(|_| total_mib > 0)
+                .map(|used_mib| (total_mib, used_mib)),
+            draining: stopped || core.fence.has(FenceReason::Drain),
+            traffic_degraded: self.traffic_degraded(),
+        };
+        (host, core.with_book(|book| book.standing(host)))
+    }
+
+    /// The capacity revision every standing read from now on carries, or a higher one.
+    pub fn capacity_revision(&self) -> u64 {
+        self.core.with_book(|book| book.revision())
+    }
+
+    /// Keeps the number the next process counts its revisions from ahead of those in use.
+    pub(crate) fn keep_revisions_ahead(&self) {
+        let core = &self.core;
+        if let Err(error) = core
+            .revision_floor
+            .keep_ahead(&core.store, self.capacity_revision())
+        {
+            tracing::warn!(%error, "the revisions' floor was not written");
+        }
     }
 
     /// Holds the operator drain: stored before the answer.
@@ -766,6 +838,7 @@ impl<D: Driver + 'static> Engine<D> {
             })
             .context(StoreSnafu)?;
         self.core.fence.close(FenceReason::Drain);
+        self.core.moves.note();
         Ok(())
     }
 
@@ -777,6 +850,7 @@ impl<D: Driver + 'static> Engine<D> {
             .write(WriterUse::Metadata, |txn| txn.set_operator_drain(None))
             .context(StoreSnafu)?;
         self.core.fence.clear(FenceReason::Drain);
+        self.core.moves.note();
         Ok(())
     }
 
@@ -786,7 +860,11 @@ impl<D: Driver + 'static> Engine<D> {
             return DrainProgress::Open;
         }
         let view = self.ledger_view();
-        if view.in_flight > 0 || view.offers > 0 || self.core.attempts.count() > 0 {
+        if view.in_flight > 0
+            || view.offers > 0
+            || view.accepts > 0
+            || self.core.attempts.count() > 0
+        {
             return DrainProgress::Draining;
         }
         let lives = self
@@ -984,6 +1062,7 @@ impl<D: Driver + 'static> Core<D> {
                 (book.as_any_mut().downcast_mut::<EngineBook>(), f.take())
             {
                 out = Some(f(book));
+                book.settle();
             }
         });
         match out {
@@ -1001,7 +1080,11 @@ impl<D: Driver + 'static> Core<D> {
         txn.ledger(|book| {
             book.as_any_mut()
                 .downcast_mut::<EngineBook>()
-                .and_then(|book| f.take().map(|f| f(book)))
+                .and_then(|book| {
+                    let out = f.take().map(|f| f(book));
+                    book.settle();
+                    out
+                })
         })
     }
 
@@ -1269,12 +1352,21 @@ impl<D: Driver + 'static> Core<D> {
         class: SandboxClass,
         guest_mib: u64,
     ) -> std::result::Result<MemoryReservation, Refusal> {
-        let level = {
-            let pressure = self.pressure.lock();
-            pressure.admits(Addition::Start(class))?;
-            pressure.level()
-        };
+        let level = self.pressure_now(|pressure| {
+            pressure
+                .admits(Addition::Start(class))
+                .map(|()| pressure.level())
+        })?;
         self.host_memory.reserve(class, level, guest_mib)
+    }
+
+    /// Reads the host's pressure with the ledger's reading taken now, so a node that just gave
+    /// room back no longer reads as full.
+    pub(crate) fn pressure_now<R>(&self, read: impl FnOnce(&HostPressure) -> R) -> R {
+        let reached = self.with_book(|book| book.view()).any_ceiling_reached();
+        let mut pressure = self.pressure.lock();
+        pressure.observe_ledger(reached);
+        read(&pressure)
     }
 
     /// Records the launch a started VMM holds and arms the watch of its exit.

@@ -1,5 +1,5 @@
 use agentrun_identity::{InstanceId, NodeId, Uuid};
-use agentrun_scheduling::{NodeErrorCode, NodeKey};
+use agentrun_scheduling::NodeKey;
 
 use super::*;
 
@@ -11,32 +11,7 @@ fn key() -> NodeKey {
 }
 
 #[test]
-fn a_charge_goes_back_only_when_no_sandbox_may_be_left() {
-    let none = Unplaceable::before_any_attempt(Reason::Unplaced(Unplaced::OutcomeAmbiguous));
-    assert!(leaves_no_sandbox(&none), "no attempt, no sandbox");
-    let ambiguous = Unplaceable {
-        reason: Reason::Unplaced(Unplaced::OutcomeAmbiguous),
-        attempts: vec![key()],
-    };
-    assert!(!leaves_no_sandbox(&ambiguous));
-    let cancelled = Unplaceable {
-        reason: Reason::Cancelled,
-        attempts: vec![key()],
-    };
-    assert!(!leaves_no_sandbox(&cancelled));
-    let refused = Unplaceable {
-        reason: Reason::Unplaced(Unplaced::NoCapacity),
-        attempts: vec![key()],
-    };
-    assert!(leaves_no_sandbox(&refused));
-    let failed = Unplaceable {
-        reason: Reason::Failed {
-            class: FailureClass::Ambiguous,
-            code: NodeErrorCode::Ambiguous,
-        },
-        attempts: vec![key()],
-    };
-    assert!(!leaves_no_sandbox(&failed));
+fn an_ambiguous_reason_is_ambiguous() {
     assert!(ambiguous_reason_is_ambiguous());
 }
 

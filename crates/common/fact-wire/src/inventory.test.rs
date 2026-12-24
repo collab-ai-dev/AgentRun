@@ -6,11 +6,11 @@ fn an_inventory_decodes_and_is_checked_against_the_node_dialled() {
     let wire = test_support::inventory("node-a", 1);
     let inventory = Inventory::decode(&wire, Some(&key("node-a", 1))).unwrap();
     assert_eq!(inventory.key, key("node-a", 1));
-    assert_eq!(inventory.domain, DomainId::default_domain());
-    assert_eq!(inventory.kind, Some(NodeKind::Hardware));
+    assert_eq!(inventory.traits.domain, DomainId::default_domain());
+    assert_eq!(inventory.traits.kind, Some(NodeKind::Hardware));
     assert_eq!(inventory.beat_ms, 5_000);
-    assert_eq!(inventory.agent_wire_majors, vec![1]);
-    assert_eq!(inventory.memory_backends, vec!["device".to_owned()]);
+    assert_eq!(inventory.traits.agent_wire_majors, vec![1]);
+    assert_eq!(inventory.traits.memory_backends, vec!["device".to_owned()]);
     assert_eq!(inventory.catalog.len(), 5);
     assert_eq!(inventory.allocatable.get("vcpu"), 64_000);
     assert!(Inventory::decode(&wire, Some(&key("node-b", 1))).is_err());
@@ -46,10 +46,94 @@ fn another_major_and_bad_fields_are_refused() {
 }
 
 #[test]
+fn an_inventory_past_a_limit_is_refused_whole() {
+    fn texts(count: usize) -> Vec<String> {
+        (0..count).map(|n| format!("item-{n}")).collect()
+    }
+    fn providers(count: usize) -> Vec<facts::MountProvider> {
+        texts(count)
+            .into_iter()
+            .map(|name| facts::MountProvider {
+                name,
+                max_mounts: 1,
+                withdrawn: false,
+            })
+            .collect()
+    }
+    fn formats(count: usize) -> Vec<facts::RestoreFormat> {
+        texts(count)
+            .into_iter()
+            .map(|family| facts::RestoreFormat {
+                family,
+                revision: 1,
+            })
+            .collect()
+    }
+    type Fill = fn(&mut facts::NodeInventory, usize);
+    let lists: [(&str, usize, Fill); 7] = [
+        ("capabilities", limits::CAPABILITIES, |wire, count| {
+            wire.capabilities = texts(count);
+        }),
+        ("CPU templates", limits::CPU_TEMPLATES, |wire, count| {
+            wire.cpu.as_mut().unwrap().qualified_templates = texts(count);
+        }),
+        ("restore formats", limits::RESTORE_FORMATS, |wire, count| {
+            wire.restore_formats = formats(count);
+        }),
+        ("agent wires", limits::AGENT_WIRES, |wire, count| {
+            wire.agent_wires = vec!["1.0".to_owned(); count];
+        }),
+        ("mount providers", limits::MOUNT_PROVIDERS, |wire, count| {
+            wire.mount_providers = providers(count);
+        }),
+        ("origins", limits::ORIGINS, |wire, count| {
+            wire.origins = texts(count);
+        }),
+        ("a name", limits::NAME_BYTES, |wire, bytes| {
+            wire.origins = vec!["o".repeat(bytes)];
+        }),
+    ];
+    for (what, limit, fill) in lists {
+        let mut wire = test_support::inventory("node-a", 1);
+        fill(&mut wire, limit);
+        assert!(
+            Inventory::decode(&wire, None).is_ok(),
+            "{what} at the limit"
+        );
+        fill(&mut wire, limit + 1);
+        assert!(Inventory::decode(&wire, None).is_err(), "{what} past it");
+    }
+    // The catalog.
+    let mut wire = test_support::inventory("node-a", 1);
+    let catalog = wire.catalog.as_mut().unwrap();
+    let last = catalog.descriptors.last().unwrap().clone();
+    for n in catalog.descriptors.len()..limits::RESOURCES {
+        catalog.descriptors.push(facts::ResourceDescriptor {
+            name: format!("extra_{n}"),
+            ..last.clone()
+        });
+    }
+    assert!(Inventory::decode(&wire, None).is_ok());
+    let catalog = wire.catalog.as_mut().unwrap();
+    catalog.descriptors.push(facts::ResourceDescriptor {
+        name: "one_more".to_owned(),
+        ..last
+    });
+    assert!(Inventory::decode(&wire, None).is_err());
+    // What it sells is what its catalog names.
+    let mut wire = test_support::inventory("node-a", 1);
+    let sold = wire.allocatable.as_mut().unwrap();
+    sold.entries.push(facts::ResourceEntry {
+        name: "zeta".to_owned(),
+        quantity: 1,
+    });
+    assert!(Inventory::decode(&wire, None).is_err());
+}
+
+#[test]
 fn an_occupancy_decodes_by_ordinal_into_name_order() {
-    let catalog = Inventory::decode(&test_support::inventory("node-a", 1), None)
-        .unwrap()
-        .catalog;
+    let inventory = Inventory::decode(&test_support::inventory("node-a", 1), None).unwrap();
+    let catalog = &inventory.catalog;
     // Ordinals: sandbox 0, vcpu 1, memory 2, disk 3, native_network_slots 4.
     let vector = catalog
         .vector(Some(&occupancy(&[(0, 1), (1, 2_000), (2, 64), (4, 1)])))
@@ -72,5 +156,41 @@ fn an_occupancy_decodes_by_ordinal_into_name_order() {
         .map(|descriptor| descriptor.meaning().unwrap())
         .collect();
     expected.sort();
-    assert_eq!(catalog.meanings(), expected.as_slice());
+    assert_eq!(inventory.traits.catalog, expected);
+}
+
+#[test]
+fn what_nodes_state_alike_is_one_copy() {
+    let decode = |wire: &facts::NodeInventory| Inventory::decode(wire, None).unwrap();
+    let first = decode(&test_support::inventory("node-a", 1));
+    let second = decode(&test_support::inventory("node-b", 7));
+    assert!(Arc::ptr_eq(&first.traits, &second.traits));
+    assert!(Arc::ptr_eq(&first.catalog, &second.catalog));
+    let mut other = test_support::inventory("node-c", 1);
+    other.origins.push("gcs-main".to_owned());
+    let other = decode(&other);
+    assert!(!Arc::ptr_eq(&first.traits, &other.traits));
+    assert!(Arc::ptr_eq(&first.catalog, &other.catalog));
+}
+
+#[test]
+fn mounts_are_counted_in_the_order_the_inventory_names_the_providers() {
+    let mut wire = test_support::inventory("node-a", 1);
+    let provider = |name: &str| facts::MountProvider {
+        name: name.to_owned(),
+        max_mounts: 8,
+        withdrawn: false,
+    };
+    wire.mount_providers = vec![provider("nfs"), provider("fuse"), provider("s3")];
+    let inventory = Inventory::decode(&wire, None).unwrap();
+    let names: Vec<&str> = inventory
+        .traits
+        .mounts
+        .iter()
+        .map(|provider| provider.name.as_str())
+        .collect();
+    assert_eq!(names, ["fuse", "nfs", "s3"]);
+    assert_eq!(inventory.mounts_held(&[1, 2, 3]), [2, 1, 3]);
+    assert_eq!(inventory.mounts_held(&[1]), [0, 1, 0]);
+    assert!(inventory.mounts_held(&[]).is_empty());
 }

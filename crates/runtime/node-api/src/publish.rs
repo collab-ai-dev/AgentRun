@@ -365,8 +365,8 @@ fn publish<D: Driver + 'static>(
             options: StartOptions::default(),
             registered: Some(Registered::Template(Box::new(reference))),
             warm: None,
+            closure: None,
         },
-        None,
     )?;
     let captured = engine.snapshot_named(
         build,

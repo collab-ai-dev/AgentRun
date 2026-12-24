@@ -26,11 +26,15 @@ use agentrun_node::subsystems::{
     PublishedReader, RemoteBackings, RemoteChannel, RemoteHealth, RemotePublication, RoundEncoder,
     StartAssembly,
 };
-use agentrun_node::{Background, Engine, EngineParts, EngineSettings, LaneBounds, NodeIdentity};
+use agentrun_node::{
+    ActorSettings, Background, Engine, EngineParts, EngineSettings, LaneBounds, NodeIdentity,
+};
 use agentrun_node_api::{
     Credentials, NodeApi, NodeApiSettings, PlacementBounds, PublishedResolver,
 };
-use agentrun_node_config::{Listen, MemoryProtection, NodeConfiguration, TokenSource, Transport};
+use agentrun_node_config::{
+    Listen, MemoryProtection, NodeConfiguration, PlacementSettings, TokenSource, Transport,
+};
 use agentrun_node_store::{NodeStore, RowObserver, StoreConfig, StoreIdentity};
 use agentrun_ticket::{IssuerKey, KeyId, TicketIssuer};
 use agentrun_tls::{HopIdentity, HopListener, IdentityFiles, ListenerMode, ListenerSettings};
@@ -700,6 +704,24 @@ pub fn confined_work(
 ) -> Option<(PathBuf, PathBuf)> {
     let program = argv0.filter(|path| path.is_absolute())?;
     Some((program, configuration.artifact_root().join("toolkits")))
+}
+
+/// The bounds of the placement service: `workers` run the creates, the rest is as set.
+fn placement_bounds(workers: u64, set: &PlacementSettings) -> PlacementBounds {
+    let bound = |of: u64| usize::try_from(of).unwrap_or(usize::MAX);
+    PlacementBounds {
+        workers: bound(workers),
+        worker_queue_capacity: bound(set.worker_queue_capacity),
+        event_capacity: bound(set.event_capacity),
+        queue: ActorSettings {
+            tickets: bound(set.tickets),
+            tickets_per_scheduler: bound(set.tickets_per_scheduler),
+            tickets_per_tenant: bound(set.tickets_per_tenant),
+            live_offers: bound(set.live_offers),
+            scheduling_classes: bound(set.scheduling_classes),
+            ..ActorSettings::default()
+        },
+    }
 }
 
 /// The address the node's data plane is dialed at, as a record names it: the ingress
@@ -1478,13 +1500,7 @@ impl<B: Backend> ControlProcess<B> {
             domain_id: node.placement_domain.clone(),
             host: api_host_facts(real),
             beat_interval: Duration::from_secs(node.heartbeat_interval_secs.max(1)),
-            placement: PlacementBounds {
-                workers: usize::try_from(node.placement_workers(cpus)).unwrap_or(usize::MAX),
-                worker_queue_capacity: usize::try_from(node.placement.worker_queue_capacity)
-                    .unwrap_or(usize::MAX),
-                event_capacity: usize::try_from(node.placement.event_capacity)
-                    .unwrap_or(usize::MAX),
-            },
+            placement: placement_bounds(node.placement_workers(cpus).into(), &node.placement),
             native_network: configuration.network.native.enabled,
             ..NodeApiSettings::default()
         };

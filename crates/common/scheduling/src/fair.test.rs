@@ -157,15 +157,26 @@ fn limits_unfile_a_tenant_and_the_running_limit_ends_its_queue() {
     fair.enqueue(create(1, 0, 1, 1, 1)).unwrap();
     fair.enqueue(create(2, 0, 2, 1, 1)).unwrap();
     fair.admit(operation(1)).unwrap();
+    // The outcome is unknown: the slot is free, then taken again by the next.
+    fair.charge(operation(1), ChargeEvent::OutcomeUnknown)
+        .unwrap();
+    assert_eq!(fair.standing(tenant(0)), TenantStanding::Open);
+    fair.requeue(operation(1)).unwrap();
+    fair.admit(operation(1)).unwrap();
     assert_eq!(fair.standing(tenant(0)), TenantStanding::AtAdmittedLimit);
     assert_eq!(decide(&fair, &big_room()), None);
 
-    // Accepted by a node: the admitted slot frees and the create counts as running.
+    // Accepted by a node: the create keeps its place until a report shows it.
     fair.charge(operation(1), ChargeEvent::Accepted).unwrap();
+    assert_eq!(fair.standing(tenant(0)), TenantStanding::AtAdmittedLimit);
+    assert_eq!(decide(&fair, &big_room()), None);
+    fair.observe(tenant(0), vector(&[("vcpu", 1)]), 1).unwrap();
+    fair.charge(operation(1), ChargeEvent::ReportReached)
+        .unwrap();
     assert_eq!(fair.standing(tenant(0)), TenantStanding::Open);
     assert_eq!(decide(&fair, &big_room()).unwrap().operation, operation(2));
 
-    fair.observe(tenant(0), vector(&[("vcpu", 1)]), 1).unwrap();
+    fair.observe(tenant(0), vector(&[("vcpu", 2)]), 2).unwrap();
     assert_eq!(fair.standing(tenant(0)), TenantStanding::AtRunningLimit);
     assert_eq!(
         fair.enqueue(create(3, 0, 3, 1, 1)).unwrap(),
@@ -244,7 +255,7 @@ fn a_round_admits_until_its_room_is_spent() {
     let tenants: Vec<TenantId> = out.grants.iter().map(AdmissionGrant::tenant).collect();
     assert_eq!(tenants, vec![tenant(1), tenant(0), tenant(1)]);
     assert_eq!(
-        fair.unreported_charges().unwrap(),
+        *fair.unreported_charges(),
         vector(&[("vcpu", 30), ("memory", 30)])
     );
 }
@@ -305,7 +316,7 @@ fn charges_count_in_the_share_until_a_report_shows_them() {
         crate::Ratio::new(1, 5).unwrap()
     );
     fair.charge(operation(1), ChargeEvent::Accepted).unwrap();
-    assert_eq!(fair.load(tenant(0)).running, 1);
+    assert_eq!(fair.load(tenant(0)).under_way, 1);
     fair.charge(operation(1), ChargeEvent::ReportReached)
         .unwrap();
     assert!(fair.usage(tenant(0)).unwrap().is_zero());
@@ -322,6 +333,144 @@ fn observing_every_tenant_clears_the_ones_not_named() {
     assert!(fair.usage(tenant(0)).unwrap().is_zero());
     assert_eq!(fair.usage(tenant(1)).unwrap().get("memory"), 7);
     assert_eq!(fair.load(tenant(1)).running, 2);
+}
+
+/// One tenant with `max_running` 3 that runs one sandbox and has creates 1 to 5 queued.
+fn near_its_running_limit() -> FairScheduler {
+    let mut fair = scheduler();
+    fair.set_terms(
+        tenant(0),
+        TenantTerms {
+            max_running_sandboxes: 3,
+            ..TenantTerms::default()
+        },
+    )
+    .unwrap();
+    fair.observe(tenant(0), vector(&[("vcpu", 1)]), 1).unwrap();
+    for n in 1..=5 {
+        fair.enqueue(create(n, 0, n, 1, 1)).unwrap();
+    }
+    fair
+}
+
+fn round_of(fair: &mut FairScheduler) -> RoundGrants {
+    fair.round(&mut Round::new(
+        1,
+        UnixMs(0),
+        &big_room(),
+        &ResourceVector::new(),
+    ))
+    .unwrap()
+}
+
+fn granted(out: &RoundGrants) -> Vec<OperationId> {
+    out.grants.iter().map(AdmissionGrant::operation).collect()
+}
+
+#[test]
+fn a_round_admits_no_more_than_the_running_limit_leaves() {
+    let mut fair = near_its_running_limit();
+    let out = round_of(&mut fair);
+    assert_eq!(granted(&out), vec![operation(1), operation(2)]);
+    // The tenant reached its limit inside the round: the rest of its queue ends in the same one.
+    assert_eq!(
+        out.quota_exceeded,
+        vec![operation(3), operation(4), operation(5)]
+    );
+    assert_eq!(fair.queued(), 0);
+    assert_eq!(
+        fair.enqueue(create(6, 0, 6, 1, 1)).unwrap(),
+        Some(EnqueueRefusal::RunningLimit)
+    );
+    // Another tenant is served meanwhile, and this one opens again when a create ends.
+    fair.enqueue(create(7, 1, 7, 1, 1)).unwrap();
+    assert_eq!(granted(&round_of(&mut fair)), vec![operation(7)]);
+    fair.charge(operation(1), ChargeEvent::Refused).unwrap();
+    assert_eq!(fair.standing(tenant(0)), TenantStanding::Open);
+}
+
+#[test]
+fn an_accepted_create_counts_toward_the_running_limit_and_an_unknown_one_does_not() {
+    let mut fair = near_its_running_limit();
+    fair.admit(operation(1)).unwrap();
+    fair.charge(operation(1), ChargeEvent::Accepted).unwrap();
+    let out = round_of(&mut fair);
+    assert_eq!(granted(&out), vec![operation(2)]);
+    assert_eq!(out.quota_exceeded.len(), 3);
+
+    let mut fair = near_its_running_limit();
+    fair.admit(operation(1)).unwrap();
+    fair.charge(operation(1), ChargeEvent::OutcomeUnknown)
+        .unwrap();
+    let out = round_of(&mut fair);
+    assert_eq!(granted(&out), vec![operation(2), operation(3)]);
+    assert_eq!(out.quota_exceeded, vec![operation(4), operation(5)]);
+}
+
+#[test]
+fn a_create_requeued_above_a_shrunk_bound_ends_in_the_next_round() {
+    let mut fair = scheduler();
+    fair.enqueue(create(1, 0, 1, 40, 1)).unwrap();
+    fair.admit(operation(1)).unwrap();
+    let bound = |cpu| Some(vector(&[("vcpu", cpu), ("memory", 100)]));
+    assert!(fair.set_bound(bound(32)).is_empty());
+    fair.requeue(operation(1)).unwrap();
+    assert_eq!(round_of(&mut fair).unsupported, vec![operation(1)]);
+    assert_eq!(fair.queued(), 0);
+
+    // A bound that grew before the round holds it again.
+    fair.set_bound(bound(64));
+    fair.enqueue(create(2, 0, 2, 40, 1)).unwrap();
+    fair.admit(operation(2)).unwrap();
+    fair.set_bound(bound(32));
+    fair.requeue(operation(2)).unwrap();
+    fair.set_bound(bound(64));
+    let out = round_of(&mut fair);
+    assert!(out.unsupported.is_empty());
+    assert_eq!(granted(&out), vec![operation(2)]);
+}
+
+#[test]
+fn a_charge_leaves_once() {
+    let mut fair = scheduler();
+    fair.enqueue(create(1, 0, 1, 3, 4)).unwrap();
+    fair.admit(operation(1)).unwrap();
+    assert_eq!(
+        *fair.unreported_charges(),
+        vector(&[("vcpu", 3), ("memory", 4)])
+    );
+    fair.charge(operation(1), ChargeEvent::Refused).unwrap();
+    assert!(fair.charge(operation(1), ChargeEvent::Refused).is_err());
+    assert_eq!(fair.cancel(operation(1)).unwrap(), CancelOutcome::Unknown);
+    assert!(fair.unreported_charges().is_zero());
+    // The same operation may be queued again once its charge left.
+    assert_eq!(fair.enqueue(create(1, 0, 1, 3, 4)).unwrap(), None);
+    assert_eq!(granted(&round_of(&mut fair)), vec![operation(1)]);
+}
+
+#[test]
+fn a_rebuild_makes_every_sum_again_from_the_charges() {
+    let mut fair = near_its_running_limit();
+    fair.admit(operation(1)).unwrap();
+    fair.admit(operation(2)).unwrap();
+    fair.charge(operation(2), ChargeEvent::OutcomeUnknown)
+        .unwrap();
+    let kept = format!("{fair:?}");
+    // Every sum is wrong: a charge that leaves finds it out, and the sums are right again.
+    fair.unreported = ResourceVector::new();
+    for book in fair.tenants.values_mut() {
+        book.charged = ResourceVector::new();
+        book.admitted = 9;
+    }
+    fair.rebuild().unwrap();
+    assert_eq!(format!("{fair:?}"), kept);
+    fair.unreported = ResourceVector::new();
+    fair.charge(operation(1), ChargeEvent::Refused).unwrap();
+    assert_eq!(
+        *fair.unreported_charges(),
+        fair.unreported_by_scan().unwrap()
+    );
+    assert_eq!(fair.usage(tenant(0)).unwrap().get("vcpu"), 2);
 }
 
 // ---- Property tests: the filed order against the reference decision, and determinism.
@@ -494,7 +643,7 @@ fn apply(
         }
         Step::Round { cpu, mem } => {
             let headroom = vector(&[("vcpu", *cpu), ("memory", *mem)]);
-            let unreported = fair.unreported_charges().unwrap();
+            let unreported = fair.unreported_charges().clone();
             let mut round = Round::new(0, UnixMs(0), &headroom, &unreported);
             let out = fair.round(&mut round).unwrap();
             charged.extend(out.grants.iter().map(AdmissionGrant::operation));
@@ -558,6 +707,17 @@ proptest! {
         let mut charged = Vec::new();
         for step in &steps {
             apply(&mut fair, step, &mut next, &mut charged);
+            prop_assert_eq!(fair.unreported_charges(), &fair.unreported_by_scan().unwrap());
+            let limited: BTreeSet<TenantId> = fair
+                .tenants
+                .iter()
+                .filter(|(_, book)| {
+                    !book.queue.is_empty()
+                        && book.terms.standing(book.load()) == TenantStanding::AtRunningLimit
+                })
+                .map(|(tenant, _)| *tenant)
+                .collect();
+            prop_assert_eq!(&fair.limited, &limited);
             for (cpu, mem) in &rooms {
                 let room = vector(&[("vcpu", *cpu), ("memory", *mem)]);
                 prop_assert_eq!(fair.decide(&room).unwrap(), fair.decide_by_scan(&room).unwrap());

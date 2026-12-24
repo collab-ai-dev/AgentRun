@@ -316,7 +316,31 @@ struct Judged {
     owed: AHashSet<ArtifactId>,
 }
 
+/// What the node may still write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FreeDisk {
+    /// The bytes on the data directory that has the most: a sandbox takes any one of them.
+    pub sandbox_bytes: u64,
+    /// The bytes where the node lays checkpoints and artifacts out, on its first data directory.
+    pub artifact_bytes: u64,
+}
+
 impl<D: Driver + 'static> Engine<D> {
+    /// The disk the node has free; none where its disks are not measured.
+    pub fn free_disk(&self) -> Option<FreeDisk> {
+        let core = &self.core;
+        let mut free = core
+            .settings
+            .shard_dirs()
+            .into_iter()
+            .map(|dir| core.disk.measure(&dir).map(|reading| reading.available));
+        let artifact_bytes = free.next()??;
+        Some(FreeDisk {
+            sandbox_bytes: free.flatten().fold(artifact_bytes, u64::max),
+            artifact_bytes,
+        })
+    }
+
     /// One pass of the disk's relief, after the disk guard and before the disk's pressure is
     /// read: on each filesystem above `evict_above` the kept copies of committed archives go,
     /// oldest first; then on each filesystem whose own reading, less what they freed, is above

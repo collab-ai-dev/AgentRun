@@ -292,50 +292,107 @@ fn a_busy_rejection_encodes_as_the_vector() {
     );
 }
 
-#[test]
-fn kept_ends_omit_capacity_busy_and_warm_ceiling_refusals() {
-    let state = PlacementState::new(PlacementBounds::default());
-    let operation = || OperationId::from_uuid(agentrun_identity::Uuid::now_v7());
-    let busy = operation();
-    state.keep(
-        busy,
-        &rejected("b", Refusal::busy("x", 1), RefusalPhase::DirectCreate),
+fn asked(generation: u64, workload: &[u8]) -> Asked {
+    Asked::of(generation, None, &[], None, workload)
+}
+
+/// Records that hold the create of a new operation, which then ends as `reply`.
+fn ended(reply: impl Fn(&str) -> wire::CreateReply) -> (Records, OperationId, wire::CreateReply) {
+    let operation = OperationId::from_uuid(agentrun_identity::Uuid::now_v7());
+    let mut records = Records::default();
+    records.holding.insert(
+        operation,
+        Holding {
+            asked: asked(1, b"x"),
+            accepted: wire::CreateAccepted::default(),
+            restarts: true,
+            cancelled: Arc::default(),
+        },
     );
-    assert!(state.kept(&busy).is_none());
-    let capacity = operation();
-    state.keep(
-        capacity,
-        &rejected("c", Refusal::capacity("x"), RefusalPhase::DirectCreate),
-    );
-    assert!(state.kept(&capacity).is_none());
-    let invalid = operation();
-    let reply = rejected(
-        "i",
-        Refusal::new(RefusalCode::InvalidRequest, "x"),
-        RefusalPhase::DirectCreate,
-    );
-    state.keep(invalid, &reply);
-    assert_eq!(state.kept(&invalid), Some(reply));
-    let failure = operation();
-    let reply = failed(
-        "f",
-        wire::FailureClass::HostFault,
-        wire::NodeErrorCode::VmmFailed,
-        "x".to_owned(),
-    );
-    state.keep(failure, &reply);
-    assert_eq!(state.kept(&failure), Some(reply));
+    let held = records.find(&operation).unwrap().reply.unwrap();
+    assert!(matches!(
+        outcome(&held),
+        wire::create_reply::Outcome::Creating(_)
+    ));
+    let reply = reply(&operation.to_string());
+    records.end(operation, &reply, Instant::now());
+    assert!(records.holding.is_empty());
+    (records, operation, reply)
 }
 
 #[test]
-fn the_state_queue_holds_one_report_and_remembers_a_full_one() {
-    let slot = StateSlot::default();
-    assert_eq!(slot.take(), None);
-    slot.request(false);
-    slot.request(true);
-    slot.request(false);
-    assert_eq!(slot.take(), Some(true));
-    assert_eq!(slot.take(), None);
+fn kept_ends_omit_capacity_busy_and_warm_ceiling_refusals() {
+    let phase = RefusalPhase::DirectCreate;
+    for refusal in [
+        Refusal::busy("x", 1),
+        Refusal::capacity("x"),
+        Refusal::new(RefusalCode::WarmCeiling, "x"),
+    ] {
+        let (records, operation, _) = ended(|op| rejected(op, refusal.clone(), phase));
+        assert!(records.find(&operation).is_none(), "{refusal}");
+    }
+    let (records, operation, reply) = ended(|op| {
+        rejected(
+            op,
+            Refusal::new(RefusalCode::InvalidRequest, "x"),
+            RefusalPhase::DirectCreate,
+        )
+    });
+    assert_eq!(records.find(&operation).unwrap().reply, Some(reply));
+    let (records, operation, reply) = ended(|op| {
+        failed(
+            op,
+            wire::FailureClass::HostFault,
+            wire::NodeErrorCode::VmmFailed,
+            "x".to_owned(),
+        )
+    });
+    assert_eq!(records.find(&operation).unwrap().reply, Some(reply));
+}
+
+#[test]
+fn a_ready_end_is_told_by_its_row_and_an_end_goes_after_its_time() {
+    let (mut records, operation, _) = ended(|op| wire::CreateReply {
+        operation_id: op.to_owned(),
+        outcome: Some(wire::create_reply::Outcome::Ready(
+            wire::CreateAccepted::default(),
+        )),
+    });
+    let known = records.find(&operation).unwrap();
+    assert_eq!((known.reply, known.restarted), (None, true));
+    records.expire(Instant::now());
+    assert!(records.find(&operation).is_some());
+    records.expire(Instant::now() + COMMIT_REPLAY_TTL);
+    assert!(records.find(&operation).is_none());
+    assert!(records.order.is_empty());
+}
+
+#[test]
+fn a_later_delivery_asks_the_same_at_the_same_or_a_later_generation() {
+    let held = asked(2, b"x");
+    let code = |now: Asked| now.differs_from(&held).map(|refusal| refusal.code());
+    assert_eq!(code(asked(2, b"x")), None);
+    assert_eq!(code(asked(3, b"x")), None);
+    assert_eq!(code(asked(1, b"x")), Some(RefusalCode::StaleGeneration));
+    assert_eq!(code(asked(2, b"y")), Some(RefusalCode::DuplicateConflict));
+    let pinned = wire::PlacementConstraints {
+        pinned_node_id: "node2".to_owned(),
+        ..wire::PlacementConstraints::default()
+    };
+    assert_eq!(
+        code(Asked::of(2, None, &[], Some(&pinned), b"x")),
+        Some(RefusalCode::DuplicateConflict)
+    );
+}
+
+#[test]
+fn a_place_among_the_creates_comes_back_when_it_is_dropped() {
+    let held = Arc::new(AtomicUsize::new(0));
+    let first = CreatePlace::take(&held, 2).unwrap();
+    let _second = CreatePlace::take(&held, 2).unwrap();
+    assert!(CreatePlace::take(&held, 2).is_none());
+    drop(first);
+    assert!(CreatePlace::take(&held, 2).is_some());
 }
 
 #[test]
@@ -344,8 +401,9 @@ fn a_full_frames_queue_ends_the_channel() {
     let attached = Attached {
         epoch: 1,
         frames,
-        state: Arc::new(StateSlot::default()),
+        full: Arc::new(AtomicBool::new(false)),
         ended: Arc::new(AtomicBool::new(false)),
+        woken: Arc::new(Notify::new()),
     };
     let payload = || wire::node_frame::Payload::TicketAck(wire::TicketAck::default());
     assert!(attached.push(payload()));

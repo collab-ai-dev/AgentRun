@@ -7,6 +7,7 @@ use std::fmt;
 use agentrun_identity::TenantId;
 
 use crate::error::{Result, invalid};
+use crate::fair::EnqueueRefusal;
 use crate::resource::ResourceVector;
 use crate::value::UnixMs;
 
@@ -113,10 +114,13 @@ impl Weight {
     /// The weight of a tenant that configures none.
     pub const DEFAULT: Weight = Weight(1);
 
-    /// A weight; 0 is refused.
+    /// The largest weight.
+    pub const MAX: u32 = 1_000_000;
+
+    /// A weight, 1 to [`Weight::MAX`].
     pub fn new(weight: u32) -> Result<Self> {
-        if weight == 0 {
-            return invalid("scheduling weight", "zero");
+        if weight == 0 || weight > Self::MAX {
+            return invalid("scheduling weight", "not 1 to 1,000,000");
         }
         Ok(Weight(weight))
     }
@@ -175,7 +179,7 @@ impl FairShare {
         let dominant = usage
             .iter()
             .filter_map(|(name, used)| {
-                let total = capacity.get(name.as_str());
+                let total = capacity.quantity(name);
                 (total > 0).then(|| Ratio {
                     num: u128::from(used),
                     den: u128::from(total),
@@ -223,7 +227,8 @@ pub struct TenantTerms {
     pub max_queued_operations: u32,
     /// The most operations it may have admitted and not settled.
     pub max_admitted_operations: u32,
-    /// The most sandboxes it may run; at it, queued creates end `quota_exceeded`.
+    /// The most sandboxes it may run, counting the creates this replica has under way; at it,
+    /// queued creates end `quota_exceeded`.
     pub max_running_sandboxes: u32,
     /// A share below which it goes first, largest deficit first; it orders, never filters.
     pub guaranteed_share: Option<Share>,
@@ -260,10 +265,11 @@ pub enum TenantStanding {
 pub struct TenantLoad {
     /// Operations queued.
     pub queued: u32,
-    /// Operations admitted and not settled.
-    pub admitted: u32,
-    /// Sandboxes running.
+    /// Sandboxes the live reports show.
     pub running: u32,
+    /// Creates this replica admitted or a node accepted that no report shows yet, less those
+    /// whose outcome is unknown. Each may become a running sandbox.
+    pub under_way: u32,
 }
 
 impl TenantTerms {
@@ -292,21 +298,34 @@ impl TenantTerms {
         queued < self.max_queued_operations
     }
 
-    /// Where `load` stands against the terms.
+    /// Where `load` stands against the terms. The creates under way count against both limits: as
+    /// running, so a burst admitted in one round stays within the running limit, and as admitted
+    /// until a report shows them.
     pub const fn standing(&self, load: TenantLoad) -> TenantStanding {
-        if load.running >= self.max_running_sandboxes {
+        if load.running.saturating_add(load.under_way) >= self.max_running_sandboxes {
             TenantStanding::AtRunningLimit
-        } else if load.admitted >= self.max_admitted_operations {
+        } else if load.under_way >= self.max_admitted_operations {
             TenantStanding::AtAdmittedLimit
         } else {
             TenantStanding::Open
         }
     }
 
+    /// Whether one more create of a tenant with `load` may be queued.
+    pub const fn admits(&self, load: TenantLoad) -> std::result::Result<(), EnqueueRefusal> {
+        if !self.accepts_queued(load.queued) {
+            Err(EnqueueRefusal::QueueFull)
+        } else if matches!(self.standing(load), TenantStanding::AtRunningLimit) {
+            Err(EnqueueRefusal::RunningLimit)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Whether holding `usage` keeps every resource within the maximum share of `capacity`.
     pub fn within_max_share(&self, usage: &ResourceVector, capacity: &ResourceVector) -> bool {
         usage.iter().all(|(name, used)| {
-            let total = capacity.get(name.as_str());
+            let total = capacity.quantity(name);
             total == 0
                 || u128::from(used) * u128::from(PPM)
                     <= u128::from(self.max_share.ppm()) * u128::from(total)

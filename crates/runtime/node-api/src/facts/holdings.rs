@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use agentrun_fact_wire::limits::TEMPLATES;
 use agentrun_identity::ArtifactId;
 use agentrun_node::subsystems::TemplateRecord;
 use agentrun_node::{DistributionLevel, Engine, RootHolding, RootShape, StartupHolding};
@@ -194,6 +195,7 @@ impl TemplateHoldings {
                 },
             );
         }
+        keep_within(&mut templates, TEMPLATES);
         if templates != cached.holdings.templates {
             let revision = cached.holdings.revision + u64::from(!first);
             cached.holdings = Arc::new(Holdings {
@@ -203,6 +205,32 @@ impl TemplateHoldings {
         }
         cached.flagged_at = Some(Instant::now());
         Arc::clone(&cached.holdings)
+    }
+}
+
+/// Leaves out what is past `limit`, which readers refuse: first the templates the node holds no
+/// bytes of.
+fn keep_within(templates: &mut BTreeMap<String, Holding>, limit: usize) {
+    let Some(past) = templates.len().checked_sub(limit).filter(|past| *past > 0) else {
+        return;
+    };
+    tracing::warn!(
+        held = templates.len(),
+        limit,
+        "more templates than a node may state: some are left out"
+    );
+    let mut order: Vec<(bool, &String)> = templates
+        .iter()
+        .map(|(reference, held)| (held.readiness != 0, reference))
+        .collect();
+    order.sort_unstable();
+    let left_out: Vec<String> = order
+        .into_iter()
+        .take(past)
+        .map(|(_, reference)| reference.clone())
+        .collect();
+    for reference in left_out {
+        templates.remove(&reference);
     }
 }
 

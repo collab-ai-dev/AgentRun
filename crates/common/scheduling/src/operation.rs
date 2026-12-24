@@ -154,7 +154,8 @@ pub enum ChargeEvent {
     OutcomeUnknown,
     /// The node accepted the create (`creating` or `ready`).
     Accepted,
-    /// The node of an unknown create is lost.
+    /// The node of a create that is unknown or accepted is lost, or left for good: no report of it
+    /// will show the create.
     NodeLost,
     /// A node report reached the commit's capacity revision.
     ReportReached,
@@ -181,7 +182,7 @@ impl ChargePhase {
             (P::Admitted | P::Indeterminate, E::Accepted) => Ok(Some(P::Creating)),
             (P::Indeterminate, E::Refused | E::NodeLost) => Ok(None),
             (P::Indeterminate, E::OutcomeUnknown) => Ok(Some(P::Indeterminate)),
-            (P::Creating, E::ReportReached) => Ok(None),
+            (P::Creating, E::ReportReached | E::NodeLost) => Ok(None),
             (P::Creating, E::Accepted) => Ok(Some(P::Creating)),
             _ => IllegalTransitionSnafu {
                 machine: "a local charge",

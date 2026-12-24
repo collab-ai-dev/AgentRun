@@ -22,7 +22,7 @@ token, read from its keyring at each dial.
 | Consumer | Process | Service | Per node | Uses | Reads sections |
 |---|---|---|---|---|---|
 | API server | Every replica | `NodeFacts.Subscribe` | 1 per replica | Node view, artifact planner, owner directory, obsolete-run checks | totals, host, counts, holdings, images, warm, disk, network, range provider, mounts |
-| Scheduler | Every replica | The placement channel | 1 per replica | Candidates, fairness usage and capacity, warm stock for takes | totals, tenants, host, holdings, images, warm, mounts |
+| Scheduler | Every replica | The placement channel | 1 per replica | Candidates, fairness usage and capacity, warm stock for takes, the planner's starts under way and free disk | totals, tenants, host, counts, holdings, images, warm, disk, range provider, mounts |
 | Reap master | The admin worker's tenure holder only | `NodeFacts.Subscribe` | 1 | Contact evidence, deadline mirror, quota roster, warm controller | host, warm |
 
 A node admits at most `2 × (M + 2 × ceil(M / 4)) + 4` streams of both kinds, where `M` is `node.consumer_replicas` (3): two per replica that can be up at once
@@ -32,8 +32,11 @@ bound in the store.
 
 ## State reports
 
-A node publishes a state at every beat (`node.heartbeat_interval_secs`, 5) and whenever its placement actor changes its report; each stream sends the state it finds
-when it reads it, encoded against its own last report, so a burst between two reads is one report. **A consumer treats a node whose last report is older than three
+One publisher builds the node's state for every stream: at every beat (`node.heartbeat_interval_secs`, 5), and when what placement goes by moves (the room held or
+offered, a tenant's part of it, the drain, the pressure, the queue, the warm stock), from memory and at most every 5 ms. What the node holds and its free disk (stated in steps of 64 MiB) are read at the beat, beside
+the publisher, so a slow read delays no report. Each stream sends the state it finds when it reads it, encoded against its own last report, so a burst between two reads
+is one report. **The capacity revision** rises with each change of the held or offered room and never states two rooms: it counts from the milliseconds since
+2026-01-01 times 2^20, above a floor the node database keeps ahead of it, so a daemon that restarts under one incarnation never states a lower one. **A consumer treats a node whose last report is older than three
 beats as not live.** On a gap the reader asks for a full report, keeps placing with the node's last state meanwhile, and ends the stream when the full report does not
 come within three beats. The scheduler also checks that committed plus offered fits allocatable, that the tenants hold what the totals commit, and that equal
 revisions carry equal content; a report that fails detaches the node. The node computes the digests of its tenants, holdings and warm stock once per state; each reader
@@ -163,5 +166,6 @@ fails the whole round.
 | The consumer's queue is full at the node | The node ends that stream only |
 | A malformed frame | The consumer ends the stream without applying it |
 | The node's inventory changes | The node ends every stream; consumers reopen |
+| A node whose beat is half a beat overdue | It gets wait tickets only, no direct create and no take, until it speaks |
 | A node silent for `placement.node_silent_beats` | It leaves candidates, fairness, quota and takes; its identity row stays |
 | The reap master changes | The holder's streams close; the next holder opens its own |

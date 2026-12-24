@@ -934,7 +934,6 @@ fn a_serving_node_lays_out_the_disk_of_a_start_that_allows_no_served_root() {
             remote_request(&node, id, &remote),
             remote.clone(),
             vec![disk],
-            None,
             options,
         )
         .unwrap();
@@ -980,7 +979,6 @@ fn a_served_only_start_is_refused_before_any_fetch_where_its_disk_would_be_laid_
             remote_request(&node, id, &remote),
             remote.clone(),
             vec![disk],
-            None,
             options,
         )
         .unwrap_err();
@@ -1724,7 +1722,6 @@ fn a_held_served_closure_that_opens_no_backing_restores_while_backings_are_withd
             remote_request(&node, id, &remote),
             remote.clone(),
             vec![disk.clone()],
-            None,
             options,
         )
     };

@@ -216,3 +216,29 @@ fn a_reset_binds_the_tenants_again_and_names_a_foreign_birth_tag() {
     let sandbox = SandboxId::new(tenant(2), 3, tag());
     assert_eq!(delta.upserts[0].sandbox_key, sandbox.id().to_be_bytes());
 }
+
+/// Tenants come and go for longer than the stream has ordinals: the delta that finds none left is
+/// a reset, and the stream goes on.
+#[test]
+fn a_stream_that_named_more_tenants_than_it_has_ordinals_is_reset_and_goes_on() {
+    let feed = feed();
+    let mut view = View::new();
+    view.follow(&feed);
+    let mut resets = 0;
+    for seq in 1..=3_000u64 {
+        // One sandbox at a time, each of a tenant of its own.
+        change(
+            &feed,
+            2 * seq - 1,
+            u128::from(seq),
+            Some(entry(u128::from(seq), tenant(seq), seq, 3)),
+        );
+        change(&feed, 2 * seq, u128::from(seq) - 1, None);
+        feed.advance(2 * seq);
+        if let Some(agentrun_fact_wire::RosterOutcome::Reset { .. }) = view.follow(&feed) {
+            resets += 1;
+        }
+        assert_eq!(view.view.digest(), feed.digest().1, "after change {seq}");
+    }
+    assert_eq!(resets, 2, "one for each dictionary that filled");
+}

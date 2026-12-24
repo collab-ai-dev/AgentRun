@@ -50,6 +50,7 @@ mod server;
 mod settings;
 mod start;
 pub mod startups;
+mod take;
 mod targets;
 pub mod toolkits;
 mod tools_push;
@@ -60,8 +61,8 @@ pub use auth::Credentials;
 pub use control::ControlVerbs;
 pub use error::{NodeApiError, Result};
 pub use facts::{
-    FactStreamServer, Holding, Holdings, ProviderInventorySource, RosterFeed, StateSnapshot,
-    TemplateHoldings, WarmCount,
+    FactStreamServer, FeedState, FeedStream, Holding, Holdings, ProviderInventorySource,
+    RosterFeed, StateFeed, TemplateHoldings,
 };
 pub use placement::PlacementServer;
 pub use public::PublicRoutes;

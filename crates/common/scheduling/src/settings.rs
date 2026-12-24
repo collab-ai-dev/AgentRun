@@ -46,7 +46,7 @@ impl Default for PlacementSettings {
             large_ticket_fanout: 8,
             large_above_vcpus: 32,
             large_above_memory_mib: 65_536,
-            ticket_reprobe_ms: 5_000,
+            ticket_reprobe_ms: 2_000,
             offers_enabled: true,
             clock_skew_allowance_ms: 1_000,
             create_retries: 1,
@@ -62,10 +62,10 @@ impl Default for PlacementSettings {
 impl PlacementSettings {
     /// Checks the settings' bounds.
     pub fn validate(self) -> Result<Self> {
-        if self.fill_low_percent >= self.fill_high_percent || self.fill_high_percent > 100 {
+        if self.fill_low_percent > self.fill_high_percent || self.fill_high_percent > 100 {
             return invalid(
                 "placement settings",
-                "fill levels not 0 <= low < high <= 100",
+                "fill levels not 0 <= low <= high <= 100",
             );
         }
         if self.ticket_fanout == 0 || self.large_ticket_fanout == 0 {

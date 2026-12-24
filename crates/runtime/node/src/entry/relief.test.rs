@@ -9,7 +9,7 @@ use agentrun_identity::{ArtifactId, SandboxId};
 use agentrun_node_store::NodeState;
 
 use super::{
-    ARCHIVES_FORWARD_PER_PASS, DELETIONS_PER_PASS, DISK_PRESSURE, Pause, Standing,
+    ARCHIVES_FORWARD_PER_PASS, DELETIONS_PER_PASS, DISK_PRESSURE, FreeDisk, Pause, Standing,
     checkpoint_bytes, holdings, plan,
 };
 use crate::subsystems::TemplateHooks;
@@ -232,6 +232,20 @@ fn read_at(node: &FakeNode, used: u64) {
 
 fn state(node: &FakeNode, id: SandboxId) -> NodeState {
     node.engine().get(id).unwrap().state()
+}
+
+#[test]
+fn free_disk_is_what_the_node_may_still_write() {
+    let node = node(true);
+    read_at(&node, 600_000);
+    let free = SIZE - 600_000;
+    assert_eq!(
+        node.engine().free_disk(),
+        Some(FreeDisk {
+            sandbox_bytes: free,
+            artifact_bytes: free,
+        })
+    );
 }
 
 #[test]

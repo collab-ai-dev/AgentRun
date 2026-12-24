@@ -11,7 +11,8 @@
 //! - [`OperationState`]: the placed operation's state machine.
 //! - [`FairScheduler`]: weighted DRF with guarantees and bounded backfill, with its reference
 //!   decision; [`DeficitRoundRobin`]: places shared evenly among keys with work.
-//! - [`assess`], [`Selector`], [`SampleWalk`]: candidate analysis, ranking and the sample.
+//! - [`assess`], [`Selector`], [`SampleWalk`], [`spread_places`]: candidate analysis, ranking,
+//!   and the nodes a create and a census look at.
 //! - [`RefusalMemory`] and [`FaultEntry`]: what a replica remembers of each node's refusals and
 //!   faults; [`RejectionCode`] and [`NodeErrorCode`]: a node's typed answers.
 //! - [`ShapePressure`] and [`mechanism`]: acquisition pressure and the path a grant takes.
@@ -32,29 +33,34 @@ mod fair;
 mod fairness;
 mod fault;
 mod grant;
+mod name;
 mod node;
 mod operation;
 mod quota;
 mod refusal;
 mod resource;
 mod settings;
+pub mod shared_map;
 mod ticket;
 mod turn;
 mod value;
 
 pub use acquisition::{
     CENSUS_NODES, CENSUS_WHOLE_BELOW_FEASIBLE, CENSUS_WHOLE_BELOW_IMMEDIATE, Census, HIGH_HOLD_MS,
-    MAX_TRACKED_SHAPES, Mechanism, MechanismInput, Pressure, RECOVERY_HOLD_MS,
-    RECOVERY_OBSERVATIONS, REFUSAL_WEIGHT_PPM, SHAPE_IDLE_MS, ShapePressure, Signals, mechanism,
+    HOLDERS_WITHIN, LARGE_WITHIN, MAX_TRACKED_SHAPES, Mechanism, MechanismInput, Need, Pressure,
+    RECOVERY_HOLD_MS, RECOVERY_OBSERVATIONS, REFUSAL_WEIGHT_PPM, Reach, SHAPE_IDLE_MS,
+    ShapePressure, Signals, TICKETS_WITHIN, mechanism, reach,
 };
 pub use analysis::{
-    Assessment, BestOf, CreateDemand, HoldingFlags, HostMemory, Infeasibility,
-    LOCALITY_BUCKET_LIMIT, MountRoom, NodeContext, NodeSnapshot, RestoreFormat, SampleWalk,
-    Selection, Selector, assess, fill_rank, ranks_whole_list, shape_digest, workload_digest,
+    Assessment, BestOf, CreateDemand, Holding, HoldingFlags, HostMemory, Infeasibility,
+    LOCALITY_BUCKET_LIMIT, MountProvider, NodeContext, NodeSnapshot, NodeTraits, RestoreFormat,
+    SampleWalk, Selection, Selector, StockKey, Unmet, WarmStock, assess, fill_rank, no_room_rank,
+    ranks_whole_list, settled_by_traits, shape_digest, spread_places, unmet_constraint,
+    unmet_trait, workload_digest,
 };
 pub use catalog::{
     AccountingPolicy, AllocationModel, CATALOG_PROFILE_REVISION, MIB, ResourceDescriptor,
-    ResourceUnit, catalog_agrees, standard_catalog,
+    ResourceUnit, catalog_agrees, disagreement, standard_catalog, standard_meanings,
 };
 pub use drr::{DeficitRoundRobin, DrrItem, Served};
 pub use evidence::{Answer, FaultEntry, MAX_SUBJECT_SCORES, TAKE_BUSY_RETRY_AFTER_MS};
@@ -66,7 +72,7 @@ pub use refusal::{
 
 pub use candidate::{
     AttemptSummary, Candidate, MemoryDistance, RANK_WHOLE_LIST_AT_MOST, RankKey, SAMPLE_IMMEDIATE,
-    SELECTOR_KEEP, Standing, TemplateDistance, Unplaced, stable_tie,
+    SELECTOR_KEEP, Score, Standing, TemplateDistance, Unplaced, stable_tie,
 };
 pub use error::{Result, SchedulingError};
 pub use fair::{CancelOutcome, Decision, EnqueueRefusal, FairScheduler, QueuedCreate, RoundGrants};
@@ -89,14 +95,15 @@ pub use resource::{
     ResourceVector, SANDBOX, VCPU,
 };
 pub use settings::PlacementSettings;
+pub use shared_map::SharedMap;
 pub use ticket::{
     MountDemand, PlacementConstraints, TicketArrival, TicketTerminalReason, WaitTicket,
     WaitTicketParts,
 };
 pub use turn::{
-    DEFAULT_ROUND_INTERVAL_MS, FORGET_TERMINAL_AFTER_MS, MAX_ANSWERS_PER_TURN,
-    MAX_COMMANDS_PER_TURN, MAX_WAITING_RESULTS, NODE_MAILBOX_CAPACITY, QUEUE_LOAD_LIMIT,
-    READINESS_ROUND_INTERVALS, RECONCILE_PER_ROUND, Round, RoundStep, Turn, Wake, engine_ready,
+    DEFAULT_ROUND_INTERVAL_MS, FORGET_TERMINAL_AFTER_MS, MAX_ANSWERS_PER_TURN, MAX_WAITING_RESULTS,
+    NODE_MAILBOX_CAPACITY, QUEUE_LOAD_LIMIT, READINESS_ROUND_INTERVALS, RECONCILE_PER_ROUND, Round,
+    RoundStep, Turn, Wake, engine_ready,
 };
 pub use value::{
     DomainId, MAX_DOMAIN_ID_LEN, MAX_WARM_KEY_TEXT_LEN, NodeKey, UnixMs, WarmKey, WarmKeyText,

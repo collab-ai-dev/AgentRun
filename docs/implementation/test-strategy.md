@@ -70,8 +70,28 @@ images against `mkfs.erofs` and the kernel's reader, OCI layers against `umoci`,
 
 ## Simulator
 
-`agentrun-sim` runs the production state machines (scheduler, placement engine, node actors, the store's logic) in one process with deterministic time and scheduling: deadline, node, quota,
-store, scheduling and warm workloads, each with faults (lost replies, silent nodes, store errors, crashed replicas).
+`agentrun-sim` runs a cell in one process with deterministic time and scheduling: deadline, node, churn, quota,
+store, scheduling and warm workloads, each with faults (lost replies, silent nodes, nodes that leave for good, store errors, crashed replicas).
+
+| Part | In the simulator |
+|---|---|
+| Placement engine, node view, claims, fault board, fairness, warm controller, admin worker, the store's logic | The production code |
+| The node's placement actor, the placement worker with its channels and timers, the API server's create path | A model of each: a defect of the real one is found by its own tests, not here |
+
+The model of a node reads its queue bounds, the lives of its offers and tickets, and its beat of 5 s from
+`agentrun-domain`, as the node does. Creates arrive in an open loop at the rate asked for, whatever the cell
+answers. Two settings change what a run measures:
+
+- `--reports-at-beat`: nodes state their state at their beat only, where they otherwise do so at every change too. Every
+  invariant holds in both. In a saturated cell (`scheduling`, 8 nodes, 60 creates a second for 120 s, seeds 1 to 3, the
+  same arrivals in both) nodes that report at the beat only had 13 to 15 % fewer creates placed.
+- `--service-us turn,answer,create,report`: how long a replica's engine holds its state, in microseconds: 5, 3, 10
+  and 3 by default, as the scheduling bench measures it. Larger times let queues grow in a replica; with zeros an engine is
+  infinitely fast.
+
+A run ends with no charge, no operation older than 10 minutes and no room of an ended offer. An attempt whose
+replica crashed before its silent node spoke again is counted, not refused: its sandbox lives until its TTL
+([lifecycle/create.md](../lifecycle/create.md#charge)).
 
 ## Reporting
 

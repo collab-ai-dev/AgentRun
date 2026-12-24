@@ -373,7 +373,7 @@ fn an_expired_or_declined_offer_frees_its_room_for_the_next_ticket() {
     let declined = n.decline_offer(op(1), OfferId::parse(&offer.offer_id).unwrap(), NOW.plus(5));
     let next = offer_of(&declined).expect("the declined room goes to the next ticket");
     assert_eq!(next.operation_id, op(2).to_string());
-    let expiry = NOW.plus(OFFER_TTL_MS + OFFER_TTL_JITTER_MS + 1);
+    let expiry = NOW.plus(millis(BOUNDS.offer_ttl + BOUNDS.offer_jitter) + 1);
     n.timer(
         NodeTimer::OfferExpire(OfferId::parse(&next.offer_id).unwrap()),
         expiry,
@@ -522,4 +522,112 @@ fn the_start_encodes_and_decodes() {
     };
     assert_eq!(Start::decode(&s.encode()), Some(s));
     assert_eq!(Start::decode(b"not json"), None);
+}
+
+fn keyed(n: &SimNode, operation: OperationId, key: &str) -> WaitTicket {
+    let mut parts = ticket(n, operation, 512, NOW.plus(60_000)).parts().clone();
+    parts.warm_key = Some(WarmKeyText::parse(key).unwrap());
+    WaitTicket::new(parts).unwrap()
+}
+
+fn take_of(offer: &wire::ReadyOffer, key: &str) -> wire::TakeWarmRequest {
+    wire::TakeWarmRequest {
+        version: None,
+        operation_id: offer.operation_id.clone(),
+        node_id: offer.node_id.clone(),
+        instance_uid: offer.instance_uid.clone(),
+        take: start(Some(key)),
+        sandbox_id: offer.warm_sandbox_id.clone(),
+        budget_ms: 1_000,
+    }
+}
+
+#[test]
+fn stock_that_becomes_idle_is_offered_to_a_waiting_ticket_of_its_key_and_taken_once() {
+    let mut n = node(slow());
+    // The node is full: three sandboxes and a build of stock.
+    for i in 0..3 {
+        let create = try_create(&n, op(10 + i), 512, NOW.plus(60_000));
+        n.try_create(u64::from(i), &create, NOW);
+    }
+    let mut stock = try_create(&n, op(20), 512, NOW.plus(5_000));
+    stock.workload = start(Some("k-1"));
+    let [NodeTimer::StartDone(id)] = timers(&n.try_create(9, &stock, NOW))[..] else {
+        panic!()
+    };
+    for (operation, key) in [(op(1), "k-2"), (op(2), "k-1"), (op(3), "k-1")] {
+        let out = n.enqueue_ticket(keyed(&n, operation, key), NOW);
+        assert!(offer_of(&out).is_none());
+    }
+    let out = n.timer(NodeTimer::StartDone(id), NOW.plus(200));
+    let offer = offer_of(&out).expect("the stock serves the earliest ticket of its key");
+    assert_eq!(offer.operation_id, op(2).to_string());
+    assert_eq!(offer.warm_sandbox_id, id.to_string());
+    let report = n.report(NOW.plus(200));
+    assert!(report.offered.is_empty(), "it holds no room");
+    assert!(
+        report.warm.values().all(|count| count.ready == 0),
+        "what an offer holds is not there to take"
+    );
+    let key = WarmKeyText::parse("k-1").unwrap();
+    let at = NOW.plus(210);
+    assert_eq!(n.take(tenant(), &key, op(4), 30_000, at).0, None);
+    assert_eq!(n.kill_idle(tenant(), &id, at).0, WarmKill::HeldForOffer);
+    // A create cannot redeem it.
+    let refused = n.create_with_offer(5, &redeem(&offer, NOW.plus(5_000)), at);
+    let Some(NodeOut::Reply { reply: refused, .. }) = refused.first() else {
+        panic!()
+    };
+    assert!(matches!(
+        reply(refused, op(2), RejectionPhase::CreateWithOffer).unwrap(),
+        NodeReply::Rejected(r) if r.code == RejectionCode::OfferInvalidOrExpired
+    ));
+
+    let answered = |outs: &[NodeOut]| {
+        outs.iter()
+            .find_map(|out| match out {
+                NodeOut::Reply { reply: r, .. } => {
+                    Some(reply(r, op(2), RejectionPhase::CreateWithOffer).unwrap())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let took = n.take_warm(6, &take_of(&offer, "k-1"), at);
+    let NodeReply::Ready(ready) = answered(&took) else {
+        panic!("{took:?}")
+    };
+    assert_eq!(ready.sandbox, id);
+    assert_eq!(n.sandbox(&id).unwrap().state, SandboxState::Running);
+    // Sent again or asked about, the operation names the same sandbox; its cancel ends nothing.
+    assert_eq!(
+        answered(&n.take_warm(7, &take_of(&offer, "k-1"), at)),
+        NodeReply::Ready(ready)
+    );
+    assert!(n.query(op(2)).is_some());
+    let (answer, _) = n.cancel_create(op(2), at);
+    assert_eq!(answer, agentrun_cp_placement::client::CancelAnswer::Ready);
+}
+
+#[test]
+fn a_take_whose_cancel_came_first_leaves_the_stock_idle() {
+    let mut n = node(slow());
+    let mut stock = try_create(&n, op(20), 512, NOW.plus(5_000));
+    stock.workload = start(Some("k-1"));
+    let [NodeTimer::StartDone(id)] = timers(&n.try_create(9, &stock, NOW))[..] else {
+        panic!()
+    };
+    n.timer(NodeTimer::StartDone(id), NOW.plus(200));
+    let offer = offer_of(&n.enqueue_ticket(keyed(&n, op(1), "k-1"), NOW.plus(200))).unwrap();
+    assert_eq!(offer.warm_sandbox_id, id.to_string());
+    n.cancel_create(op(1), NOW.plus(210));
+    let late = n.take_warm(6, &take_of(&offer, "k-1"), NOW.plus(220));
+    let Some(NodeOut::Reply { reply: late, .. }) = late.first() else {
+        panic!()
+    };
+    assert!(matches!(
+        reply(late, op(1), RejectionPhase::CreateWithOffer).unwrap(),
+        NodeReply::Rejected(r) if r.code == RejectionCode::CreateCancelled
+    ));
+    assert_eq!(n.sandbox(&id).unwrap().state, SandboxState::Idle);
 }

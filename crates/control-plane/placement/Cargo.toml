@@ -16,6 +16,7 @@ agentrun-placement-wire.workspace = true
 agentrun-scheduling.workspace = true
 agentrun-tls.workspace = true
 ahash.workspace = true
+arc-swap.workspace = true
 crossbeam-utils.workspace = true
 parking_lot.workspace = true
 snafu.workspace = true

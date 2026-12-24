@@ -84,7 +84,7 @@ impl<D: Driver + 'static> Engine<D> {
     /// Creates a sandbox by a boot of a template or a restore of a checkpoint, and answers it
     /// ready.
     pub fn create(&self, request: CreateRequest) -> Result<CreateOutcome> {
-        self.create_with(&request, None, None, &StartOptions::default())
+        self.create_with(&request, None, &StartOptions::default())
     }
 
     /// Creates a sandbox that binds `options` beside its request: live mounts set up through
@@ -95,38 +95,24 @@ impl<D: Driver + 'static> Engine<D> {
         request: CreateRequest,
         options: StartOptions,
     ) -> Result<CreateOutcome> {
-        self.create_with(&request, None, None, &options)
+        self.create_with(&request, None, &options)
     }
 
-    /// Creates a sandbox that redeems the ready offer of `offer` (its placement operation): the
-    /// admitting transaction moves the offer's room into the start's room in flight, with no
-    /// check of the ceiling, and refuses a charge other than the offer's.
-    pub fn create_with_offer(
-        &self,
-        request: CreateRequest,
-        offer: OperationId,
-    ) -> Result<CreateOutcome> {
-        self.create_with(&request, None, Some(offer), &StartOptions::default())
-    }
-
-    /// A create that binds `options` beside its request and, where `offer` names a ready offer
-    /// of the placement actor, redeems it: a placed create.
+    /// A create that binds `options` beside its request. Where the node accepted it for its
+    /// placement operation, it starts in the room held for it.
     pub fn create_placed(
         &self,
         request: CreateRequest,
-        offer: Option<OperationId>,
         options: StartOptions,
     ) -> Result<CreateOutcome> {
-        self.create_with(&request, None, offer, &options)
+        self.create_with(&request, None, &options)
     }
 
-    /// A create, a build of warm stock where `warm` names its key, or a create that redeems the
-    /// ready offer of `offer`.
+    /// A create, or a build of warm stock where `warm` names its key.
     pub(crate) fn create_with(
         &self,
         request: &CreateRequest,
         warm: Option<&WarmSpec>,
-        offer: Option<OperationId>,
         options: &StartOptions,
     ) -> Result<CreateOutcome> {
         let core = &self.core;
@@ -197,7 +183,6 @@ impl<D: Driver + 'static> Engine<D> {
             attempt: &attempt,
             received,
             warm,
-            offer,
             options,
         };
         let created = match &request.source {
@@ -795,7 +780,6 @@ impl<D: Driver + 'static> Engine<D> {
             attempt,
             received,
             warm,
-            offer,
             options,
         } = *started;
         let core = &self.core;
@@ -903,14 +887,17 @@ impl<D: Driver + 'static> Engine<D> {
             )
         });
         let _building = self.reserve_warm(request, &record, warm)?;
-        core.admit_disk("a create")?;
+        // The disk was judged when the node accepted the create.
+        if !core.holds_accepted(&operation) {
+            core.admit_disk("a create")?;
+        }
         let mut guard = StartGuard::new(core);
         guard.hold_lease(
             core.plan_launch_of(PlanStart::Boot, size.mem_mib(), options.network.is_some())
                 .map_err(EngineError::refused)?,
         );
         guard.hold_reservation(
-            core.reserve_memory(request.class, size.mem_mib())
+            core.start_memory(&operation, request.class, size.mem_mib())
                 .map_err(EngineError::refused)?,
         );
         kp::kp_cr1(&operation);
@@ -923,7 +910,7 @@ impl<D: Driver + 'static> Engine<D> {
             record,
         };
         timeline.lap(PhaseLabel::Preflight);
-        let admitted = self.admit(request, draft, operation, offer, options)?;
+        let admitted = self.admit(request, draft, operation, options)?;
         timeline.lap(PhaseLabel::CreatingCommit);
         kp::kp_cr2(&operation);
         let generation = admitted.entry.record.execution_generation;
@@ -1111,7 +1098,6 @@ impl<D: Driver + 'static> Engine<D> {
             attempt,
             received,
             warm,
-            offer,
             options,
         } = *started;
         let core = &self.core;
@@ -1345,7 +1331,10 @@ impl<D: Driver + 'static> Engine<D> {
         // A build of stock restored from a checkpoint owes its `after_restore` hook to the take.
         record.after_restore_owed = warm.is_some() && checkpoint.after_restore;
         let _building = self.reserve_warm(request, &record, warm)?;
-        core.admit_disk("a create")?;
+        // The disk was judged when the node accepted the create.
+        if !core.holds_accepted(&operation) {
+            core.admit_disk("a create")?;
+        }
         let mut guard = StartGuard::new(core);
         if let Some(offer) = &flat {
             let (lease, image) = core.lease_flat(offer)?;
@@ -1360,7 +1349,7 @@ impl<D: Driver + 'static> Engine<D> {
             .map_err(EngineError::refused)?,
         );
         guard.hold_reservation(
-            core.reserve_memory(request.class, checkpoint.size.mem_mib())
+            core.start_memory(&operation, request.class, checkpoint.size.mem_mib())
                 .map_err(EngineError::refused)?,
         );
         kp::kp_cr1(&operation);
@@ -1373,7 +1362,7 @@ impl<D: Driver + 'static> Engine<D> {
             record,
         };
         timeline.lap(PhaseLabel::Preflight);
-        let admitted = self.admit(request, draft, operation, offer, options)?;
+        let admitted = self.admit(request, draft, operation, options)?;
         timeline.lap(PhaseLabel::CreatingCommit);
         kp::kp_cr2(&operation);
         let mut mounted = match self.set_up_mounts(&admitted) {
@@ -1559,13 +1548,13 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Step 10: the admitting transaction. It reads the cancel records and the replay, checks
-    /// the start's gate, takes the start's room under the ledger and writes the row, once.
+    /// the start's gate, takes the start's room under the ledger (the room held for the create
+    /// where the node accepted it) and writes the row, once.
     fn admit<'a>(
         &self,
         request: &CreateRequest,
         mut draft: RowDraft,
         operation: OperationId,
-        offer: Option<OperationId>,
         options: &'a StartOptions,
     ) -> Result<Admitted<'a>> {
         draft.record.network = network_section(options.network.as_ref())?;
@@ -1624,9 +1613,12 @@ impl<D: Driver + 'static> Engine<D> {
                 if let Err(refusal) = check_start(&gate, u64::try_from(now).unwrap_or(0)) {
                     return Ok(Admit::Refused(refusal));
                 }
-                let admit = |book: &mut crate::engine::EngineBook| match offer {
-                    Some(offer) => book.redeem_offer(offer, sandbox, charge),
-                    None => book.admit_start(sandbox, charge, conditions),
+                let admit = |book: &mut crate::engine::EngineBook| {
+                    if book.holds_accepted(&operation) {
+                        book.admit_accepted(&operation, sandbox, charge)
+                    } else {
+                        book.admit_start(sandbox, charge, conditions)
+                    }
                 };
                 match Core::<D>::book_in(txn, admit) {
                     Some(Ok(_)) => admitted = true,
@@ -2168,7 +2160,6 @@ struct Started<'a> {
     attempt: &'a AttemptGuard,
     received: Instant,
     warm: Option<&'a WarmSpec>,
-    offer: Option<OperationId>,
     options: &'a StartOptions,
 }
 

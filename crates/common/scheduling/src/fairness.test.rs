@@ -45,6 +45,8 @@ fn ratios_compare_exactly() {
 #[test]
 fn weights_and_shares_are_bounded() {
     assert!(Weight::new(0).is_err());
+    assert!(Weight::new(Weight::MAX).is_ok());
+    assert!(Weight::new(Weight::MAX + 1).is_err());
     assert_eq!(Weight::default().get(), 1);
     assert!(Share::from_ppm(PPM + 1).is_err());
     assert_eq!(Share::WHOLE.ratio(), Ratio::ONE);
@@ -119,14 +121,17 @@ fn standing_follows_the_limits() {
         max_queued_operations: 4,
         ..TenantTerms::default()
     };
-    let load = |admitted, running| TenantLoad {
+    let load = |under_way, running| TenantLoad {
         queued: 0,
-        admitted,
         running,
+        under_way,
     };
-    assert_eq!(terms.standing(load(1, 2)), TenantStanding::Open);
-    assert_eq!(terms.standing(load(2, 2)), TenantStanding::AtAdmittedLimit);
-    assert_eq!(terms.standing(load(2, 3)), TenantStanding::AtRunningLimit);
+    assert_eq!(terms.standing(load(1, 1)), TenantStanding::Open);
+    assert_eq!(terms.standing(load(2, 0)), TenantStanding::AtAdmittedLimit);
+    // What is under way counts as running too.
+    assert_eq!(terms.standing(load(1, 2)), TenantStanding::AtRunningLimit);
+    assert_eq!(terms.standing(load(2, 1)), TenantStanding::AtRunningLimit);
+    assert_eq!(terms.standing(load(0, 3)), TenantStanding::AtRunningLimit);
     assert!(terms.accepts_queued(3));
     assert!(!terms.accepts_queued(4));
 }
@@ -162,4 +167,29 @@ fn tenants_file_by_deficit_then_share_then_arrival_then_id() {
     let mut keys = vec![met, tie, late, early, low, shallow, deep];
     keys.sort();
     assert_eq!(keys, [deep, shallow, low, early, late, tie, met]);
+}
+
+/// A cell that sells none of a resource, or nothing yet, gives nobody a share of it.
+#[test]
+fn a_cell_that_sells_nothing_gives_no_share() {
+    let usage = vector(&[("vcpu", 10)]);
+    let share = FairShare::of(&usage, &ResourceVector::new(), Weight::DEFAULT);
+    assert_eq!(share.dominant(), Ratio::ZERO);
+}
+
+proptest::proptest! {
+    /// The dominant share of what fits in the cell is at most all of it, and none only for
+    /// nothing.
+    #[test]
+    fn the_share_of_what_fits_is_at_most_the_whole(
+        sold in proptest::array::uniform2(1u64..1_000_000),
+        ppm in proptest::array::uniform2(0u64..=1_000_000),
+    ) {
+        let part = |sold: u64, ppm: u64| sold * ppm / 1_000_000;
+        let capacity = vector(&[("memory", sold[0]), ("vcpu", sold[1])]);
+        let usage = vector(&[("memory", part(sold[0], ppm[0])), ("vcpu", part(sold[1], ppm[1]))]);
+        let share = FairShare::of(&usage, &capacity, Weight::DEFAULT);
+        proptest::prop_assert!(share.dominant() <= Ratio::ONE);
+        proptest::prop_assert_eq!(share.dominant() == Ratio::ZERO, usage.is_zero());
+    }
 }

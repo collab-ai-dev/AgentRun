@@ -17,6 +17,7 @@ mod idempotency;
 mod limits;
 mod mount;
 mod network;
+mod placement;
 mod shape;
 mod template;
 mod text;
@@ -40,6 +41,7 @@ pub use mount::{
     Volume, check_guest_paths,
 };
 pub use network::{GuestNetworkShape, parse_egress_mode};
+pub use placement::{NODE_BEAT, TicketBounds};
 pub use shape::{
     BootShape, MEMORY_STEP_MIB, MemResize, MemResizeMode, RESIZABLE_VCPUS_MAX, Size, VcpusResize,
 };

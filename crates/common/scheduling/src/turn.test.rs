@@ -10,14 +10,13 @@ fn a_turn_is_bounded_and_rounds_only_when_woken_to() {
         tick: true,
         arrival: false,
     };
-    let turn = Turn::plan(10, 3, woken);
-    assert_eq!((turn.answers, turn.commands, turn.round), (10, 3, true));
+    let turn = Turn::plan(10, woken);
+    assert_eq!((turn.answers, turn.round), (10, true));
 
-    let quiet = Turn::plan(10, 3, Wake::default());
+    let quiet = Turn::plan(10, Wake::default());
     assert!(!quiet.round);
 
     let arrival = Turn::plan(
-        0,
         0,
         Wake {
             tick: false,
@@ -26,13 +25,12 @@ fn a_turn_is_bounded_and_rounds_only_when_woken_to() {
     );
     assert!(arrival.round);
 
-    let busy = Turn::plan(MAX_ANSWERS_PER_TURN * 3, MAX_COMMANDS_PER_TURN + 5, woken);
+    let busy = Turn::plan(MAX_ANSWERS_PER_TURN * 3, woken);
     assert_eq!(busy.answers, MAX_ANSWERS_PER_TURN);
-    assert_eq!(busy.commands, MAX_COMMANDS_PER_TURN);
     // More results than the bound still wait: the round waits too.
     assert!(!busy.round);
 
-    let drained = Turn::plan(MAX_ANSWERS_PER_TURN + MAX_WAITING_RESULTS, 0, woken);
+    let drained = Turn::plan(MAX_ANSWERS_PER_TURN + MAX_WAITING_RESULTS, woken);
     assert!(drained.round);
 }
 
@@ -89,7 +87,9 @@ fn no_count_caps_a_round() {
 
 #[test]
 fn a_round_is_due_on_arrival_or_after_the_interval() {
-    assert!(Round::is_due(UnixMs(0), UnixMs(10), 100, true));
-    assert!(!Round::is_due(UnixMs(0), UnixMs(99), 100, false));
-    assert!(Round::is_due(UnixMs(0), UnixMs(100), 100, false));
+    let due = |at, tick, arrival| Round::is_due(UnixMs(0), UnixMs(at), 100, Wake { tick, arrival });
+    assert!(due(10, false, true));
+    assert!(!due(99, false, false));
+    assert!(due(99, true, false), "a tick by a clock a moment behind");
+    assert!(due(100, false, false));
 }

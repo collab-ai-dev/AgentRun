@@ -174,8 +174,7 @@ impl<D: Driver + 'static> Engine<D> {
         core.probes
             .lock()
             .retain(|sandbox, _| live.contains(sandbox));
-        let ceiling_reached = self.ledger_view().any_ceiling_reached();
-        core.pressure.lock().observe_ledger(ceiling_reached);
+        self.keep_revisions_ahead();
         METRICS
             .own_pause_waiting
             .set(i64::try_from(core.own_pauses.lock().len()).unwrap_or(i64::MAX));

@@ -10,13 +10,17 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use agentrun_identity::{BackendId, SandboxId};
+use agentrun_identity::{BackendId, OperationId, SandboxId, TenantId};
 use agentrun_launch::{
     AdmissionId, AdmitConditions, CapacityLedger, Charge, ChargePolicy, ChargedState, LedgerView,
-    Refusal, SandboxDemand, StepAdmission,
+    PressureLevel, Refusal, SandboxDemand, StepAdmission,
 };
-use agentrun_node_store::{ChargeClass, LedgerBook, RowChange, SandboxEntry, SandboxRecord};
+use agentrun_node_store::{
+    ChargeClass, LedgerBook, NodeState, RowChange, SandboxEntry, SandboxRecord,
+};
 use ahash::{AHashMap, AHashSet};
+
+use crate::engine::Moves;
 
 /// The most exits the book remembers that came before anything was kept for their VMM.
 const EXITED_MEMORY: usize = 4_096;
@@ -30,10 +34,81 @@ pub struct Intent {
     pub exiting: Option<BackendId>,
 }
 
-/// The engine's book: the capacity ledger, the charge function, and the steps' intents.
+/// What the node states of its host beside its room. A scheduler reads both under one capacity
+/// revision, so a change of either moves it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostStanding {
+    /// The host's pressure.
+    pub pressure: PressureLevel,
+    /// The size of the host's memory in MiB, and how much of it is stated as used; none before
+    /// the first reading.
+    pub memory: Option<(u64, u64)>,
+    /// The node takes no placement: the operator's drain holds, or its placement stopped.
+    pub draining: bool,
+    /// The node's traffic is degraded.
+    pub traffic_degraded: bool,
+}
+
+/// The room of the node at one capacity revision, read under one hold of the ledger.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomStanding {
+    /// The capacity revision: two standings of one revision are equal.
+    pub revision: u64,
+    /// The ledger's totals.
+    pub view: LedgerView,
+    /// What each tenant holds, by tenant.
+    pub tenants: Vec<(TenantId, Charge)>,
+    /// The live rows by what they do.
+    pub rows: RowTally,
+}
+
+/// The live rows by what they do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowTally {
+    /// Running.
+    pub running: usize,
+    /// Paused, or being archived.
+    pub paused: usize,
+    /// In a transition.
+    pub moving: usize,
+}
+
+impl RowTally {
+    fn of(&mut self, state: NodeState) -> Option<&mut usize> {
+        match state {
+            NodeState::Running => Some(&mut self.running),
+            NodeState::Paused | NodeState::Archiving => Some(&mut self.paused),
+            NodeState::Ended | NodeState::Warm | NodeState::Quarantined => None,
+            _ => Some(&mut self.moving),
+        }
+    }
+
+    fn enter(&mut self, state: NodeState) {
+        if let Some(count) = self.of(state) {
+            *count += 1;
+        }
+    }
+
+    fn leave(&mut self, state: NodeState) {
+        if let Some(count) = self.of(state) {
+            *count = count.saturating_sub(1);
+        }
+    }
+}
+
+/// The engine's book: the capacity ledger, the charge function, the steps' intents, and the
+/// capacity revision, which rises with every change of the room held or offered.
 #[derive(Debug)]
 pub struct EngineBook {
     ledger: CapacityLedger,
+    revision: u64,
+    /// The room held and the room offered at the revision.
+    settled: (Option<Charge>, Charge),
+    host: HostStanding,
+    moves: Moves,
+    rows: RowTally,
+    /// The sandbox of each live row a placement operation created or took.
+    placed: AHashMap<OperationId, SandboxId>,
     policy: ChargePolicy,
     intents: AHashMap<SandboxId, Intent>,
     exited: AHashSet<BackendId>,
@@ -68,6 +143,12 @@ impl EngineBook {
     pub fn new(ceiling: Charge, policy: ChargePolicy) -> Self {
         EngineBook {
             ledger: CapacityLedger::new(ceiling),
+            revision: 1,
+            settled: (Some(Charge::ZERO), Charge::ZERO),
+            host: HostStanding::default(),
+            moves: Moves::default(),
+            rows: RowTally::default(),
+            placed: AHashMap::new(),
             policy,
             intents: AHashMap::new(),
             exited: AHashSet::new(),
@@ -122,6 +203,79 @@ impl EngineBook {
         self.ledger.view()
     }
 
+    /// Counts the capacity revision from `revision`, and tells `moves` of each change.
+    pub(crate) fn count_from(&mut self, revision: u64, moves: Moves) {
+        self.revision = self.revision.max(revision);
+        self.moves = moves;
+    }
+
+    /// The capacity revision: no standing read before the last change of the room carries it,
+    /// and every one read from now on carries it or a higher one.
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Raises the capacity revision where the room held or offered changed since it last rose.
+    /// Room that only moved between two kinds a tenant holds is no change.
+    pub(crate) fn settle(&mut self) {
+        let view = self.ledger.view();
+        let now = (view.held(), view.offered);
+        if now != self.settled {
+            self.settled = now;
+            self.revision = self.revision.saturating_add(1);
+            self.moves.note();
+        }
+    }
+
+    /// The room now, under the revision it is stated with, beside `host`: a standing of the
+    /// host other than the last one stated raises the revision too.
+    pub(crate) fn standing(&mut self, host: HostStanding) -> RoomStanding {
+        self.settle();
+        if host != self.host {
+            self.host = host;
+            self.revision = self.revision.saturating_add(1);
+        }
+        RoomStanding {
+            revision: self.revision,
+            view: self.ledger.view(),
+            tenants: self
+                .ledger
+                .tenants()
+                .map(|(tenant, held)| (*tenant, *held))
+                .collect(),
+            rows: self.rows,
+        }
+    }
+
+    /// The sandbox the placement operation `operation` created or took here, while its row lives.
+    pub fn placed(&self, operation: &OperationId) -> Option<SandboxId> {
+        self.placed.get(operation).copied()
+    }
+
+    /// Follows a row from one entry to the next.
+    fn follow(&mut self, before: Option<&SandboxEntry>, after: Option<&SandboxEntry>) {
+        if let Some(row) = before {
+            self.rows.leave(row.state);
+            for operation in [row.placement_operation_id, row.take_operation_id]
+                .into_iter()
+                .flatten()
+            {
+                self.placed.remove(&operation);
+            }
+        }
+        if let Some(row) = after {
+            self.rows.enter(row.state);
+            if row.state != NodeState::Ended {
+                for operation in [row.placement_operation_id, row.take_operation_id]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.placed.insert(operation, row.sandbox_id);
+                }
+            }
+        }
+    }
+
     /// Changes the book never had announced (a bookkeeping error, counted).
     pub fn unannounced(&self) -> u64 {
         self.unannounced
@@ -171,7 +325,7 @@ impl EngineBook {
     /// [`CapacityLedger::reserve_offer`]).
     pub fn reserve_offer(
         &mut self,
-        operation: agentrun_identity::OperationId,
+        operation: OperationId,
         room: Charge,
         conditions: AdmitConditions,
     ) -> Result<(), Refusal> {
@@ -184,19 +338,55 @@ impl EngineBook {
     }
 
     /// Releases the offer of `operation`, if one is live: the room it held.
-    pub fn release_offer(&mut self, operation: &agentrun_identity::OperationId) -> Option<Charge> {
+    pub fn release_offer(&mut self, operation: &OperationId) -> Option<Charge> {
         self.ledger.release_offer(operation)
     }
 
-    /// A start that redeems the ready offer of `operation`: the offer's room becomes the
-    /// start's room in flight, and the row's first commit settles it.
-    pub fn redeem_offer(
+    /// Takes `room` for a placed create of `tenant` the node is about to answer for, and
+    /// answers the capacity revision it counts from (see [`CapacityLedger::accept`]).
+    pub(crate) fn accept(
         &mut self,
-        operation: agentrun_identity::OperationId,
+        operation: OperationId,
+        tenant: TenantId,
+        room: Charge,
+        conditions: AdmitConditions,
+    ) -> Result<u64, Refusal> {
+        self.ledger.accept(operation, tenant, room, conditions)?;
+        self.settle();
+        Ok(self.revision)
+    }
+
+    /// A placed create of `tenant` redeems the ready offer of `operation`: the offer's room is
+    /// the create's, from the capacity revision answered on.
+    pub(crate) fn accept_offer(
+        &mut self,
+        operation: OperationId,
+        tenant: TenantId,
+    ) -> Result<u64, Refusal> {
+        self.ledger.accept_offer(operation, tenant)?;
+        self.settle();
+        Ok(self.revision)
+    }
+
+    /// Whether room is held for the placed create of `operation`.
+    pub(crate) fn holds_accepted(&self, operation: &OperationId) -> bool {
+        self.ledger.accepted(operation).is_some()
+    }
+
+    /// Gives back the room of an accepted create that was never admitted.
+    pub(crate) fn release_accepted(&mut self, operation: &OperationId) -> Option<Charge> {
+        self.ledger.release_accepted(operation)
+    }
+
+    /// Step 3 of the start of an accepted create: the room held for it becomes its room in
+    /// flight, and the row's first commit settles it.
+    pub(crate) fn admit_accepted(
+        &mut self,
+        operation: &OperationId,
         sandbox: SandboxId,
         charge: Charge,
     ) -> Result<AdmissionId, Refusal> {
-        let admission = self.ledger.redeem_offer(operation, sandbox, charge)?;
+        let admission = self.ledger.admit_accepted(operation, sandbox, charge)?;
         self.intents.insert(
             sandbox,
             Intent {
@@ -369,6 +559,12 @@ impl LedgerBook for EngineBook {
             Err(error) => tracing::error!(%error, "the ledger cannot be rebuilt from the rows"),
         }
         self.intents.clear();
+        self.rows = RowTally::default();
+        self.placed.clear();
+        for row in rows {
+            self.follow(None, Some(row));
+        }
+        self.settle();
     }
 
     fn committed(&mut self, change: &RowChange) {
@@ -378,6 +574,8 @@ impl LedgerBook for EngineBook {
             .as_ref()
             .map_or(Charge::ZERO, |entry| self.charge_of(entry));
         self.apply(change.sandbox_id, target, intent);
+        self.follow(change.before.as_deref(), change.after.as_deref());
+        self.settle();
     }
 
     fn as_any(&self) -> &dyn Any {

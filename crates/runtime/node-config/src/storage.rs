@@ -8,6 +8,9 @@ use serde::Deserialize;
 
 use crate::values::Check;
 
+/// The live mount providers a node may state to the cell.
+const PROVIDERS_MAX: usize = 32;
+
 /// One MiB.
 const MIB: u64 = 1_024 * 1_024;
 
@@ -53,6 +56,9 @@ impl MountsSettings {
     pub(crate) fn check(&self, check: &mut Check) {
         if let Some(dir) = &self.credentials_dir {
             check.absolute("mounts.credentials_dir", dir);
+        }
+        if self.providers.len() > PROVIDERS_MAX {
+            check.fail("mounts.providers", "a node has at most 32 providers");
         }
         for (name, provider) in &self.providers {
             let key = format!("mounts.providers.{name}");

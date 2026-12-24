@@ -45,17 +45,20 @@ fn each_node_s_channel_carries_its_own_admitted_token() {
 #[tokio::test]
 async fn a_replica_with_no_placement_names_no_attempt() {
     let why = NoPlacement
-        .place(PlaceRequest {
-            operation: agentrun_identity::OperationId::new_create(),
-            tenant: TenantId::parse("tenant01").unwrap(),
-            arrival: agentrun_scheduling::UnixMs(0),
-            not_after: agentrun_scheduling::UnixMs(1),
-            request: agentrun_scheduling::ResourceVector::new(),
-            meanings: Vec::new(),
-            constraints: agentrun_scheduling::PlacementConstraints::default(),
-            workload: Vec::new(),
-            warm_key: None,
-        })
+        .place(
+            PlaceRequest {
+                operation: agentrun_identity::OperationId::new_create(),
+                tenant: TenantId::parse("tenant01").unwrap(),
+                arrival: agentrun_scheduling::UnixMs(0),
+                not_after: agentrun_scheduling::UnixMs(1),
+                request: agentrun_scheduling::ResourceVector::new(),
+                meanings: Vec::new(),
+                constraints: agentrun_scheduling::PlacementConstraints::default(),
+                workload: Vec::new(),
+                kind: agentrun_cp_placement::engine::CreateKind::Create { stock: None },
+            },
+            std::time::Duration::from_secs(1),
+        )
         .await
         .unwrap_err();
     assert_eq!(
@@ -172,4 +175,37 @@ async fn a_stray_of_a_gone_incarnation_is_not_asked() {
         ),
         0
     );
+}
+
+/// Strays that wait are killed oldest first, by a bounded number of tasks, and past the bound
+/// the oldest is left to its TTL.
+#[test]
+fn strays_wait_in_order_and_are_bounded() {
+    let stray = || Stray {
+        node: key("nodea", 1),
+        operation: OperationId::new_create(),
+        sandbox: stray_sandbox(OperationId::new_create()),
+    };
+    let mut backlog = Backlog::default();
+    let mut filed = Vec::new();
+    for index in 0..STRAYS_WAITING {
+        let stray = stray();
+        filed.push(stray.operation);
+        let (start, left) = backlog.push(stray);
+        assert_eq!(start, index < KILLS_AT_ONCE);
+        assert!(left.is_none());
+    }
+    let last = stray();
+    filed.push(last.operation);
+    let (_, left) = backlog.push(last);
+    assert_eq!(left.unwrap().operation, filed[0]);
+    for operation in &filed[1..] {
+        assert_eq!(backlog.next().unwrap().operation, *operation);
+    }
+    // Each task ends once nothing waits, and the next stray starts one again.
+    for _ in 0..KILLS_AT_ONCE {
+        assert!(backlog.next().is_none());
+    }
+    assert_eq!(backlog.killing, 0);
+    assert!(backlog.push(stray()).0);
 }

@@ -29,8 +29,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_cp_placement::planner::{Start, TARGETS};
 use agentrun_error::PublicCode;
-use agentrun_identity::{ExecutionId, OperationId, SandboxId, SemanticDigest};
+use agentrun_identity::{ExecutionId, OperationId, SandboxId, SemanticDigest, TenantId};
 use agentrun_internal_api::models as internal;
 use axum::http::Method;
 
@@ -42,7 +43,7 @@ use crate::owner::Resolved;
 use crate::policy::TenantCaller;
 use crate::service::ApiService;
 use crate::store::encode;
-use crate::targets::{MemoryClass, RESTORE_TARGETS, RestorePlacement, Room, restore_targets};
+use crate::targets::{self, Memory, Restore, Room};
 
 /// How long a target may fail to hold a closure before the commit is refused.
 pub const HOLD_RETRY_WINDOW: Duration = Duration::from_secs(5);
@@ -170,6 +171,8 @@ struct Planned {
     caller: TenantCaller,
     source: Arc<NodeEntry>,
     target: Arc<NodeEntry>,
+    /// The start the target holds room for.
+    start: Start,
     record: Arc<internal::NodeSandboxRecord>,
     running: bool,
     on_timeout: internal::HandoffOnTimeout,
@@ -238,7 +241,26 @@ impl ApiService {
                 )));
             }
         };
-        let target = self.migration_target(&source, &record, request.target_node_id.as_deref());
+        let (target, unplaced) = match self.migration_target(
+            operation,
+            &source,
+            &record,
+            &caller.policy,
+            request.target_node_id.as_deref(),
+        ) {
+            Ok(target) => (
+                target,
+                (
+                    internal::MigrationReason::NoTarget,
+                    "no other node that a peer can read from has room for the sandbox".to_owned(),
+                ),
+            ),
+            // Its memory runs on no node of the tenant's kind.
+            Err(error) => (
+                None,
+                (internal::MigrationReason::Unmovable, error.to_string()),
+            ),
+        };
         let now = now_ms(self);
         let deadline = now.saturating_add(
             i64::try_from(settings.deadline_secs.saturating_mul(1_000)).unwrap_or(i64::MAX),
@@ -256,7 +278,7 @@ impl ApiService {
             requested_completion: internal::RequestedCompletion::MigrationSettled,
             coordinator_plan: Some(internal::CoordinatorPlan {
                 source_node: Some(key_of(&source)),
-                target_node: target.as_deref().map(key_of),
+                target_node: target.as_ref().map(|(target, _)| key_of(target)),
                 accepted_at: u64::try_from(now).unwrap_or(0),
                 migration_on_timeout: Some(on_timeout),
                 ..internal::CoordinatorPlan::default()
@@ -269,19 +291,15 @@ impl ApiService {
         if !fresh {
             return Ok(view_of(&created));
         }
-        let Some(target) = target else {
+        let Some((target, start)) = target else {
+            let (reason, message) = unplaced;
             let outcome = if running {
                 internal::HandoffOutcome::RunningOnSource
             } else {
                 internal::HandoffOutcome::PausedOnSource
             };
             let failed = self
-                .fail_migration(
-                    operation,
-                    internal::MigrationReason::NoTarget,
-                    Some(outcome),
-                    "no other node that a peer can read from has room for the sandbox",
-                )
+                .fail_migration(operation, reason, Some(outcome), &message)
                 .await?;
             return Ok(view_of(&failed));
         };
@@ -291,6 +309,7 @@ impl ApiService {
             caller,
             source,
             target,
+            start,
             record,
             running,
             on_timeout,
@@ -305,44 +324,49 @@ impl ApiService {
         Ok(view_of(&created))
     }
 
-    /// The node a sandbox of `record` moves to from `source`: the one the migrator `asked` for,
-    /// or the best of the nodes that can take it. Its closure moves between the two nodes'
-    /// peer endpoints, so neither may lack one.
+    /// The node a sandbox of `record` moves to from `source`, and the start it is asked room for:
+    /// the one the migrator `asked` for, or the best of the nodes that can take it. Its closure
+    /// moves between the two nodes' peer endpoints, so neither may lack one.
     fn migration_target(
         &self,
+        operation: OperationId,
         source: &NodeEntry,
         record: &internal::NodeSandboxRecord,
+        policy: &internal::TenantPolicy,
         asked: Option<&str>,
-    ) -> Option<Arc<NodeEntry>> {
-        source.peer.as_ref()?;
-        let view = self.nodes().view();
-        let mut others = view
-            .nodes()
-            .filter(|node| node.node_id != source.node_id && node.peer.is_some())
-            .cloned();
-        // A node the migrator names is asked whatever its facts say: its own ledger decides.
-        if let Some(asked) = asked {
-            return others.find(|node| node.node_id.as_str() == asked);
+    ) -> Result<Option<(Arc<NodeEntry>, Start)>> {
+        let virt = crate::policy::virt_of(policy);
+        let start = Restore {
+            operation,
+            room: Room::of(&record.resources),
+            virt,
+            template_ref: &record.template_ref,
+            mounts: record.mounts.as_deref().unwrap_or_default(),
+            rootfs: &policy.rootfs,
+            remote_memory: &policy.remote_memory,
+            memory: Some(Memory::of_guest(&record.cpu_template, Some(source))),
         }
-        restore_targets(
-            others,
-            &self.creator().placer().node_facts(),
-            &RestorePlacement {
-                source: None,
-                excluded: &[],
-                artifact: None,
-                room: Room::of(&record.resources),
-                class: Some(MemoryClass {
-                    cpu_template: &record.cpu_template,
-                    restore_format: source
-                        .restore_format
-                        .as_ref()
-                        .map(|(family, revision)| (family.as_str(), *revision)),
-                }),
-            },
-        )
-        .into_iter()
-        .next()
+        .start()?;
+        if source.peer.is_none() {
+            return Ok(None);
+        }
+        let (view, placer) = (self.nodes().view(), self.creator().placer().as_ref());
+        let other = |node: &NodeEntry| node.node_id != source.node_id && node.peer.is_some();
+        // A node the migrator names is asked whatever room its facts state: its own ledger
+        // decides. The tenant's kind of node is no question of room, and no node checks it.
+        let target = if let Some(asked) = asked {
+            let facts = placer.node_facts();
+            let named = view.nodes().find(|node| {
+                other(node)
+                    && node.node_id.as_str() == asked
+                    && targets::is_of_kind(node, &facts, virt)
+            });
+            named.cloned()
+        } else {
+            let targets = targets::targets(placer, &view, &start, other);
+            targets.into_iter().next()
+        };
+        Ok(target.map(|target| (target, start)))
     }
 
     /// The migration's task: the target holds room, then the source is sent its handoff.
@@ -363,6 +387,8 @@ impl ApiService {
             mounts: None,
             toolkit_images: None,
         };
+        let (placer, node) = (self.creator().placer(), targets::key_of(&p.target));
+        placer.start_sent(&p.start, &node);
         let held = self
             .client()
             .verb::<internal::NodeInboundHoldResult>(
@@ -373,6 +399,7 @@ impl ApiService {
                 NODE_CALL,
             )
             .await;
+        placer.start_answered(&p.start, &node, targets::said(&held));
         tracing::debug!(sandbox = %p.sandbox, target = %p.target.node_id, held = held.is_ok(), "a migration's target was asked to hold room");
         if let Err(error) = held {
             tracing::info!(sandbox = %p.sandbox, target = %p.target.node_id, %error, "a migration's target holds no room");
@@ -829,7 +856,7 @@ impl ApiService {
         &self,
         id: agentrun_identity::Uuid,
     ) -> Result<internal::MigrationView> {
-        for _ in 0..RESTORE_TARGETS {
+        for _ in 0..TARGETS {
             let view = self
                 .store()
                 .operation(id)
@@ -871,6 +898,7 @@ impl ApiService {
         &self,
         recovery: &internal::HandoffRecovery,
         spec: &internal::SandboxRestoreSpec,
+        tenant: TenantId,
     ) -> Option<Arc<NodeEntry>> {
         let mut excluded: Vec<agentrun_identity::Uuid> = recovery
             .attempts
@@ -878,22 +906,29 @@ impl ApiService {
             .map(|attempt| attempt.owner.instance_uid)
             .collect();
         excluded.push(recovery.source.instance_uid);
-        let artifact = agentrun_identity::ArtifactId::parse(&recovery.artifact_id).ok();
         let view = self.nodes().view();
-        restore_targets(
-            view.nodes().cloned(),
-            &self.creator().placer().node_facts(),
-            &RestorePlacement {
-                source: None,
-                excluded: &excluded,
-                artifact: artifact.as_ref(),
-                room: Room::of(&spec.resources),
-                class: Some(MemoryClass {
-                    cpu_template: &spec.cpu_template,
-                    restore_format: None,
-                }),
-            },
-        )
+        let source = view.incarnation(&recovery.source.node_id, &recovery.source.instance_uid);
+        let start = Restore {
+            operation: restore_attempt(
+                OperationId::from_uuid(recovery.migration_id),
+                recovery.attempts.len() as u64,
+            ),
+            room: Room::of(&spec.resources),
+            virt: self.creator().tenant_virt(tenant),
+            template_ref: &spec.template_ref,
+            mounts: spec.mounts.as_deref().unwrap_or_default(),
+            rootfs: &recovery.restore_plan.rootfs,
+            remote_memory: &recovery.restore_plan.remote_memory,
+            memory: Some(Memory {
+                image: agentrun_identity::ArtifactId::parse(&recovery.artifact_id).ok(),
+                ..Memory::of_guest(&spec.cpu_template, source.map(Arc::as_ref))
+            }),
+        }
+        .start()
+        .ok()?;
+        targets::targets(self.creator().placer().as_ref(), &view, &start, |node| {
+            !excluded.contains(&node.instance)
+        })
         .into_iter()
         .next()
     }
@@ -1006,7 +1041,7 @@ impl ApiService {
                 let next = if last {
                     entry_of(&recovery.source)
                 } else {
-                    self.next_candidate(recovery, &anchor.restore_spec)
+                    self.next_candidate(recovery, &anchor.restore_spec, sandbox.tenant())
                         .or_else(|| entry_of(&recovery.source))
                 };
                 let Some(next) = next.filter(|_| !spent) else {
@@ -1313,15 +1348,13 @@ impl ApiService {
         Ok(())
     }
 
-    /// The ready descriptor of a checkpoint the store holds, with the peers that hold it.
-    async fn ready_source(
+    /// The record of a checkpoint the store holds.
+    async fn checkpoint(
         &self,
         artifact_id: &str,
         sandbox: SandboxId,
-        peers: Option<&internal::PeerHeld>,
-    ) -> Result<internal::AuthorizedArtifactDescriptor> {
-        let artifact: internal::InternalArtifactRecord = self
-            .store()
+    ) -> Result<internal::InternalArtifactRecord> {
+        self.store()
             .find(&format!(
                 "/internal/v1/artifacts/{artifact_id}?reader={}",
                 sandbox.tenant()
@@ -1332,7 +1365,17 @@ impl ApiService {
                     PublicCode::ArtifactUnavailable,
                     "the checkpoint is not held by the cell",
                 )
-            })?;
+            })
+    }
+
+    /// The ready descriptor of a checkpoint the store holds, with the peers that hold it.
+    async fn ready_source(
+        &self,
+        artifact_id: &str,
+        sandbox: SandboxId,
+        peers: Option<&internal::PeerHeld>,
+    ) -> Result<internal::AuthorizedArtifactDescriptor> {
+        let artifact = self.checkpoint(artifact_id, sandbox).await?;
         // A checkpoint its peers hold reads as sealed; with a durable location it restores as
         // a ready one does.
         let mut readable = artifact.clone();
@@ -1400,40 +1443,43 @@ impl ApiService {
             .network_authority(caller.tenant, policy)
             .await?;
         let view = self.nodes().view();
-        let artifact = agentrun_identity::ArtifactId::parse(&replica.artifact_id).ok();
-        let placement = RestorePlacement {
-            source: None,
-            excluded: &[active.owner.instance_uid],
-            artifact: artifact.as_ref(),
-            room: Room::of(&active.restore_spec.resources),
-            class: (replica.resume_mode == internal::ResumeMode::MemoryRestore).then_some(
-                MemoryClass {
-                    cpu_template: &active.restore_spec.cpu_template,
-                    restore_format: None,
-                },
-            ),
-        };
-        let facts = self.creator().placer().node_facts();
-        let elsewhere = view
-            .nodes()
-            .filter(|node| node.node_id.as_str() != active.owner.node_id)
-            .cloned();
-        let mut targets = restore_targets(elsewhere, &facts, &placement);
-        if targets.is_empty() {
-            // The lost node itself, back under another incarnation, takes it where no other can.
-            targets = restore_targets(view.nodes().cloned(), &facts, &placement);
-        }
-        if targets.is_empty() {
-            return Err(ApiError::refused(
-                PublicCode::CapacityUnavailable,
-                "no admitted node can restore the sandbox",
-            ));
-        }
         let request_operation = OperationId::mutation(
             caller.tenant,
             "recover",
             &format!("{}:{}", sandbox, replica.artifact_id),
         );
+        let virt = crate::policy::virt_of(policy);
+        let memory = if replica.resume_mode == internal::ResumeMode::MemoryRestore {
+            let record = self.checkpoint(&replica.artifact_id, sandbox).await?;
+            let cpu_template = &active.restore_spec.cpu_template;
+            Some(Memory::of_checkpoint(cpu_template, &record))
+        } else {
+            None
+        };
+        let start = Restore {
+            operation: request_operation,
+            room: Room::of(&active.restore_spec.resources),
+            virt,
+            template_ref: &active.restore_spec.template_ref,
+            mounts: active.restore_spec.mounts.as_deref().unwrap_or_default(),
+            rootfs: &policy.rootfs,
+            remote_memory: &policy.remote_memory,
+            memory,
+        }
+        .start()?;
+        let placer = self.creator().placer().as_ref();
+        let mut targets = targets::targets(placer, &view, &start, |node| {
+            node.node_id.as_str() != active.owner.node_id
+        });
+        if targets.is_empty() {
+            // The lost node itself, back under another incarnation, takes it where no other can.
+            targets = targets::targets(placer, &view, &start, |node| {
+                node.instance != active.owner.instance_uid
+            });
+        }
+        if targets.is_empty() {
+            return Err(targets::no_target(&placer.node_facts(), virt));
+        }
         let digest = SemanticDigest::of_bytes(request_operation.to_string().as_bytes()).to_string();
         let mut tenancy: u64 = active.tenancy.parse().unwrap_or(0);
         let mut expect_artifact = replica.artifact_id.clone();
@@ -1465,6 +1511,8 @@ impl ApiService {
                 )
                 .await?;
             let source = self.ready_source(&expect_artifact, sandbox, None).await?;
+            let node = targets::key_of(&target);
+            placer.start_sent(&start, &node);
             let restore = internal::NodeRestoreRequest {
                 restart_application: None,
                 request_id: OperationId::new_create().uuid(),
@@ -1500,6 +1548,7 @@ impl ApiService {
                     nodes::VM_WORK,
                 )
                 .await;
+            placer.start_answered(&start, &node, targets::said(&answered));
             match answered {
                 Ok(_) => {
                     let confirm = internal::AnchorCommand::ConfirmAnchorCommand(

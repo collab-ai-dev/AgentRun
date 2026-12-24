@@ -51,6 +51,13 @@ impl<V: Clone + PartialEq> Dictionary<V> {
         }
     }
 
+    /// Makes room for `more` bindings and no other: a stream binds most of its ordinals at once,
+    /// in its opening report, and keeps them for as long as it lives.
+    pub fn expect(&mut self, more: usize) {
+        let more = more.min((self.capacity as usize).saturating_sub(self.bound.len()));
+        self.bound.reserve_exact(more);
+    }
+
     /// Binds `ordinal` to `value`; binding the same value again changes nothing.
     pub fn bind(&mut self, ordinal: u32, value: V) -> Result<()> {
         if ordinal >= self.capacity {
