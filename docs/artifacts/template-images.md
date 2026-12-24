@@ -223,12 +223,20 @@ The encode:
 
 Child confinement, in order:
 
-1. If running as root: `setgroups([])`, then `setresgid(g,g,g)`, then `setresuid(u,u,u)`, where (u, g) is the passwd entry of `nobody`, else 65534/65534.
+1. It opens the cut (the deltas' headers, which the host wrote, are read here), the version's images and its two output files. No byte of the
+guest's or of an image is read yet.
 
-2. `PR_SET_NO_NEW_PRIVS`.
+2. Hard and soft limits: `RLIMIT_DATA` 1 GiB, `RLIMIT_NOFILE` 32, `RLIMIT_CORE` 0.
 
-3. Hard and soft limits: `RLIMIT_DATA` 2 GiB, `RLIMIT_NOFILE` 32 (every descriptor is opened before confining), `RLIMIT_CORE` 0.
+3. It enters the node's empty network namespace, then `setgroups([])`, `setresgid(g,g,g)` and `setresuid(u,u,u)`, where (u, g) is the passwd
+entry of `agentrun-build`, an account of the product that owns nothing and that no other program of the host runs as.
 
-4. Only then is a guest byte read.
+4. `PR_SET_NO_NEW_PRIVS`, then `RLIMIT_NPROC` 0: nothing of the child outlives it.
 
-Output goes to stdout (tar). A summary or the reason for failure goes to stderr. A non-zero exit fails the publication, whatever the reader made of the stream.
+5. Only then is a guest byte read.
+
+A step that fails ends the child. The command line names the namespace and the account, or says `--unconfined`: a child told neither refuses to
+start. Only a node of the simulated backend, which runs no guest, says `--unconfined`; any other refuses to start where the host has no
+account `agentrun-build`.
+
+The two tar streams go to the files it made; a one-line report goes to stdout and the reason for a failure to stderr. A non-zero exit fails the publication, whatever the reader made of the stream.

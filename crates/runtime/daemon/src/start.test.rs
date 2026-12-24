@@ -3,7 +3,9 @@
 use std::os::unix::net::UnixDatagram;
 use std::time::Duration;
 
-use super::{Progress, Step, not_composed, position, step};
+use agentrun_node_config::Choice;
+
+use super::{LANDLOCK, Progress, Step, not_composed, position, refuse_unrestricted, step};
 use crate::systemd::{Manager, Notifier, NotifyAddress};
 
 const ORDER: &[Step] = &[step("first"), not_composed("second"), step("third")];
@@ -73,6 +75,26 @@ fn entered(source: &'static str) -> Vec<&'static str> {
         .skip(1)
         .filter_map(|rest| rest.split_once("\")").map(|(does, _)| does))
         .collect()
+}
+
+#[test]
+fn a_process_that_must_be_restricted_and_cannot_be_does_not_start() {
+    for process in ["network process", "remote process", "egress workers"] {
+        let refused = refuse_unrestricted(process, Choice::On).unwrap_err();
+        assert!(refused.to_string().contains(process), "{refused}");
+        for choice in [Choice::Auto, Choice::Off] {
+            refuse_unrestricted(process, choice).unwrap();
+        }
+    }
+    // Each of them says in its order that it is not held.
+    for order in [
+        crate::net::START_ORDER,
+        crate::egress::START_ORDER,
+        crate::remote::START_ORDER,
+    ] {
+        let step = order[position(order, LANDLOCK).unwrap()];
+        assert!(step.restricts && !step.composed);
+    }
 }
 
 #[test]

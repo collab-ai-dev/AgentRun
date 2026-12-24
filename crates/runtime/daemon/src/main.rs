@@ -133,13 +133,14 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
             operation,
             out,
             work,
+            source,
             owner,
             max_image_bytes,
             confinement,
         } => {
             children::confine(&confinement)?;
             let report = children::toolkit_build(
-                &mut std::io::stdin().lock(),
+                &mut children::tar_of(std::io::stdin().lock(), &source)?,
                 operation,
                 &out,
                 &work,
@@ -154,8 +155,9 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
             direct_out,
             confinement,
         } => {
+            let files = children::open_encode(&plan, &out, &direct_out)?;
             children::confine(&confinement)?;
-            let report = children::layer_encode(&plan, &out, &direct_out)?;
+            let report = children::layer_encode(files)?;
             print_report(&report)
         }
         Command::WarmUp {

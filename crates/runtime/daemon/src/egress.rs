@@ -27,7 +27,7 @@ use snafu::IntoError as _;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{DaemonError, Result};
-use crate::start::{Progress, RunMode, Step, not_composed, step};
+use crate::start::{LANDLOCK, Progress, RunMode, Step, not_restricted, refuse_unrestricted, step};
 use crate::systemd::{Manager, without_inherited};
 
 /// An egress worker's start order.
@@ -35,7 +35,7 @@ pub const START_ORDER: &[Step] = &[
     step("read the version's settings"),
     step("read the address denials"),
     step("open the audit file"),
-    not_composed("restrict the process with Landlock"),
+    not_restricted(LANDLOCK),
     step("bind the management socket"),
     step("send READY=1"),
     step("serve the management connection"),
@@ -717,6 +717,7 @@ pub fn first_group(
     launcher: Arc<dyn agentrun_node::egress::WorkerLauncher>,
 ) -> Result<(agentrun_node::egress::EgressSupervisor, FirstGroup)> {
     let began = Instant::now();
+    refuse_unrestricted("egress workers", configuration.node.landlock)?;
     let supervisor = new_supervisor(configuration, launcher);
     let taken = supervisor.recover();
     let not_retained = match retain(configuration, source) {

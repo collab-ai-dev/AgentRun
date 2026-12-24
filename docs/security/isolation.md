@@ -82,12 +82,14 @@ revoke the old ceiling's policy version, which closes every running binding of i
 | Process | Account | Privilege |
 |---|---|---|
 | Control | root | Builds slots and the policy table; spawns VMMs; `NoNewPrivileges` and a `CapabilityBoundingSet` of what it uses (every VMM inherits that bound); no Landlock (it mounts slot namespaces and reaches VMMs an earlier process started) |
-| Remote | root | `NoNewPrivileges`, a bounding set; a Landlock ruleset where `node.landlock` allows (not where it serves pagers through `userfaultfd` or an origin runs a credential process) |
-| Network | `agentrun-net` | `CAP_NET_BIND_SERVICE`, `CAP_DAC_OVERRIDE`; `NoNewPrivileges`; `@system-service` system-call filter, with the three Landlock calls named beside it ([operations/units-and-manifests.md](../operations/units-and-manifests.md#node-units)); no namespace creation; a Landlock ruleset |
-| Egress workers | `agentrun-net`, transient units | `CAP_NET_RAW`, `CAP_SYS_ADMIN`, `CAP_NET_BIND_SERVICE`; `NoNewPrivileges`; network namespaces only; a Landlock ruleset |
+| Remote | root | `NoNewPrivileges`, a bounding set; no Landlock ruleset |
+| Network | `agentrun-net` | `CAP_NET_BIND_SERVICE`, `CAP_DAC_OVERRIDE`; `NoNewPrivileges`; `@system-service` system-call filter, with the three Landlock calls named beside it ([operations/units-and-manifests.md](../operations/units-and-manifests.md#node-units)); no namespace creation; no Landlock ruleset |
+| Egress workers | `agentrun-net`, transient units | `CAP_NET_RAW`, `CAP_SYS_ADMIN`, `CAP_NET_BIND_SERVICE`; `NoNewPrivileges`; network namespaces only; no Landlock ruleset |
 | Public ingress | `agentrun-ingress` | No capability; `NoNewPrivileges`; read-only configuration |
 
-A process restricts itself with Landlock while it has one thread, so every later thread is held; a rule names a file's directory where a rotation replaces the file. Each drill
+The network process, the egress workers and the remote process do not restrict themselves yet: what holds them is their account, their
+unit and its bounding set, and each says so in its log at every start. `node.landlock = "on"` asks that they run under a ruleset or not
+at all, so they refuse to start under it; `auto` and `off` start them without one. Each drill
 starts the control and remote processes under exactly their unit's bounding set, so a capability a process uses and its unit drops fails a drill.
 
 ## Safe path resolution

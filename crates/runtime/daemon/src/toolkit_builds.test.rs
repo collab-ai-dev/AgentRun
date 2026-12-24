@@ -25,21 +25,6 @@ fn only_allowed_hosts_and_reachable_addresses_are_fetched() {
     }
 }
 
-fn entries(tar: &[u8]) -> Vec<(String, Vec<u8>)> {
-    let mut archive = tar::Archive::new(tar);
-    archive
-        .entries()
-        .unwrap()
-        .map(|entry| {
-            let mut entry = entry.unwrap();
-            let name = entry.path().unwrap().display().to_string();
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
-            (name, bytes)
-        })
-        .collect()
-}
-
 fn one_tar(name: &str, data: &[u8]) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
     let mut header = tar::Header::new_gnu();
@@ -51,30 +36,33 @@ fn one_tar(name: &str, data: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn each_format_becomes_one_tar_stream() {
+fn a_source_goes_to_the_child_as_it_was_fetched_with_what_it_is() {
     use internal::NodeToolkitFormat as F;
-    let tar = one_tar("bin/tool", b"#!/bin/sh\n");
-    assert_eq!(tar_of(tar.clone(), F::Tar, true, "x").unwrap(), tar);
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    gz.write_all(&tar).unwrap();
-    let gz = gz.finish().unwrap();
-    assert_eq!(
-        entries(&tar_of(gz.clone(), F::TarGz, true, "x").unwrap()),
-        vec![("bin/tool".to_owned(), b"#!/bin/sh\n".to_vec())]
-    );
-    // An archive not extracted, and a file, are one entry named by the URL.
-    assert_eq!(
-        entries(&tar_of(gz.clone(), F::TarGz, false, "kit.tar.gz").unwrap()),
-        vec![("kit.tar.gz".to_owned(), gz)]
-    );
-    assert_eq!(
-        entries(&tar_of(b"data".to_vec(), F::File, true, "tool").unwrap()),
-        vec![("tool".to_owned(), b"data".to_vec())]
-    );
-    assert!(
-        tar_of(Vec::new(), F::Zip, true, "x").is_err(),
-        "an empty zip archive"
-    );
+    let form = |format, extract| {
+        let mut asked = request("https://tools.example/kit.tar.gz");
+        (asked.format, asked.extract) = (format, extract);
+        source_form(&asked, "kit.tar.gz")
+    };
+    assert_eq!(form(F::Tar, true), SourceForm::Tar);
+    assert_eq!(form(F::TarGz, true), SourceForm::TarGz);
+    assert_eq!(form(F::Zip, true), SourceForm::Zip);
+    // The listing made a tar stream already.
+    assert_eq!(form(F::Directory, true), SourceForm::Tar);
+    // An archive not extracted, and a file, are one file named by the URL.
+    for (format, extract) in [(F::File, true), (F::TarGz, false), (F::Zip, false)] {
+        assert_eq!(
+            form(format, extract),
+            SourceForm::File("kit.tar.gz".to_owned())
+        );
+    }
+    // This process unpacks nothing.
+    let source = include_str!("toolkit_builds.rs");
+    for reader in ["GzDecoder", "tar_of_zip", "tar::Archive"] {
+        assert!(
+            !source.contains(reader),
+            "the control process names {reader}"
+        );
+    }
 }
 
 struct Fixed(Vec<u8>);
@@ -108,6 +96,16 @@ fn request(url: &str) -> internal::NodeToolkitBuildRequest {
 /// A child that copies its standard input to `--out` and reports it as the image. As the real
 /// child does, it spills into `--work` and makes no directory: a work directory that does not
 /// exist fails it.
+fn child(dir: &Path) -> ChildCommand {
+    ChildCommand {
+        program: fake_child(dir),
+        confinement: Confinement {
+            held: None,
+            heap_mib: 512,
+        },
+    }
+}
+
 fn fake_child(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
     let script = dir.join("agentrund");
@@ -145,10 +143,7 @@ fn a_build_runs_the_child_over_the_stream_and_keeps_the_image() {
     let source = one_tar("bin/tool", b"#!/bin/sh\n");
     let builder = DaemonToolkitBuilder {
         fetch: Arc::new(Fixed(source.clone())),
-        child: ChildCommand {
-            program: fake_child(dir.path()),
-            confinement: Vec::new(),
-        },
+        child: child(dir.path()),
         toolkits: toolkits.clone(),
         store: None,
     };
@@ -194,10 +189,7 @@ fn a_build_makes_the_spill_directory_its_child_writes_in() {
     std::fs::create_dir_all(&toolkits).unwrap();
     let builder = DaemonToolkitBuilder {
         fetch: Arc::new(Fixed(one_tar("bin/tool", b"#!/bin/sh\n"))),
-        child: ChildCommand {
-            program: fake_child(dir.path()),
-            confinement: Vec::new(),
-        },
+        child: child(dir.path()),
         toolkits,
         store: None,
     };
@@ -295,16 +287,18 @@ fn a_listed_prefix_becomes_one_tar_stream_of_files_0644_within_its_bounds() {
 }
 
 #[test]
-fn a_directory_build_takes_the_listed_stream_as_it_is() {
-    let stream = one_tar("bin/run.sh", b"echo hi\n");
-    assert_eq!(
-        tar_of(
-            stream.clone(),
-            internal::NodeToolkitFormat::Directory,
-            true,
-            "x"
-        )
-        .unwrap(),
-        stream
-    );
+fn an_image_that_is_not_a_file_of_its_own_is_not_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = child(dir.path());
+    let secret = dir.path().join("secret");
+    std::fs::write(&secret, b"key").unwrap();
+    let image = dir.path().join("image");
+    std::os::unix::fs::symlink(&secret, &image).unwrap();
+    assert!(child.take(&image).is_err(), "a link");
+    std::fs::remove_file(&image).unwrap();
+    std::fs::hard_link(&secret, &image).unwrap();
+    assert!(child.take(&image).is_err(), "another name of a file");
+    std::fs::remove_file(&secret).unwrap();
+    child.take(&image).unwrap();
+    assert!(child.take(dir.path()).is_err(), "a directory");
 }

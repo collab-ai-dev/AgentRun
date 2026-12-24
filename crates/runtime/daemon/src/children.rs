@@ -2,11 +2,12 @@
 //! `toolkit-build` (a tenant's source as a toolkit image) and `layer-encode` (a sandbox's disk
 //! cut as a layer's tar stream).
 //!
-//! Each child confines itself before it reads its input: it gives up new privileges, bounds its
-//! heap, and on Linux enters the node's empty network namespace and an unprivileged account
-//! where its flags name them. It holds no key and dials nothing. It prints one JSON line of what
-//! it made on standard output and exits zero, or exits non-zero, which fails the work whatever
-//! it wrote.
+//! Each child opens what it needs, confines itself and only then reads a byte that a tenant or a
+//! guest wrote: it enters the node's empty network namespace, becomes the account
+//! [`BUILD_ACCOUNT`], which owns nothing on the host, and gives up new privileges, new processes
+//! and all but a bounded heap and a few descriptors. A step that fails ends the child. It holds no
+//! key and dials nothing. It prints one JSON line of what it made on standard output and exits
+//! zero, or exits non-zero, which fails the work whatever it wrote.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -15,69 +16,99 @@ use agentrun_identity::Uuid;
 use agentrun_image_builder::{ToolkitBounds, ToolkitImage, ToolkitOwner};
 use serde::{Deserialize, Serialize};
 
-use crate::command::Confinement;
+use crate::command::{Confinement, Held, SourceForm};
 use crate::error::{DaemonError, Result};
+use crate::toolkit_builds::MAX_SOURCE_BYTES;
 
-/// The heap a child keeps where its flags name no bound.
-const DEFAULT_HEAP_MIB: u64 = 1024;
+/// The account the children run as. No other program of the host runs under it.
+pub const BUILD_ACCOUNT: &str = "agentrun-build";
+
+/// The descriptors a child may have open. It opens its inputs before it is confined; a toolkit
+/// build makes three files after.
+const DESCRIPTORS: u64 = 32;
+
+/// The user and the group of [`BUILD_ACCOUNT`] in an `/etc/passwd` text; refused where the host
+/// has no such account.
+pub fn build_account(passwd: &str) -> Result<(u32, u32)> {
+    passwd
+        .lines()
+        .map(|line| line.split(':').collect::<Vec<_>>())
+        .find(|fields| fields.first() == Some(&BUILD_ACCOUNT))
+        .and_then(|fields| Some((fields.get(2)?.parse().ok()?, fields.get(3)?.parse().ok()?)))
+        .ok_or_else(|| {
+            DaemonError::refused(format!(
+                "the host has no account {BUILD_ACCOUNT}: install the sysusers file"
+            ))
+        })
+}
+
+fn bound(what: &str, resource: rustix::process::Resource, limit: u64) -> Result<()> {
+    rustix::process::setrlimit(
+        resource,
+        rustix::process::Rlimit {
+            current: Some(limit),
+            maximum: Some(limit),
+        },
+    )
+    .map_err(|error| DaemonError::refused(format!("bound the child's {what}: {error}")))
+}
 
 /// Confines the calling process as `confinement` names. It must run while the process has one
 /// thread: the identity and namespace calls change the calling thread.
 pub fn confine(confinement: &Confinement) -> Result<()> {
-    let heap = confinement
-        .heap_mib
-        .unwrap_or(DEFAULT_HEAP_MIB)
-        .saturating_mul(1 << 20);
-    rustix::process::setrlimit(
-        rustix::process::Resource::Data,
-        rustix::process::Rlimit {
-            current: Some(heap),
-            maximum: Some(heap),
-        },
-    )
-    .map_err(|error| DaemonError::refused(format!("the heap bound: {error}")))?;
-    confine_os(confinement)
+    use rustix::process::Resource;
+    // macOS takes no bound of the heap; only a development node runs there.
+    #[cfg(target_os = "linux")]
+    bound(
+        "heap",
+        Resource::Data,
+        confinement.heap_mib.saturating_mul(1 << 20),
+    )?;
+    bound("descriptors", Resource::Nofile, DESCRIPTORS)?;
+    bound("core file", Resource::Core, 0)?;
+    match &confinement.held {
+        Some(held) => hold(held),
+        None => Ok(()),
+    }
 }
 
+/// Enters the namespace and the account of `held` and gives up what would lead out of them.
 #[cfg(target_os = "linux")]
-fn confine_os(confinement: &Confinement) -> Result<()> {
+fn hold(held: &Held) -> Result<()> {
     use rustix::thread::{
-        LinkNameSpaceType, move_into_link_name_space, set_no_new_privs, set_thread_groups,
-        set_thread_res_gid, set_thread_res_uid,
+        Gid, LinkNameSpaceType, Uid, move_into_link_name_space, set_no_new_privs,
+        set_thread_groups, set_thread_res_gid, set_thread_res_uid,
     };
-    if let Some(netns) = &confinement.netns {
-        let file = std::fs::File::open(netns).map_err(|error| {
-            DaemonError::refused(format!(
-                "the network namespace {}: {error}",
-                netns.display()
-            ))
-        })?;
-        move_into_link_name_space(
-            std::os::fd::AsFd::as_fd(&file),
-            Some(LinkNameSpaceType::Network),
-        )
-        .map_err(|error| DaemonError::refused(format!("enter the network namespace: {error}")))?;
-    }
-    if let Some((uid, gid)) = confinement.user {
-        let gid = rustix::thread::Gid::from_raw(gid);
-        let uid = rustix::thread::Uid::from_raw(uid);
-        set_thread_groups(&[])
-            .and_then(|()| set_thread_res_gid(gid, gid, gid))
-            .and_then(|()| set_thread_res_uid(uid, uid, uid))
-            .map_err(|error| DaemonError::refused(format!("give up root: {error}")))?;
-    }
+    let Held { netns, user } = held;
+    let file = std::fs::File::open(netns).map_err(|error| {
+        DaemonError::refused(format!(
+            "the network namespace {}: {error}",
+            netns.display()
+        ))
+    })?;
+    move_into_link_name_space(
+        std::os::fd::AsFd::as_fd(&file),
+        Some(LinkNameSpaceType::Network),
+    )
+    .map_err(|error| DaemonError::refused(format!("enter the network namespace: {error}")))?;
+    drop(file);
+    let (uid, gid) = (Uid::from_raw(user.0), Gid::from_raw(user.1));
+    set_thread_groups(&[])
+        .and_then(|()| set_thread_res_gid(gid, gid, gid))
+        .and_then(|()| set_thread_res_uid(uid, uid, uid))
+        .map_err(|error| DaemonError::refused(format!("give up root: {error}")))?;
     set_no_new_privs(true)
-        .map_err(|error| DaemonError::refused(format!("give up new privileges: {error}")))
+        .map_err(|error| DaemonError::refused(format!("give up new privileges: {error}")))?;
+    // Nothing of the child outlives it: its caller reads what it made once it has ended.
+    bound("processes", rustix::process::Resource::Nproc, 0)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn confine_os(confinement: &Confinement) -> Result<()> {
-    if confinement.netns.is_some() || confinement.user.is_some() {
-        return Err(DaemonError::refused(
-            "a network namespace or an account is unsupported on this host",
-        ));
-    }
-    Ok(())
+fn hold(held: &Held) -> Result<()> {
+    Err(DaemonError::refused(format!(
+        "this host cannot hold a child to the network namespace {} and an account",
+        held.netns.display()
+    )))
 }
 
 /// What `toolkit-build` prints.
@@ -87,6 +118,50 @@ pub struct ToolkitReport {
     pub digest: String,
     /// Its size in bytes.
     pub size_bytes: u64,
+}
+
+/// The tar stream of a source of `form`: a tar as it is, a gzipped one or a zip archive unpacked,
+/// a file as the one entry of its name, mode 0644. An archive unpacks to at most four times the
+/// bytes a source is fetched to.
+pub fn tar_of<'a>(mut source: impl Read + 'a, form: &SourceForm) -> Result<Box<dyn Read + 'a>> {
+    const UNPACKED: u64 = MAX_SOURCE_BYTES * 4;
+    let refused = |error: String| DaemonError::refused(format!("the source: {error}"));
+    let mut whole = || {
+        let mut bytes = Vec::new();
+        let read = source
+            .by_ref()
+            .take(MAX_SOURCE_BYTES + 1)
+            .read_to_end(&mut bytes);
+        read.map_err(|error| refused(error.to_string()))?;
+        if bytes.len() as u64 > MAX_SOURCE_BYTES {
+            return Err(refused(format!("more than {MAX_SOURCE_BYTES} bytes")));
+        }
+        Ok(bytes)
+    };
+    match form {
+        SourceForm::Tar => Ok(Box::new(source)),
+        SourceForm::TarGz => Ok(Box::new(
+            flate2::read::GzDecoder::new(source).take(UNPACKED),
+        )),
+        SourceForm::Zip => {
+            let tar = crate::toolkit_zip::tar_of_zip(&whole()?, UNPACKED).map_err(refused)?;
+            Ok(Box::new(std::io::Cursor::new(tar)))
+        }
+        SourceForm::File(name) => {
+            let bytes = whole()?;
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_cksum();
+            let mut builder = tar::Builder::new(Vec::new());
+            let tar = builder
+                .append_data(&mut header, name, bytes.as_slice())
+                .and_then(|()| builder.into_inner())
+                .map_err(|error| refused(error.to_string()))?;
+            Ok(Box::new(std::io::Cursor::new(tar)))
+        }
+    }
 }
 
 /// Builds a toolkit image at `out` from the source's tar stream on `source`.
@@ -207,9 +282,19 @@ impl agentrun_layer_codec::ByteSource for CutSource {
     }
 }
 
-/// Encodes the cut a plan names as a layer's tar stream at `out` and its direct subtrees'
-/// stream at `direct_out`, both new files.
-pub fn layer_encode(plan: &Path, out: &Path, direct_out: &Path) -> Result<EncodeReport> {
+/// The files of an encode, open: the cut under its host-written headers, the version's layers and
+/// the two streams to write. None of the guest's or an image's bytes has been read.
+#[derive(Debug)]
+pub struct EncodeFiles {
+    cut: CutSource,
+    layers: Vec<agentrun_image_builder::erofs::FileSource>,
+    max_entries: Option<u64>,
+    layer: std::fs::File,
+    direct: std::fs::File,
+}
+
+/// Opens what the plan at `plan` names, and makes `out` and `direct_out`, both new files.
+pub fn open_encode(plan: &Path, out: &Path, direct_out: &Path) -> Result<EncodeFiles> {
     let text = std::fs::read(plan)
         .map_err(|error| DaemonError::refused(format!("the plan {}: {error}", plan.display())))?;
     let plan: EncodePlan = serde_json::from_slice(&text)
@@ -234,37 +319,50 @@ pub fn layer_encode(plan: &Path, out: &Path, direct_out: &Path) -> Result<Encode
             (None, size)
         }
     };
-    let disk = agentrun_image_builder::Ext4Reader::open(CutSource { chain, base, size })
-        .map_err(|error| DaemonError::refused(format!("the disk: {error}")))?;
     let layers = plan
         .layers
         .iter()
-        .map(|path| {
-            agentrun_image_builder::erofs::FileSource::open(path)
-                .and_then(agentrun_image_builder::erofs::ErofsImage::open)
-        })
+        .map(|path| agentrun_image_builder::erofs::FileSource::open(path))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|error| DaemonError::refused(format!("the version's layers: {error}")))?;
-    let mut encode = agentrun_image_builder::SandboxLayer::default();
-    if let Some(entries) = plan.max_entries {
-        encode.bounds.entries = encode.bounds.entries.min(entries);
-    }
     let create = |path: &Path| {
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)
-            .map(|file| std::io::BufWriter::with_capacity(1 << 20, file))
             .map_err(|error| DaemonError::refused(format!("{}: {error}", path.display())))
     };
-    let mut layer = create(out)?;
-    let mut direct = create(direct_out)?;
+    Ok(EncodeFiles {
+        cut: CutSource { chain, base, size },
+        layers,
+        max_entries: plan.max_entries,
+        layer: create(out)?,
+        direct: create(direct_out)?,
+    })
+}
+
+/// Encodes the cut as a layer's tar stream and its direct subtrees' stream.
+pub fn layer_encode(files: EncodeFiles) -> Result<EncodeReport> {
+    let disk = agentrun_image_builder::Ext4Reader::open(files.cut)
+        .map_err(|error| DaemonError::refused(format!("the disk: {error}")))?;
+    let layers = files
+        .layers
+        .into_iter()
+        .map(agentrun_image_builder::erofs::ErofsImage::open)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| DaemonError::refused(format!("the version's layers: {error}")))?;
+    let mut encode = agentrun_image_builder::SandboxLayer::default();
+    if let Some(entries) = files.max_entries {
+        encode.bounds.entries = encode.bounds.entries.min(entries);
+    }
+    let mut layer = std::io::BufWriter::with_capacity(1 << 20, files.layer);
+    let mut direct = std::io::BufWriter::with_capacity(1 << 20, files.direct);
     let stats = encode
         .encode(&disk, &layers, &mut layer, &mut direct)
         .map_err(|error| DaemonError::refused(format!("the encode: {error}")))?;
-    for (sink, path) in [(&mut layer, out), (&mut direct, direct_out)] {
+    for sink in [&mut layer, &mut direct] {
         std::io::Write::flush(sink)
-            .map_err(|error| DaemonError::refused(format!("{}: {error}", path.display())))?;
+            .map_err(|error| DaemonError::refused(format!("write a stream: {error}")))?;
     }
     Ok(EncodeReport {
         layer_entries: stats.layer_entries,

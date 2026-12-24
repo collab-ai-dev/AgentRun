@@ -1,18 +1,18 @@
 //! The control process's toolkit builder: the source fetched into memory (at most
 //! [`MAX_SOURCE_BYTES`]) from a host the build's allow list names, through a resolution that
 //! answers no denied address and with no redirect followed, an S3 request signed with SigV4
-//! where the source carries a key; the fetched bytes made one tar stream by the source's format;
-//! `agentrund toolkit-build` run over it as a confined child with no key; the image checked
-//! against its bound and its digest, kept under the artifact root's `toolkits/` and stored in the
-//! durable origin as a new physical copy through the remote process.
+//! where the source carries a key; `agentrund toolkit-build` run over the bytes as they were
+//! fetched, as a confined child with no key; the image checked against its bound and its digest,
+//! kept under the artifact root's `toolkits/` and stored in the durable origin as a new physical
+//! copy through the remote process.
 //!
-//! A `zip` source is read through its central directory into the tar stream. A source of the
+//! This process opens no archive: the child does. A source of the
 //! `directory` format is an S3 prefix (`s3://<bucket>/<prefix>` at its endpoint): it is listed
 //! page by page with ListObjectsV2, each request signed with SigV4 where the source carries a key,
 //! its sizes checked against the bounds before any object is read, and each object written into
 //! the tar stream as a file of mode 0644 at its key below the prefix.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,6 +24,8 @@ use agentrun_internal_api::models as internal;
 use agentrun_node::subsystems::RemoteChannel;
 use agentrun_node_api::toolkits::{BuiltToolkit, ToolkitBuilder};
 use sha2::Digest as _;
+
+use crate::command::{Confinement, SourceForm};
 
 /// The most bytes a source is fetched to.
 pub const MAX_SOURCE_BYTES: u64 = 64 << 20;
@@ -174,55 +176,64 @@ pub fn address_allowed(address: IpAddr) -> bool {
     }
 }
 
-/// The source's bytes as one tar stream, by its format: a tar as it is, a gzipped tar or a zip
-/// archive unpacked, a file (or an archive not extracted) as the one entry `name`, mode 0644.
-pub fn tar_of(
-    bytes: Vec<u8>,
-    format: internal::NodeToolkitFormat,
-    extract: bool,
-    name: &str,
-) -> Result<Vec<u8>, String> {
+/// What the fetched bytes of `request` are, for the child that reads them. A source kept as it is
+/// has the name `name`; a `directory` source was made a tar stream as it was fetched.
+pub fn source_form(request: &internal::NodeToolkitBuildRequest, name: &str) -> SourceForm {
     use internal::NodeToolkitFormat as F;
-    let one_file = |bytes: Vec<u8>| -> Result<Vec<u8>, String> {
-        let mut builder = tar::Builder::new(Vec::new());
-        let mut header = tar::Header::new_gnu();
-        header.set_size(bytes.len() as u64);
-        header.set_mode(0o644);
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, name, bytes.as_slice())
-            .map_err(|error| format!("the source's entry: {error}"))?;
-        builder
-            .into_inner()
-            .map_err(|error| format!("the source's stream: {error}"))
-    };
-    match (format, extract) {
-        (F::File, _) | (F::Tar | F::TarGz | F::Zip, false) => one_file(bytes),
-        (F::Tar, true) => Ok(bytes),
-        (F::TarGz, true) => {
-            let mut out = Vec::new();
-            flate2::read::GzDecoder::new(bytes.as_slice())
-                .take(MAX_SOURCE_BYTES.saturating_mul(4))
-                .read_to_end(&mut out)
-                .map_err(|error| format!("the source does not gunzip: {error}"))?;
-            Ok(out)
-        }
-        (F::Zip, true) => {
-            crate::toolkit_zip::tar_of_zip(&bytes, MAX_SOURCE_BYTES.saturating_mul(4))
-        }
-        // The listing made the stream already.
-        (F::Directory, _) => Ok(bytes),
+    match (request.format, request.extract) {
+        (F::Tar, true) | (F::Directory, _) => SourceForm::Tar,
+        (F::TarGz, true) => SourceForm::TarGz,
+        (F::Zip, true) => SourceForm::Zip,
+        (F::File, _) | (F::Tar | F::TarGz | F::Zip, false) => SourceForm::File(name.to_owned()),
     }
 }
 
-/// The confined child's command: `agentrund toolkit-build` and its confinement.
+/// The command of a confined child: `agentrund` and how the child confines itself.
 #[derive(Clone, Debug)]
 pub struct ChildCommand {
     /// The `agentrund` binary.
     pub program: PathBuf,
-    /// The confinement words (`--netns`, `--user`, `--heap-mib`).
-    pub confinement: Vec<String>,
+    /// What the child gives up before it reads its input.
+    pub confinement: Confinement,
+}
+
+impl ChildCommand {
+    /// Gives `path` to the account the child runs as, so that the child can make files in it.
+    fn give(&self, path: &Path) -> Result<(), String> {
+        let Some(held) = &self.confinement.held else {
+            return Ok(());
+        };
+        std::os::unix::fs::chown(path, Some(held.user.0), Some(held.user.1))
+            .map_err(|error| format!("give {} to the build's account: {error}", path.display()))
+    }
+
+    /// Takes back the file at `path` that the child made: a regular file under that one name.
+    /// Whatever else stands there is not opened.
+    fn take(&self, path: &Path) -> Result<std::fs::File, String> {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nofollow())
+            .open(path)
+            .map_err(|error| format!("open {}: {error}", path.display()))?;
+        let found = file
+            .metadata()
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
+        if !found.is_file() || found.nlink() != 1 {
+            return Err(format!("{} is not a file of its own", path.display()));
+        }
+        if self.confinement.held.is_some() {
+            std::os::unix::fs::fchown(&file, Some(0), Some(0))
+                .map_err(|error| format!("take {} back: {error}", path.display()))?;
+        }
+        Ok(file)
+    }
+}
+
+/// The open flags that follow no link and wait for no writer of a pipe.
+fn nofollow() -> i32 {
+    use rustix::fs::OFlags;
+    (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed()
 }
 
 /// What the child prints.
@@ -240,6 +251,10 @@ pub struct ImageStore {
     /// The remote process, which writes to it.
     pub remote: RemoteChannel,
 }
+
+/// The image and the spill directory of a build, in its work directory.
+const IMAGE: &str = "image.erofs";
+const SPILL: &str = "tree";
 
 /// Builds with the daemon's own parts.
 pub struct DaemonToolkitBuilder {
@@ -262,16 +277,14 @@ impl std::fmt::Debug for DaemonToolkitBuilder {
     }
 }
 
-fn sha256_file(path: &Path) -> Result<(String, u64), String> {
-    let mut file =
-        std::fs::File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
+fn sha256_of(mut file: std::fs::File) -> Result<(String, u64), String> {
     let mut hasher = sha2::Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     let mut size = 0u64;
     loop {
         let read = file
             .read(&mut buffer)
-            .map_err(|error| format!("read {}: {error}", path.display()))?;
+            .map_err(|error| format!("read the image: {error}"))?;
         if read == 0 {
             break;
         }
@@ -282,28 +295,28 @@ fn sha256_file(path: &Path) -> Result<(String, u64), String> {
 }
 
 impl DaemonToolkitBuilder {
+    /// Runs the child in `work`, over the source in `source`. It is given names in that directory
+    /// alone: its account reaches no path of the node.
     fn run_child(
         &self,
         request: &internal::NodeToolkitBuildRequest,
-        stream: &Path,
-        out: &Path,
+        source: std::fs::File,
+        form: &SourceForm,
         work: &Path,
     ) -> Result<ChildReport, String> {
-        let stdin = std::fs::File::open(stream).map_err(|error| error.to_string())?;
         let output = Command::new(&self.child.program)
+            .current_dir(work)
             .arg("toolkit-build")
             .arg("--operation")
             .arg(request.operation_id.to_string())
-            .arg("--out")
-            .arg(out)
-            .arg("--work")
-            .arg(work)
+            .args(["--out", IMAGE, "--work", SPILL])
+            .args(form.words())
             .arg("--owner")
             .arg(format!("{}:{}", request.owner.uid, request.owner.gid))
             .arg("--max-image-bytes")
             .arg(request.max_image_bytes.to_string())
-            .args(&self.child.confinement)
-            .stdin(Stdio::from(stdin))
+            .args(self.child.confinement.words())
+            .stdin(Stdio::from(source))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -339,25 +352,27 @@ impl ToolkitBuilder for DaemonToolkitBuilder {
         };
         let url = SourceUrl::parse(&request.source.url).map_err(|error| error.to_string())?;
         let name = url.file_name().unwrap_or("toolkit");
-        let stream = tar_of(bytes, request.format, request.extract, name)?;
+        let form = source_form(request, name);
         let work = self
             .toolkits
             .join(".builds")
             .join(request.operation_id.to_string());
         std::fs::create_dir_all(&work).map_err(|error| error.to_string())?;
         let cleanup = WorkDir(work.clone());
-        let input = work.join("source.tar");
-        std::fs::File::create(&input)
-            .and_then(|mut file| file.write_all(&stream))
-            .map_err(|error| format!("stage the source: {error}"))?;
-        drop(stream);
-        let image = work.join("image.erofs");
+        let input = work.join("source");
+        std::fs::write(&input, &bytes).map_err(|error| format!("stage the source: {error}"))?;
+        drop(bytes);
+        let source = std::fs::File::open(&input)
+            .map_err(|error| format!("open the staged source: {error}"))?;
         // The child makes its spill files in the directory it is given, and makes no directory.
-        let spill = work.join("tree");
+        let spill = work.join(SPILL);
         std::fs::create_dir_all(&spill)
             .map_err(|error| format!("make the build's spill directory: {error}"))?;
-        let report = self.run_child(request, &input, &image, &spill)?;
-        let (digest, size) = sha256_file(&image)?;
+        self.child.give(&spill)?;
+        self.child.give(&work)?;
+        let report = self.run_child(request, source, &form, &work)?;
+        let image = work.join(IMAGE);
+        let (digest, size) = sha256_of(self.child.take(&image)?)?;
         if digest != report.digest || size != report.size_bytes {
             return Err("the image is not what the build's child reported".to_owned());
         }

@@ -36,7 +36,10 @@ fn a_child_that_fails_fails_the_encode_and_a_node_with_no_remote_stores_nothing(
     let tools = DaemonPublishTools {
         child: ChildCommand {
             program: PathBuf::from("/usr/bin/false"),
-            confinement: Vec::new(),
+            confinement: crate::command::Confinement {
+                held: None,
+                heap_mib: 512,
+            },
         },
         remote: None,
     };

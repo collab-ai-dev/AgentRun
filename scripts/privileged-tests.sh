@@ -71,6 +71,7 @@ suites=(
     "agentrun-image-tools|--lib|the_build_makes_the_writable_disk"
     "agentrun-linux-agent|--lib|in_a_mount_namespace"
     "agentrun-capability|--lib|probe"
+    "agentrun-daemon|--test children|"
 )
 
 results=()

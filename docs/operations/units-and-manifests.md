@@ -18,7 +18,9 @@
 | `agentrund-net.service` | `agentrund net --config ...` | `agentrun-net` | Restart always after 100 ms (a restart cuts connections and stalls no guest, so a leak ends as a restart); stop timeout 60 s; watchdog 20 s; `MemoryLow=256M` (its component request, which admission takes out of what the node sells); `MemoryMax=4G`, room for `network.ingress.max_node_connections` sessions' buffers (two 32 KiB + 64 B buffers a session; lower that limit rather than this one on a smaller host; a design goal); OOM score -500 (sandboxes die before it does); OOM score -500; `CAP_NET_BIND_SERVICE`, `CAP_DAC_OVERRIDE`; `SystemCallFilter=@system-service` with `landlock_create_ruleset`, `landlock_add_rule` and `landlock_restrict_self` named beside it (the calls of the process's own ruleset: the set of an older systemd, 255 among them, names none, and a call the filter refuses kills the process at its Landlock probe); `RestrictNamespaces=yes`; the node's secrets inaccessible at their paths; only the VM directories of the data directory visible; `LogsDirectory` for the audit; its listeners kept in the descriptor store across a stop (`FileDescriptorStoreMax=3`, `FileDescriptorStorePreserve=yes`, [node/network/ingress.md](../node/network/ingress.md)), so a node stopped for good ends with `systemctl clean --what=fdstore`; `SIGUSR2` hot upgrade; `TasksMax=infinity` |
 | Egress worker units | Transient, started by the control process's supervisor | `agentrun-net` | `CAP_NET_RAW`, `CAP_SYS_ADMIN`, `CAP_NET_BIND_SERVICE`; `RestrictNamespaces=net`; `MemoryMax` from `network.native.workers.memory_max_mib` |
 
-The account `agentrun-net` comes from a sysusers file; the network process refuses to start where the host has no entry for it.
+The accounts `agentrun-net` and `agentrun-build` come from a sysusers file; the network process refuses to start where the host has no entry
+for the first, and the control process of a node that runs guests where it has none for the second, as which its children read tenants'
+archives and guests' disks.
 
 ## Host setup
 

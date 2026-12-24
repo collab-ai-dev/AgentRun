@@ -78,7 +78,7 @@ pub enum Command {
         /// Warm up the pushed toolkits; their file where one is named.
         toolkits: Option<Option<PathBuf>>,
     },
-    /// Build a toolkit image from the source's tar stream on standard input.
+    /// Build a toolkit image from the source on standard input.
     ToolkitBuild {
         /// The build operation, whose UUID names the image's bytes.
         operation: Uuid,
@@ -86,6 +86,8 @@ pub enum Command {
         out: PathBuf,
         /// A directory for the build's spill files.
         work: PathBuf,
+        /// What the source is.
+        source: SourceForm,
         /// The owner every entry is written with.
         owner: (u32, u32),
         /// The largest image.
@@ -190,17 +192,70 @@ impl Command {
     }
 }
 
-/// How a confined child gives up what it does not need, before it reads its input: the node's
-/// empty network namespace, an unprivileged account, and a bounded heap. New privileges are
-/// always given up.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What a child that reads hostile bytes gives up before it reads the first of them. Its heap
+/// and its descriptors are bounded, and new privileges are given up, always.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Confinement {
-    /// The network namespace to enter (a bind mount of one).
-    pub netns: Option<PathBuf>,
-    /// The account to run as: user and group.
-    pub user: Option<(u32, u32)>,
+    /// Where the child goes and as whom; none only where its command line says
+    /// `--unconfined`, as a node of the simulated backend does.
+    pub held: Option<Held>,
     /// The heap bound, in MiB.
-    pub heap_mib: Option<u64>,
+    pub heap_mib: u64,
+}
+
+/// The namespace and the account a child is held to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    /// The network namespace to enter (a bind mount of one), which reaches nothing.
+    pub netns: PathBuf,
+    /// The account to run as, user and group, never root.
+    pub user: (u32, u32),
+}
+
+/// The heap a child keeps where its command line names no bound, in MiB.
+pub const DEFAULT_HEAP_MIB: u64 = 1024;
+
+impl Confinement {
+    /// The words of a child's command line that say this.
+    pub fn words(&self) -> Vec<std::ffi::OsString> {
+        let mut words: Vec<std::ffi::OsString> =
+            vec!["--heap-mib".into(), self.heap_mib.to_string().into()];
+        match &self.held {
+            Some(Held { netns, user }) => words.extend([
+                "--netns".into(),
+                netns.clone().into_os_string(),
+                "--user".into(),
+                format!("{}:{}", user.0, user.1).into(),
+            ]),
+            None => words.push("--unconfined".into()),
+        }
+        words
+    }
+}
+
+/// What a toolkit's source is, which its build reads on standard input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceForm {
+    /// A tar stream.
+    Tar,
+    /// A gzipped tar stream.
+    TarGz,
+    /// A zip archive.
+    Zip,
+    /// One file, kept as it is under this name, whatever it holds.
+    File(String),
+}
+
+impl SourceForm {
+    /// The words of a build's command line that say this.
+    pub fn words(&self) -> [&str; 2] {
+        match self {
+            SourceForm::Tar => ["--unpack", "tar"],
+            SourceForm::TarGz => ["--unpack", "tar_gz"],
+            SourceForm::Zip => ["--unpack", "zip"],
+            SourceForm::File(name) => ["--file", name],
+        }
+    }
 }
 
 /// The usage text.
@@ -215,8 +270,8 @@ pub const USAGE: &str = "usage: agentrund --config <file>
        agentrund --doctor [--json] [--config <file>]
        agentrund --setup-host [--config <file>]
        agentrund --warm-up-templates [<file>] --warm-up-toolkits [<file>] --config <file>
-       agentrund toolkit-build --operation <uuid> --out <file> --work <dir> [--owner <uid:gid>] [--max-image-bytes <n>] [--netns <path>] [--user <uid:gid>] [--heap-mib <n>]
-       agentrund layer-encode --plan <file> --out <file> --direct-out <file> [--netns <path>] [--user <uid:gid>] [--heap-mib <n>]";
+       agentrund toolkit-build --operation <uuid> --out <file> --work <dir> (--unpack tar|tar_gz|zip | --file <name>) [--owner <uid:gid>] [--max-image-bytes <n>] (--netns <path> --user <uid:gid> | --unconfined) [--heap-mib <n>]
+       agentrund layer-encode --plan <file> --out <file> --direct-out <file> (--netns <path> --user <uid:gid> | --unconfined) [--heap-mib <n>]";
 
 /// The development profile's control listener.
 pub const DEV_LISTEN: &str = "127.0.0.1:7070";
@@ -288,10 +343,13 @@ pub const SUBCOMMANDS: &[(&str, &[Flag])] = &[
             valued("--operation"),
             valued("--out"),
             valued("--work"),
+            valued("--unpack"),
+            valued("--file"),
             valued("--owner"),
             valued("--max-image-bytes"),
             valued("--netns"),
             valued("--user"),
+            flag("--unconfined"),
             valued("--heap-mib"),
         ],
     ),
@@ -303,6 +361,7 @@ pub const SUBCOMMANDS: &[(&str, &[Flag])] = &[
             valued("--direct-out"),
             valued("--netns"),
             valued("--user"),
+            flag("--unconfined"),
             valued("--heap-mib"),
         ],
     ),
@@ -452,6 +511,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                     .map_err(|error| format!("--operation: {error}"))?,
                 out: words.required("--out", "toolkit-build")?,
                 work: words.required("--work", "toolkit-build")?,
+                source: source_form(&words)?,
                 owner: match words.value("--owner") {
                     Some(text) => account("--owner", text)?,
                     None => (0, 0),
@@ -551,19 +611,46 @@ fn account(flag: &str, text: &str) -> Result<(u32, u32), String> {
     Ok((id(uid)?, id(gid)?))
 }
 
-/// The confinement a child's flags name.
+/// The confinement a child's flags name. A child is told where it goes and as whom, or that it
+/// goes nowhere: it never runs unconfined because a flag was forgotten.
 fn confinement(words: &Words) -> Result<Confinement, String> {
+    let held = match (
+        words.path("--netns"),
+        words.value("--user"),
+        words.has("--unconfined"),
+    ) {
+        (Some(netns), Some(user), false) => {
+            let user = account("--user", user)?;
+            if user.0 == 0 || user.1 == 0 {
+                return Err("--user: a confined child is not root".to_owned());
+            }
+            Some(Held { netns, user })
+        }
+        (None, None, true) => None,
+        _ => {
+            return Err(
+                "a child needs --netns <path> and --user <uid:gid>, or --unconfined".to_owned(),
+            );
+        }
+    };
     Ok(Confinement {
-        netns: words.path("--netns"),
-        user: words
-            .value("--user")
-            .map(|text| account("--user", text))
-            .transpose()?,
-        heap_mib: words
-            .value("--heap-mib")
-            .map(|text| number("--heap-mib", text))
-            .transpose()?,
+        held,
+        heap_mib: match words.value("--heap-mib") {
+            Some(text) => number("--heap-mib", text)?,
+            None => DEFAULT_HEAP_MIB,
+        },
     })
+}
+
+/// What a build's flags say its source is.
+fn source_form(words: &Words) -> Result<SourceForm, String> {
+    match (words.value("--unpack"), words.value("--file")) {
+        (Some("tar"), None) => Ok(SourceForm::Tar),
+        (Some("tar_gz"), None) => Ok(SourceForm::TarGz),
+        (Some("zip"), None) => Ok(SourceForm::Zip),
+        (None, Some(name)) => Ok(SourceForm::File(name.to_owned())),
+        _ => Err("toolkit-build needs --unpack tar|tar_gz|zip or --file <name>".to_owned()),
+    }
 }
 
 #[cfg(test)]

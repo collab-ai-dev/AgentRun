@@ -2,6 +2,9 @@
 //! A process walks its order with [`Progress`], which logs each step and tells the service
 //! manager the step it is at (`STATUS=`), so a start that hangs names where.
 
+use agentrun_node_config::Choice;
+
+use crate::error::{DaemonError, Result};
 use crate::systemd::Manager;
 
 /// How a process runs: as its unit (it follows stop signals and qualifies its host), or
@@ -35,13 +38,20 @@ pub struct Step {
     pub does: &'static str,
     /// Whether this build composes it; a step it does not is logged as skipped.
     pub composed: bool,
+    /// Whether the step holds the process to less than its account may do. The log says at every
+    /// start that such a step is not composed.
+    pub restricts: bool,
 }
+
+/// The step in which a process gives up what it does not need.
+pub const LANDLOCK: &str = "restrict the process with Landlock";
 
 /// A step this build composes.
 pub const fn step(does: &'static str) -> Step {
     Step {
         does,
         composed: true,
+        restricts: false,
     }
 }
 
@@ -50,6 +60,28 @@ pub const fn not_composed(does: &'static str) -> Step {
     Step {
         does,
         composed: false,
+        restricts: false,
+    }
+}
+
+/// A step that would restrict the process and that this build does not compose yet.
+pub const fn not_restricted(does: &'static str) -> Step {
+    Step {
+        does,
+        composed: false,
+        restricts: true,
+    }
+}
+
+/// Refuses to start `process` where the node file asks that it run under a Landlock ruleset or
+/// not at all: this build gives it none.
+pub fn refuse_unrestricted(process: &str, landlock: Choice) -> Result<()> {
+    match landlock {
+        Choice::On => Err(DaemonError::refused(format!(
+            "node.landlock is \"on\", and this build cannot restrict the {process} with Landlock: \
+             set \"auto\" or \"off\" to run it without a ruleset"
+        ))),
+        Choice::Auto | Choice::Off => Ok(()),
     }
 }
 
@@ -90,7 +122,14 @@ impl<'a> Progress<'a> {
             return;
         };
         for skipped in &self.order[self.at..index] {
-            if !skipped.composed {
+            if skipped.restricts {
+                tracing::warn!(
+                    process = self.process,
+                    step = skipped.does,
+                    "this build does not restrict the process: its unit and its account are all \
+                     that holds it"
+                );
+            } else if !skipped.composed {
                 tracing::debug!(
                     process = self.process,
                     step = skipped.does,

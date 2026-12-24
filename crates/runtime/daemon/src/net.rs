@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::backend::{decided_capabilities, probe_context, user_id};
 use crate::error::{DaemonError, Result, boxed};
-use crate::start::{Progress, RunMode, Step, not_composed, step};
+use crate::start::{LANDLOCK, Progress, RunMode, Step, not_restricted, refuse_unrestricted, step};
 use crate::systemd::Manager;
 
 /// The network process's start order.
@@ -36,7 +36,7 @@ pub const START_ORDER: &[Step] = &[
     step("load the configuration"),
     step("check the network account"),
     step("decide the host capabilities"),
-    not_composed("restrict the process with Landlock"),
+    not_restricted(LANDLOCK),
     step("read the ticket keys and the forwarded metadata key"),
     step("take the kept listeners or bind them; keep them in the descriptor store"),
     step("send READY=1"),
@@ -158,6 +158,7 @@ pub fn run(
     stop: CancellationToken,
     mode: RunMode,
 ) -> Result<()> {
+    refuse_unrestricted("network process", configuration.node.landlock)?;
     let mut progress = Progress::new("net", START_ORDER, &manager);
     progress.enter("check the network account");
     if mode.qualify_host {

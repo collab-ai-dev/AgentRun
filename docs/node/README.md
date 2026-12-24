@@ -118,7 +118,7 @@ On an empty host, in this order:
 1. The operator installs the release: the `agentrund` binary, the pinned VMM binaries, the guest
 kernels and the tools images, and the units ([operations/units-and-manifests.md](../operations/units-and-manifests.md)).
 
-2. `systemd-sysusers` creates `agentrun-net` and the `agentrun-vmm` group; `systemd-tmpfiles`
+2. `systemd-sysusers` creates `agentrun-net`, `agentrun-build` and the `agentrun-vmm` group; `systemd-tmpfiles`
 creates the shared directories; udev gives `/dev/userfaultfd` to the VMM group; modprobe raises
 the `ublk_drv` device limit to 8192; sysctl raises `vm.max_map_count`.
 

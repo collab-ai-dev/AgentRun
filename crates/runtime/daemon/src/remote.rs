@@ -32,13 +32,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cell::CellClient;
 use crate::error::{DaemonError, Result, boxed};
-use crate::start::{Progress, RunMode, Step, not_composed, step};
+use crate::start::{
+    LANDLOCK, Progress, RunMode, Step, not_composed, not_restricted, refuse_unrestricted, step,
+};
 use crate::systemd::Manager;
 
 /// The remote process's start order.
 pub const START_ORDER: &[Step] = &[
     step("take the descriptors systemd kept"),
     step("check the thread bound against the host's limits"),
+    not_restricted(LANDLOCK),
     step("lock the remote lock"),
     step("raise the descriptor limit and mark an I/O flusher"),
     step("build the serving and background runtimes"),
@@ -388,6 +391,7 @@ pub fn run(
     stop: CancellationToken,
     mode: RunMode,
 ) -> Result<()> {
+    refuse_unrestricted("remote process", configuration.node.landlock)?;
     let mut progress = Progress::new("remote", START_ORDER, &manager);
     progress.enter("take the descriptors systemd kept");
     let kept = manager.take_inherited(CHANNEL_SOCKET);

@@ -706,6 +706,20 @@ pub fn confined_work(
     Some((program, configuration.artifact_root().join("toolkits")))
 }
 
+/// Where a child over hostile bytes goes and as whom: the node's empty network namespace, as the
+/// build's account. A node of the simulated backend has neither and runs no guest.
+fn child_hold(kind: BackendKind, netns: &Path) -> Result<Option<crate::command::Held>> {
+    if kind == BackendKind::Simulated {
+        return Ok(None);
+    }
+    let passwd = std::fs::read_to_string("/etc/passwd")
+        .map_err(|error| DaemonError::io("read", "/etc/passwd", error))?;
+    Ok(Some(crate::command::Held {
+        netns: netns.to_path_buf(),
+        user: crate::children::build_account(&passwd)?,
+    }))
+}
+
 /// The bounds of the placement service: `workers` run the creates, the rest is as set.
 fn placement_bounds(workers: u64, set: &PlacementSettings) -> PlacementBounds {
     let bound = |of: u64| usize::try_from(of).unwrap_or(usize::MAX);
@@ -1527,22 +1541,24 @@ impl<B: Backend> ControlProcess<B> {
             &configuration,
             std::env::args_os().next().map(PathBuf::from),
         ) {
+            let held = child_hold(B::KIND, &qualified.netns)?;
+            let child = |heap_mib| crate::toolkit_builds::ChildCommand {
+                program: program.clone(),
+                confinement: crate::command::Confinement {
+                    held: held.clone(),
+                    heap_mib,
+                },
+            };
             api_settings.publications = Some(agentrun_node_api::publish::Publications::new(
                 Arc::new(crate::publish_tools::DaemonPublishTools {
-                    child: crate::toolkit_builds::ChildCommand {
-                        program: program.clone(),
-                        confinement: vec!["--heap-mib".to_owned(), "1024".to_owned()],
-                    },
+                    child: child(1024),
                     remote: Some(RemoteChannel::new(node.run_dir.join("remote.sock"))),
                 }),
             ));
             api_settings.toolkit_builds = Some(agentrun_node_api::toolkits::ToolkitBuilds::new(
                 Arc::new(crate::toolkit_builds::DaemonToolkitBuilder {
                     fetch: Arc::new(crate::toolkit_builds::HttpSourceFetch),
-                    child: crate::toolkit_builds::ChildCommand {
-                        program,
-                        confinement: vec!["--heap-mib".to_owned(), "512".to_owned()],
-                    },
+                    child: child(512),
                     toolkits,
                     store: crate::cell::origins_of(&configuration)
                         .into_iter()
@@ -1595,7 +1611,9 @@ impl<B: Backend> ControlProcess<B> {
                 "fact",
             ));
         }
-        tokio::spawn(agentrun_tls::keep_identities(draining.clone().cancelled_owned()));
+        tokio::spawn(agentrun_tls::keep_identities(
+            draining.clone().cancelled_owned(),
+        ));
         manager.ready(&format!("serves on {control}; taking inventory"));
 
         progress.enter("take inventory");
