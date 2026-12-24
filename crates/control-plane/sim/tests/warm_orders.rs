@@ -80,6 +80,10 @@ enum Step {
     Mute,
     /// The first node is lost with all that runs there.
     Lose,
+    /// The first node is cut off: nobody hears it or reaches it, and its stock lives on.
+    Cut,
+    /// The first node is heard again, with what it holds.
+    Return,
     /// The worker dies. What it sent and has not arrived arrives late.
     Die,
     /// The oldest call that arrived has its answer lost.
@@ -135,6 +139,7 @@ struct Seen {
     killed: usize,
     kills_that_came_late: usize,
     nodes_lost: usize,
+    returned_with_stock: usize,
     most_calls: usize,
 }
 
@@ -151,6 +156,7 @@ struct Cell<'a> {
     operations: BTreeMap<Uuid, (WarmCreateRequest, String)>,
     up: [bool; NODES],
     is_muted: bool,
+    is_cut: bool,
     /// What the lists of this round showed.
     listed: BTreeSet<String>,
     /// Stock went another way since the last list, so what the list says is too much.
@@ -226,6 +232,7 @@ impl<'a> Cell<'a> {
             operations: BTreeMap::new(),
             up: [true; NODES],
             is_muted: false,
+            is_cut: false,
             listed: BTreeSet::new(),
             is_disturbed: false,
             unknown: 0,
@@ -258,6 +265,10 @@ impl<'a> Cell<'a> {
     fn stock(&self) -> impl Iterator<Item = &Sandbox> {
         let is_stock = |sandbox: &&Sandbox| sandbox.state != State::Running;
         self.sandboxes.iter().filter(is_stock)
+    }
+
+    fn is_reached(&self, n: usize) -> bool {
+        self.up[n] && !(self.is_cut && n == 0)
     }
 
     /// The count that the tenant's quota leaves room for.
@@ -304,7 +315,7 @@ impl<'a> Cell<'a> {
         let is_muted = std::mem::take(&mut self.is_muted);
         let Some(worker) = &self.worker else { return };
         for n in 0..NODES {
-            if self.up[n] && !(is_muted && n == 0) {
+            if self.is_reached(n) && !(is_muted && n == 0) {
                 let of = NodeIdentity::of(&node(n));
                 worker.facts().deliver(&of, self.frame(n));
             }
@@ -454,7 +465,7 @@ impl<'a> Cell<'a> {
             ));
         }
         let on = |n: usize| self.sandboxes.iter().filter(|s| s.node == n).count();
-        let up = (0..NODES).filter(|n| self.up[*n]);
+        let up = (0..NODES).filter(|n| self.is_reached(*n));
         let node = up.min_by_key(|n| (on(*n), *n)).unwrap();
         let id = self.sandbox_id(100 + self.operations.len() as u128, node);
         self.sandboxes.push(Sandbox {
@@ -479,12 +490,14 @@ impl<'a> Cell<'a> {
     fn list(&self) -> WarmStockList {
         let now = self.clock.now_i64();
         let idle = self.stock().filter(|stock| stock.state == State::Idle);
-        let sandboxes = idle.map(|stock| WarmStockListed {
-            sandbox_id: stock.id.clone(),
-            node: format!("node-{}", stock.node),
-            ready_age_secs: u64::try_from((now - stock.since_ms) / 1_000).unwrap(),
-            held_for_offer: false,
-        });
+        let sandboxes = idle
+            .filter(|stock| self.is_reached(stock.node))
+            .map(|stock| WarmStockListed {
+                sandbox_id: stock.id.clone(),
+                node: format!("node-{}", stock.node),
+                ready_age_secs: u64::try_from((now - stock.since_ms) / 1_000).unwrap(),
+                held_for_offer: false,
+            });
         WarmStockList {
             sandboxes: sandboxes.collect(),
             truncated: false,
@@ -496,6 +509,9 @@ impl<'a> Cell<'a> {
             let at = self.sandboxes.iter().position(|sandbox| sandbox.id == *id);
             let outcome = match at.map(|at| self.sandboxes[at].state) {
                 None => WarmStockKillOutcome::NotFound,
+                Some(_) if !self.is_reached(self.sandboxes[at.unwrap()].node) => {
+                    WarmStockKillOutcome::Busy
+                }
                 Some(State::Running) => WarmStockKillOutcome::Taken,
                 Some(State::Creating) => WarmStockKillOutcome::Busy,
                 Some(State::Idle) => {
@@ -528,7 +544,11 @@ impl<'a> Cell<'a> {
             Step::Oldest => self.advance(0),
             Step::Newest => self.advance(self.calls.len() - 1),
             Step::Take => {
-                let idle = self.sandboxes.iter_mut().filter(|s| s.state == State::Idle);
+                let is_cut = self.is_cut;
+                let idle = self
+                    .sandboxes
+                    .iter_mut()
+                    .filter(|s| s.state == State::Idle && !(is_cut && s.node == 0));
                 if let Some(stock) = idle.min_by_key(|stock| stock.since_ms) {
                     stock.state = State::Running;
                 }
@@ -544,6 +564,20 @@ impl<'a> Cell<'a> {
                 if let Some(worker) = &self.worker {
                     worker.facts().ended(&NodeIdentity::of(&node(0)));
                 }
+            }
+            Step::Cut => {
+                self.is_cut = true;
+                self.is_disturbed = true;
+                // Its stock is made again elsewhere, and is there all the same.
+                self.unknown += self.stock().filter(|stock| stock.node == 0).count();
+                if let Some(worker) = &self.worker {
+                    worker.facts().ended(&NodeIdentity::of(&node(0)));
+                }
+            }
+            Step::Return => {
+                let holds = self.stock().any(|stock| stock.node == 0);
+                self.seen.returned_with_stock += usize::from(self.is_cut && holds);
+                self.is_cut = false;
             }
             Step::Die => {
                 let Some(mut worker) = self.worker.take() else {
@@ -646,6 +680,9 @@ impl<'a> Cell<'a> {
             while round == LATE_ROUND && !self.late.is_empty() {
                 self.step(Step::Late);
             }
+            if round == LATE_ROUND {
+                self.step(Step::Return);
+            }
             while !self.calls.is_empty() {
                 self.advance(0);
                 self.check();
@@ -737,6 +774,20 @@ fn a_lost_node_s_stock_is_made_elsewhere() {
     walk(Start::new(2, 2), &actors, &mut seen);
     eprintln!("{seen:?}");
     assert!(seen.nodes_lost > 0, "{seen:?}");
+}
+
+#[test]
+fn a_node_that_returns_with_its_stock_leaves_the_count() {
+    let mut seen = Seen::default();
+    let actors = [
+        (Step::Oldest, 7),
+        (Step::Cut, 1),
+        (Step::Return, 1),
+        (Step::Take, 1),
+    ];
+    walk(Start::new(2, 2), &actors, &mut seen);
+    eprintln!("{seen:?}");
+    assert!(seen.returned_with_stock > 0 && seen.killed > 0, "{seen:?}");
 }
 
 #[test]

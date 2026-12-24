@@ -149,14 +149,14 @@ the nodes it calls are a model. Requests are lost, or arrive minutes after their
 any two steps. Every fork ends; a child recorded as ready has exactly the one sandbox that the fork names, a rejected child has none, and the store
 refuses no step as malformed. `AGENTRUN_TEST_SEEDS=0..1000` runs other seeds than the forty of every change.
 
+`mobility-workload` does the same for handoffs, replicas and host loss, and `cell-workload` for the features of a cell. Every kind of invariant that a
+run of the whole cell checks has a test that plants its defect.
+
 A protocol of a dozen steps is walked whole instead of drawn. `tests/warm_orders.rs` takes a round of the production warm controller through every order
 (some 6,000, in half a minute) in which its calls arrive and are answered while a caller takes stock, a node is lost or misses a beat, the worker dies, an
 answer is lost, a call arrives late, the tenant is at its quota or the stock is old. No key has more stock than its count and what a renewal or a call of
-unknown outcome adds, a kill names only stock that a list of the same round showed and never leaves less than the count, and the rounds after it bring every key to
-exactly its count. `tests/orders.rs` does the same for the counter of a tenant's quota.
-
-`mobility-workload` does the same for handoffs, replicas and host loss, and `cell-workload` for the features of a cell. Every kind of invariant that a
-run of the whole cell checks has a test that plants its defect.
+unknown outcome adds, a kill names only stock that a list of the same round showed, it leaves the count unless stock went another way since that list, and the rounds after
+it bring every key to exactly its count. `tests/orders.rs` does the same for the counter of a tenant's quota.
 
 A counter of the approximate quota is checked in both directions: a tenant's sandboxes stay within its limit and margin, and after each reconcile its
 counter holds no more than the sandboxes that lived when the rosters were read and the charges taken since. A kill gives its charge back in a run as
