@@ -73,6 +73,64 @@ async fn a_replica_with_no_placement_names_no_attempt() {
     assert!(!NoPlacement.is_ready());
 }
 
+/// Reaches no node.
+struct Nowhere;
+
+impl NodeDialer for Nowhere {
+    type Service = <agentrun_cp_placement::client::TlsDialer as NodeDialer>::Service;
+
+    async fn dial(
+        &self,
+        target: &NodeTarget,
+    ) -> std::result::Result<Self::Service, agentrun_error::BoxError> {
+        Err(agentrun_error::BoxError::new(ApiError::config(format!(
+            "{} is not there",
+            target.address
+        ))))
+    }
+}
+
+#[tokio::test]
+async fn the_terms_of_all_tenants_are_installed_or_of_none() {
+    use agentrun_cp_placement::worker::{SystemClock, WorkerConfig, WorkerParts};
+    use agentrun_scheduling::{DomainId, Weight};
+
+    let (table, client) = reaped(&Arc::default());
+    let worker = PlacementWorker::start(
+        WorkerConfig::new(
+            agentrun_identity::SchedulerInstanceId::new_v7(),
+            DomainId::default_domain(),
+        ),
+        WorkerParts {
+            dialer: Nowhere,
+            keyring: Arc::new(AdmittedTokens::new(Arc::clone(&client))),
+            membership: Arc::new(TableMembership::new(Arc::clone(&table))),
+            clock: Arc::new(SystemClock),
+            strays: None,
+        },
+    )
+    .unwrap();
+    let placer = WorkerPlacer::new(worker, Arc::new(StrayReaper::new(table, client).unwrap()));
+    let [one, other] = ["tenant01", "tenant02"].map(|id| TenantId::parse(id).unwrap());
+    let terms = |weight, max_queued_operations| TenantTerms {
+        weight: Weight::new(weight).unwrap(),
+        max_queued_operations,
+        ..TenantTerms::default()
+    };
+    let installed = || (placer.terms(one), placer.terms(other));
+    placer
+        .set_terms(&[(one, terms(2, 10)), (other, terms(3, 10))])
+        .unwrap();
+    // The last one is refused: the first keeps what it had.
+    let refused = placer.set_terms(&[(one, terms(7, 10)), (other, terms(7, 0))]);
+    assert!(refused.is_err());
+    assert_eq!(installed(), (terms(2, 10), terms(3, 10)));
+    placer
+        .set_terms(&[(one, terms(7, 10)), (other, terms(7, 5))])
+        .unwrap();
+    assert_eq!(installed(), (terms(7, 10), terms(7, 5)));
+}
+
 /// A table of node `nodea` (incarnation 1, tag `node0001`) and a client over `transport`.
 fn reaped(transport: &Arc<Scripted>) -> (Arc<NodeTable>, Arc<NodeClient>) {
     let mut admissions = NodeAdmissions::new();

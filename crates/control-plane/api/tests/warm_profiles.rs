@@ -8,7 +8,7 @@ mod support;
 use std::sync::Arc;
 
 use agentrun_cp_api::placement::Placer as _;
-use agentrun_cp_placement::engine::{Born, Placed};
+use agentrun_cp_placement::engine::{Born, CreateKind, Placed};
 use agentrun_identity::{OperationId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_scheduling::AdmissionGeneration;
@@ -304,4 +304,57 @@ async fn the_stock_of_a_revoked_tenant_is_listed_and_ended_and_none_is_built() {
     let idle = cell.nodes[0].attempt(globex, operation(9)).to_string();
     let killed = stock(&cell, "kill", json!({"sandbox_ids": [idle]})).await;
     assert_eq!(killed.status, StatusCode::OK, "{}", killed.body);
+}
+
+/// What a create asks of the placement step says which stock may serve it while it waits, with the
+/// take that gets it; what builds stock is never served by any.
+#[tokio::test]
+async fn a_create_names_the_stock_that_may_serve_it_and_a_build_names_what_it_adds_to() {
+    let cell = cell(10).await;
+    let globex = cell.server.tenants()["globex"];
+    let source = boot(&format!("{globex}/server"));
+    let create = async || {
+        let body = json!({"source": source});
+        let reply = cell
+            .call(Method::POST, "/v1/sandboxes", Some(OTHER_TOKEN), Some(body))
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        cell.placer.requests.lock().last().unwrap().clone()
+    };
+    // No profile keeps stock of the source yet.
+    let kind = create().await.kind;
+    assert!(
+        matches!(kind, CreateKind::Create { stock: None }),
+        "{kind:?}"
+    );
+
+    let set = set(&cell, "web", source.clone(), 1).await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    let resolved = stock(&cell, "resolve", json!({"source": source})).await;
+    let named = resolved.body["key"].as_str().unwrap().to_owned();
+    let asked = create().await;
+    let CreateKind::Create { stock: Some(may) } = &asked.kind else {
+        panic!("no stock may serve it: {:?}", asked.kind);
+    };
+    assert_eq!(may.key.as_str(), named);
+    let take: internal::NodeTakeRequest = serde_json::from_slice(&may.take).unwrap();
+    // One operation, whether the sandbox is started or taken: the tenant has one of it.
+    assert_eq!(
+        (take.key.as_str(), take.operation_id, take.tenant_id),
+        (
+            named.as_str(),
+            asked.operation.uuid(),
+            asked.tenant.to_string()
+        )
+    );
+
+    builds(&cell, 0);
+    let build = json!({"operation_id": operation(1).to_string(), "source": source, "key": named});
+    let built = stock(&cell, "create", build).await;
+    assert_eq!(built.status, StatusCode::CREATED, "{}", built.body);
+    let kind = cell.placer.requests.lock().last().unwrap().kind.clone();
+    assert!(
+        matches!(&kind, CreateKind::Build { key } if key.as_str() == named),
+        "{kind:?}"
+    );
 }
