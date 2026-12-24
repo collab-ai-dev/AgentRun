@@ -5,9 +5,14 @@
 
 mod support;
 
-use agentrun_cp_placement::engine::{PlaceRequest, Reason};
-use agentrun_scheduling::{DISK, MEMORY, Unplaced, VCPU};
+use std::sync::Arc;
+
+use agentrun_cp_placement::engine::{Born, PlaceRequest, Placed, Reason};
+use agentrun_identity::{InstanceId, NodeId, OperationId, SandboxId, Uuid};
+use agentrun_scheduling::{AdmissionGeneration, DISK, MEMORY, NodeKey, Unplaced, VCPU};
+use axum::response::IntoResponse;
 use http::{Method, StatusCode};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use support::life::Calls;
 use support::*;
@@ -386,4 +391,163 @@ async fn a_rate_the_class_leaves_open_is_the_caller_s() {
     assert_eq!(workload["class"], "best_effort");
     assert_eq!(workload["limits"]["disk"]["operations_per_sec"], 77);
     assert!(workload["limits"]["egress"].is_null(), "{workload}");
+}
+
+/// Records the checkpoint `of` as one of `template`'s, captured from a running source.
+async fn published_with_memory(cell: &Cell, template: &str, of: Checkpoint) {
+    let owner = cell.tenant();
+    let id = ready_checkpoint(&cell.store, owner, of).await;
+    let body = json!({"owner": owner, "template": template, "startup": {
+        "artifact_id": id, "vcpus": of.vcpus, "mem_mib": of.mem_mib,
+        "network": {"egress_mode": "native", "adapter_profile_version": 1},
+        "class": {"restore_format": {"family": "simulated", "revision": of.revision},
+            "cpu_template": "t2"},
+        "built_at": 1, "producer": "source",
+    }});
+    let path = "/internal/v1/templates:startup";
+    store_admin(&cell.store, Method::POST, path, body).await;
+}
+
+/// The processes of such a version live in its memory alone: a boot would start a guest without
+/// them, and a build of its startup checkpoint would replace them by one.
+#[tokio::test]
+async fn a_version_published_with_its_source_s_memory_is_restored_and_never_booted() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    let version = register_template(&cell.store, owner, "python", 1).await;
+    published_with_memory(&cell, &version, SMALL).await;
+    let name = format!("{owner}/python");
+    let asked = from(boot(&name), &json!({}));
+    let no = refused(&cell, TENANT_TOKEN, asked, StatusCode::BAD_REQUEST).await;
+    assert_eq!(no["code"], "unsupported_combination");
+    assert!(no["message"].as_str().unwrap().contains("memory"), "{no}");
+    let (request, workload) = started(&cell, from(startup(&name), &json!({}))).await;
+    assert_eq!(workload["start"]["kind"], "restore_startup_registered");
+    assert_eq!(request.request.get(MEMORY), 512 << 20);
+
+    let calls = Calls::default();
+    calls.watch(&cell, STORE, cell.store.clone(), |_| None);
+    let path = format!("/v1/templates/{owner}/python/startup");
+    let body = Some(json!({}));
+    let build = cell
+        .call_with(Method::POST, &path, Some(TENANT_TOKEN), body, &key("b-1"))
+        .await;
+    assert_eq!(build.status, StatusCode::BAD_REQUEST, "{}", build.body);
+    assert_eq!(build.body["code"], "unsupported_combination");
+    let recorded = calls.take();
+    assert!(
+        !recorded.iter().any(|c| c.contains("POST operations")),
+        "{recorded:?}"
+    );
+}
+
+/// The nodes may be of the class again in a minute, so the caller comes back; what is lost is
+/// never made up by a boot.
+#[tokio::test]
+async fn a_version_left_with_the_checkpoints_of_other_nodes_is_not_restored_for_now() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    let first = register_template(&cell.store, owner, "python", 1).await;
+    let here = prepare(&cell.store, owner, &first, SMALL).await;
+    let elsewhere = Checkpoint {
+        n: 2,
+        revision: 2,
+        ..SMALL
+    };
+    prepare(&cell.store, owner, &first, elsewhere).await;
+    let name = format!("{owner}/python@1");
+    let (_, workload) = started(&cell, from(startup(&name), &json!({}))).await;
+    let restored = &workload["start"]["source"]["ready"]["artifact_id"];
+    assert_eq!(restored, here.as_str(), "the one its nodes restore");
+
+    // The name holds its own checkpoints, until a later version has one.
+    let delete = async |k| {
+        let path = format!("/v1/snapshots/{here}");
+        cell.call_with(Method::DELETE, &path, Some(TENANT_TOKEN), None, &key(k))
+            .await
+    };
+    assert_eq!(delete("d-1").await.status, StatusCode::CONFLICT);
+    let second = register_template(&cell.store, owner, "python", 2).await;
+    prepare(&cell.store, owner, &second, Checkpoint { n: 3, ..SMALL }).await;
+    let gone = delete("d-2").await;
+    assert_eq!(gone.status, StatusCode::OK, "{}", gone.body);
+    let asked = from(startup(&name), &json!({}));
+    let later = refused(&cell, TENANT_TOKEN, asked, StatusCode::SERVICE_UNAVAILABLE).await;
+    assert_eq!(later["code"], "snapshot_not_restorable");
+    assert_eq!(later["retryable"], true);
+}
+
+/// A guest has the size it was captured with: a record that does not say it would charge the
+/// tenant and the node for another one. And an ID names a snapshot only where its owner made one:
+/// what else the store keeps under it, the checkpoint of an archived sandbox too, is not found.
+#[tokio::test]
+async fn a_snapshot_with_no_size_and_an_artifact_that_is_no_snapshot_start_nothing() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    let answer = Arc::new(Mutex::new(Value::Null));
+    let (said, calls) = (Arc::clone(&answer), Calls::default());
+    calls.watch(&cell, STORE, cell.store.clone(), move |call| {
+        (call == "store GET artifacts").then(|| axum::Json(said.lock().clone()).into_response())
+    });
+    let recovery = json!({"sandbox_id": cell.nodes[0].attempt(owner, OperationId::new_create()),
+        "tenancy": "3", "operation_id": Uuid::now_v7()});
+    let unsized_ = (StatusCode::SERVICE_UNAVAILABLE, "snapshot_not_restorable");
+    let none = (StatusCode::NOT_FOUND, "not_found");
+    for (n, (field, value, (status, code))) in [
+        ("vcpus", Value::Null, unsized_),
+        ("mem_mib", Value::Null, unsized_),
+        ("disk_mib", Value::Null, unsized_),
+        ("kind", json!("rootfs"), none),
+        ("recovery", recovery, none),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let of = Checkpoint {
+            n: u8::try_from(n).unwrap() + 1,
+            ..SMALL
+        };
+        let id = ready_checkpoint(&cell.store, owner, of).await;
+        let path = format!("/internal/v1/artifacts/{id}?reader={owner}&contents=false");
+        let mut record = store_admin(&cell.store, Method::GET, &path, Value::Null).await;
+        record[field] = value;
+        *answer.lock() = record;
+        let asked = from(snapshot(&id, "base"), &json!({}));
+        let no = refused(&cell, TENANT_TOKEN, asked, status).await;
+        assert_eq!(no["code"], code, "{field}: {no}");
+        let says_why = no["message"].as_str().unwrap().contains("size");
+        assert_eq!(says_why, code != "not_found", "{field}: {no}");
+    }
+}
+
+/// The answer cannot say where the sandbox is, and names it: the caller lists or ends it once its
+/// node is back in the table.
+#[tokio::test]
+async fn a_sandbox_ready_at_a_node_that_left_is_named() {
+    let cell = Cell::new().await;
+    let node = Arc::clone(&cell.nodes[0]);
+    let gone = InstanceId::from_uuid(Uuid::from_bytes([7; 16]));
+    cell.placer.push(Script::Answer(Box::new(move |request| {
+        let tag = node.key_tag();
+        let sandbox = SandboxId::create_attempt(request.tenant, request.operation, gone, tag);
+        Ok(Placed {
+            operation: request.operation,
+            node: NodeKey::new(NodeId::parse("nodea").unwrap(), gone),
+            sandbox,
+            record: serde_json::to_vec(&node.record(&sandbox)).unwrap(),
+            generation: AdmissionGeneration::FIRST,
+            born: Born::Attempt,
+        })
+    })));
+    let reply = create(&cell, TENANT_TOKEN, from(boot("base"), &json!({}))).await;
+    assert!(!reply.status.is_success(), "{}", reply.body);
+    let operation = cell.placer.requests.lock()[0].operation;
+    let tag = cell.nodes[0].key_tag();
+    let named = SandboxId::create_attempt(cell.tenant(), operation, gone, tag);
+    assert_eq!(reply.body["sandbox_ids"], json!([named.to_string()]));
+    assert_eq!(
+        reply.body["code"], "create_outcome_ambiguous",
+        "{}",
+        reply.body
+    );
 }

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use agentrun_scheduling::{MEMORY, NodeSnapshot, NodeTraits, ResourceVector};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
+use support::life::Calls;
 use support::*;
 
 async fn build(cell: &Cell, body: Value, k: &'static str) -> Reply {
@@ -153,5 +154,91 @@ async fn a_build_has_the_size_asked_or_the_default_within_its_owner_s_plan() {
             &request["resources"]["mem_mib"]
         ),
         (&json!(2), &json!(2_048))
+    );
+}
+
+/// Who may read a version may not write to it, and a version of eight classes takes no other one.
+/// Neither is told to a node or written down.
+#[tokio::test]
+async fn a_reader_s_build_and_one_of_a_ninth_class_are_recorded_nowhere() {
+    let cell = Cell::new().await;
+    let (owner, reader) = (cell.tenant(), cell.server.tenants()["globex"]);
+    let shared = json!({"grants": [reader]});
+    let version = register_template_of(&cell.store, owner, "python", 1, shared).await;
+    let calls = Calls::default();
+    calls.watch(&cell, STORE, cell.store.clone(), |_| None);
+    for node in &cell.nodes {
+        calls.watch(&cell, &node.origin, node.router(), |_| None);
+    }
+    let written = || {
+        let written = calls.take().into_iter();
+        written.filter(|c| !c.contains(" GET ")).collect::<Vec<_>>()
+    };
+    let path = format!("/v1/templates/{owner}/python");
+    let read = cell.call(Method::GET, &path, Some(OTHER_TOKEN), None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    let path = format!("{path}/startup");
+    let body = Some(json!({}));
+    let theirs = cell
+        .call_with(Method::POST, &path, Some(OTHER_TOKEN), body, &key("r-1"))
+        .await;
+    assert_eq!(theirs.status, StatusCode::NOT_FOUND, "{}", theirs.body);
+    assert_eq!(written(), [""; 0]);
+
+    // Each revision of the restore format is a class of its own; the cell's nodes are of the first.
+    let of = |n: u8, revision: u64| Checkpoint {
+        n,
+        vcpus: 1,
+        mem_mib: 512,
+        revision,
+    };
+    for n in 2..=9 {
+        prepare(&cell.store, owner, &version, of(n, u64::from(n))).await;
+    }
+    let ninth = build(&cell, json!({"version": 1}), "c-1").await;
+    assert_eq!(ninth.status, StatusCode::BAD_REQUEST, "{}", ninth.body);
+    let message = ninth.body["message"].as_str().unwrap();
+    assert!(message.contains('8'), "{message}");
+    assert_eq!(written(), [""; 0]);
+
+    // One of the eight is built again.
+    let version = register_template(&cell.store, owner, "python", 2).await;
+    for n in 1..=8 {
+        prepare(&cell.store, owner, &version, of(10 + n, u64::from(n))).await;
+    }
+    let again = build(&cell, json!({"version": 2}), "c-2").await;
+    assert_eq!(again.status, StatusCode::ACCEPTED, "{}", again.body);
+}
+
+/// A slot's path must exist in the captured guest, for a create to mount there after the restore.
+#[tokio::test]
+async fn a_build_tells_its_node_the_slots_of_the_version() {
+    let cell = Cell::new().await;
+    let slots = json!([
+        {"name": "data", "provider": "nas", "access": "shared_write", "guest_path": "/data"},
+        {"name": "cache", "provider": "nas", "access": "read_only", "guest_path": "/cache",
+            "required": false},
+    ]);
+    let more = json!({"mount_slots": slots});
+    register_template_of(&cell.store, cell.tenant(), "python", 1, more).await;
+    for at in 0..2 {
+        restate(&cell, at, |_, traits| {
+            traits.capabilities.push("mount.nas".to_owned());
+        });
+    }
+    let accepted = build(&cell, json!({}), "m-1").await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+    let (_, request) = plan(&cell, &accepted).await;
+    let told = &request["workload"]["start"]["registered"]["mount_slots"];
+    let paths: Vec<_> = told
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|slot| &slot["guest_path"])
+        .collect();
+    assert_eq!(paths, [&json!("/data"), &json!("/cache")]);
+    assert!(
+        request["workload"]["start"]["mounts"].is_null(),
+        "none is mounted"
     );
 }

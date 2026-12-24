@@ -516,6 +516,41 @@ fn mount(toolkit: &str, path: &str) -> public::ToolkitMountRequest {
     }
 }
 
+/// A take of stock mounts what the create's start names. The guest of a named snapshot has the
+/// mounts it was captured with.
+#[test]
+fn a_take_mounts_the_toolkits_of_each_start_but_a_snapshot_s() {
+    use internal::NodeStart;
+    let mounts = Some(vec![internal::NodeToolkitMount {
+        path: "/opt/a".to_owned(),
+        ..internal::NodeToolkitMount::default()
+    }]);
+    let path = Some("/opt/out".to_owned());
+    macro_rules! mounting {
+        ($kind:ident) => {
+            NodeStart::$kind(internal::$kind {
+                toolkit_mounts: mounts.clone(),
+                export_path: path.clone(),
+                ..Default::default()
+            })
+        };
+    }
+    for start in [
+        mounting!(NodeBootConfigured),
+        mounting!(NodeBootRegistered),
+        mounting!(NodeRestoreStartupLocal),
+        mounting!(NodeRestoreStartupRegistered),
+    ] {
+        assert_eq!(toolkits_of(&start), (mounts.clone(), path.clone()));
+    }
+    for start in [
+        NodeStart::NodeRestoreSnapshotConfigured(Default::default()),
+        NodeStart::NodeRestoreSnapshotRegistered(Default::default()),
+    ] {
+        assert_eq!(toolkits_of(&start), (None, None));
+    }
+}
+
 #[test]
 fn a_create_s_toolkit_mounts_are_the_caller_s_ready_toolkits_in_order() {
     let tenant = TenantId::parse("t0a1b2c3").unwrap();
