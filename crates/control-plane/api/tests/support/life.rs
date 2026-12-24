@@ -203,7 +203,6 @@ impl Cell {
             secrets: Arc::new(self.secrets.clone()),
             derived: AnyBackend::Memory(self.derived.clone()),
             facts: None,
-            nodes: Arc::default(),
             placer: Box::new(move |_, _| Ok(placer as Arc<dyn Placer>)),
         };
         ApiServer::boot(config, parts).await.unwrap()
