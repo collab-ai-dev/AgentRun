@@ -502,12 +502,12 @@ async fn a_replica_that_starts_dials_a_bounded_number_at_once_and_the_unreachabl
     )
     .unwrap();
     eventually(|| worker.connected().len() == there.len()).await;
-    // The supervisor looks many times more within the first pause of a node that is away.
+    // The supervisor looks 25 times more; the pause of a node that is away doubles at each dial.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let dials = dials.lock();
     let of = |node: &FakeNode| dials.iter().filter(|key| **key == node.key()).count();
     assert!(there.iter().all(|node| of(node) == 1));
-    assert!(away.iter().all(|node| (1..=2).contains(&of(node))));
+    assert!(away.iter().all(|node| (1..=8).contains(&of(node))));
     let most = most_open.load(std::sync::atomic::Ordering::Relaxed);
     assert!((2..=64).contains(&most), "{most} dials at once");
 }

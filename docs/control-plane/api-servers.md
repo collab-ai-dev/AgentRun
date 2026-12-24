@@ -61,11 +61,7 @@ nodes register through it, and a cell with no live node has no ready replica.
 | Fact streams | Holds one fact stream to every node of the table ([control-plane/facts.md](facts.md)); without `[tls]` none is dialled |
 | Roster claims | Reads the anchors of restored sandboxes that a roster claims ([control-plane/anchors.md](anchors.md#writers)) |
 | Directory keeper | Renews and prunes the directory by the rosters ([control-plane/anchors.md](anchors.md#writers)) |
-<<<<<<< mine
 | Placement step | The engine, the supervisor of the placement channels and the applier of the nodes' reports ([control-plane/scheduling.md](scheduling.md#where-placement-runs)) |
-=======
-| Placement supervisor | Reads the node table once a second, dials the placement channels that are missing and due, and sets readiness |
->>>>>>> theirs
 | Policy refresh | Polls the tenant policy snapshot every 5 s with the held revision as `If-None-Match`, and does nothing else: no other store call delays a revocation |
 | Policy push | Sends the store each configured policy that differs from the one it holds ([the policy push](#the-policy-push)) |
 | Tenant registration | Registers the tenants that wait for the store, 5 s to 60 s apart |

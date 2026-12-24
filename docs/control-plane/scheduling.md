@@ -33,15 +33,8 @@ A pause to the disk alone resumes by a boot, which reads no VMM state, so it run
 
 Every replica runs one placement engine with its fairness and one scheduler worker for its domain. Once a second the supervisor reads the admitted nodes
 from the view, hands that exact `(node_id, incarnation)` set to the engine as membership, detaches a node that left or changed its address, dials a
-<<<<<<< mine
-placement channel to each admitted node not attached (with a rising stream epoch and the node's control token), and sets readiness (one admitted node
-with a fresh report). At most 64 dials are open at once, in an order of each replica's own, the nodes no dial failed for first; a node that cannot be reached is dialled again after 1 s,
-doubled to 30 s, a quarter to either side, and at once when its incarnation or address changes. Its first failure and each change of the reason are logged, the others counted. The channel and its
-frames are [contracts/placement.md](../contracts/placement.md). **A node is live for three promised beats after
-=======
 placement channel to each admitted node not attached whose pause has passed ([facts.md](facts.md#who-dials-whom); with a rising stream epoch and the node's control
 token), and sets readiness (one admitted node with a fresh report). The channel and its frames are [contracts/placement.md](../contracts/placement.md). **A node is live for three promised beats after
->>>>>>> theirs
 its channel last delivered a frame of any kind**, whatever the engine has applied.
 
 ## Create flow

@@ -39,11 +39,7 @@ use crate::claims::InFlightClaims;
 use crate::client::{CallOutcome, Keyring, NodeClient, NodeDialer, NodeTarget, dial_error};
 use crate::create::Create;
 use crate::delivered::{Delivered, Delivery};
-<<<<<<< mine
-use crate::dials::{DIALS_AT_ONCE, Dials};
-=======
 use crate::dials::Dials;
->>>>>>> theirs
 use crate::door::{Door, Left};
 use crate::engine::{
     Context, DispatchResult, Effect, NodeEvent, PlaceRequest, PlacementEngine, Reason, Sent,
@@ -436,18 +432,12 @@ struct Shared<D: NodeDialer> {
     clock: Arc<dyn Clock>,
     strays: Option<Arc<dyn Strays>>,
     connections: Mutex<BTreeMap<NodeKey, Connection<D::Service>>>,
-<<<<<<< mine
     /// The way to each node whose channel the supervisor closed, and since when: the engine learns
     /// afterwards that the node left, and the last cancels it orders still have to go there.
     leaving: Mutex<BTreeMap<NodeKey, Leaving<D::Service>>>,
-    dials: Mutex<Dials>,
-    /// One for each dial that may be open.
-    may_dial: tokio::sync::Semaphore,
+    dials: Arc<Dials>,
     /// The first essential task that ended.
     ended: watch::Sender<Option<&'static str>>,
-=======
-    dials: Arc<Dials>,
->>>>>>> theirs
     routes: Mutex<Routes>,
     results: mpsc::UnboundedSender<Turned>,
     inbox: Inbox,
@@ -485,14 +475,9 @@ impl<D: NodeDialer> Shared<D> {
             clock: parts.clock,
             strays: parts.strays,
             connections: Mutex::new(BTreeMap::new()),
-<<<<<<< mine
             leaving: Mutex::new(BTreeMap::new()),
-            dials: Mutex::new(Dials::default()),
-            may_dial: tokio::sync::Semaphore::new(DIALS_AT_ONCE),
-            ended: watch::Sender::new(None),
-=======
             dials: Dials::new(config.supervise_every),
->>>>>>> theirs
+            ended: watch::Sender::new(None),
             routes: Mutex::new(Routes::default()),
             results,
             inbox,
@@ -723,15 +708,9 @@ impl<D: NodeDialer> PlacementWorker<D> {
         self.shared.connections.lock().keys().cloned().collect()
     }
 
-<<<<<<< mine
-    /// Reads the membership now and dials what is missing, without waiting for the next tick.
+    /// Reads the membership now and dials what is due, without waiting for the next tick.
     pub fn supervise_now(&self) {
         supervise_once(&self.shared);
-=======
-    /// Reads the membership now and dials what is due, without waiting for the next tick.
-    pub async fn supervise_now(&self) {
-        supervise_once(&self.shared).await;
->>>>>>> theirs
     }
 
     /// The create boundary's placement step: queues the create, and answers the placed sandbox
@@ -866,74 +845,6 @@ fn supervise_once<D: NodeDialer>(shared: &Arc<Shared<D>>) {
     for key in &stale {
         close(shared, key);
     }
-<<<<<<< mine
-    let missing = {
-        let connections = shared.connections.lock();
-        let mut missing = targets;
-        missing.retain(|target| !connections.contains_key(&target.key));
-        missing
-    };
-    let due = shared
-        .dials
-        .lock()
-        .take(missing, tokio::time::Instant::now());
-    for target in due {
-        tokio::spawn(dial(Arc::clone(shared), target));
-    }
-}
-
-/// Opens the channel to `target` when its turn comes.
-async fn dial<D: NodeDialer>(shared: Arc<Shared<D>>, target: NodeTarget) {
-    let dialing = Dialing {
-        shared: &shared,
-        target: &target,
-        ended: None,
-    };
-    let Ok(_permit) = shared.may_dial.acquire().await else {
-        return;
-    };
-    // It may have left while it waited for its turn.
-    let member = shared
-        .view
-        .with(|view| view.membership().contains(&target.key));
-    if !member {
-        dialing.ends(Ok(()));
-        return;
-    }
-    let opened = connect(&shared, target.clone()).await;
-    dialing.ends(opened);
-}
-
-/// A dial under way. It ends with its task, however that ends: a node whose dial never ended would
-/// not be dialled again.
-struct Dialing<'a, D: NodeDialer> {
-    shared: &'a Shared<D>,
-    target: &'a NodeTarget,
-    ended: Option<Result<()>>,
-}
-
-impl<D: NodeDialer> Dialing<'_, D> {
-    fn ends(mut self, how: Result<()>) {
-        self.ended = Some(how);
-    }
-}
-
-impl<D: NodeDialer> Drop for Dialing<'_, D> {
-    fn drop(&mut self) {
-        let mut dials = self.shared.dials.lock();
-        let error = match self.ended.take() {
-            Some(Ok(())) => return dials.opened(self.target),
-            Some(Err(error)) => error.to_string(),
-            None => "the dial ended by a panic".to_owned(),
-        };
-        PLACEMENT_METRICS.dials_failed_total.inc();
-        let node = &self.target.key;
-        if dials.failed(self.target, error.clone(), tokio::time::Instant::now()) {
-            tracing::warn!(%node, %error, "cannot open a placement channel");
-        } else {
-            tracing::debug!(%node, %error, "cannot open a placement channel yet");
-        }
-=======
     let attached = |key: &NodeKey| shared.connections.lock().contains_key(key);
     let due = shared
         .dials
@@ -945,14 +856,18 @@ impl<D: NodeDialer> Drop for Dialing<'_, D> {
                 return;
             };
             let key = target.key.clone();
+            // It may have left while it waited for its turn.
+            if !shared.view.with(|view| view.membership().contains(&key)) {
+                return;
+            }
             match connect(&shared, target).await {
                 Ok(()) => dialling.opened(),
                 Err(error) => {
-                    tracing::warn!(node = %key, error = ?error, "cannot open a placement channel");
+                    PLACEMENT_METRICS.dials_failed_total.inc();
+                    tracing::warn!(node = %key, %error, "cannot open a placement channel");
                 }
             }
         });
->>>>>>> theirs
     }
 }
 
