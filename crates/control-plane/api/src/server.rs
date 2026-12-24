@@ -42,7 +42,9 @@ use crate::create::{CreateBoundary, CreateSettings};
 use crate::derived::{AnyBackend, Derived};
 use crate::error::{ApiError, Result};
 use crate::facade::FacadeService;
+use crate::facts::{FactDialer, FactPlane};
 use crate::keyring::{Credential, Keyring, Role, tokens_of};
+use crate::list::{ListSettings, Lister};
 use crate::metrics::{API_EVENTS, API_REQUESTS, ApiEvent};
 use crate::nodes::{NodeAdmissions, NodeClient, NodeTable};
 use crate::owner::OwnerResolution;
@@ -54,7 +56,7 @@ use crate::rate::TenantRate;
 use crate::registry::{NodeRegistry, ReadStart};
 use crate::resources::Resources;
 use crate::routes::{Shared, State};
-use crate::service::{ApiService, ListSettings};
+use crate::service::ApiService;
 use crate::store::StoreClient;
 use crate::tasks::Tasks;
 use crate::tickets::TicketIssue;
@@ -144,6 +146,8 @@ pub struct Parts {
     pub secrets: Arc<dyn SecretSource>,
     /// The derived state's backend.
     pub derived: AnyBackend,
+    /// How a node's fact service is reached; none follows no node.
+    pub facts: Option<Arc<dyn FactDialer>>,
     /// The placement step.
     pub placer: PlacerFactory,
 }
@@ -468,6 +472,7 @@ pub struct ApiServer {
     state: State,
     auth: Arc<Auth>,
     derived: Arc<Derived>,
+    facts: Arc<FactPlane>,
     catalog: Arc<Catalog>,
     tools: Arc<ToolsCatalog>,
     facade: Option<(PathPrefix, FacadeConfig)>,
@@ -591,15 +596,26 @@ impl ApiServer {
             Arc::clone(&parts.clock),
             Duration::from_millis(config.api_server.tag_question_timeout_ms),
         ));
+        let facts = Arc::new(FactPlane::new(
+            parts.facts,
+            &config.api_server.replica_id,
+            Arc::clone(&nodes),
+            Arc::clone(&client),
+            Arc::clone(&store),
+            Arc::clone(&derived),
+        ));
         let placer = (parts.placer)(&nodes, &client)?;
         placer.set_terms(&all_terms(&config, &ids)?)?;
-        let tickets = Arc::new(TicketIssue::new(
-            &config.ticket.signing_key_id,
-            &secrets.ticket_seed,
-            config.api_server.ticket_ttl_secs,
-            &config.api_server.ingress_endpoint,
-            Arc::clone(&parts.clock),
-        )?);
+        let tickets = Arc::new(
+            TicketIssue::new(
+                &config.ticket.signing_key_id,
+                &secrets.ticket_seed,
+                config.api_server.ticket_ttl_secs,
+                &config.api_server.ingress_endpoint,
+                Arc::clone(&parts.clock),
+            )?
+            .with_browser_domain(config.api_server.browser_domain.as_deref()),
+        );
         let catalog = Arc::new(Catalog::new(Arc::clone(&store), Arc::clone(&parts.clock)));
         let create = Arc::new(
             CreateBoundary::new(
@@ -634,10 +650,16 @@ impl ApiServer {
                 Arc::clone(&quota),
                 tickets,
                 Arc::clone(&parts.clock),
-                ListSettings {
-                    concurrency: config.api_server.list_concurrency,
-                    deadline: Duration::from_millis(config.api_server.list_deadline_ms),
-                },
+                Lister::new(
+                    Arc::clone(&nodes),
+                    Arc::clone(&client),
+                    Arc::clone(&store),
+                    Arc::clone(&facts),
+                    ListSettings {
+                        concurrency: config.api_server.list_concurrency,
+                        deadline: Duration::from_millis(config.api_server.list_deadline_ms),
+                    },
+                ),
             )
             .with_migration(match &config.migration {
                 Some(section) => section.settings()?,
@@ -691,6 +713,7 @@ impl ApiServer {
             state,
             auth,
             derived,
+            facts,
             catalog,
             tools,
             facade,
@@ -1096,6 +1119,16 @@ impl ApiServer {
         });
         let writer = Arc::clone(self.derived.writer());
         tasks.vital("directory writer", writer.run(std::future::pending::<()>()));
+        let facts = Arc::clone(&self.facts);
+        tasks.restarted("fact streams", move || Arc::clone(&facts).supervise());
+        let facts = Arc::clone(&self.facts);
+        tasks.restarted("roster claims", move || Arc::clone(&facts).check_claims());
+        let facts = Arc::clone(&self.facts);
+        // An entry of the shared directory is renewed three times in its life.
+        let every = Duration::from_secs(self.derived.config().directory_ttl_secs) / 3;
+        tasks.restarted("directory keeper", move || {
+            Arc::clone(&facts).keep_directory(every)
+        });
         let push = Arc::clone(&self.push);
         tasks.restarted("policy push", move || Arc::clone(&push).run());
         let quota = Arc::clone(&self.quota);

@@ -95,10 +95,26 @@ never answers an endpoint, so it reads no owner.
 
 ## List
 
-`GET /v1/sandboxes?cursor&limit&state&label=key=value&consistent` filters by repeated labels (at most 16) and states on each node. The answer carries
-`sandboxes`, `next_cursor`, `unreached_nodes` (the nodes whose answer it did not get) and `anchors_unread` (whether archived sandboxes could
-not be read); archived sandboxes are listed as `paused` with `archived: true`. With `consistent=true` a list that cannot reach every node or
-read the anchors fails, retryable, instead of answering a partial page.
+`GET /v1/sandboxes?cursor&limit&state&label=key=value&consistent` filters by repeated labels (at most 16) and states. The answer carries
+`sandboxes`, `next_cursor`, `unreached_nodes` (how many nodes did not answer) and `anchors_unread` (whether archived sandboxes could
+not be read); archived sandboxes are listed as `paused` with `archived: true`.
+
+1. The list is in the order of the sandbox IDs, over all pages. `next_cursor` stands for the last ID given, so its length does not depend on the
+size of the cell. A cursor that is not one of the caller's lists answers `400`.
+
+2. A page asks the nodes that may hold a sandbox of the tenant: those whose roster names one that is not idle warm stock, and those whose
+roster the replica has not read ([control-plane/facts.md](../../control-plane/facts.md#the-roster-and-the-directory)). Each is asked for the first
+`limit + 1` records after the cursor (at most 1,000).
+
+3. One deadline holds for the page, `api_server.list_deadline_ms` (2,000). At most `api_server.list_concurrency` (64) nodes are asked at a time. The
+archived sandboxes are read after the nodes, in the last 500 ms or more, so a sandbox that is archived meanwhile is found.
+
+4. Where two sources name one sandbox, the record of the higher tenancy is given, and at one tenancy the archived one.
+
+5. A node that did not answer is asked again by the next page, for the IDs after the cursor. What it holds before the cursor is missing from this
+walk: a caller that needs every sandbox starts the list again, or asks with `consistent=true`.
+
+6. `consistent=true` asks every node, and fails, retryable, instead of answering a partial page.
 
 ## Patch, kill and delete
 

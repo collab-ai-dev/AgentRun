@@ -363,10 +363,10 @@ that the record names as its home; this page holds the reasons only.
 | Field | Record |
 |---|---|
 | Problem | A list asked every node of the cell one after another. |
-| Baseline | 64 nodes at a time under one 2 s deadline (design goal, not measured); the page reports `unreached_nodes` and `anchors_unread` instead of being silently partial. Home: [contracts/api/sandboxes.md](../contracts/api/sandboxes.md). |
+| Baseline | Only the nodes whose roster names the tenant, 64 at a time under one 2 s deadline for the page; the page merges by sandbox ID, its cursor is the last ID given, and it reports `unreached_nodes` and `anchors_unread` instead of being silently partial. Home: [contracts/api/sandboxes.md](../contracts/api/sandboxes.md). |
 | Alternatives | Asking every node; a list from a central index (a store on the read path). |
 | Cost | One call for each node that may hold the tenant. |
-| Failure | A slow node appears in `unreached_nodes`. |
+| Failure | A slow node is counted in `unreached_nodes`, and asked again by the next page. |
 | Evidence | Evidence (sandbox-lab): DR-198, CP-DR-101, issue 112. |
 | Qualification | A list test with one node partitioned. |
 | Reversal | None. |

@@ -45,19 +45,19 @@ pub struct Held<'a> {
     owner: &'a OwnerRow,
 }
 
-impl Held<'_> {
+impl<'a> Held<'a> {
     /// The sandbox.
     pub fn sandbox(&self) -> SandboxId {
         self.row.key.sandbox()
     }
 
     /// The node incarnation that owns the run.
-    pub fn owner(&self) -> &Owner {
+    pub fn owner(&self) -> &'a Owner {
         &self.owner.owner
     }
 
     /// The owner's data plane address.
-    pub fn data_plane_address(&self) -> &str {
+    pub fn data_plane_address(&self) -> &'a str {
         &self.owner.data_plane_address
     }
 
@@ -114,6 +114,29 @@ pub struct Put<'a> {
 }
 
 impl<'a> Write<'a> {
+    /// The change in its shared form.
+    pub fn change(&self) -> Change {
+        let sandbox_id = self.sandbox.to_string();
+        let version = Version {
+            tenancy: self.tenancy,
+            owner: self.owner.clone(),
+            seq: self.seq,
+        };
+        match self.put {
+            Some(put) => Change::Publish(Entry {
+                sandbox_id,
+                data_plane_address: put.data_plane_address.to_owned(),
+                state: put.state,
+                warm: put.warm,
+                version,
+            }),
+            None => Change::Remove {
+                sandbox_id,
+                version,
+            },
+        }
+    }
+
     /// The write of a change; `None` where its sandbox ID does not parse.
     fn of(change: &'a Change) -> Option<Self> {
         let version = change.version();

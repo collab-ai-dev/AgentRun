@@ -21,14 +21,21 @@ token, read from its keyring at each dial.
 
 | Consumer | Process | Service | Per node | Uses | Reads sections |
 |---|---|---|---|---|---|
-| API server | Every replica | `NodeFacts.Subscribe` | 1 per replica | Node view, artifact planner, owner directory, obsolete-run checks | totals, host, counts, holdings, images, warm, disk, network, range provider, mounts |
+| API server | Every replica | `NodeFacts.Subscribe` | 1 per replica | Owner directory, the nodes a list asks, obsolete-run checks, mounts | host, mounts |
 | Scheduler | Every replica | The placement channel | 1 per replica | Candidates, fairness usage and capacity, warm stock for takes, the planner's starts under way and free disk | totals, tenants, host, counts, holdings, images, warm, disk, range provider, mounts |
 | Reap master | The admin worker's tenure holder only | `NodeFacts.Subscribe` | 1 | Contact evidence, deadline mirror, quota roster, warm controller | host, warm |
 
 A node admits at most `2 × (M + 2 × ceil(M / 4)) + 4` streams of both kinds, where `M` is `node.consumer_replicas` (3): two per replica that can be up at once
-in a rolling update at a 25 % surge, counting the replicas it replaces. The API server and reap master redial 2 s after a stream ends; the scheduler at its next
-supervisor tick. Every fact stream opens at cursor 0 and starts with a full roster reset. The API server also rejects an inventory whose node tag is not the tag
-bound in the store.
+in a rolling update at a 25 % surge, counting the replicas it replaces. The reap master redials 2 s after a stream ends; the scheduler at its next
+supervisor tick. The API server redials after 2 s, and doubles the pause up to 15 s while the node takes no stream, 25 % to either side. It dials at most 64 nodes at
+a time, and a replica that starts above 256 nodes spreads its first dials over one second. Every fact stream opens at cursor 0 and starts with a full roster reset.
+
+**One loop reads every fact stream** (`agentrun-fact-wire`). It ends the stream and dials again:
+
+- on an inventory whose node tag is not the tag that the registry binds to the node;
+- on a roster that comes before the first state report, one that does not follow the last, or one whose digest does not match;
+- when a state gap is not repaired by a full report within three beats;
+- in the API server, when the node sends nothing for three beats. The reap master keeps such a stream, because its silence is evidence of a lost host.
 
 ## State reports
 
@@ -64,12 +71,13 @@ decode) changes the set; placement reads the holdings through one atomic pointer
 
 ## The roster and the directory
 
-The API server's view keeps each stream's roster set (16 shards, each shared until written) as the node's roster, and installs each delta into its **owner
-directory**, so a replica keeps one roster entry per sandbox. The set counts each tenant's entries and publishes two tenant sets: tenants with any entry, and tenants with
-an entry that is not idle warm stock; a list that is not consistent asks the nodes whose second set holds the tenant (or whose roster this replica has not received yet),
-and a consistent list asks every node. **The roster keeps what the node said; the directory publishes only what the node may say**: an entry at tenancy zero that bears
-another node's tag is in the roster and is never published or removed. Directory hints go to Redis through the bounded directory writer
-([control-plane/anchors.md](anchors.md)).
+Each replica keeps every node's roster as a set of 16 shards, each shared until written, and installs each delta into its **owner directory**. The set counts each
+tenant's entries: all of them, and those that are not idle warm stock. **The roster keeps what the node said; the directory publishes only what the node may say**
+([who writes the directory](anchors.md#writers)).
+
+A lost stream leaves the last roster in place. The reset that opens the next stream is compared with it, so a sandbox that ended meanwhile is removed then. An
+incarnation that leaves the node table takes its roster and all its directory rows with it. Readiness waits for no stream: until a roster is read, its node may hold
+any tenant.
 
 ## Peer discovery
 

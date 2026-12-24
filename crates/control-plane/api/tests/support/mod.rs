@@ -364,6 +364,7 @@ async fn node_query(
         .lock()
         .values()
         .filter(|r| r.tenant_id == request.tenant_id)
+        .filter(|r| request.cursor.as_ref().is_none_or(|c| r.sandbox_id > *c))
         .filter(|r| request.states.as_ref().is_none_or(|s| s.contains(&r.state)))
         .filter(|r| {
             request
@@ -374,9 +375,14 @@ async fn node_query(
         .cloned()
         .collect();
     records.sort_by(|a, b| a.sandbox_id.cmp(&b.sandbox_id));
+    let more = records.len() > request.limit as usize;
+    records.truncate(request.limit as usize);
     axum::Json(internal::NodeSandboxQueryResponse {
+        next_cursor: records
+            .last()
+            .filter(|_| more)
+            .map(|r| r.sandbox_id.clone()),
         sandboxes: records,
-        next_cursor: None,
     })
     .into_response()
 }
@@ -1148,6 +1154,7 @@ impl Cell {
                 registry: &REGISTRY,
                 secrets: Arc::new(secrets.clone()),
                 derived: AnyBackend::Memory(derived.clone()),
+                facts: None,
                 placer: Box::new(move |_, _| Ok(placer as Arc<dyn Placer>)),
             },
         )

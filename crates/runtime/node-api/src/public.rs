@@ -410,7 +410,7 @@ async fn list_inner<D: Driver + 'static>(
             Ok(public::SandboxList {
                 sandboxes,
                 next_cursor,
-                unreached_nodes: Vec::new(),
+                unreached_nodes: 0,
                 anchors_unread: false,
             })
         })

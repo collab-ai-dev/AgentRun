@@ -78,6 +78,13 @@ fn the_rules_of_a_start_refuse() {
         (MINIMAL.replace("loopback-cleartext", "tls"), "[tls]"),
         (MINIMAL.replace("http://127.0.0.1:2671", "https://store:2671"), "https store"),
         (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 0"), "auth_epoch"),
+        (
+            MINIMAL.replace(
+                "ingress_endpoint = \"https://ingress.example.test\"",
+                "ingress_endpoint = \"https://ingress.example.test\"\nbrowser_domain = \"apps example\"",
+            ),
+            "browser_domain",
+        ),
         (with("[[tenants]]\nname = \"acme\"\ntoken_file = \"/x\"\nauth_epoch = 1\n"), "twice"),
         (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\nquota_mode = \"approx\""), "approx"),
         (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\ne2b_key_file = \"/k\""), "e2b"),

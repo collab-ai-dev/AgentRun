@@ -305,7 +305,7 @@ async fn policy_compile_runs_offline() {
 #[tokio::test]
 async fn a_list_follows_every_page_with_all() {
     let page = |items: Vec<Value>, next: Option<&str>| {
-        json!({"sandboxes": items, "next_cursor": next, "unreached_nodes": [],
+        json!({"sandboxes": items, "next_cursor": next, "unreached_nodes": 0,
             "anchors_unread": false})
     };
     let (endpoint, seen) = server(vec![

@@ -2994,9 +2994,12 @@ components:
           items: {$ref: "#/components/schemas/Sandbox"}
         next_cursor: {$ref: "#/components/schemas/NextCursor"}
         unreached_nodes:
-          type: array
-          description: The nodes whose answer the list did not get.
-          items: {type: string}
+          type: integer
+          format: int32
+          minimum: 0
+          description: >-
+            How many nodes did not answer the list in time. Their sandboxes may be missing from this
+            page; the next page asks them again.
         anchors_unread: {type: boolean, description: Whether archived sandboxes could not be read.}
     SandboxMemoryGuardRequest:
       type: object

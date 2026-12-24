@@ -1,7 +1,7 @@
 //! The API server's metric families. The binary registers [`API_METRICS`] and
 //! [`REPLICA_METRICS`] with its registry.
 
-use agentrun_metrics::{Collection, Counter, Gauge, LabelSet};
+use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
 
 /// A rate-limited route group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -142,6 +142,44 @@ pub enum TemplateReadSource {
     Store,
 }
 
+/// Whether a fact stream is of use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "state")]
+pub enum StreamLabel {
+    /// The node has stated its whole roster on it.
+    Open,
+    /// It is dialled, or waits to be.
+    Closed,
+}
+
+/// What a roster frame did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum RosterFrameLabel {
+    /// It replaced the set.
+    Reset,
+    /// It changed the set.
+    Applied,
+    /// It repeated what the set holds.
+    Ignored,
+    /// It did not follow: the stream ended.
+    Gap,
+    /// The set did not add up after it: the stream ended.
+    DigestMismatch,
+}
+
+/// What an anchor said of a claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "answer")]
+pub enum ClaimLabel {
+    /// It names the node at that tenancy.
+    Vouched,
+    /// It names another run, or none.
+    Refused,
+}
+
+const LIST_EDGES: [f64; 7] = [1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0];
+
 /// What a replica serves from: its copies of the store's records.
 #[derive(Collection)]
 #[metrics(prefix = "agentrun_")]
@@ -158,6 +196,23 @@ pub struct ReplicaMetrics {
     pub directory_entries: Gauge,
     /// Node incarnations those sandboxes name.
     pub directory_owners: Gauge,
+    /// The replica's fact streams, by whether the node has stated its roster on them.
+    pub fact_streams: Gauge<StreamLabel, { StreamLabel::CARDINALITY }>,
+    /// Roster frames, by what they did.
+    pub roster_frames_total: Counter<RosterFrameLabel, { RosterFrameLabel::CARDINALITY }>,
+    /// Sandboxes a node reported that another node created and nothing moved: none is published.
+    pub directory_foreign_tag_total: Counter,
+    /// Restored sandboxes a roster claimed, by what their anchors said.
+    pub roster_claims_total: Counter<ClaimLabel, { ClaimLabel::CARDINALITY }>,
+    /// Nodes a page of a list asked.
+    #[metric(buckets = LIST_EDGES)]
+    pub list_nodes_asked: Histogram<7>,
+    /// Nodes a list did not reach.
+    pub list_nodes_unreached_total: Counter,
+    /// Lists that did not read the archived sandboxes.
+    pub list_anchors_unread_total: Counter,
+    /// Records a list left out because they do not read.
+    pub list_records_dropped_total: Counter,
     /// Configured tenants whose policy the store has neither taken nor refused yet.
     pub policies_unpushed: Gauge,
     /// Configured tenants whose file states an older credential epoch than the store holds: their

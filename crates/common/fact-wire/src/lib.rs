@@ -45,7 +45,8 @@ pub use error::{Error, Result};
 pub use held::Held;
 pub use inventory::{Catalog, Inventory};
 pub use roster::{
-    RosterEntry, RosterOutcome, RosterSnapshot, RosterView, STOCK_STATE, shows_finished_restore,
+    RosterEntry, RosterOutcome, RosterSnapshot, RosterView, STOCK_STATE, gone,
+    shows_finished_restore,
 };
 pub use state::{
     Changes, Counts, Dictionaries, Disk, DrainProgress, Gap, Holdings, Host, NodeState,

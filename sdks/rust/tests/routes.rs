@@ -152,7 +152,7 @@ async fn create_sends_no_key_and_answers_the_record() {
 
 #[tokio::test]
 async fn list_encodes_every_filter() {
-    let list = SandboxList::new(vec![sandbox()], Some("next".to_string()), vec![], false);
+    let list = SandboxList::new(vec![sandbox()], Some("next".to_string()), 0, false);
     let mock = mock(ok(value(&list))).await;
     let query = SandboxQuery {
         page: PageQuery {
@@ -209,11 +209,11 @@ async fn iteration_follows_next_cursor_and_keeps_partial_marks() {
             ok(value(&SandboxList::new(
                 vec![sandbox()],
                 Some("p2".to_string()),
-                vec!["node-b".to_string()],
+                1,
                 false,
             )))
         } else {
-            ok(value(&SandboxList::new(vec![other], None, vec![], true)))
+            ok(value(&SandboxList::new(vec![other], None, 0, true)))
         }
     })
     .await;
@@ -226,7 +226,7 @@ async fn iteration_follows_next_cursor_and_keeps_partial_marks() {
         ids.push(sandbox.unwrap().sandbox_id);
     }
     assert_eq!(ids, vec![SANDBOX, support::OTHER_SANDBOX]);
-    assert_eq!(pager.unreached_nodes(), ["node-b"]);
+    assert_eq!(pager.unreached_nodes(), 1);
     assert!(pager.anchors_unread());
     let targets: Vec<_> = mock.requests().iter().map(|r| r.target.clone()).collect();
     assert_eq!(

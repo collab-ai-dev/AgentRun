@@ -55,7 +55,9 @@ the query.
 | Task | What it does |
 |---|---|
 | Node registry watch | Keeps [the node table](#the-node-table) every second; registrations and fencing only |
-| Fact plane | Dials every admitted node's fact stream ([control-plane/facts.md](facts.md)) |
+| Fact streams | Holds one fact stream to every node of the table ([control-plane/facts.md](facts.md)); without `[tls]` none is dialled |
+| Roster claims | Reads the anchors of restored sandboxes that a roster claims ([control-plane/anchors.md](anchors.md#writers)) |
+| Directory keeper | Renews and prunes the directory by the rosters ([control-plane/anchors.md](anchors.md#writers)) |
 | Placement supervisor | Dials every admitted node's placement channel once a second and sets readiness |
 | Policy refresh | Polls the tenant policy snapshot every 5 s with the held revision as `If-None-Match`, and does nothing else: no other store call delays a revocation |
 | Policy push | Sends the store each configured policy that differs from the one it holds ([the policy push](#the-policy-push)) |
@@ -214,6 +216,9 @@ Keys the sections above hold, with their defaults (design goals, not measured):
 
 - `api_server.replica_id`: required and not empty; `AGENTRUN_API_SERVER_REPLICA_ID` overrides it (the Kubernetes manifest sets
 the pod name). `public_endpoint` and `ingress_endpoint`: HTTP origins.
+
+- `api_server.browser_domain`: none. The `browser_domain` of the public ingress: an ingress URL then names a host below it, one for each
+port of each sandbox ([ingress.md](ingress.md#browsers)). Without it the URL is a path of `ingress_endpoint`, which a browser takes for one site.
 
 - `api.body_memory_mib` 256 (32 to 65,536): the memory of the request bodies a replica reads at once.
 

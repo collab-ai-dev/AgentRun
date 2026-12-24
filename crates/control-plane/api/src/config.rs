@@ -227,6 +227,10 @@ pub struct ApiServerSection {
     pub public_endpoint: String,
     /// The origin of the public ingress.
     pub ingress_endpoint: String,
+    /// The public ingress's `browser_domain`: an ingress URL then names a host below it, one for
+    /// each port of each sandbox. Without it the URL is a path of `ingress_endpoint`.
+    #[serde(default)]
+    pub browser_domain: Option<String>,
     /// A create's vCPUs when it names none.
     #[serde(default = "d_default_vcpus")]
     pub default_vcpus: u32,
@@ -249,7 +253,7 @@ pub struct ApiServerSection {
     /// Nodes a list asks at once.
     #[serde(default = "d_list_concurrency")]
     pub list_concurrency: usize,
-    /// How long a list waits for a node.
+    /// How long a page of a list may take.
     #[serde(default = "d_list_deadline_ms")]
     pub list_deadline_ms: u64,
     /// The boot snapshot.
@@ -943,6 +947,11 @@ impl ServerConfig {
             if !(origin.starts_with("http://") || origin.starts_with("https://")) {
                 return refuse(format!("api_server.{what} is not an HTTP origin"));
             }
+        }
+        if let Some(domain) = &s.browser_domain
+            && agentrun_cp_e2b::SdkDomain::parse(domain).is_err()
+        {
+            return refuse("api_server.browser_domain is not a DNS name".into());
         }
         let bounded = |what: &str, value: u64, low: u64, high: u64| -> Result<()> {
             if (low..=high).contains(&value) {

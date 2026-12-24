@@ -117,7 +117,7 @@ fn a_sandbox_list_is_a_table_with_its_partial_marks() {
             },
         ],
         next_cursor: Some("cursor-2".to_string()),
-        unreached_nodes: vec!["node-b".to_string()],
+        unreached_nodes: 1,
         anchors_unread: true,
     };
     let text = output.render(Format::Text);
@@ -134,12 +134,12 @@ fn a_sandbox_list_is_a_table_with_its_partial_marks() {
     assert!(lines[2].contains("paused (archived)"), "{text}");
     assert!(lines[2].ends_with('-'), "{text}");
     assert_eq!(lines[3], "next cursor: cursor-2");
-    assert_eq!(lines[4], "partial: nodes not reached: node-b");
+    assert_eq!(lines[4], "partial: nodes not reached: 1");
     assert_eq!(lines[5], "partial: archived sandboxes could not be read");
     let value = output.json();
     assert_eq!(value["next_cursor"], "cursor-2");
     assert_eq!(value["sandboxes"].as_array().unwrap().len(), 2);
-    assert_eq!(value["unreached_nodes"], json!(["node-b"]));
+    assert_eq!(value["unreached_nodes"], 1);
 }
 
 #[test]

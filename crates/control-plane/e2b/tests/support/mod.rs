@@ -578,7 +578,7 @@ impl FacadeBackend for Memory {
         let limit = query.limit.get() as usize;
         let page: Vec<Sandbox> = matching.iter().skip(start).take(limit).cloned().collect();
         let next = (start + limit < matching.len()).then(|| format!("after:{}", start + limit));
-        Ok(SandboxList::new(page, next, Vec::new(), false))
+        Ok(SandboxList::new(page, next, 0, false))
     }
 
     async fn kill(

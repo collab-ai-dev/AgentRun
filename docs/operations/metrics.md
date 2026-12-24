@@ -112,13 +112,19 @@ caches (`cache_*{cache}`, `sparse` or `hydration`) and the replica rounds.
 
 | Family | Meaning |
 |---|---|
-| `agentrun_list_nodes_unreached_total`, `agentrun_list_anchors_unread_total` | Nodes a list did not reach and anchors it did not read: the only sign that a list (an E2B one included) was partial |
+| `agentrun_list_nodes_unreached_total`, `agentrun_list_anchors_unread_total` | Nodes a list did not reach, and lists that did not read the archived sandboxes: the only sign that an E2B list was partial. The log names the nodes |
+| `agentrun_list_nodes_asked` | Nodes a page of a list asked. It follows the nodes that hold the tenant; near the number of nodes, the replica has no rosters (`agentrun_fact_streams`) |
+| `agentrun_list_records_dropped_total` | Records a list left out because they do not read. Any is a defect |
 | `agentrun_policy_snapshot_age_seconds` | Age of the tenant policy snapshot a replica serves from: how long ago the store last answered it or said that nothing is newer; a replica that booted from its boot snapshot starts at the file's age |
 | `agentrun_node_table_age_seconds` | Age of the node table a replica routes by: how long ago its newest read of the whole registry was sent ([control-plane/api-servers.md](../control-plane/api-servers.md#the-node-table)) |
 | `agentrun_nodes_unadmitted` | Registered nodes whose incarnation this replica's configuration does not admit. Above 0 for 10 minutes, a reload is missing or was refused: alert on it |
 | `agentrun_api_node_feed_rows_total`, `agentrun_api_node_registry_reads_total{why}` (`first`, `periodic`, `refused`) | Rows the node watch answered, and reads of the whole registry |
 | `agentrun_api_unknown_tags_total{answer}` (`absent`, `found`, `behind`) | Sandbox IDs whose tag no node of the table bears, by what came of them |
 | `agentrun_directory_entries`, `agentrun_directory_owners` | Sandboxes the replica's own view of the directory holds, and the node incarnations they name ([control-plane/anchors.md](../control-plane/anchors.md#local-view)). The first follows the live sandboxes of the cell; one that only rises is a defect |
+| `agentrun_fact_streams{state}` (`open`, `closed`) | The replica's fact streams, by whether the node has stated its roster on them. `closed` above 0 for a minute: the node refuses the stream or cannot be reached |
+| `agentrun_roster_frames_total{outcome}` (`reset`, `applied`, `ignored`, `gap`, `digest_mismatch`) | Roster frames, by what they did. The last two end the stream; more than a few a day is a defect |
+| `agentrun_directory_foreign_tag_total` | Sandboxes a node reported that another node created and nothing moved. Any is a defect or a hostile node: alert on it |
+| `agentrun_roster_claims_total{answer}` (`vouched`, `refused`) | Restored sandboxes a roster claimed, by whether the anchor names the node at that tenancy |
 | `agentrun_policies_unpushed` | Configured tenants whose policy the store has neither taken nor refused yet |
 | `agentrun_policies_stale` | Configured tenants whose file states an older credential epoch than the store holds; their tokens are refused on this replica |
 | `agentrun_template_reads_total{source}` (`catalog`, `store`), `agentrun_warm_refill_total` | Template versions read for creates, by where the read was answered; refills a take started |
@@ -141,6 +147,8 @@ caches (`cache_*{cache}`, `sparse` or `hydration`) and the replica rounds.
 | `agentrun_placement_charges{phase}`, `agentrun_placement_operations{state}` | Local charges and operations held; both return to zero in a cell at rest |
 | `agentrun_placement_pressure_shapes{state}` | Request shapes by their pressure |
 | `agentrun_placement_takes_total{result}` | Takes of warm stock by how they ended |
+| `agentrun_control_store_policy_snapshots_total` | Policy snapshots built: one for each change of a policy, a profile or a template a profile names, however many poll |
+| `agentrun_control_store_connections_total{transport}` | Connections to the store API, `tls` or `cleartext`: a permissive store whose `cleartext` stands still can take `tls` alone |
 | `agentrun_store_calls_running`, `agentrun_store_calls_waiting`, `agentrun_store_calls_refused_total` | The control store's call admission |
 | `agentrun_warm_profile_desired`, `_ready`, `_creating`, `_backoff_seconds`; `agentrun_warm_profile_creates_total`, `_create_failures_total`, `_retires_total`, `_renewals_total`, `_source_moves_total`; `agentrun_warm_rounds_total`, `agentrun_warm_stale_retires_total` | The warm controller, by tenant and profile ([control-plane/workers.md](../control-plane/workers.md#warm-controller)) |
 | `agentrun_collector_tenure_held`, `agentrun_collector_mode`, `agentrun_collector_rounds_total`, `_candidates_total`, `_doomed_total`, `_deleted_total`, `_tenure_lost_total` | The collector ([artifacts/collection.md](../artifacts/collection.md)) |

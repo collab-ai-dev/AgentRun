@@ -77,8 +77,26 @@ impl<B: DerivedBackend> DirectoryWriter<B> {
         self.wake.notify_one();
     }
 
+    /// Queues changes in their order.
+    pub fn enqueue_all(&self, changes: impl IntoIterator<Item = Change>) {
+        let mut any = false;
+        {
+            let mut queue = self.queue.lock();
+            for change in changes {
+                self.merge_into(&mut queue, change);
+                any = true;
+            }
+        }
+        if any {
+            self.wake.notify_one();
+        }
+    }
+
     fn merge(&self, change: Change) {
-        let mut q = self.queue.lock();
+        self.merge_into(&mut self.queue.lock(), change);
+    }
+
+    fn merge_into(&self, q: &mut Queue, change: Change) {
         let id = change.sandbox_id().to_owned();
         if let Some(waiting) = q.changes.get_mut(&id) {
             if change.supersedes(waiting) {

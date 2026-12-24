@@ -83,13 +83,13 @@ async fn an_error_ends_the_pager_and_keeps_its_cursor() {
 async fn partial_pages_are_remembered() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut first = page(&[1], Some("c"));
-    first.unreached_nodes = vec!["n1".to_string()];
+    first.unreached_nodes = 2;
     let mut second = page(&[2], None);
-    second.unreached_nodes = vec!["n1".to_string(), "n2".to_string()];
+    second.unreached_nodes = 1;
     second.anchors_unread = true;
     let mut pager = pager(vec![first, second], seen);
     while pager.next().await.is_some() {}
-    assert_eq!(pager.unreached_nodes(), ["n1", "n2"]);
+    assert_eq!(pager.unreached_nodes(), 2);
     assert!(pager.anchors_unread());
     assert!(format!("{pager:?}").contains("done: true"));
 }

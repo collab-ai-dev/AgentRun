@@ -27,7 +27,7 @@ pub enum Output {
     Sandboxes {
         sandboxes: Vec<Sandbox>,
         next_cursor: Option<String>,
-        unreached_nodes: Vec<String>,
+        unreached_nodes: u32,
         anchors_unread: bool,
     },
     TemplateVersion {
@@ -337,12 +337,8 @@ impl Output {
                     &rows,
                 );
                 next(&mut out, next_cursor);
-                if !unreached_nodes.is_empty() {
-                    let _ = writeln!(
-                        out,
-                        "partial: nodes not reached: {}",
-                        unreached_nodes.join(", ")
-                    );
+                if *unreached_nodes > 0 {
+                    let _ = writeln!(out, "partial: nodes not reached: {unreached_nodes}");
                 }
                 if *anchors_unread {
                     let _ = writeln!(out, "partial: archived sandboxes could not be read");

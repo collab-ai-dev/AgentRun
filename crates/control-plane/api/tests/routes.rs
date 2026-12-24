@@ -546,7 +546,7 @@ async fn reads_of_absent_or_foreign_sandboxes() {
 }
 
 #[tokio::test]
-async fn list_reaches_every_node_and_names_the_unreached() {
+async fn list_reaches_every_node_and_counts_the_unreached() {
     let cell = Cell::new().await;
     cell.placer.push(Script::Ready { on: 0 });
     cell.placer.push(Script::Ready { on: 1 });
@@ -557,7 +557,7 @@ async fn list_reaches_every_node_and_names_the_unreached() {
         .await;
     assert_eq!(all.status, StatusCode::OK, "{}", all.body);
     assert_eq!(all.body["sandboxes"].as_array().unwrap().len(), 2);
-    assert_eq!(all.body["unreached_nodes"], json!([]));
+    assert_eq!(all.body["unreached_nodes"], 0);
     assert!(
         all.body["sandboxes"][0].get("data_plane").is_none(),
         "a list omits the data plane"
@@ -605,7 +605,7 @@ async fn list_reaches_every_node_and_names_the_unreached() {
         .call(Method::GET, "/v1/sandboxes", Some(TENANT_TOKEN), None)
         .await;
     assert_eq!(partial.status, StatusCode::OK);
-    assert_eq!(partial.body["unreached_nodes"], json!(["nodeb"]));
+    assert_eq!(partial.body["unreached_nodes"], 1);
     let consistent = cell
         .call(
             Method::GET,

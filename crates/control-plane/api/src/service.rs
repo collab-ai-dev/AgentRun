@@ -6,13 +6,12 @@
 //! repeat with the same digest replays the first answer and another digest is
 //! `idempotency_conflict`. Lifecycle verbs are routed to the owner the resolver finds.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_api::models as public;
 use agentrun_cp_placement::planner::Children;
-use agentrun_domain::{IdempotencyKey, PageLimit};
+use agentrun_domain::IdempotencyKey;
 use agentrun_error::{Condition, PublicCode};
 use agentrun_identity::{DigestRoute, NodeId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
@@ -21,16 +20,17 @@ use agentrun_internal_api::seal::SealKeys;
 use agentrun_internal_api::validate::Validated;
 use agentrun_scheduling::NodeKey;
 use arc_swap::ArcSwap;
-use base64::Engine as _;
 use http::{Method, StatusCode};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 
 use crate::answer::same_shape;
 use crate::clock::Clock;
 use crate::convert;
 use crate::create::{CreateBoundary, narrowed};
 use crate::error::{ApiError, Result};
+pub use crate::list::ListQuery;
+use crate::list::Lister;
 use crate::nodes::{self, NodeAnswer, NodeClient, NodeEntry, NodeTable};
 use crate::owner::{OwnerResolution, Resolved};
 use crate::policy::{PolicyHolder, TenantCaller};
@@ -38,8 +38,6 @@ use crate::quota::{Charge, QuotaGate};
 use crate::store::{StoreClient, encode};
 use crate::targets::{self, Memory, Restore, Room};
 use crate::tickets::TicketIssue;
-
-const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 /// A native operation's answer.
 #[derive(Clone, Debug)]
@@ -102,58 +100,6 @@ pub struct ForkPlan {
 /// An archived restore's lease, in milliseconds.
 const RESTORE_LEASE_MS: i64 = 900_000;
 
-/// The settings of a list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ListSettings {
-    /// Nodes asked at once.
-    pub concurrency: usize,
-    /// How long a list waits for a node.
-    pub deadline: Duration,
-}
-
-/// A list query.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ListQuery {
-    /// The page size.
-    pub limit: Option<u32>,
-    /// The page's cursor.
-    pub cursor: Option<String>,
-    /// The states listed; empty lists every state.
-    pub states: Vec<public::SandboxState>,
-    /// Label filters, each `key=value`.
-    pub labels: Vec<(String, String)>,
-    /// Fail instead of answering a partial page.
-    pub consistent: bool,
-}
-
-/// Where a list stands: each node's own cursor (`None` once the node is done) and the archived
-/// anchors' position.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListCursor {
-    nodes: BTreeMap<String, Option<String>>,
-    anchors_after: Option<String>,
-    anchors_done: bool,
-}
-
-impl ListCursor {
-    fn encode(&self) -> String {
-        B64.encode(serde_json::to_vec(self).unwrap_or_default())
-    }
-
-    fn decode(text: &str) -> Result<Self> {
-        B64.decode(text)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .ok_or_else(|| {
-                ApiError::refused(
-                    PublicCode::InvalidRequest,
-                    "the cursor is not one this API answered",
-                )
-            })
-    }
-}
-
 /// What an owner answered: its entry, the record the call's body was built from, and the answer.
 type OwnerAnswer<T> = (
     Arc<NodeEntry>,
@@ -197,7 +143,7 @@ pub struct ApiService {
     tickets: Arc<TicketIssue>,
     policies: Option<Arc<PolicyHolder>>,
     clock: Arc<dyn Clock>,
-    list: ListSettings,
+    list: Lister,
     migration: Option<crate::config::MigrationSettings>,
     toolkit_seal: ArcSwap<SealKeys>,
 }
@@ -426,7 +372,7 @@ impl ApiService {
         quota: Arc<QuotaGate>,
         tickets: Arc<TicketIssue>,
         clock: Arc<dyn Clock>,
-        list: ListSettings,
+        list: Lister,
     ) -> Self {
         ApiService {
             owner,
@@ -2082,162 +2028,13 @@ impl ApiService {
         }
     }
 
-    /// Lists the caller's sandboxes on every node, and its archived ones.
+    /// Lists the caller's sandboxes, its archived ones among them.
     pub async fn list(
         &self,
         caller: &TenantCaller,
         query: ListQuery,
     ) -> Result<public::SandboxList> {
-        let limit = PageLimit::or_default(query.limit)
-            .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?
-            .get() as usize;
-        agentrun_domain::check_label_filters(query.labels.len())
-            .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
-        let mut cursor = match &query.cursor {
-            Some(text) => ListCursor::decode(text)?,
-            None => ListCursor::default(),
-        };
-        let view = self.nodes.view();
-        let mut pending: Vec<(Arc<NodeEntry>, Option<String>)> = Vec::new();
-        let mut ids: Vec<&Arc<NodeEntry>> = view.nodes().collect();
-        ids.sort_by(|a, b| a.node_id.as_str().cmp(b.node_id.as_str()));
-        for node in ids {
-            match cursor.nodes.get(node.node_id.as_str()) {
-                Some(None) => {}
-                Some(Some(at)) => pending.push((Arc::clone(node), Some(at.clone()))),
-                // A node the list has not asked yet (one that joined after it began included)
-                // is listed from its start.
-                None => pending.push((Arc::clone(node), None)),
-            }
-        }
-        let asked: Vec<_> = pending.into_iter().take(limit.max(1)).collect();
-        let per_node = (limit / asked.len().max(1)).max(1);
-        let states: Vec<internal::NodeSandboxLifecycle> = query
-            .states
-            .iter()
-            .flat_map(|s| convert::node_states(*s).iter().copied())
-            .collect();
-        let labels: Option<std::collections::HashMap<String, String>> =
-            (!query.labels.is_empty()).then(|| query.labels.iter().cloned().collect());
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(self.list.concurrency.max(1)));
-        let mut calls = tokio::task::JoinSet::new();
-        for (node, at) in asked {
-            let request = internal::NodeSandboxQueryRequest {
-                tenant_id: caller.tenant.to_string(),
-                cursor: at,
-                limit: per_node as u32,
-                labels: labels.clone(),
-                states: (!states.is_empty()).then(|| states.clone()),
-            };
-            let client = Arc::clone(&self.client);
-            let semaphore = Arc::clone(&semaphore);
-            let deadline = self.list.deadline;
-            calls.spawn(async move {
-                let _permit = semaphore.acquire_owned().await;
-                let body = encode("query", &request);
-                let answer = match body {
-                    Ok(body) => client
-                        .verb::<internal::NodeSandboxQueryResponse>(
-                            &node,
-                            Method::POST,
-                            &InternalPath::new("/internal/v1/sandboxes/query"),
-                            Some(body),
-                            deadline,
-                        )
-                        .await
-                        .map(|a| a.body),
-                    Err(e) => Err(e),
-                };
-                (node, answer)
-            });
-        }
-        let mut sandboxes = Vec::new();
-        // What runs at a node this replica may not call is missing from the page as well.
-        let mut unreached: Vec<String> = view.unadmitted().map(ToString::to_string).collect();
-        while let Some(joined) = calls.join_next().await {
-            let Ok((node, answer)) = joined else { continue };
-            match answer {
-                Ok(page) => {
-                    for record in &page.sandboxes {
-                        if record.tenant_id != caller.tenant.as_str() {
-                            continue;
-                        }
-                        if let Ok(sandbox) = convert::record(record, None) {
-                            sandboxes.push(sandbox);
-                        }
-                    }
-                    cursor
-                        .nodes
-                        .insert(node.node_id.to_string(), page.next_cursor);
-                }
-                Err(error) => {
-                    tracing::info!(node = %node.node_id, error = %error, "a list did not reach a node");
-                    unreached.push(node.node_id.to_string());
-                    // The page names it unreached and the list goes on without it, so a node
-                    // that stays down never keeps a list from ending.
-                    cursor.nodes.insert(node.node_id.to_string(), None);
-                }
-            }
-        }
-        let wants_paused =
-            query.states.is_empty() || query.states.contains(&public::SandboxState::Paused);
-        let mut anchors_unread = false;
-        if wants_paused && !cursor.anchors_done {
-            let mut path = InternalPath::new("/internal/v1/anchors/archived")
-                .query("tenant_id", caller.tenant)
-                .query("limit", per_node.min(1_024));
-            if let Some(after) = &cursor.anchors_after {
-                path = path.query("after", after);
-            }
-            match self
-                .store
-                .call::<internal::SandboxAnchorSnapshot>(Method::GET, &path, None)
-                .await
-            {
-                Ok((_, page)) => {
-                    let count = page.anchors.len();
-                    for anchor in page.anchors {
-                        if let internal::SandboxAnchor::ArchivedAnchor(archived) = anchor {
-                            cursor.anchors_after = Some(archived.sandbox_id.clone());
-                            let labels_match = query
-                                .labels
-                                .iter()
-                                .all(|(k, v)| archived.restore_spec.labels.get(k) == Some(v));
-                            if labels_match && let Ok(record) = convert::archived(&archived) {
-                                sandboxes.push(record);
-                            }
-                        }
-                    }
-                    if count < per_node.min(1_024) {
-                        cursor.anchors_done = true;
-                    }
-                }
-                Err(error) => {
-                    tracing::info!(error = %error, "a list did not read the archived anchors");
-                    anchors_unread = true;
-                }
-            }
-        } else if !wants_paused {
-            cursor.anchors_done = true;
-        }
-        if query.consistent && (!unreached.is_empty() || anchors_unread) {
-            return Err(ApiError::refused(
-                PublicCode::OwnerUnavailable,
-                "a consistent list could not reach every node or read the archived sandboxes",
-            ));
-        }
-        sandboxes.sort_by(|a, b| a.sandbox_id.cmp(&b.sandbox_id));
-        let done = cursor.anchors_done
-            && view
-                .nodes()
-                .all(|node| matches!(cursor.nodes.get(node.node_id.as_str()), Some(None)));
-        unreached.sort();
-        Ok(public::SandboxList {
-            sandboxes,
-            next_cursor: (!done).then(|| cursor.encode()),
-            unreached_nodes: unreached,
-            anchors_unread,
-        })
+        self.list.list(caller, query).await
     }
 
     /// Reads a node's answer for the data plane: the owner's address of a sandbox.

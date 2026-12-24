@@ -15,6 +15,7 @@ use std::time::Duration;
 use agentrun_cp_api::clock::SystemClock;
 use agentrun_cp_api::config::ServerConfig;
 use agentrun_cp_api::derived::AnyBackend;
+use agentrun_cp_api::facts::{FactDialer, TlsFactDialer};
 use agentrun_cp_api::metrics::{API_EVENTS, API_METRICS, API_REQUESTS, REPLICA_METRICS};
 use agentrun_cp_api::placement::{
     AdmittedTokens, NoPlacement, Placer, TableMembership, WorkerPlacer,
@@ -214,6 +215,10 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
         min_free_disk_mib: config.api_server.min_free_disk_mib,
     };
     let grpc_identity = identity.clone();
+    let facts = identity.clone().map(|identity| {
+        let pool = PooledConnector::<tonic::body::Body>::new(identity, settings);
+        Arc::new(TlsFactDialer::new(pool)) as Arc<dyn FactDialer>
+    });
     let node_connections = config.placement.connector();
     let placer: agentrun_cp_api::server::PlacerFactory = Box::new(move |nodes, client| {
         let Some(identity) = grpc_identity else {
@@ -255,6 +260,7 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
             registry: &REGISTRY,
             secrets: Arc::new(FileSecrets),
             derived,
+            facts,
             placer,
         },
     );

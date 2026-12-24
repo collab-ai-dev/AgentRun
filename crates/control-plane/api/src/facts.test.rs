@@ -1,0 +1,439 @@
+use std::collections::BTreeMap;
+
+use agentrun_cp_derived::{DerivedConfig, Hint, MemoryBackend};
+use agentrun_fact_wire::STOCK_STATE;
+use agentrun_fact_wire::node::v1::node_fact::Payload;
+use agentrun_fact_wire::test_support::{self, Roster as NodeRoster, Row, ScriptedNode};
+use agentrun_identity::NodeTag;
+use agentrun_internal_api::models::NodeRegistrySnapshot;
+use serde_json::json;
+
+use super::*;
+use crate::derived::AnyBackend;
+use crate::nodes::NodeAdmissions;
+use crate::testkit::{Scripted, node_record, read_at, record};
+
+const STORE: &str = "http://store";
+const RUNNING: u8 = 3;
+
+/// The nodes of a test by their fact addresses.
+#[derive(Default)]
+struct Dials(BTreeMap<String, ScriptedNode>);
+
+impl FactDialer for Dials {
+    fn channel(&self, address: &str) -> Result<FactChannel, String> {
+        let node = self.0.get(address).ok_or("no such node")?;
+        let never = |error: std::convert::Infallible| -> tonic::Status { match error {} };
+        Ok(FactChannel::new(ServiceExt::<
+            http::Request<tonic::body::Body>,
+        >::map_err(node.channel(), never)))
+    }
+}
+
+struct Fixture {
+    plane: Arc<FactPlane>,
+    table: Arc<NodeTable>,
+    scripted: Arc<Scripted>,
+    derived: Arc<Derived>,
+    backend: MemoryBackend,
+    nodes: Vec<ScriptedNode>,
+    rosters: Vec<NodeRoster>,
+    streams: AHashMap<NodeId, AbortHandle>,
+    tasks: JoinSet<()>,
+}
+
+fn tag(n: u8) -> NodeTag {
+    NodeTag::parse(&format!("node000{n}")).unwrap()
+}
+
+fn tenant(n: usize) -> TenantId {
+    test_support::tenant(n)
+}
+
+/// Sandbox `n` of the first tenant, born on node `node`.
+fn sandbox(node: u8, n: u128) -> SandboxId {
+    SandboxId::new(tenant(0), n, tag(node))
+}
+
+fn row(sandbox: SandboxId, tenancy: u64, seq: u64) -> Row {
+    Row {
+        sandbox,
+        state: RUNNING,
+        tenancy,
+        seq,
+    }
+}
+
+/// The registry's row of node `n` at `incarnation`.
+fn registered(n: u8, incarnation: u8) -> agentrun_internal_api::models::NodeRecord {
+    let mut node = node_record(
+        &format!("node{n}"),
+        test_support::incarnation(incarnation).uuid(),
+        tag(n).as_str(),
+        &format!("http://node{n}"),
+    );
+    node.fact_address = Some(format!("node{n}:2674"));
+    node
+}
+
+/// A replica that follows two nodes, each at incarnation 1.
+fn fixture() -> Fixture {
+    let scripted = Arc::new(Scripted::default());
+    let nodes = vec![ScriptedNode::default(), ScriptedNode::default()];
+    let dials = Dials(
+        [1, 2]
+            .into_iter()
+            .map(|n| (format!("node{n}:2674"), nodes[n - 1].clone()))
+            .collect(),
+    );
+    let table = Arc::new(NodeTable::new());
+    let client = Arc::new(NodeClient::new(scripted.clone(), Arc::default()));
+    let store = Arc::new(StoreClient::new(
+        scripted.clone(),
+        STORE,
+        Arc::from("store-token-0123456789"),
+    ));
+    let backend = MemoryBackend::new(0);
+    let derived = Arc::new(
+        Derived::new(
+            Arc::new(AnyBackend::Memory(backend.clone())),
+            DerivedConfig::api_server("test"),
+        )
+        .unwrap(),
+    );
+    let plane = Arc::new(FactPlane::new(
+        Some(Arc::new(dials)),
+        "Replica/0",
+        Arc::clone(&table),
+        client,
+        store,
+        Arc::clone(&derived),
+    ));
+    let mut fixture = Fixture {
+        plane,
+        table,
+        scripted,
+        derived,
+        backend,
+        nodes,
+        rosters: vec![NodeRoster::new(tag(1)), NodeRoster::new(tag(2))],
+        streams: AHashMap::new(),
+        tasks: JoinSet::new(),
+    };
+    fixture.register(&[(1, 1), (2, 1)]);
+    fixture
+}
+
+/// Lets every task that can run do so.
+async fn settle() {
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+}
+
+impl Fixture {
+    /// The registry and the configuration name each `(node, incarnation)`, and the supervisor
+    /// has looked.
+    fn register(&mut self, nodes: &[(u8, u8)]) {
+        let mut admissions = NodeAdmissions::new();
+        for (n, incarnation) in nodes {
+            admissions.admit(
+                NodeId::parse(&format!("node{n}")).unwrap(),
+                test_support::incarnation(*incarnation).uuid(),
+                Arc::from("control-0123456789abcdef"),
+            );
+        }
+        let admissions = Arc::new(admissions);
+        self.plane.client.set_admissions(Arc::clone(&admissions));
+        self.table.set_admissions(admissions);
+        let snapshot = NodeRegistrySnapshot {
+            revision: 1,
+            nodes: nodes.iter().map(|(n, i)| registered(*n, *i)).collect(),
+        };
+        self.table.install(snapshot, read_at(1));
+        self.supervise();
+    }
+
+    fn supervise(&mut self) {
+        self.plane.reconcile(&mut self.streams, &mut self.tasks);
+    }
+
+    fn roster(&mut self, node: u8) -> &mut NodeRoster {
+        &mut self.rosters[usize::from(node) - 1]
+    }
+
+    async fn put(&self, node: u8, payload: Payload) {
+        assert!(self.nodes[usize::from(node) - 1].put(payload).await);
+        settle().await;
+    }
+
+    /// The node takes the stream that is dialled now and states `incarnation` and its roster.
+    async fn open(&mut self, node: u8, incarnation: u8) {
+        settle().await;
+        let mut inventory = test_support::inventory(&format!("node{node}"), incarnation);
+        inventory.node_tag = tag(node).to_string();
+        self.put(node, Payload::Inventory(inventory)).await;
+        let report = test_support::full_report(1, 1, &[], &[]);
+        self.put(node, Payload::State(report)).await;
+        let reset = self.roster(node).reset();
+        self.put(node, reset).await;
+    }
+
+    async fn change(&mut self, node: u8, rows: &[Row], removed: &[SandboxId]) {
+        let change = self.roster(node).change(rows, removed);
+        self.put(node, change).await;
+    }
+
+    /// The node ID the directory names for a sandbox.
+    fn owner(&self, sandbox: &SandboxId) -> Option<String> {
+        let entry = self.derived.view().get(sandbox)?;
+        Some(entry.version.owner.node_id)
+    }
+
+    async fn shared(&self) -> usize {
+        while self.derived.writer().pending() > 0 {
+            self.derived.writer().flush_once().await.unwrap();
+        }
+        self.backend.keys().len()
+    }
+
+    fn may_hold(&self, node: u8, tenant: &TenantId) -> bool {
+        let view = self.table.view();
+        let id = NodeId::parse(&format!("node{node}")).unwrap();
+        self.plane.may_hold(view.get(&id).unwrap(), tenant)
+    }
+
+    fn anchor(&self, sandbox: &SandboxId, node: u8, tenancy: u64) {
+        let instance = test_support::incarnation(1).uuid();
+        let r = record(&sandbox.to_string(), "node1", instance);
+        let body = json!({
+            "state": "active",
+            "sandbox_id": sandbox.to_string(),
+            "tenant_id": sandbox.tenant().to_string(),
+            "tenancy": tenancy.to_string(),
+            "owner": {"node_id": format!("node{node}"), "instance_uid": instance},
+            "restore_spec": {
+                "template_ref": r.template_ref,
+                "backend": r.backend,
+                "cpu_template": r.cpu_template,
+                "resources": r.resources,
+                "class": r.class,
+                "limits": r.limits,
+                "labels": r.labels,
+                "effective_lifecycle": r.effective_lifecycle,
+                "effective_network": r.effective_network,
+                "created_at": 1,
+            },
+            "pending": null,
+            "expires_at": 9,
+            "updated_at": 1,
+        });
+        let path = format!("/internal/v1/anchors/{sandbox}");
+        self.scripted.answer(STORE, "GET", &path, 200, body);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sandbox_that_ends_on_its_node_leaves_the_directory() {
+    let mut f = fixture();
+    f.open(1, 1).await;
+    let (a, b) = (sandbox(1, 1), sandbox(1, 2));
+    f.change(1, &[row(a, 0, 1), row(b, 0, 2)], &[]).await;
+    assert_eq!(f.owner(&a).as_deref(), Some("node1"));
+    let Hint::Local(entry) = f.derived.lookup(&a).await else {
+        panic!("a hint");
+    };
+    assert_eq!(entry.state, HintState::Running);
+    assert_eq!(f.shared().await, 2);
+    f.change(1, &[], &[a]).await;
+    assert_eq!((f.owner(&a), f.derived.view().snapshot().len()), (None, 1));
+    assert_eq!(f.shared().await, 1, "the shared copy goes with it");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_verb_s_newer_copy_does_not_outlive_the_run() {
+    let mut f = fixture();
+    f.open(1, 1).await;
+    let a = sandbox(1, 1);
+    f.change(1, &[row(a, 0, 1)], &[]).await;
+    let mut newer = f.derived.view().get(&a).unwrap();
+    newer.version.seq = 40;
+    f.derived.publish(newer).unwrap();
+    f.change(1, &[], &[a]).await;
+    assert_eq!((f.owner(&a), f.shared().await), (None, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_ended_while_the_stream_was_down_leaves_with_the_next_roster() {
+    let mut f = fixture();
+    let (a, b) = (sandbox(1, 1), sandbox(1, 2));
+    f.roster(1).change(&[row(a, 0, 1), row(b, 0, 2)], &[]);
+    f.open(1, 1).await;
+    assert_eq!(f.derived.view().snapshot().len(), 2);
+    assert_eq!(f.shared().await, 0, "the first roster is not sent at once");
+    f.nodes[0].cut();
+    f.roster(1).change(&[], &[b]);
+    settle().await;
+    assert_eq!(f.derived.view().snapshot().len(), 2, "nothing is known yet");
+    assert!(f.may_hold(1, &tenant(0)), "the last roster stands");
+    assert!(!f.may_hold(1, &tenant(1)));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(f.nodes[0].streams(), 2, "dialled again");
+    f.open(1, 1).await;
+    assert!(f.owner(&a).is_some());
+    assert_eq!(f.owner(&b), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_cannot_claim_what_another_created() {
+    let mut f = fixture();
+    f.open(1, 1).await;
+    f.open(2, 1).await;
+    let a = sandbox(1, 1);
+    let before = REPLICA_METRICS.directory_foreign_tag_total.value();
+    f.change(2, &[row(a, 0, 9)], &[]).await;
+    assert_eq!(f.owner(&a), None);
+    assert_eq!(
+        REPLICA_METRICS.directory_foreign_tag_total.value(),
+        before + 1
+    );
+    f.change(1, &[row(a, 0, 1)], &[]).await;
+    f.change(2, &[], &[a]).await;
+    assert_eq!(f.owner(&a).as_deref(), Some("node1"), "nor take it away");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restored_sandbox_waits_for_its_anchor() {
+    let mut f = fixture();
+    f.tasks.spawn(Arc::clone(&f.plane).check_claims());
+    f.open(2, 1).await;
+    let (moved, stale) = (sandbox(1, 1), sandbox(1, 2));
+    f.anchor(&moved, 2, 1);
+    // The run of another node superseded this one.
+    f.anchor(&stale, 1, 2);
+    f.change(2, &[row(moved, 1, 1), row(stale, 1, 2)], &[])
+        .await;
+    settle().await;
+    assert_eq!(f.owner(&moved).as_deref(), Some("node2"));
+    assert_eq!(f.owner(&stale), None);
+    // The run is vouched for: its next change reads no anchor.
+    let paused = Row {
+        state: 6,
+        ..row(moved, 1, 3)
+    };
+    f.change(2, &[paused], &[]).await;
+    let entry = f.derived.view().get(&moved).unwrap();
+    assert_eq!(entry.state, HintState::Paused);
+    let path = format!("/internal/v1/anchors/{moved}");
+    assert_eq!(f.scripted.count(STORE, "GET", &path), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_waits_for_a_store_that_is_away() {
+    let mut f = fixture();
+    f.tasks.spawn(Arc::clone(&f.plane).check_claims());
+    f.open(2, 1).await;
+    let moved = sandbox(1, 1);
+    let path = format!("/internal/v1/anchors/{moved}");
+    f.scripted.answer(
+        STORE,
+        "GET",
+        &path,
+        503,
+        crate::testkit::error_body("unavailable"),
+    );
+    f.change(2, &[row(moved, 1, 1)], &[]).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(f.owner(&moved), None);
+    f.anchor(&moved, 2, 1);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    settle().await;
+    assert_eq!(f.owner(&moved).as_deref(), Some("node2"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_incarnation_that_is_replaced_takes_its_rows() {
+    let mut f = fixture();
+    let (a, b) = (sandbox(1, 1), sandbox(2, 2));
+    f.roster(1).change(&[row(a, 0, 1)], &[]);
+    f.roster(2).change(&[row(b, 0, 1)], &[]);
+    f.open(1, 1).await;
+    f.open(2, 1).await;
+    f.register(&[(1, 2), (2, 1)]);
+    assert_eq!(f.owner(&a), None);
+    assert_eq!(f.owner(&b).as_deref(), Some("node2"));
+    assert!(f.may_hold(1, &tenant(1)), "its roster is not read yet");
+    f.rosters[0] = NodeRoster::new(tag(1));
+    f.open(1, 2).await;
+    assert!(!f.may_hold(1, &tenant(0)));
+    f.register(&[(2, 1)]);
+    assert_eq!((f.streams.len(), f.plane.nodes.lock().len()), (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_stock_is_no_sandbox_of_its_tenant() {
+    let mut f = fixture();
+    assert!(f.may_hold(1, &tenant(0)), "no roster yet");
+    f.open(1, 1).await;
+    assert!(!f.may_hold(1, &tenant(0)));
+    let stock = Row {
+        state: STOCK_STATE,
+        ..row(sandbox(1, 1), 0, 1)
+    };
+    f.change(1, &[stock], &[]).await;
+    assert!(!f.may_hold(1, &tenant(0)));
+    assert_eq!(f.owner(&stock.sandbox), None);
+    f.change(1, &[row(stock.sandbox, 0, 2)], &[]).await;
+    assert!(f.may_hold(1, &tenant(0)));
+    let entry = f.derived.view().get(&stock.sandbox).unwrap();
+    assert_eq!(entry.warm, Some(Warm::Taken));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_keeper_renews_what_the_rosters_hold_and_drops_what_they_do_not() {
+    let mut f = fixture();
+    let live: Vec<SandboxId> = (1..=300).map(|n| sandbox(1, n * 305)).collect();
+    let rows: Vec<Row> = live.iter().map(|id| row(*id, 0, 1)).collect();
+    f.roster(1).change(&rows, &[]);
+    f.open(1, 1).await;
+    // Another replica's create answered after its sandbox had ended: no frame removes this row.
+    let publish = |id: SandboxId, node: &str, incarnation: u8, seq: u64| {
+        let mut entry = f.derived.view().get(&live[0]).unwrap();
+        entry.sandbox_id = id.to_string();
+        entry.version.owner.node_id = node.to_owned();
+        entry.version.owner.instance = test_support::incarnation(incarnation).to_string();
+        entry.version.seq = seq;
+        f.derived.publish(entry).unwrap();
+    };
+    let (ended, young) = (sandbox(1, 5_001), sandbox(1, 5_002));
+    let (unread, gone) = (sandbox(2, 5_003), sandbox(2, 5_004));
+    publish(ended, "node1", 1, 1);
+    publish(young, "node1", 1, 1_000);
+    publish(unread, "node2", 1, 1);
+    publish(gone, "node2", 9, 1);
+    assert_eq!(f.shared().await, 4);
+
+    let interval = Duration::from_secs(1200);
+    f.tasks.spawn(Arc::clone(&f.plane).keep_directory(interval));
+    let mut sent = Vec::new();
+    for _ in 0..5 {
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            // The node still speaks: a silent stream judges nothing.
+            f.change(1, &[], &[]).await;
+        }
+        sent.push(f.shared().await);
+    }
+    let steps: Vec<usize> = sent.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(
+        steps[..2].iter().all(|n| *n > 30),
+        "spread in time: {sent:?}"
+    );
+    assert_eq!(f.owner(&ended), None, "the roster does not hold it");
+    assert!(f.owner(&young).is_some(), "newer than the roster");
+    assert!(f.owner(&unread).is_some(), "no roster to judge it");
+    assert_eq!(f.owner(&gone), None, "its incarnation is no node here");
+    // Every live run is in the shared directory with no request of a client; what another
+    // replica may still use stays there.
+    assert_eq!(f.shared().await, 300 + 3);
+}

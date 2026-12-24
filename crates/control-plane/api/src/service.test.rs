@@ -115,16 +115,6 @@ fn a_lifecycle_patch_merges_over_the_lifecycle_in_force() {
 }
 
 #[test]
-fn a_list_cursor_round_trips_and_refuses_another() {
-    let mut cursor = ListCursor::default();
-    cursor.nodes.insert("nodea".into(), Some("c1".into()));
-    cursor.nodes.insert("nodeb".into(), None);
-    cursor.anchors_after = Some("x".into());
-    assert_eq!(ListCursor::decode(&cursor.encode()).unwrap(), cursor);
-    assert!(ListCursor::decode("!!").is_err());
-}
-
-#[test]
 fn a_toolkit_request_s_identity_holds_no_key_and_no_query() {
     let request: public::ToolkitRequest = serde_json::from_value(serde_json::json!({
         "source": {

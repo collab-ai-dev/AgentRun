@@ -10,9 +10,9 @@ pub struct SandboxList {
     /// The cursor of the next page; null at the end.
     #[serde(rename = "next_cursor", deserialize_with = "Option::deserialize")]
     pub next_cursor: Option<String>,
-    /// The nodes whose answer the list did not get.
+    /// How many nodes did not answer the list in time. Their sandboxes may be missing from this page; the next page asks them again.
     #[serde(rename = "unreached_nodes")]
-    pub unreached_nodes: Vec<String>,
+    pub unreached_nodes: u32,
     /// Whether archived sandboxes could not be read.
     #[serde(rename = "anchors_unread")]
     pub anchors_unread: bool,
@@ -22,7 +22,7 @@ impl SandboxList {
     pub fn new(
         sandboxes: Vec<models::Sandbox>,
         next_cursor: Option<String>,
-        unreached_nodes: Vec<String>,
+        unreached_nodes: u32,
         anchors_unread: bool,
     ) -> SandboxList {
         SandboxList {

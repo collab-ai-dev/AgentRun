@@ -257,7 +257,7 @@ async fn sandbox(
                 print(Output::Sandboxes {
                     sandboxes,
                     next_cursor: None,
-                    unreached_nodes: pager.unreached_nodes().to_vec(),
+                    unreached_nodes: pager.unreached_nodes(),
                     anchors_unread: pager.anchors_unread(),
                 })
             } else {

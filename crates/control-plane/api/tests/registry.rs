@@ -183,7 +183,7 @@ async fn a_node_this_replica_does_not_admit_is_unreached_and_never_absent() {
         .await;
     assert_eq!(list.status, StatusCode::OK, "{}", list.body);
     assert_eq!(list.body["sandboxes"].as_array().unwrap().len(), 1);
-    assert_eq!(list.body["unreached_nodes"], json!(["nodeb"]));
+    assert_eq!(list.body["unreached_nodes"], 1);
     let consistent = other
         .call(
             Method::GET,

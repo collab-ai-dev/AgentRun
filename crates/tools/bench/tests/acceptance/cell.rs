@@ -19,7 +19,7 @@ use agentrun_cp_api::derived::AnyBackend;
 use agentrun_cp_api::placement::{AdmittedTokens, Placer, TableMembership, WorkerPlacer};
 use agentrun_cp_api::server::{ApiServer, FileSecrets, Parts};
 use agentrun_cp_api::transport::HttpTransport;
-use agentrun_cp_derived::{DerivedConfig, MemoryBackend};
+use agentrun_cp_derived::{DerivedConfig, NoBackend};
 use agentrun_cp_placement::client::TlsDialer;
 use agentrun_cp_placement::worker::{
     PlacementWorker, SystemClock as WorkerClock, WorkerConfig, WorkerParts,
@@ -150,7 +150,9 @@ impl StoreProcess {
             }
             Ok(())
         };
-        store.call_blocking(Access::Write, &age).ctx("age the releases")
+        store
+            .call_blocking(Access::Write, &age)
+            .ctx("age the releases")
     }
 
     /// Opens the database and serves the store API.
@@ -876,7 +878,7 @@ impl Cell {
                     )
                     .map_err(|e| format!("redis: {e}"))?,
                 ),
-                None => AnyBackend::Memory(MemoryBackend::default()),
+                None => AnyBackend::Alone(NoBackend),
             };
             let domain = DomainId::parse(&config.placement.domain).ctx("placement domain")?;
             let placement_settings = PlacementSettings {
@@ -916,6 +918,10 @@ impl Cell {
                 })?;
                 Ok(Arc::new(WorkerPlacer::new(worker)) as Arc<dyn Placer>)
             });
+            let facts = PooledConnector::<tonic::body::Body>::new(
+                identity.clone(),
+                ConnectorSettings::default(),
+            );
             let mode = config.transport().map_err(|e| e.to_string())?;
             let server = ApiServer::boot(
                 config,
@@ -925,6 +931,7 @@ impl Cell {
                     registry: &REGISTRY,
                     secrets: Arc::new(FileSecrets),
                     derived,
+                    facts: Some(Arc::new(agentrun_cp_api::facts::TlsFactDialer::new(facts))),
                     placer,
                 },
             )

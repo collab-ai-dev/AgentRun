@@ -103,11 +103,34 @@ it undoes. Sequences of two nodes are never compared.
 |---|---|
 | The replica that served a request | Its local view at once, then the directory writer |
 | The directory writer | Redis, from a queue that keeps the newest change per sandbox; it sends a batch as soon as one waits (at most `directory_batch_max`, 512), and drops the oldest change past `directory_pending_max` (16384). No request waits for it. |
-| Each replica's fact consumer | Roster changes from every node it subscribes to |
+| Each replica's fact plane | Roster changes of every node it follows, removals first: its local view in one batch, then the directory writer |
+| Each replica's directory keeper | The renewal of what the rosters hold, and the removal of what they do not |
 
 A node's credential proves its node ID, not its claims. So a consumer publishes a tenancy-zero
-entry only when the ID bears the node's bound tag, and a restored entry only after the anchor names
-that node at that tenancy.
+entry only when the ID bears the node's bound tag; it counts every other one in
+`agentrun_directory_foreign_tag_total`. It publishes a restored entry when the local view already
+holds that run, or after the anchor names that node at that tenancy. Runs that wait for their anchor
+are queued once each, at most 4,096; a node with more is read again from its roster later. At most
+8 anchors are read at a time, and the pause between attempts grows from 1 s to 60 s while the store
+gives no answer. `agentrun_roster_claims_total` counts what the anchors said.
+
+A removal names the sequence `u64::MAX`, so it also removes a copy that another replica wrote later
+from an answer of the same run.
+
+**The keeper** walks the 256 top tables of the local view in one third of `directory_ttl_secs`, a
+quarter of a step to either side. It judges each row by the live roster of the row's owner:
+
+- the roster holds the run at that tenancy: the row is published to Redis again, which renews its
+  life there;
+- the roster does not hold it, and stands at or after the row's sequence: the row is removed;
+- the owner is no node of the node table: the row leaves the local view only, because another
+  replica may still call that node;
+- the roster is not known or its stream is lost: the row stays as it is.
+
+So a sandbox that nobody asks for stays in Redis, and an emptied Redis is full again after one
+walk. A node's first roster in a process goes to the local view only; the keeper spreads its rows
+over the walk.
+
 After a roster reset every entry above tenancy 0 is a run to check: it is queued (coalesced by node and sandbox, at most 4,096; a full queue marks
 the node for a rescan, backing off from 1 s to 60 s), and a pass every second checks at most 8 at once and 2 per node, each by **one read of its
 anchor** (no batch, no cache), gathering answers for 500 ms. Only evidence that the anchor supersedes the run discards it.

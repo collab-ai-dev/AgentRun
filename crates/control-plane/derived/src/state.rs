@@ -13,7 +13,7 @@ use crate::config::DerivedConfig;
 use crate::deadlines::DeadlineMirror;
 use crate::directory::{Answer, Change, Entry, Version};
 use crate::error::Result;
-use crate::local_view::LocalView;
+use crate::local_view::{LocalView, Write};
 use crate::writer::DirectoryWriter;
 
 /// Where a directory lookup found its hint.
@@ -90,6 +90,30 @@ impl<B: DerivedBackend> DerivedState<B> {
             sandbox_id: sandbox.to_string(),
             version,
         })
+    }
+
+    /// Applies a batch to the local view at once. With `shared`, the publishes that changed it and
+    /// every removal go to the shared directory as well: it may hold a copy that this view lacks.
+    pub fn write(&self, writes: &[Write<'_>], shared: bool) -> Vec<Answer> {
+        let answers = self.view.write(writes);
+        if shared && self.backend.is_shared() {
+            let changed = writes
+                .iter()
+                .zip(&answers)
+                .filter(|(write, answer)| write.put.is_none() || **answer == Answer::Written)
+                .map(|(write, _)| write.change());
+            self.writer.enqueue_all(changed);
+        }
+        answers
+    }
+
+    /// Renews `entries` in the shared directory: each lives there for a bounded time after its
+    /// last publish.
+    pub fn renew(&self, entries: impl IntoIterator<Item = Entry>) {
+        if self.backend.is_shared() {
+            self.writer
+                .enqueue_all(entries.into_iter().map(Change::Publish));
+        }
     }
 
     fn change(&self, change: Change) -> Answer {
