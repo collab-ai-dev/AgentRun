@@ -1112,8 +1112,7 @@ impl CreateBoundary {
             return Ok(Startup::Unprepared);
         }
         let shape = guest_shape(&self.network_of(caller.tenant, restore)?)?;
-        let virt = crate::policy::virt_of(&caller.policy);
-        Ok(match self.live_startup(record, &shape, virt) {
+        Ok(match self.live_startup(caller, record, &shape) {
             Ok(_) => Startup::Restorable,
             Err(NoStartup::Shape { .. }) => Startup::OtherNetwork,
             Err(NoStartup::Kind(_) | NoStartup::NoNode) => Startup::NoNode,
@@ -1125,15 +1124,17 @@ impl CreateBoundary {
     /// creates nothing is known: a restore waits for one as a boot does.
     fn live_startup(
         &self,
+        caller: &TenantCaller,
         record: &internal::StoreTemplateRecord,
         shape: &internal::GuestNetworkShape,
-        virt: VirtRequirement,
     ) -> std::result::Result<
         (internal::TemplateStartup, internal::ReadyArtifactDescriptor),
         NoStartup,
     > {
+        let virt = crate::policy::virt_of(&caller.policy);
         let facts = self.placer.node_facts();
-        let (startup, ready) = pick_startup(record, shape, virt, || facts.clone())?;
+        let stock = |startup: &_| self.stock_restored_from(caller, startup);
+        let (startup, ready) = pick_startup(record, shape, virt, || facts.clone(), stock)?;
         let asked = Memory::of_ready(&ready).asks(virt);
         if facts.takes_creates() && !facts.any_placeable(&asked) {
             return Err(NoStartup::NoNode);
@@ -1342,7 +1343,9 @@ impl CreateBoundary {
         let shape = guest_shape(wanted)?;
         let record = self.startup_version(caller.tenant, pin).await?;
         let virt = crate::policy::virt_of(&caller.policy);
-        let (startup, ready) = pick_startup(&record, &shape, virt, || self.placer.node_facts())
+        let stock = |startup: &_| self.stock_restored_from(caller, startup);
+        let facts = || self.placer.node_facts();
+        let (startup, ready) = pick_startup(&record, &shape, virt, facts, stock)
             .map_err(|none| none.refusal(&record))?;
         let needs = Needs {
             template: Some(artifact_of(&record)?),
@@ -2351,11 +2354,17 @@ impl NoStartup {
 /// restores it is asked of a create that takes no stock. Of several it is the one that the most
 /// nodes restore, of those that take creates now; of equals the one that became ready last, then
 /// the one built last, then the lower ID, so every replica takes the same.
+///
+/// The class that the tenant's idle stock was built of is kept while three quarters as many nodes
+/// restore it: `stock` says how much there is of a checkpoint. All of a profile's stock is built
+/// again when its class changes, so a node that comes or goes must not change it, nor may two
+/// replicas whose tables differ by one. Every replica hears the same nodes report their stock.
 pub fn pick_startup(
     record: &internal::StoreTemplateRecord,
     shape: &internal::GuestNetworkShape,
     virt: VirtRequirement,
     facts: impl FnOnce() -> NodeList,
+    stock: impl Fn(&internal::TemplateStartup) -> u64,
 ) -> std::result::Result<(internal::TemplateStartup, internal::ReadyArtifactDescriptor), NoStartup>
 {
     let ready: Vec<_> = record
@@ -2390,14 +2399,37 @@ pub fn pick_startup(
         }
     }
     .into_iter();
-    left.into_iter()
+    let mut restored: Vec<_> = left
+        .into_iter()
         .filter_map(|(startup, ready)| Some((nodes.next()?, startup, ready)))
         .filter(|(nodes, ..)| *nodes > 0)
-        .max_by(|(a_nodes, a, a_ready), (b_nodes, b, b_ready)| {
-            (a_nodes, a_ready.ready_revision, a.built_at)
-                .cmp(&(b_nodes, b_ready.ready_revision, b.built_at))
-                .then_with(|| b.artifact_id.cmp(&a.artifact_id))
-        })
+        .collect();
+    restored.sort_by(|(a_nodes, a, a_ready), (b_nodes, b, b_ready)| {
+        (b_nodes, b_ready.ready_revision, b.built_at)
+            .cmp(&(a_nodes, a_ready.ready_revision, a.built_at))
+            .then_with(|| a.artifact_id.cmp(&b.artifact_id))
+    });
+    let (most, first, _) = restored.first().ok_or(NoStartup::NoNode)?;
+    let mut class = &first.class;
+    if restored
+        .iter()
+        .any(|(_, startup, _)| startup.class != *class)
+    {
+        let mut kept = 0;
+        for (nodes, startup, _) in &restored {
+            let held = match nodes.saturating_mul(4) >= most.saturating_mul(3) {
+                true => stock(startup),
+                false => 0,
+            };
+            if held > kept {
+                (kept, class) = (held, &startup.class);
+            }
+        }
+    }
+    let class = class.clone();
+    restored
+        .into_iter()
+        .find(|(_, startup, _)| startup.class == class)
         .map(|(_, startup, ready)| (startup.clone(), ready))
         .ok_or(NoStartup::NoNode)
 }

@@ -187,6 +187,7 @@ fn a_read_and_the_placement_agree() {
             &crate::testkit::shape(1),
             VirtRequirement::Any,
             || list.clone(),
+            |_| 0,
         );
         // One checkpoint is taken as it is, and whether a node restores it is the placement's.
         let placed = picked.is_ok_and(|(_, ready)| {

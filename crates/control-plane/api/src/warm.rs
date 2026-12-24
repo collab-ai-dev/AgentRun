@@ -844,10 +844,9 @@ impl CreateBoundary {
             ));
         }
         let shape = super::guest_shape(network)?;
-        let virt = crate::policy::virt_of(&caller.policy);
         // No create builds stock of a checkpoint that no node restores.
         let (startup, _) = self
-            .live_startup(&record, &shape, virt)
+            .live_startup(caller, &record, &shape)
             .map_err(|none| none.refusal(&record))?;
         let checkpoint = ArtifactId::parse(&startup.artifact_id).map_err(|e| {
             ApiError::refused(
@@ -856,6 +855,36 @@ impl CreateBoundary {
             )
         })?;
         Ok((checkpoint, startup.vcpus))
+    }
+
+    /// How much stock the nodes report of `caller`'s tenant that was restored from `startup`, for
+    /// whichever of its profiles.
+    pub(super) fn stock_restored_from(
+        &self,
+        caller: &TenantCaller,
+        startup: &internal::TemplateStartup,
+    ) -> u64 {
+        let view = self.warm.as_ref().and_then(|warm| warm.policies.view());
+        let (Some(view), Ok(checkpoint)) = (view, ArtifactId::parse(&startup.artifact_id)) else {
+            return 0;
+        };
+        let keys = |profile: &ResolvedProfile| {
+            let class = self.class(&caller.policy, None)?;
+            let limits = self.limits(&class, startup.vcpus, None)?;
+            let own = profile.network()?;
+            let network = own.unwrap_or(self.default_network());
+            restore_keys(checkpoint, &class, &limits, own, network)
+        };
+        let profiles = view.warm().of_tenant(caller.tenant).iter();
+        profiles
+            .filter(|profile| {
+                let source = &profile.profile.source;
+                matches!(source, internal::WarmSource::WarmRestoreStart(_))
+            })
+            .filter_map(|profile| keys(profile).ok())
+            .flat_map(|keys| [keys.running, keys.frozen])
+            .map(|key| self.reported_stock(caller.tenant, &key))
+            .fold(0, u64::saturating_add)
     }
 
     /// Refuses a build of restored stock whose start restores another checkpoint than its key

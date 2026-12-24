@@ -185,13 +185,13 @@ fn a_startup_restore_takes_the_class_most_nodes_restore_under_its_network() {
     let n2: Seen = (Hardware, ("fc", 3), &["t2", "t3"], true);
     let n3: Seen = (Hardware, ("fc", 1), &["t3"], true);
     let pick = |adapter, nodes: &[Seen]| {
-        pick_startup(&record, &shape(adapter), VirtRequirement::Any, || {
-            cell(nodes)
-        })
-        .map(|(picked, ready)| {
-            assert_eq!(ready.artifact_id, picked.artifact_id);
-            picked.built_at
-        })
+        let nodes = || cell(nodes);
+        pick_startup(&record, &shape(adapter), VirtRequirement::Any, nodes, |_| 0).map(
+            |(picked, ready)| {
+                assert_eq!(ready.artifact_id, picked.artifact_id);
+                picked.built_at
+            },
+        )
     };
     // A newer revision of the family restores a checkpoint, an older one does not. Two nodes
     // restore each: the newest of equals.
@@ -228,10 +228,8 @@ fn a_startup_restore_takes_the_class_most_nodes_restore_under_its_network() {
     let staged = version(&[(a, 1, 1, false)]);
     assert!(!has_ready_startup(&staged));
     let of = |record| {
-        pick_startup(record, &shape(1), VirtRequirement::Any, || {
-            panic!("no node is looked at")
-        })
-        .unwrap_err()
+        let nodes = || panic!("no node is looked at");
+        pick_startup(record, &shape(1), VirtRequirement::Any, nodes, |_| 0).unwrap_err()
     };
     assert_eq!(of(&staged), NoStartup::NotReady);
     assert_eq!(of(&version(&[])), NoStartup::NeverPrepared);
@@ -258,7 +256,8 @@ fn a_tenant_bound_to_a_kind_of_node_restores_a_checkpoint_of_that_kind() {
     .concat();
     let both = version(&[hardware.clone(), pvm]);
     let pick = |record: &_, virt| {
-        pick_startup(record, &shape(1), virt, || cell(&nodes)).map(|(picked, _)| picked.built_at)
+        let picked = pick_startup(record, &shape(1), virt, || cell(&nodes), |_| 0);
+        picked.map(|(picked, _)| picked.built_at)
     };
     assert_eq!(pick(&both, VirtRequirement::Pvm), Ok(20));
     assert_eq!(pick(&both, VirtRequirement::Hardware), Ok(10));
@@ -271,9 +270,8 @@ fn a_tenant_bound_to_a_kind_of_node_restores_a_checkpoint_of_that_kind() {
     assert_eq!(answer.code, PublicCode::SnapshotNotReady);
     assert!(refused.to_string().contains("of a pvm node"), "{refused}");
     // One alone is taken without a look at the nodes.
-    let alone = pick_startup(&one, &shape(1), VirtRequirement::Any, || {
-        panic!("no node is looked at")
-    });
+    let nodes = || panic!("no node is looked at");
+    let alone = pick_startup(&one, &shape(1), VirtRequirement::Any, nodes, |_| 0);
     assert_eq!(alone.unwrap().0.built_at, 10);
 }
 
@@ -286,7 +284,8 @@ fn of_checkpoints_as_many_nodes_restore_every_replica_takes_the_same() {
     ]);
     let nodes: [Seen; 1] = [(NodeKind::Hardware, ("fc", 1), &["t1", "t2", "t3"], true)];
     let pick = |record: &internal::StoreTemplateRecord| {
-        pick_startup(record, &shape(1), VirtRequirement::Any, || cell(&nodes))
+        let nodes = || cell(&nodes);
+        pick_startup(record, &shape(1), VirtRequirement::Any, nodes, |_| 0)
             .unwrap()
             .0
             .artifact_id
@@ -305,6 +304,73 @@ fn of_checkpoints_as_many_nodes_restore_every_replica_takes_the_same() {
         .unwrap();
     artifact.ready_revision = Some(2);
     assert_eq!(pick(&record), last);
+}
+
+/// All stock of a profile is built again when its class changes, so a cell of two kinds of nodes
+/// changes it once, however its nodes come and go.
+#[test]
+fn stock_keeps_its_class_until_far_fewer_nodes_restore_it() {
+    let record = version(&[
+        (class("fc", 1, "old"), 1, 10, true),
+        (class("fc", 1, "new"), 1, 20, true),
+    ]);
+    let node = |template: &'static [&'static str]| -> Seen {
+        (NodeKind::Hardware, ("fc", 1), template, true)
+    };
+    // What a replica takes that sees so many nodes of each, with the stock there is of either.
+    let pick = |old: usize, new: usize, stock: [u64; 2]| {
+        let nodes = [alike(old, node(&["old"])), alike(new, node(&["new"]))].concat();
+        let held = |startup: &internal::TemplateStartup| stock[usize::from(startup.built_at == 20)];
+        let nodes = || cell(&nodes);
+        let picked = pick_startup(&record, &shape(1), VirtRequirement::Any, nodes, held);
+        picked.unwrap().0.built_at
+    };
+    let of = |built_at: i64| if built_at == 10 { [5, 0] } else { [0, 5] };
+
+    // New nodes join a cell of ten old ones, one after the other, and the old ones then leave.
+    let joins = (0..=20).map(|new| (10, new));
+    let leaves = (0..10).rev().map(|old| (old, 20));
+    let (mut now, mut changes) = (10, Vec::new());
+    for (old, new) in joins.chain(leaves) {
+        let next = pick(old, new, of(now));
+        if next != now {
+            changes.push((old, new));
+        }
+        now = next;
+    }
+    assert_eq!((now, changes), (20, vec![(10, 14)]));
+
+    // One node leaves a cell of as many of each, and returns: whichever class the stock is of.
+    for class in [10, 20] {
+        for (old, new) in [(10, 10), (9, 10), (10, 9), (10, 10)] {
+            assert_eq!(pick(old, new, of(class)), class, "{old} old, {new} new");
+        }
+    }
+    // Where both have stock, the one with more of it stays, and the other's is given up.
+    assert_eq!(pick(10, 11, [3, 2]), 10);
+    assert_eq!(pick(11, 10, [2, 3]), 20);
+    // Without stock the most nodes decide.
+    assert_eq!(pick(9, 10, [0, 0]), 20);
+    assert_eq!(pick(10, 9, [0, 0]), 10);
+}
+
+/// A newer checkpoint of the class that is kept takes the place of the older one, stock or not.
+#[test]
+fn a_checkpoint_prepared_again_is_taken_though_there_is_stock_of_the_last() {
+    let record = version(&[
+        (class("fc", 1, "old"), 1, 10, true),
+        (class("fc", 1, "old"), 1, 30, true),
+        (class("fc", 1, "new"), 1, 20, true),
+    ]);
+    let nodes: Vec<Seen> = [&["old"], &["new"], &["new"]]
+        .map(|template: &'static [&'static str; 1]| -> Seen {
+            (NodeKind::Hardware, ("fc", 1), template, true)
+        })
+        .to_vec();
+    let one_each = || cell(&nodes[..2]);
+    let stock = |startup: &internal::TemplateStartup| u64::from(startup.built_at == 10);
+    let picked = pick_startup(&record, &shape(1), VirtRequirement::Any, one_each, stock);
+    assert_eq!(picked.unwrap().0.built_at, 30);
 }
 
 #[test]

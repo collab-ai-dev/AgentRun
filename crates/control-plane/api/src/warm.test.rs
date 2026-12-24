@@ -2936,6 +2936,37 @@ mod restore {
         }
     }
 
+    /// The stock a tenant has is worth more than one node: a create, its take and a build stay
+    /// with the checkpoint it was restored from while nearly as many nodes restore it.
+    #[tokio::test]
+    async fn a_profile_keeps_the_checkpoint_of_its_stock_when_a_node_joins() {
+        let profile = restore_profile(None);
+        let fixture = fixture(vec![profile.clone()]);
+        let two = version(&[(1, 1, class("t2"), true), (2, 1, class("t9"), true)]);
+        fixture.has_latest(PREPARED, two);
+        let cell = |t2: usize, t9: usize| {
+            let node = |templates: &'static [&'static str]| {
+                (NodeKind::Hardware, ("fc", 1), templates, true)
+            };
+            let nodes = [vec![node(&["t2"]); t2], vec![node(&["t9"]); t9]].concat();
+            *fixture.placer.facts.lock() = crate::testkit::cell(&nodes);
+        };
+        let key = |n: u8| restore_key(&checkpoint(n), 1, None);
+        let resolved = async || {
+            let boundary = &fixture.boundary;
+            let answer = boundary.resolve_stock(&fixture.caller, &profile.source);
+            answer.await.unwrap().key.unwrap()
+        };
+        fixture.has_none(0);
+        fixture.placer.holds(node_key(), &[(&key(1), 1, 9)]);
+        cell(3, 4);
+        assert_eq!(resolved().await, key(1));
+        fixture.create().await.unwrap();
+        assert_eq!(fixture.keys_asked(0).last(), Some(&key(1)));
+        cell(3, 5);
+        assert_eq!(resolved().await, key(2));
+    }
+
     #[tokio::test]
     async fn stock_of_a_checkpoint_no_node_restores_is_still_taken_and_no_create_restores_it() {
         let fixture = stocked_cell(1, 1);
