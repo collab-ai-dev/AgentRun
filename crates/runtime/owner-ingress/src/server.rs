@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use agentrun_node_config::Transport;
 use agentrun_tls::{
-    CONNECTION_WINDOW, HopIdentity, MAX_PENDING_RESETS, MAX_STREAMS, PeerCertificates, SEND_BUFFER,
-    STREAM_WINDOW, SharedEnd,
+    CONNECTION_WINDOW, HOP_HEAD_BYTES, HOP_HEADERS, HopIdentity, MAX_PENDING_RESETS, MAX_STREAMS,
+    PeerCertificates, SEND_BUFFER, STREAM_WINDOW, SharedEnd,
 };
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -156,6 +156,8 @@ async fn connection<D, S>(
     builder
         .http1()
         .timer(TokioTimer::new())
+        .max_headers(HOP_HEADERS)
+        .max_buf_size(HOP_HEAD_BYTES as usize)
         .header_read_timeout(KEPT_IDLE);
     builder
         .http2()
@@ -166,6 +168,7 @@ async fn connection<D, S>(
         .initial_stream_window_size(STREAM_WINDOW)
         .initial_connection_window_size(CONNECTION_WINDOW)
         .max_send_buf_size(SEND_BUFFER)
+        .max_header_list_size(HOP_HEAD_BYTES)
         .keep_alive_interval(PING_INTERVAL);
     let served = builder
         .serve_connection_with_upgrades(TokioIo::new(stream), service)

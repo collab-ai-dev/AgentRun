@@ -1,8 +1,10 @@
-//! The bounds of an HTTP/2 connection between two processes of the platform that carries the
-//! requests of many tenants. Both ends of such a hop take them from here.
+//! The bounds of a hop between two processes of the platform that carries the requests of many
+//! tenants: of its HTTP/2 connection, and of the heads of requests and answers. Both ends of such
+//! a hop, and the ends that face the client and the guest, take them from here.
 
 use agentrun_metrics::LabelSet;
 use h2::Reason;
+use http::HeaderMap;
 
 /// Streams the calling process may cancel before the serving one accepted them; one more ends
 /// the connection, and every other tenant's stream on it.
@@ -31,6 +33,29 @@ pub const MAX_STREAMS: u32 = 4_095;
 
 /// What a sender keeps of one stream while the connection takes nothing.
 pub const SEND_BUFFER: usize = 128 * 1024;
+
+/// The largest head of a client's request, its request line included, and of a guest's answer.
+pub const HEAD_BYTES: usize = 64 * 1024;
+
+/// The most headers of a client's request and of a guest's answer.
+pub const HEAD_HEADERS: usize = 256;
+
+/// The most headers of a message on the hop: each process adds a few of its own.
+pub const HOP_HEADERS: usize = HEAD_HEADERS + 8;
+
+/// The largest head on the hop. HTTP/2 counts 32 bytes more for each header (RFC 9113, 6.5.2), and
+/// the calling process adds the ticket (up to 8 KiB), the sealed metadata and the request ID.
+pub const HOP_HEAD_BYTES: u32 = 96 * 1024;
+
+const _: () = assert!(HOP_HEAD_BYTES as usize >= HEAD_BYTES + 32 * HOP_HEADERS + 16 * 1024);
+
+/// The bytes of `headers` in an HTTP/1.1 head.
+pub fn header_bytes(headers: &HeaderMap) -> usize {
+    headers
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.len() + 4)
+        .sum()
+}
 
 const _: () = assert!(MAX_STREAMS as u64 * STREAM_WINDOW as u64 <= CONNECTION_WINDOW as u64);
 

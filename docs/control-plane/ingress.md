@@ -53,7 +53,7 @@ Any other client is served without a redirect.
 
 ## Request flow
 
-1. Check header size (64 KiB), one `Host`, unambiguous framing, and that an upgrade is a complete WebSocket handshake.
+1. Check the head (at most 64 KiB and 256 headers, [Heads](#heads)), one `Host`, unambiguous framing, and that an upgrade is a complete WebSocket handshake.
 
 2. Parse the route and take the ticket from the origin's carrier; refuse more than one `Authorization` header (a caller's single `Authorization` travels to the owner, which strips it before the guest with the cookies).
 
@@ -71,6 +71,16 @@ up to three candidates.
 8. Any other answer, a guest's own 421 included, goes to the client; a `101` is bridged byte for byte. An upgrade answered
 without `Sec-WebSocket-Accept` is refused and logged: the client would refuse that handshake, and the proxy never computes the
 value for a guest that may serve no WebSocket.
+
+### Heads
+
+What the first hop admits passes every hop, over either transport to the owner:
+
+| Head | Bound | Past it |
+|---|---|---|
+| A client's request | 64 KiB with its request line, 256 headers | `400 invalid_ingress_request`; past 512 headers the HTTP library answers `431` with no body, before the proxy sees the request |
+| A message between the proxy and an owner | 96 KiB and 264 headers: the proxy adds the ticket, the sealed metadata and the request ID, and HTTP/2 counts 32 bytes more for each header | None that passed the first check |
+| A guest's answer | 64 KiB, 256 headers | `504 outcome_unknown` with the text `guest head too large`: the guest had the request |
 
 ### Waits
 

@@ -7,6 +7,7 @@ use agentrun_relay::{
     BodyProgress, HeadBounds, Heard, HeardIo, NOT_SWITCHED_HEADER, StallBody, Unanswered,
     WatchedBody, await_head,
 };
+use agentrun_tls::{HEAD_BYTES, HEAD_HEADERS, HOP_HEAD_BYTES, header_bytes};
 use base64::Engine as _;
 use bytes::Bytes;
 use http::header::{
@@ -29,6 +30,9 @@ use crate::route::SdkRoute;
 use crate::sdk::SdkFlight;
 use crate::service::{Ingress, OpenedForwarded, scheme_text, upgrade_response};
 use crate::session::SessionPermit;
+
+/// A guest's answer that the hop to the public ingress would not carry.
+const HEAD_TOO_LARGE: &str = "guest head too large: more than 64 KiB, or more than 256 headers";
 
 /// What the exchange carries beside the request.
 #[derive(Debug)]
@@ -62,6 +66,8 @@ where
 
     let heard = Arc::new(Heard::default());
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+        .max_headers(HEAD_HEADERS)
+        .max_buf_size(HOP_HEAD_BYTES as usize)
         .handshake::<_, StallBody<WatchedBody<B, Arc<BodyProgress>>>>(TokioIo::new(HeardIo::new(
             guest,
             Arc::clone(&heard),
@@ -167,10 +173,15 @@ where
         .map_err(|failed| {
             if failed.message().is_some() {
                 Refusal::unavailable(RefusalReason::Guest, "the guest port closed the connection")
+            } else if failed.error().is_parse_too_large() {
+                Refusal::outcome_unknown(method, HEAD_TOO_LARGE)
             } else {
                 Refusal::outcome_unknown(method, "the guest port's HTTP failed")
             }
         })?;
+    if header_bytes(response.headers()) > HEAD_BYTES {
+        return Err(Refusal::outcome_unknown(method, HEAD_TOO_LARGE));
+    }
 
     let sdk = exchange.sdk.is_some();
     if let Some(client_upgrade) = client_upgrade

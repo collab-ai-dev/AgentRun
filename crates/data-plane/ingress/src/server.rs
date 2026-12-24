@@ -10,24 +10,25 @@ use std::sync::Arc;
 use std::task::{Poll, ready};
 use std::time::Duration;
 
+use agentrun_tls::{HEAD_BYTES, HEAD_HEADERS};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
 
-use crate::checks::MAX_HEADER_BYTES;
 use crate::connection::{ClientConnection, ClientSocket, Due};
 use crate::metrics::METRICS;
 use crate::owners::ControlPlane;
 use crate::proxy::PublicIngress;
 
-/// The read buffer of a connection: a head of 64 KiB fits with room for the request line, so the
-/// ingress answers an oversize head with its own error body.
-pub const READ_BUFFER_BYTES: usize = MAX_HEADER_BYTES + 32 * 1024;
+/// The read buffer of a connection. It is larger than the largest head, so that the ingress answers
+/// an oversize head with its own error body.
+pub const READ_BUFFER_BYTES: usize = HEAD_BYTES + 32 * 1024;
 
-/// Headers a request may carry at most.
-pub const MAX_HEADERS: usize = 512;
+/// The headers the HTTP library takes from a client. It answers a request with more with a `431`
+/// that has no body, so this is above the ingress's own bound, which names itself in a `400`.
+pub const MAX_HEADERS: usize = 2 * HEAD_HEADERS;
 
 /// From the first byte of a request's head to its last.
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);

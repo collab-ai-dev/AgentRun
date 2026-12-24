@@ -202,6 +202,7 @@ source's runs, and AgentRun's own where a row names its commit.
 | Owner lookup (`agentrun-bench-owner-lookup`) | The proxy's caches: a cell where no sandbox moved, those that stayed, and the mix; 1 to 64 threads | Padded shards (M-17), no lock on an empty shard |
 | Ticket verify (`agentrun-bench-ticket-verify`) | The full check, a remembered ticket, one ticket on every thread, and more tickets than the table has places; 1 to 64 threads | The table (M-23, M-101); a shared lock and a use mark for each bucket |
 | Public path (`agentrun-bench-hop`) | The public ingress and owner ingress over loopback, each on a runtime of its own whose processor time is counted: requests, bulk data through 1 and 64 tunnels, and a dial in clear, resumed and with a full handshake | Kept mutual-TLS connections (M-69), the tunnels' copy |
+| Head limit (`agentrun-bench-head-limit`) | The HTTP/1.1 server alone, without a socket: the library's own bound of headers and bounds of 128 to 512 | The bound of 256 headers on every hop: 0.2 µs a request, whatever the bound |
 | Metrics | The registry's cost at 1 and 16 threads | The metrics layout |
 | Stock replay | The stock rule against an arrival-rate rule | The stock rule stays |
 | Template publish and start | Publication; a start from a snapshot or a boot; origin directory, S3 or external | Overlay roots, playback, the startup settle (M-60) |

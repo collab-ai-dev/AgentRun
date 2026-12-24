@@ -52,6 +52,21 @@ fn guest(stream: DuplexStream) -> futures_util::future::BoxFuture<'static, ()> {
                     });
                     Response::new(body.boxed())
                 }
+                // As many `x-many` headers as the path says, with values of as many bytes.
+                many if many.starts_with("/heads/") => {
+                    let mut sizes = many.split('/').skip(2).map(|n| n.parse().unwrap());
+                    let (headers, bytes) = (sizes.next().unwrap(), sizes.next().unwrap());
+                    let seen = request.headers().get_all("x-many").iter();
+                    let seen: Vec<usize> = seen.map(|value| value.len()).collect();
+                    let mut response = whole(200, "");
+                    let map = response.headers_mut();
+                    map.insert("x-seen", seen.len().into());
+                    map.insert("x-seen-bytes", seen.iter().sum::<usize>().into());
+                    for _ in 0..headers {
+                        map.append("x-many", "v".repeat(bytes).parse().unwrap());
+                    }
+                    response
+                }
                 _ => {
                     let body = request.into_body().collect().await;
                     let body = body.map(|body| body.to_bytes()).unwrap_or_default();
@@ -60,6 +75,7 @@ fn guest(stream: DuplexStream) -> futures_util::future::BoxFuture<'static, ()> {
             })
         });
         let _ = hyper::server::conn::http1::Builder::new()
+            .max_headers(1_024)
             .serve_connection(TokioIo::new(stream), service)
             .await;
     }
@@ -105,6 +121,45 @@ async fn a_guests_answer_is_the_same_over_either_transport() {
             let got = answer(path, rest, lines).await;
             assert_eq!((got.0.as_str(), got.1.as_str()), (status, body), "{rest}");
             assert!(!got.2.contains("x-agentrun-"), "{}", got.2);
+        }
+    }
+}
+
+/// Every hop takes what the first one admits: a head that passes a cleartext owner passes a TLS
+/// one, and one that is too large is refused with a reason, not with a library's empty answer.
+#[tokio::test]
+async fn a_head_passes_every_hop_or_none() {
+    let (clear, tls) = (
+        public_path(guest, false).await,
+        public_path(guest, true).await,
+    );
+    let many = |headers: usize, bytes: usize| {
+        let line = format!("x-many: {}\r\n", "v".repeat(bytes));
+        format!("{}Connection: close\r\n", line.repeat(headers))
+    };
+    for path in [&clear, &tls] {
+        for (headers, bytes) in [(200, 10), (250, 200), (1, 40_000), (150, 400), (0, 0)] {
+            let (status, _, head) = answer(path, "/heads/1/1", &many(headers, bytes)).await;
+            assert_eq!(status, "200", "{headers} headers of {bytes} bytes");
+            assert!(head.contains(&format!("x-seen: {headers}\r\n")), "{head}");
+            let seen = format!("x-seen-bytes: {}\r\n", headers * bytes);
+            assert!(head.contains(&seen), "{head}");
+            // The same head as an answer.
+            let rest = format!("/heads/{headers}/{bytes}");
+            let (status, _, head) = answer(path, &rest, "Connection: close\r\n").await;
+            assert_eq!(
+                status, "200",
+                "an answer of {headers} headers of {bytes} bytes"
+            );
+            assert_eq!(head.matches("\r\nx-many: ").count(), headers);
+        }
+        let (status, body, _) = answer(path, "/heads/1/1", &many(256, 1)).await;
+        assert_eq!(status, "400");
+        assert!(body.contains("more than 256 headers"), "{body}");
+        for rest in ["/heads/260/1", "/heads/130/500", "/heads/3/40000"] {
+            let (status, body, _) = answer(path, rest, "Connection: close\r\n").await;
+            assert_eq!(status, "504", "{rest}");
+            assert!(body.contains("guest head too large"), "{rest}: {body}");
         }
     }
 }

@@ -28,6 +28,9 @@ gets no processor would cut the streams of every other sandbox on the connection
 128 KiB of a stream that its connection does not take. With the HTTP library's windows, two uploads that nobody read stopped every stream of the
 connection. Evidence (AgentRun): M-357.
 
+Both ends of the hop, and the owner's client to the guest, take heads of the same size, so that a request passes a TLS owner as it passes a cleartext one
+([control-plane/ingress.md](../../control-plane/ingress.md#heads)).
+
 Bytes that nobody reads then wait in the process. A stream is stalled when bytes for its reader are ready and the reader took none for
 30 s. One sandbox has at most 64 stalled streams and the process 1,024; past either the one that stands still for the longest time ends
 (`agentrun_net_stalled_streams_total`). The public ingress does the same for the streams its clients do not read

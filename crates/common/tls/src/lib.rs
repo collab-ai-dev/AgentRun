@@ -11,6 +11,8 @@
 //!   ([`PeerCertificates`]). Handshakes run in tasks of their own, 256 at once with 10 s each;
 //!   at most 1,024 handshaken connections wait; an accept error backs off 50 ms. ALPN offers
 //!   `h2` then `http/1.1`; session tickets are stateless.
+//! - **Dials** ([`DialMode`]): cleartext goes to a loopback address, or where the operator says
+//!   that something on the path encrypts it; a URL that says neither is refused at start.
 //! - **Pooled connectors** ([`PooledConnector`], [`GrpcChannel`]): kept HTTP/2 connections,
 //!   pinged idle every 20 s, closed after 600 s unused, resumed from session tickets, so no
 //!   request waits for a handshake. Every connection sets `TCP_NODELAY`.
@@ -21,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 mod connector;
+mod dial;
 mod error;
 mod identity;
 mod listener;
@@ -33,6 +36,7 @@ mod support;
 pub use connector::{
     BoxError, ConnectorSettings, GrpcChannel, HopClientStream, HopConnector, PooledConnector,
 };
+pub use dial::DialMode;
 pub use error::Error;
 pub use identity::{
     CLIENT_ALPN, HopIdentity, IdentityFiles, PeerCertificates, SERVER_ALPN, read_secret_file,
@@ -40,5 +44,6 @@ pub use identity::{
 pub use listener::{HopConnection, HopListener, HopStream, ListenerMode, ListenerSettings};
 pub use role::{CallerRole, HopPeer, Transport};
 pub use shared::{
-    CONNECTION_WINDOW, MAX_PENDING_RESETS, MAX_STREAMS, SEND_BUFFER, STREAM_WINDOW, SharedEnd,
+    CONNECTION_WINDOW, HEAD_BYTES, HEAD_HEADERS, HOP_HEAD_BYTES, HOP_HEADERS, MAX_PENDING_RESETS,
+    MAX_STREAMS, SEND_BUFFER, STREAM_WINDOW, SharedEnd, header_bytes,
 };

@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use agentrun_identity::SandboxId;
-use agentrun_tls::{ConnectorSettings, HopIdentity, PooledConnector};
+use agentrun_tls::{ConnectorSettings, HOP_HEAD_BYTES, HOP_HEADERS, HopIdentity, PooledConnector};
 use http::{Request, Response};
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
@@ -100,6 +100,8 @@ impl OwnerClients {
                     .pool_timer(TokioTimer::new())
                     .pool_max_idle_per_host(IDLE_PER_OWNER)
                     .pool_idle_timeout(IDLE_TIMEOUT)
+                    .http1_max_headers(HOP_HEADERS)
+                    .http1_max_buf_size(HOP_HEAD_BYTES as usize)
                     .build(connector)
             })
             .collect();

@@ -1,6 +1,7 @@
-//! The first step of every request: headers of at most 64 KiB, exactly one `Host`, unambiguous
+//! The first step of every request: at most 64 KiB and 256 headers, exactly one `Host`, unambiguous
 //! framing, at most one `Authorization`, and an upgrade only as a complete WebSocket handshake.
 
+use agentrun_tls::{HEAD_BYTES, HEAD_HEADERS, header_bytes};
 use http::header::{
     AUTHORIZATION, CONNECTION, CONTENT_LENGTH, HOST, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION,
     TRANSFER_ENCODING, UPGRADE,
@@ -8,9 +9,6 @@ use http::header::{
 use http::{HeaderMap, Method, Version, request};
 
 use crate::error::RequestError;
-
-/// The largest request head: the request line and every header.
-pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// What the checks found of a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,13 +36,13 @@ pub fn connection_tokens(headers: &HeaderMap) -> Vec<String> {
 }
 
 fn head_bytes(parts: &request::Parts) -> usize {
-    let line = parts.method.as_str().len() + parts.uri.to_string().len() + 12;
-    parts
-        .headers
-        .iter()
-        .map(|(name, value)| name.as_str().len() + value.len() + 4)
-        .sum::<usize>()
-        + line
+    let uri = &parts.uri;
+    let target = uri.scheme_str().map_or(0, |scheme| scheme.len() + 3)
+        + uri
+            .authority()
+            .map_or(0, |authority| authority.as_str().len())
+        + uri.path_and_query().map_or(0, |path| path.as_str().len());
+    parts.method.as_str().len() + target + 12 + header_bytes(&parts.headers)
 }
 
 fn one<'a>(headers: &'a HeaderMap, name: &http::HeaderName) -> Result<Option<&'a str>, ()> {
@@ -141,7 +139,10 @@ fn check_upgrade(parts: &request::Parts) -> Result<Option<String>, RequestError>
 
 /// Checks a request's head.
 pub fn check(parts: &request::Parts) -> Result<Shape, RequestError> {
-    if head_bytes(parts) > MAX_HEADER_BYTES {
+    if parts.headers.len() > HEAD_HEADERS {
+        return Err(malformed("the request has more than 256 headers"));
+    }
+    if head_bytes(parts) > HEAD_BYTES {
         return Err(malformed("the request's headers are larger than 64 KiB"));
     }
     let host = one(&parts.headers, &HOST)

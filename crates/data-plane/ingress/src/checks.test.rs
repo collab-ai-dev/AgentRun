@@ -82,11 +82,23 @@ fn a_second_authorization_is_refused() {
 
 #[test]
 fn headers_over_64_kib_are_refused() {
-    let big = "x".repeat(MAX_HEADER_BYTES);
+    let big = "x".repeat(HEAD_BYTES);
     let mut p = parts(Method::GET, &[("host", "a")]);
     p.headers
         .insert("x-big", HeaderValue::from_str(&big).unwrap());
     assert_eq!(refused(&p), "the request's headers are larger than 64 KiB");
+}
+
+#[test]
+fn more_headers_than_the_next_hops_take_are_refused_here() {
+    let mut p = parts(Method::GET, &[("host", "a")]);
+    for n in 1..HEAD_HEADERS {
+        p.headers.append("x-many", HeaderValue::from(n));
+    }
+    assert!(check(&p).is_ok());
+    p.headers
+        .append("x-many", HeaderValue::from_static("one more"));
+    assert_eq!(refused(&p), "the request has more than 256 headers");
 }
 
 #[test]

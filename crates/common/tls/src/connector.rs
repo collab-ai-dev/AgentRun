@@ -27,7 +27,7 @@ use crate::error::{
     TimedOutSnafu,
 };
 use crate::identity::{CLIENT_ALPN, HopIdentity};
-use crate::shared::{CONNECTION_WINDOW, SEND_BUFFER, STREAM_WINDOW};
+use crate::shared::{CONNECTION_WINDOW, HOP_HEAD_BYTES, SEND_BUFFER, STREAM_WINDOW};
 
 /// A boxed error, as the gRPC service contract takes.
 pub type BoxError = Box<dyn StdError + Send + Sync>;
@@ -260,6 +260,7 @@ where
             client
                 .http2_initial_stream_window_size(STREAM_WINDOW)
                 .http2_initial_connection_window_size(CONNECTION_WINDOW)
+                .http2_max_header_list_size(HOP_HEAD_BYTES)
                 .http2_max_send_buf_size(SEND_BUFFER);
         }
         let client = client

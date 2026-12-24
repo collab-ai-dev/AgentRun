@@ -46,6 +46,11 @@ path = "src/public_path/owner_lookup.rs"
 name = "agentrun-bench-ticket-verify"
 path = "src/public_path/ticket_verify.rs"
 
+# What the HTTP/1.1 parser's limit on the number of headers costs a request.
+[[bin]]
+name = "agentrun-bench-head-limit"
+path = "src/public_path/head_limit.rs"
+
 # What the public ingress and owner ingress cost, for a request, a tunnel and a dial.
 [[bin]]
 name = "agentrun-bench-hop"
