@@ -63,7 +63,8 @@ The owner strips `Authorization`, `Cookie` and the capability header before the 
 **Responses.** Every answer from a guest, plain HTTP or the head of an upgrade, has its hop-by-hop headers removed with every
 header its `Connection` field names (except `Upgrade` on an upgrade), `Set-Cookie` removed, `x-agentrun-owner-not-here` removed
 (a guest cannot speak for the node that serves it, so only the owner's own `not_here` carries the marker, set to `1`), and
-`Referrer-Policy: no-referrer` added.
+`Referrer-Policy: no-referrer` added. `Sec-WebSocket-Accept` belongs to the key: a request that carries `Sec-WebSocket-Key`, over
+HTTP/2 too, gets the guest's value, and one without a key gets none, because the owner made the key the guest answered.
 
 ## The route table
 

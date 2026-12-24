@@ -109,6 +109,10 @@ agentrun-cp-store.workspace = true
 # v05's engine cases run the copy-on-write engine in a child the harness kills.
 agentrun-cow.workspace = true
 agentrun-daemon.workspace = true
+# The public path's test: the public ingress and the node's owner ingress in one process.
+agentrun-dp-ingress.workspace = true
+agentrun-owner-ingress.workspace = true
+agentrun-node-channel.workspace = true
 agentrun-fact-wire.workspace = true
 agentrun-guest-wire.workspace = true
 agentrun-identity.workspace = true
@@ -133,6 +137,7 @@ axum.workspace = true
 # The burst's calls of a guest's services: one HTTP/1.1 request through a port stream, framed by
 # its length and bounded, never read to the guest's close.
 bytes.workspace = true
+futures-util.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
@@ -149,6 +154,8 @@ tempfile.workspace = true
 # `test-util`: the scheduling bench's cells in virtual time.
 tokio = { workspace = true, features = ["process", "fs", "test-util"] }
 tokio-util.workspace = true
+# The public path's WebSocket client and guest: the client checks the accept value.
+tokio-tungstenite.workspace = true
 # Scenario node-file lines merge over the harness's own tables.
 toml.workspace = true
 tonic.workspace = true

@@ -52,7 +52,9 @@ origin refuses a `cap` query. The request log omits the query.
 7. Send the request to the next owner candidate's `/internal/v1/ingress/{id}/{port}/{path}`; a marked `not_here` or a connection that never opened passes to the next,
 up to three candidates.
 
-8. Any other answer, a guest's own 421 included, goes to the client; a `101` is bridged byte for byte.
+8. Any other answer, a guest's own 421 included, goes to the client; a `101` is bridged byte for byte. An upgrade answered
+without `Sec-WebSocket-Accept` is refused and logged: the client would refuse that handshake, and the proxy never computes the
+value for a guest that may serve no WebSocket.
 
 The handshake timeout bounds the wait for the owner's response head and restarts whenever the request body makes progress. For a cleartext owner the proxy picks one
 of 8 client pools by the owner's address (at most 64 idle connections to an owner, each at most 30 s); for a TLS owner one of 8 HTTP/2 clients by owner and sandbox,
