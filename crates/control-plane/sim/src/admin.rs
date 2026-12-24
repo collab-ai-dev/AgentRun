@@ -169,7 +169,8 @@ pub struct SimFacts {
 }
 
 impl SimFacts {
-    fn new(io: AdminIo) -> Self {
+    /// The streams of a process whose calls go to `io`.
+    pub fn new(io: AdminIo) -> Self {
         SimFacts {
             inner: Arc::new(Mutex::new(FactsInner::default())),
             io,

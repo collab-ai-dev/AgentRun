@@ -7,6 +7,7 @@
 //! written); a lost reply commits the transaction and answers no reply (the caller cannot tell
 //! whether it happened).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use agentrun_cp_admin::CallError;
@@ -26,10 +27,10 @@ use agentrun_internal_api::models::{
     AnchorCommand, AnchorPruneAnswer, AnchorPruneRequest, AnchorStateQuery, AnchorStates,
     AnchorWrite, ArchivedAnchorCounts, ArtifactReadyAnswer, ArtifactReadyOutcome,
     ArtifactReadyRequest, ArtifactSealRequest, Evacuation, EvacuationPage, EvacuationProgress,
-    ExpiredOperationPage, HandoffRecoveryPage, InternalArtifactRecord, InternalOperationView,
-    NodeContactQuery, NodeContactStates, NodeContacts, NodeContactsRecorded, NodeInstanceKey,
-    NodeNotice, NodeNoticeBatch, NodeNoticePage, NodeRecord, NodeRegistrySnapshot, NodeWatchBatch,
-    OperationEventBatch, OperationFailureRequest, OperationKind, OperationLease,
+    ExpiredOperationPage, HandoffRecoveryPage, InternalArtifactRecord, InternalErrorCode,
+    InternalOperationView, NodeContactQuery, NodeContactStates, NodeContacts, NodeContactsRecorded,
+    NodeInstanceKey, NodeNotice, NodeNoticeBatch, NodeNoticePage, NodeRecord, NodeRegistrySnapshot,
+    NodeWatchBatch, OperationEventBatch, OperationFailureRequest, OperationKind, OperationLease,
     OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease, ReapLeaseClaim,
     RetiredIncarnations, RetiredRunsRequest, RetiredRunsSettled, SandboxAnchor,
     SandboxAnchorSnapshot, StoreDistributedTemplates, StoreTemplateRecord,
@@ -82,6 +83,8 @@ pub struct StoreLog {
     pub refused: u64,
     /// Calls whose reply was lost.
     pub lost: u64,
+    /// Calls that the store's own rules refused, by the call and the code of the refusal.
+    pub refusals: BTreeMap<(&'static str, InternalErrorCode), u64>,
     /// Tombstones written.
     pub tombstones: Vec<Tombstone>,
     /// Tenure leases answered, by fence: the holder each fence named.
@@ -181,7 +184,7 @@ impl SimStore {
             return Err(CallError::refused(
                 what,
                 503,
-                agentrun_internal_api::models::InternalErrorCode::Internal,
+                InternalErrorCode::Internal,
                 "the database is unavailable",
             ));
         }
@@ -191,7 +194,11 @@ impl SimStore {
             self.inner.log.lock().lost += 1;
             return Err(CallError::transport(what, "the reply was lost"));
         }
-        result.map_err(|e| refusal_of(what, &e))
+        result.map_err(|e| {
+            let mut log = self.inner.log.lock();
+            *log.refusals.entry((what, e.wire_code())).or_default() += 1;
+            refusal_of(what, &e)
+        })
     }
 
     /// Registers a tenant under an ID the run drew. The store's registration draws a tenant
