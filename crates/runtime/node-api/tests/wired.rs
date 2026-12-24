@@ -163,6 +163,99 @@ async fn a_moved_run_keeps_its_deadline_and_the_ttl_its_next_run_starts_with() {
     );
 }
 
+/// A guest whose deadline passed while it moved runs for a moment at its target, where its own
+/// lifecycle ends it: no restore begins with a run that is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_run_whose_deadline_passed_on_its_way_ends_at_its_target() {
+    let node = TestNode::new();
+    let router = node.router();
+    let artifact = snapshot(&node);
+    let sandbox = SandboxId::standalone_create(tenant(), node.tag());
+    let now = now_ms();
+    let mut body = restore_body(&node, &artifact, 1, now + 300_000);
+    body["expiry"] = json!("inherited");
+    body["expires_at"] = json!(now - 5_000);
+    let path = verb(&sandbox, "restore");
+    let restored = call(&router, "POST", &path, Some(CONTROL), &[], Some(body)).await;
+    assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
+    let ends = restored.body["expires_at"].as_i64().unwrap();
+    assert!((now + 1_000..=now_ms() + 1_000).contains(&ends), "{ends}");
+}
+
+/// What a node says of a restore and of a run it is to give up, as the control plane reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_state_of_a_restore_and_each_end_of_a_run_has_its_own_word() {
+    let node = TestNode::new();
+    let router = node.router();
+    let artifact = snapshot(&node);
+    let ask = async |sandbox: &SandboxId, action: &str, body: Value| {
+        let path = verb(sandbox, action);
+        let answer = call(&router, "POST", &path, Some(CONTROL), &[], Some(body)).await;
+        assert_eq!(answer.status, StatusCode::OK, "{action}: {:#}", answer.body);
+        answer.body
+    };
+    let status = async |sandbox: &SandboxId| {
+        let attempt = json!({"tenancy": "2", "operation_id": Uuid::now_v7()});
+        let body = ask(sandbox, "restore-status", attempt).await;
+        valid::<internal::NodeRestoreStatus>(&body);
+        (body["state"].clone(), body["ready"].is_object())
+    };
+    let fence = async |sandbox: &SandboxId| {
+        let fence =
+            json!({"tenancy": "2", "operation_id": Uuid::now_v7(), "lease_until": now_ms()});
+        let body = ask(sandbox, "fence-restore", fence).await;
+        valid::<internal::NodeRestoreFenceAnswer>(&body);
+        (body["outcome"].clone(), body["ready"].is_object())
+    };
+    let discard = async |sandbox: &SandboxId, instance: Uuid, run: &Value| {
+        let run = json!({"instance_uid": instance, "tenancy": "2", "execution_id": run});
+        let body = ask(sandbox, "discard-superseded-run", run).await;
+        valid::<internal::NodeDiscardRunAnswer>(&body);
+        body["outcome"].clone()
+    };
+    let here = node.instance().uuid();
+
+    // A restore whose guest does not answer yet.
+    let sandbox = SandboxId::standalone_create(tenant(), node.tag());
+    let body = restore_body(&node, &artifact, 2, now_ms() + 300_000);
+    let run = body["execution_id"].clone();
+    node.host.inject(support::FakeFault::GuestSilent);
+    let restore = {
+        let (router, path) = (router.clone(), verb(&sandbox, "restore"));
+        tokio::spawn(
+            async move { call(&router, "POST", &path, Some(CONTROL), &[], Some(body)).await },
+        )
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while node.host.live_of(sandbox).is_empty() {
+        assert!(std::time::Instant::now() < until, "the restore never began");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(status(&sandbox).await, (json!("restoring"), false));
+    assert_eq!(fence(&sandbox).await, (json!("restoring"), false));
+    // Another incarnation's run, or another run of this one, is not the one to give up.
+    assert_eq!(discard(&sandbox, Uuid::now_v7(), &run).await, "stale");
+    assert_eq!(
+        discard(&sandbox, here, &json!(Uuid::now_v7())).await,
+        "stale"
+    );
+    assert_eq!(discard(&sandbox, here, &run).await, "discarded");
+    assert_ne!(restore.await.unwrap().status, StatusCode::OK);
+    assert_eq!(status(&sandbox).await, (json!("failed"), false));
+    assert_eq!(fence(&sandbox).await, (json!("failed"), false));
+
+    // One that ran, and one that this node never had.
+    let sandbox = SandboxId::standalone_create(tenant(), node.tag());
+    let body = restore_body(&node, &artifact, 2, now_ms() + 300_000);
+    ask(&sandbox, "restore", body).await;
+    assert_eq!(status(&sandbox).await, (json!("running"), true));
+    assert_eq!(fence(&sandbox).await, (json!("running"), true));
+    let absent = SandboxId::standalone_create(tenant(), node.tag());
+    assert_eq!(discard(&absent, here, &run).await, "already_ended");
+    assert_eq!(status(&absent).await, (json!("unknown"), false));
+    assert_eq!(fence(&absent).await, (json!("fenced"), false));
+}
+
 /// The control plane chooses a node of the tenant's kind; a request that reaches another is
 /// refused with nothing written, so the sandbox starts elsewhere under the same tenancy.
 #[tokio::test(flavor = "multi_thread")]

@@ -178,6 +178,52 @@ async fn a_run_its_target_s_roster_shows_finished_is_confirmed_and_never_reverte
     assert!(rig.nodes.state.lock().fences.is_empty());
 }
 
+/// A fence is asked for once the target knows nothing of the attempt; what it answers decides, and
+/// a fence without an answer proves nothing.
+#[tokio::test]
+async fn the_answer_to_a_fence_decides_and_none_decides_nothing() {
+    use agentrun_internal_api::models::NodeRestoreFenceOutcome as Outcome;
+
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let now = rig.clock.now_ms();
+    let answers = [
+        ("a-running", Some(Outcome::Running)),
+        ("b-restoring", Some(Outcome::Restoring)),
+        ("c-failed", Some(Outcome::Failed)),
+        ("d-fenced", Some(Outcome::Fenced)),
+        ("e-no-answer", None),
+    ];
+    rig.store.state.lock().pending_anchors = answers
+        .map(|(id, _)| pending(id, "n1", 1, now - 60_000, now - 1))
+        .to_vec();
+    {
+        let mut nodes = rig.nodes.state.lock();
+        for (id, answer) in answers {
+            nodes
+                .restore_status
+                .insert(id.to_owned(), NodeRestoreState::Unknown);
+            match answer {
+                Some(answer) => drop(nodes.fence_answer.insert(id.to_owned(), answer)),
+                None => drop(nodes.fence_fails.insert(id.to_owned())),
+            }
+        }
+    }
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let facts = RoundFacts::default();
+    assert_eq!(settled(&rig, &registry, &facts, held).await, 3);
+    let written = [
+        ("a-running", "confirm"),
+        ("c-failed", "revert"),
+        ("d-fenced", "revert"),
+    ];
+    assert_eq!(kinds(&rig), written.map(|(id, kind)| (id.to_owned(), kind)));
+    assert_eq!(
+        rig.nodes.state.lock().fences,
+        answers.map(|(id, _)| id.to_owned())
+    );
+}
+
 #[test]
 fn the_states_of_a_finished_restore_are_the_roster_s() {
     for number in 0..=u8::MAX {

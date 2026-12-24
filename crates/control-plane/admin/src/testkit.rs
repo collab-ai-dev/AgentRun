@@ -875,6 +875,8 @@ pub struct NodesState {
     pub targets: BTreeMap<String, TemplateTargetPush>,
     pub restore_status: BTreeMap<String, NodeRestoreState>,
     pub fence_answer: BTreeMap<String, NodeRestoreFenceOutcome>,
+    /// The sandboxes whose fence has no answer.
+    pub fence_fails: BTreeSet<String>,
     pub fences: Vec<String>,
     pub releases: Vec<(String, String)>,
     pub release_fails: bool,
@@ -1007,6 +1009,9 @@ impl NodeApi for FakeNodes {
     ) -> CallResult<NodeRestoreFenceAnswer> {
         let mut s = self.state.lock();
         s.fences.push(sandbox_id.to_owned());
+        if s.fence_fails.contains(sandbox_id) {
+            return Err(unanswered());
+        }
         let outcome = s
             .fence_answer
             .get(sandbox_id)
