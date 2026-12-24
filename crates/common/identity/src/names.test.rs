@@ -116,3 +116,34 @@ fn u64_text_has_no_sign_and_no_leading_zero() {
     );
     assert_eq!(refusal(parse_u64_text("n", "007")), Refusal::InvalidFormat);
 }
+
+#[test]
+fn a_drawn_tag_and_tenant_id_are_uniform_below_36_to_the_8() {
+    const SPAN: u64 = 2_821_109_907_456;
+    let drawn = |words: &[u64]| {
+        let mut words = words.iter().copied();
+        TenantId::draw(|| words.next().ok_or("the source ended")).map(|id| id.unwrap().to_string())
+    };
+    // A value out of range is drawn again, never folded into the range.
+    assert_eq!(drawn(&[SPAN, (1 << 42) - 1, 0]).as_deref(), Ok("00000000"));
+    assert_eq!(drawn(&[SPAN - 1]).as_deref(), Ok("zzzzzzzz"));
+    // Only 42 bits count, whatever stands above them.
+    assert_eq!(drawn(&[(0b101 << 42) | 35]).as_deref(), Ok("0000000z"));
+    assert_eq!(drawn(&[SPAN]), Err("the source ended"));
+    // A source that gives nothing in range ends the draw.
+    let mut asked = 0;
+    let broken = NodeTag::draw(|| {
+        asked += 1;
+        Ok::<_, ()>(u64::MAX)
+    });
+    assert_eq!((broken, asked), (Ok(None), DRAWS_MAX));
+    // A random source gives another tag each time.
+    let random = || {
+        let bytes = *uuid::Uuid::new_v4().as_bytes();
+        Ok::<_, ()>(u64::from_be_bytes(bytes[..8].try_into().unwrap()) >> 22)
+    };
+    let tags: std::collections::BTreeSet<_> = (0..64)
+        .map(|_| NodeTag::draw(random).unwrap().unwrap())
+        .collect();
+    assert_eq!(tags.len(), 64);
+}

@@ -112,10 +112,10 @@ pub fn keep(s: Uuid, d: &[u8; 32]) -> Uuid {
     Uuid::from_bytes(b)
 }
 
-/// The layout of an operation that follows another: `keep(source, d)` for a v7 source,
-/// `v7(fallback_ms, d)` otherwise.
+/// The layout of an operation that follows another: `keep(source, d)` for a source with a time
+/// hint, `v7(fallback_ms, d)` otherwise.
 pub fn follow_on(source: Uuid, fallback_ms: u64, d: &[u8; 32]) -> Uuid {
-    if source.version() == 7 {
+    if source.time_hint_ms().is_some() {
         keep(source, d)
     } else {
         v7(fallback_ms, d)

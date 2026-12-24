@@ -248,12 +248,10 @@ impl NodeIdentity {
 }
 
 fn draw_tag() -> Result<NodeTag> {
-    let bytes: [u8; 8] =
-        random_bytes().map_err(io_error("draw the node tag", Path::new("/dev/urandom")))?;
-    let space = 36u64.pow(8);
-    let value = u64::from_be_bytes(bytes) % space;
-    NodeTag::from_value(value)
-        .ok_or_else(|| crate::EngineError::invalid("a node tag outside its range"))
+    let word = || random_bytes().map(u64::from_le_bytes);
+    NodeTag::draw(word)
+        .map_err(io_error("draw the node tag", Path::new("/dev/urandom")))?
+        .ok_or_else(|| crate::EngineError::invalid("no node tag in range was drawn"))
 }
 
 #[cfg(test)]

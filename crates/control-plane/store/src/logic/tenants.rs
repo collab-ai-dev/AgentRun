@@ -1,5 +1,7 @@
 //! Tenants, their policies and their warm profiles, and the policy snapshot every API server polls.
 
+use std::convert::Infallible;
+
 use agentrun_domain::TemplatePin;
 use agentrun_identity::TenantId;
 use agentrun_internal_api::feed::FeedMark;
@@ -37,20 +39,16 @@ fn record_of(row: &Row) -> Result<TenantRecord> {
     })
 }
 
-/// A uniform draw from `[0, 36^8)` by rejection sampling over random bytes.
-fn draw_tenant_id() -> TenantId {
-    const SPAN: u64 = 2_821_109_907_456; // 36^8
-    loop {
+/// A tenant ID from random bytes: the first 42 bits of a random UUID, which hold neither its
+/// version nor its variant.
+fn draw_tenant_id() -> Option<TenantId> {
+    let word = || {
         let bytes = uuid::Uuid::new_v4().into_bytes();
         let mut word = [0u8; 8];
         word.copy_from_slice(&bytes[..8]);
-        let raw = u64::from_be_bytes(word) >> 22; // 42 bits
-        if raw < SPAN
-            && let Some(id) = TenantId::from_value(raw)
-        {
-            return id;
-        }
-    }
+        Ok::<_, Infallible>(u64::from_be_bytes(word) >> 22)
+    };
+    TenantId::draw(word).unwrap_or(None)
 }
 
 /// Registers a tenant by name, or answers the tenant the name already has.
@@ -68,7 +66,8 @@ pub fn register(tx: &mut dyn Tx, request: &TenantRegistration) -> Result<Registe
     }
     let now = tx.now_ms()?;
     for _ in 0..TENANT_ID_DRAWS {
-        let id = draw_tenant_id().to_string();
+        let Some(id) = draw_tenant_id() else { break };
+        let id = id.to_string();
         if tx
             .get(Table::Tenants, &[Value::text(&id)], Lock::Share)?
             .is_some()
@@ -96,7 +95,7 @@ pub fn register(tx: &mut dyn Tx, request: &TenantRegistration) -> Result<Registe
     }
     refuse(
         Refusal::LifecycleConflict,
-        "every tenant ID drawn was taken; the registration fails closed",
+        "no free tenant ID was drawn; the registration fails closed",
     )
 }
 

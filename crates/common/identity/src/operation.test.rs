@@ -109,3 +109,50 @@ fn a_warm_stock_create_derives_from_fence_epoch_and_counter() {
     let key = format!("warm/7/{epoch}/42");
     assert_ne!(OperationId::mutation(tenant, "warm-stock", &key), op);
 }
+
+/// Two derivations of the same fields differ by their domain alone: these are all that take the
+/// same fields as another one.
+#[test]
+fn derivations_of_equal_inputs_never_meet() {
+    let hash_of = |uuid: Uuid| uuid.as_bytes()[9..].to_vec();
+    let apart = |ids: &[Uuid]| {
+        let hashes: std::collections::BTreeSet<_> = ids.iter().copied().map(hash_of).collect();
+        assert_eq!(hashes.len(), ids.len(), "{ids:?}");
+    };
+    let tenant = sandbox().tenant();
+    let tag = sandbox().tag();
+    let operation = OperationId::parse("0190f1e2d3c47a5b8c6d7e8f90a1b2c3").unwrap();
+    let instance = InstanceId::parse("0190f000aaaa7bbb8ccc0dddeeeefff0").unwrap();
+    let sandbox_uuid = |id: SandboxId| Uuid::from_bytes(id.id_bytes());
+    apart(&[
+        sandbox_uuid(SandboxId::create_attempt(tenant, operation, instance, tag)),
+        sandbox_uuid(SandboxId::build_recorder(tenant, operation, instance, tag)),
+        sandbox_uuid(SandboxId::local_fork_child(
+            tenant, operation, 0, instance, tag,
+        )),
+        sandbox_uuid(SandboxId::fork_child(
+            tenant, operation, 0, 0, instance, tag,
+        )),
+    ]);
+    apart(&[
+        OperationId::handoff_pause(operation).uuid(),
+        OperationId::warm_refill(operation, 0).uuid(),
+        OperationId::resume_resize(operation).uuid(),
+        ExecutionId::resume_execution(operation).uuid(),
+        OperationId::resume_attempt(operation, 0).uuid(),
+    ]);
+    apart(&[
+        crate::ArtifactId::archive(sandbox(), 7, operation).uuid(),
+        OperationId::traffic_resume(sandbox(), 7, ExecutionId::of_local_resume(operation)).uuid(),
+        OperationId::replica_round(sandbox(), 7, 0).uuid(),
+    ]);
+}
+
+#[test]
+fn a_boundary_between_the_resource_and_the_key_counts() {
+    let tenant = sandbox().tenant();
+    assert_ne!(
+        OperationId::mutation(tenant, "ab", "c"),
+        OperationId::mutation(tenant, "a", "bc")
+    );
+}

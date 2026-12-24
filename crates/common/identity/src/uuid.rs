@@ -32,9 +32,10 @@ impl Uuid {
 
     /// The time hint of a UUIDv7 layout, in Unix milliseconds. A time hint orders identities
     /// and keeps store keys local; no admission, retention, fencing or lateness decision reads
-    /// it.
+    /// it. Bytes with the version nibble alone are another layout, whose first bytes are no time.
     pub fn time_hint_ms(&self) -> Option<u64> {
-        if self.version() != 7 {
+        const VARIANT: u8 = 0b10;
+        if self.version() != 7 || self.0[8] >> 6 != VARIANT {
             return None;
         }
         let mut t = [0u8; 8];

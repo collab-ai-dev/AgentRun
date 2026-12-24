@@ -51,3 +51,43 @@ fn an_optional_field_marks_its_presence() {
     let present = SharedHash::new("d").bytes(&[1]).text("a").finish();
     assert_eq!(SharedHash::new("d").optional(Some(b"a")).finish(), present);
 }
+
+#[test]
+fn a_boundary_between_two_fields_counts() {
+    let joined = |a: &str, b: &str| SharedHash::new("d").text(a).text(b).finish();
+    assert_ne!(joined("ab", "c"), joined("a", "bc"));
+    assert_ne!(joined("abc", ""), joined("", "abc"));
+    let domain = |domain: &str, a: &str| SharedHash::new(domain).text(a).finish();
+    assert_ne!(domain("da", "b"), domain("d", "ab"));
+}
+
+/// Flips each bit of a digest and sees which bits of the ID follow it.
+#[test]
+fn every_bit_but_the_layout_s_comes_from_the_digest() {
+    const VERSION_AND_VARIANT: [usize; 6] = [48, 49, 50, 51, 64, 65];
+    let source = Uuid::parse("0190f1e2d3c47a5b8c6d7e8f90a1b2c3").unwrap();
+    type Layout<'a> = &'a dyn Fn(&[u8; 32]) -> Uuid;
+    let layouts: [(Layout<'_>, usize); 3] = [
+        (&|d| v8(d), 0),
+        (&|d| v7(1_767_225_600_123, d), 48),
+        (&|d| keep(source, d), 48),
+    ];
+    let digest = SharedHash::new("d").text("bits").finish();
+    for (index, (layout, time_bits)) in layouts.into_iter().enumerate() {
+        let whole = u128::from_be_bytes(*layout(&digest).as_bytes());
+        for bit in 0..128usize {
+            let mut flipped = digest;
+            flipped[bit / 8] ^= 0x80 >> (bit % 8);
+            let changed = whole ^ u128::from_be_bytes(*layout(&flipped).as_bytes());
+            let fixed = bit < time_bits || VERSION_AND_VARIANT.contains(&bit);
+            let expected = if fixed { 0 } else { 1u128 << (127 - bit) };
+            assert_eq!(changed, expected, "layout {index}, bit {bit}");
+        }
+    }
+}
+
+#[test]
+fn what_follows_an_id_that_only_looks_like_version_7_takes_the_time_given() {
+    let odd = Uuid::parse("0190f1e2d3c47a5b0c6d7e8f90a1b2c3").unwrap();
+    assert_eq!(follow_on(odd, 42, &[0x33; 32]).time_hint_ms(), Some(42));
+}

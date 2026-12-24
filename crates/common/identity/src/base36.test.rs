@@ -26,3 +26,15 @@ fn text_order_is_numeric_order() {
     let decoded: Vec<_> = texts.iter().map(|t| decode_u128(t).unwrap()).collect();
     assert_eq!(decoded, values);
 }
+
+#[test]
+fn only_the_digits_of_the_alphabet_are_read() {
+    let good = "0190f1e2d3c47a5b8c6d7e8f9";
+    assert!(decode_u128(good.as_bytes()).is_some());
+    for (place, other) in [(0, '-'), (0, '+'), (12, '_'), (24, 'Z'), (3, 'A'), (7, ' ')] {
+        let mut text: Vec<char> = good.chars().collect();
+        text[place] = other;
+        let text: String = text.into_iter().collect();
+        assert_eq!(decode_u128(text.as_bytes()), None, "{text}");
+    }
+}
