@@ -260,11 +260,57 @@ impl StoreState {
     }
 }
 
+/// How many calls a worker makes before it dies. The call past them never ends and has no effect,
+/// so what came before is all that the cell saw of the worker: every moment at which it can die
+/// lies between two of its calls.
+#[derive(Clone, Debug, Default)]
+pub struct Life(Arc<Mutex<Lived>>);
+
+#[derive(Debug, Default)]
+struct Lived {
+    /// The calls left; none counts them.
+    left: Option<usize>,
+    is_over: bool,
+}
+
+impl Life {
+    /// Lets the worker make `calls` more calls.
+    pub fn allow(&self, calls: usize) {
+        self.0.lock().left = Some(calls);
+    }
+
+    /// Whether the worker made a call past its last one.
+    pub fn is_over(&self) -> bool {
+        self.0.lock().is_over
+    }
+
+    async fn call(&self) {
+        let is_over = {
+            let mut lived = self.0.lock();
+            match lived.left.as_mut() {
+                None => false,
+                Some(0) => {
+                    lived.is_over = true;
+                    true
+                }
+                Some(left) => {
+                    *left -= 1;
+                    false
+                }
+            }
+        };
+        if is_over {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// A store with the real store's tenure, fence and lease rules.
 #[derive(Clone, Debug)]
 pub struct FakeStore {
     pub state: Arc<Mutex<StoreState>>,
     clock: Arc<ManualClock>,
+    life: Life,
 }
 
 impl FakeStore {
@@ -272,6 +318,7 @@ impl FakeStore {
         FakeStore {
             state: Arc::new(Mutex::new(StoreState::default())),
             clock,
+            life: Life::default(),
         }
     }
 
@@ -462,6 +509,7 @@ impl StoreApi for FakeStore {
     }
 
     async fn operation(&self, id: agentrun_identity::Uuid) -> CallResult<InternalOperationView> {
+        self.life.call().await;
         self.state
             .lock()
             .operations
@@ -475,6 +523,7 @@ impl StoreApi for FakeStore {
         id: agentrun_identity::Uuid,
         update: &OperationUpdateRequest,
     ) -> CallResult<InternalOperationView> {
+        self.life.call().await;
         self.gate("update_operation")?;
         let takes = self.state.lock().update_takes;
         if !takes.is_zero() {
@@ -514,6 +563,7 @@ impl StoreApi for FakeStore {
         id: agentrun_identity::Uuid,
         failure: &OperationFailureRequest,
     ) -> CallResult<InternalOperationView> {
+        self.life.call().await;
         let mut s = self.state.lock();
         s.failed.push((id, failure.clone()));
         let view = s
@@ -530,6 +580,7 @@ impl StoreApi for FakeStore {
         id: agentrun_identity::Uuid,
         request: &OperationLeaseRequest,
     ) -> CallResult<OperationLease> {
+        self.life.call().await;
         self.gate("lease_operation")?;
         let now = self.now();
         let mut s = self.state.lock();
@@ -741,6 +792,7 @@ impl StoreApi for FakeStore {
     }
 
     async fn owe_notices(&self, batch: &NodeNoticeBatch) -> CallResult<()> {
+        self.life.call().await;
         self.state.lock().owed.extend(batch.notices.iter().cloned());
         Ok(())
     }
@@ -751,6 +803,7 @@ impl StoreApi for FakeStore {
     }
 
     async fn artifact(&self, _artifact_id: &str) -> CallResult<InternalArtifactRecord> {
+        self.life.call().await;
         Ok(self.state.lock().ready_record.clone())
     }
 
@@ -759,6 +812,7 @@ impl StoreApi for FakeStore {
         artifact_id: &str,
         request: &ArtifactSealRequest,
     ) -> CallResult<InternalArtifactRecord> {
+        self.life.call().await;
         let mut s = self.state.lock();
         s.seals.push((artifact_id.to_owned(), request.clone()));
         if let Some(message) = &s.seal_conflict {
@@ -777,6 +831,7 @@ impl StoreApi for FakeStore {
         artifact_id: &str,
         request: &ArtifactReadyRequest,
     ) -> CallResult<ArtifactReadyAnswer> {
+        self.life.call().await;
         let mut s = self.state.lock();
         s.readies.push((artifact_id.to_owned(), request.clone()));
         if let Some(message) = &s.ready_conflict {
@@ -814,6 +869,7 @@ impl StoreApi for FakeStore {
         &self,
         record: &StoreTemplateStartupRecord,
     ) -> CallResult<StoreTemplateRecord> {
+        self.life.call().await;
         let mut s = self.state.lock();
         s.startups.push(record.clone());
         match s.startup_refused {
@@ -832,15 +888,19 @@ impl StoreApi for FakeStore {
         &self,
         registration: &StoreTemplateRegistration,
     ) -> CallResult<StoreTemplateRecord> {
+        self.life.call().await;
         let mut s = self.state.lock();
+        let made = s.registrations.iter();
+        let made = { made }.position(|r| r.artifact_id == registration.artifact_id);
+        let version = made.unwrap_or(s.registrations.len()) + 1;
         s.registrations.push(registration.clone());
         let artifact_id = s.registered_as.clone();
         Ok(StoreTemplateRecord {
             artifact_id: artifact_id.unwrap_or_else(|| registration.artifact_id.clone()),
             owner: registration.owner.clone(),
             name: registration.name.clone(),
-            version: s.registrations.len() as u64,
-            created: true,
+            version: version as u64,
+            created: made.is_none(),
             ..StoreTemplateRecord::default()
         })
     }
@@ -856,6 +916,7 @@ impl StoreApi for FakeStore {
         artifact_id: &str,
         request: &ToolkitReadyRequest,
     ) -> CallResult<StoreToolkit> {
+        self.life.call().await;
         let mut state = self.state.lock();
         if let Some(view) = state.operations.get_mut(&request.operation_id) {
             view.status = OperationStatus::Completed;
@@ -953,6 +1014,8 @@ pub struct NodesState {
     pub cancels: Vec<(String, String)>,
     pub cancel_answer: BTreeMap<String, Option<NodeCancelCreateOutcome>>,
     pub dispositions: BTreeMap<agentrun_identity::Uuid, NodeOperationDisposition>,
+    /// What comes of a startup build or a template's publication once a node is sent it.
+    pub made: Option<NodeOperationDisposition>,
     pub disposition_reads: usize,
     /// How many reads of a disposition panic.
     pub disposition_panics: usize,
@@ -974,6 +1037,8 @@ pub struct NodesState {
     pub toolkit_build: Option<CallResult<NodeToolkitBuild>>,
     /// Every toolkit build sent, by node.
     pub toolkit_sends: Vec<(String, NodeToolkitBuildRequest)>,
+    /// What comes of a toolkit build once a node is sent it.
+    pub toolkit_made: Option<NodeToolkitBuild>,
     /// How a sent toolkit build is answered; none answers it `building`.
     pub toolkit_send: Option<CallResult<NodeToolkitBuild>>,
 }
@@ -982,6 +1047,7 @@ pub struct NodesState {
 #[derive(Clone, Debug, Default)]
 pub struct FakeNodes {
     pub state: Arc<Mutex<NodesState>>,
+    life: Life,
 }
 
 /// What a node says of a fork source: its checkpoint and its record, or that it still captures.
@@ -1109,6 +1175,7 @@ impl NodeApi for FakeNodes {
         artifact_id: &str,
         _r: &NodeArtifactReleaseRequest,
     ) -> CallResult<NodeArtifactReleaseResult> {
+        self.life.call().await;
         self.takes(node).await;
         self.answers(node)?;
         let mut s = self.state.lock();
@@ -1129,6 +1196,7 @@ impl NodeApi for FakeNodes {
         sandbox_id: &str,
         _r: &NodeCancelCreateRequest,
     ) -> CallResult<NodeCancelCreateAnswer> {
+        self.life.call().await;
         self.answers(node)?;
         let mut s = self.state.lock();
         s.cancels
@@ -1152,12 +1220,16 @@ impl NodeApi for FakeNodes {
         sandbox_id: &str,
         request: &NodeForkSourceRequest,
     ) -> CallResult<NodeOperationAccepted> {
+        self.life.call().await;
         self.answers(node)?;
         let mut s = self.state.lock();
         s.fork_sources.push(sandbox_id.to_owned());
         if let Some(takes) = s.captures_take {
             let ends = tokio::time::Instant::now() + takes;
-            s.captures.insert(request.mutation.operation_id, ends);
+            // Asked again, it goes on with the capture that runs.
+            s.captures
+                .entry(request.mutation.operation_id)
+                .or_insert(ends);
         }
         Ok(NodeOperationAccepted::default())
     }
@@ -1167,12 +1239,18 @@ impl NodeApi for FakeNodes {
         _node: &NodeTarget,
         request: &NodeTemplatePrepareRequest,
     ) -> CallResult<NodeOperationAccepted> {
+        self.life.call().await;
         let mut state = self.state.lock();
         state.prepares.push(request.clone());
-        match state.prepare_refused {
-            Some((code, status)) => Err(refused(code, status)),
-            None => Ok(NodeOperationAccepted::default()),
+        if let Some((code, status)) = state.prepare_refused {
+            return Err(refused(code, status));
         }
+        if let Some(made) = state.made.clone() {
+            state
+                .dispositions
+                .insert(request.mutation.operation_id, made);
+        }
+        Ok(NodeOperationAccepted::default())
     }
 
     async fn publish_template(
@@ -1181,10 +1259,16 @@ impl NodeApi for FakeNodes {
         sandbox_id: &str,
         request: &NodeTemplatePublishRequest,
     ) -> CallResult<NodeOperationAccepted> {
-        self.state
-            .lock()
+        self.life.call().await;
+        let mut state = self.state.lock();
+        state
             .publishes
             .push((sandbox_id.to_owned(), request.clone()));
+        if let Some(made) = state.made.clone() {
+            state
+                .dispositions
+                .insert(request.mutation.operation_id, made);
+        }
         Ok(NodeOperationAccepted::default())
     }
 
@@ -1193,6 +1277,7 @@ impl NodeApi for FakeNodes {
         node: &NodeTarget,
         operation_id: agentrun_identity::Uuid,
     ) -> CallResult<NodeOperationDisposition> {
+        self.life.call().await;
         let panics = {
             let mut s = self.state.lock();
             s.disposition_reads += 1;
@@ -1214,6 +1299,7 @@ impl NodeApi for FakeNodes {
         node: &NodeTarget,
         request: &NodeMaterializeRequest,
     ) -> CallResult<NodeMaterializeResult> {
+        self.life.call().await;
         let takes = {
             let mut s = self.state.lock();
             s.materialized.push((node.node_id.clone(), request.clone()));
@@ -1257,6 +1343,7 @@ impl NodeApi for FakeNodes {
         artifact_id: &str,
         request: &NodePublicationRequest,
     ) -> CallResult<NodePublicationStatus> {
+        self.life.call().await;
         self.answers(node)?;
         let mut s = self.state.lock();
         if request.ready == Some(true) {
@@ -1273,6 +1360,7 @@ impl NodeApi for FakeNodes {
         _node: &NodeTarget,
         _artifact_id: &str,
     ) -> CallResult<NodePublicationStatus> {
+        self.life.call().await;
         self.state.lock().publication.clone().ok_or_else(unanswered)
     }
 
@@ -1281,6 +1369,7 @@ impl NodeApi for FakeNodes {
         _node: &NodeTarget,
         _operation_id: agentrun_identity::Uuid,
     ) -> CallResult<NodeToolkitBuild> {
+        self.life.call().await;
         match &self.state.lock().toolkit_build {
             Some(Ok(b)) => Ok(b.clone()),
             Some(Err(e)) if e.is(InternalErrorCode::NotFound) => {
@@ -1295,9 +1384,13 @@ impl NodeApi for FakeNodes {
         node: &NodeTarget,
         request: &NodeToolkitBuildRequest,
     ) -> CallResult<NodeToolkitBuild> {
+        self.life.call().await;
         let mut s = self.state.lock();
         s.toolkit_sends
             .push((node.node_id.clone(), request.clone()));
+        if let Some(made) = s.toolkit_made.clone() {
+            s.toolkit_build = Some(Ok(made));
+        }
         match &s.toolkit_send {
             None => Ok(NodeToolkitBuild::new(
                 request.operation_id,
@@ -1634,15 +1727,8 @@ impl Rig {
     }
 
     pub fn with(settings: Settings) -> Self {
-        Rig::sealing(settings, agentrun_internal_api::seal::SealKeys::default())
-    }
-
-    /// A rig whose worker opens toolkit sources sealed under `toolkit_seal`.
-    pub fn sealing(
-        settings: Settings,
-        toolkit_seal: agentrun_internal_api::seal::SealKeys,
-    ) -> Self {
-        Rig::build(settings, toolkit_seal, ManualClock::new())
+        let seal = agentrun_internal_api::seal::SealKeys::default();
+        Rig::build(settings, seal, ManualClock::new())
     }
 
     /// A rig whose clock follows the paused runtime.
@@ -1651,16 +1737,43 @@ impl Rig {
         Rig::build(settings, seal, ManualClock::following())
     }
 
-    fn build(
+    /// A rig whose worker opens toolkit sources sealed under `toolkit_seal`, on `clock`.
+    pub fn build(
         settings: Settings,
         toolkit_seal: agentrun_internal_api::seal::SealKeys,
         clock: Arc<ManualClock>,
     ) -> Self {
+        let cell = (
+            FakeStore::new(clock.clone()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        Rig::of(settings, toolkit_seal, clock, cell)
+    }
+
+    /// Another replica of this rig's worker, in the same cell.
+    pub fn replica(&self) -> Self {
+        let mut cell = (
+            self.store.clone(),
+            self.nodes.clone(),
+            self.api.clone(),
+            self.facts.clone(),
+        );
+        cell.0.life = Life::default();
+        let seal = self.ctx.toolkit_seal.load().as_ref().clone();
+        Rig::of(self.ctx.settings.clone(), seal, self.clock.clone(), cell)
+    }
+
+    fn of(
+        settings: Settings,
+        toolkit_seal: agentrun_internal_api::seal::SealKeys,
+        clock: Arc<ManualClock>,
+        cell: (FakeStore, FakeNodes, FakeApi, FakeFacts),
+    ) -> Self {
+        let (store, mut nodes, api, facts) = cell;
+        nodes.life = store.life.clone();
         let dyn_clock: Arc<dyn Clock> = clock.clone();
-        let store = FakeStore::new(clock.clone());
-        let nodes = FakeNodes::default();
-        let api = FakeApi::default();
-        let facts = FakeFacts::default();
         let backend = Arc::new(MemoryBackend::new(T0));
         let quota = QuotaCounter::new(Arc::clone(&backend), DerivedConfig::admin_worker("cp"))
             .expect("the admin worker's derived settings are valid");
@@ -1759,6 +1872,85 @@ pub fn sid(tenant: &str, n: u128) -> String {
         agentrun_identity::NodeTag::parse("node0001").unwrap(),
     )
     .to_string()
+}
+
+/// The passes of the worker `holder`, which runs beside the test until it is dropped.
+pub struct Passes {
+    stop: tokio::sync::watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Passes {
+    pub fn start(rig: &Rig, holder: &str) -> Self {
+        use crate::reconcile::Reconciler;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let r = Arc::new(Reconciler::new(Arc::clone(&rig.ctx), holder.to_owned()));
+        let rounds = Arc::clone(&r);
+        let tasks = vec![
+            tokio::spawn(async move {
+                loop {
+                    let _ = rounds.round().await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }),
+            tokio::spawn(async move { r.dispatch(stopped).await }),
+        ];
+        Passes { stop, tasks }
+    }
+}
+
+impl Drop for Passes {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+/// Waits until the operation ended; answers it and how many seconds that is after `T0`.
+pub async fn ended(rig: &Rig, id: agentrun_identity::Uuid) -> (InternalOperationView, u64) {
+    loop {
+        let view = rig.store.operation_view(id);
+        let now = rig.clock.now_ms();
+        if crate::reconcile::terminal(view.status) {
+            return (view, (now - T0).unsigned_abs() / 1_000);
+        }
+        assert!(now < T0 + 3_600_000, "the operation never ends: {view:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Has a worker die at each of its calls in turn, on a new cell of `cell` each time, and another
+/// one take the operation over. `check` sees how each cell ends, and when. Answers how many calls
+/// the worker made that lived to the end.
+pub async fn die_at_each_call(
+    cell: impl Fn() -> (Rig, agentrun_identity::Uuid),
+    check: impl Fn(&Rig, &InternalOperationView, u64),
+) -> usize {
+    for calls in 0..1_000 {
+        let (rig, id) = cell();
+        let life = &rig.store.life;
+        life.allow(calls);
+        let _first = Passes::start(&rig, "w/1");
+        let is_open = || !crate::reconcile::terminal(rig.store.operation_view(id).status);
+        while is_open() && !life.is_over() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let has_ended_it = !life.is_over();
+        let next = rig.replica();
+        let _next = Passes::start(&next, "w/2");
+        let (view, after) = ended(&rig, id).await;
+        println!(
+            "dead after {calls} calls: {:?} after {after} s",
+            view.status
+        );
+        check(&rig, &view, after);
+        if has_ended_it {
+            return calls;
+        }
+    }
+    panic!("the worker never comes to an end");
 }
 
 /// Moves the clock on while this replica keeps its tenure, observing since `T0`.

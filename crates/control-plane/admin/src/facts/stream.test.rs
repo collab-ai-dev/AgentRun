@@ -81,24 +81,52 @@ async fn serve(node: &ScriptedNode, identity: HopIdentity) -> String {
     address
 }
 
-/// Carries `from` to `to` while `power` is on.
+/// What the relay does with the bytes that come.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wire {
+    On,
+    /// Nothing goes on, and nothing is closed.
+    Off,
+    /// The next bytes go on as far as their half, and the connection ends there.
+    Cut,
+    /// A few bytes at a time go on.
+    Slow,
+}
+
+/// Carries `from` to `to` as `wire` says.
 async fn carry(
     mut from: impl tokio::io::AsyncRead + Unpin,
     mut to: impl tokio::io::AsyncWrite + Unpin,
-    mut power: watch::Receiver<bool>,
+    mut wire: watch::Receiver<Wire>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buffer = [0; 16_384];
     while let Ok(n @ 1..) = from.read(&mut buffer).await {
-        if power.wait_for(|on| *on).await.is_err() || to.write_all(&buffer[..n]).await.is_err() {
+        let Ok(now) = wire.wait_for(|wire| *wire != Wire::Off).await.map(|w| *w) else {
+            return;
+        };
+        let (bytes, most) = match now {
+            Wire::Cut => (&buffer[..n / 2], n),
+            Wire::Slow => (&buffer[..n], 16),
+            Wire::On | Wire::Off => (&buffer[..n], n),
+        };
+        for part in bytes.chunks(most.max(1)) {
+            if to.write_all(part).await.is_err() {
+                return;
+            }
+            if now == Wire::Slow {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        if now == Wire::Cut {
             return;
         }
     }
 }
 
 /// A relay to `address` with a switch; answers its own address.
-async fn relay(address: String) -> (String, watch::Sender<bool>) {
-    let (switch, power) = watch::channel(true);
+async fn relay(address: String) -> (String, watch::Sender<Wire>) {
+    let (switch, power) = watch::channel(Wire::On);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let own = listener.local_addr().unwrap().to_string();
     tokio::spawn(async move {
@@ -106,8 +134,15 @@ async fn relay(address: String) -> (String, watch::Sender<bool>) {
             let far = TcpStream::connect(&address).await.unwrap();
             let (near_read, near_write) = near.into_split();
             let (far_read, far_write) = far.into_split();
-            tokio::spawn(carry(near_read, far_write, power.clone()));
-            tokio::spawn(carry(far_read, near_write, power.clone()));
+            let to_node = carry(near_read, far_write, power.clone());
+            let from_node = carry(far_read, near_write, power.clone());
+            // Where one direction ends, the connection does.
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = to_node => {}
+                    () = from_node => {}
+                }
+            });
         }
     });
     (own, switch)
@@ -173,16 +208,160 @@ async fn a_host_that_goes_answers_neither_its_stream_nor_a_dial() {
     assert_eq!(facts.heard_at(&identity), Some(at_ms));
     assert_eq!(facts.dial(&record, SOON).await, Dialled::Answered);
 
-    power.send(false).unwrap();
+    power.send(Wire::Off).unwrap();
     assert_eq!(facts.probe(&identity, within).await, Probe::Unreachable);
     until("the end of the stream", || !facts.views()[0].open).await;
     assert_eq!(facts.probe(&identity, within).await, Probe::NoStream);
     assert_eq!(facts.dial(&record, within).await, Dialled::Silent);
     assert_eq!(facts.heard_at(&identity), Some(at_ms), "it stays known");
 
-    power.send(true).unwrap();
+    power.send(Wire::On).unwrap();
     assert_eq!(facts.dial(&record, SOON).await, Dialled::Answered);
     facts.release();
+}
+
+/// A node that a worker follows, and the relay between them.
+struct Followed {
+    node: ScriptedNode,
+    wire: watch::Sender<Wire>,
+    facts: StreamFacts,
+    record: NodeRecord,
+    identity: NodeIdentity,
+}
+
+impl Followed {
+    /// A stream that is open, once the node said all of its opening frames.
+    async fn open() -> Self {
+        let this = Self::dialled().await;
+        this.says_all().await;
+        this
+    }
+
+    async fn dialled() -> Self {
+        let pki = Pki::new();
+        let node = ScriptedNode::default();
+        let (address, wire) = relay(serve(&node, pki.identity("node-a")).await).await;
+        let facts = facts_of(Some(pki.identity("admin")), SOON);
+        let record = record(&address);
+        facts.watch(std::slice::from_ref(&record));
+        until("a stream", || node.streams() == 1).await;
+        Followed {
+            node,
+            wire,
+            facts,
+            identity: NodeIdentity::of(&record),
+            record,
+        }
+    }
+
+    async fn says_all(&self) {
+        let mut roster = Roster::new(NodeTag::parse(&self.record.node_tag).unwrap());
+        let node = &self.node;
+        assert!(node.put(Payload::Inventory(inventory("node-a", 1))).await);
+        assert!(node.put(Payload::State(full_report(1, 1, &[], &[]))).await);
+        assert!(node.put(roster.reset()).await);
+        until("the opening frames", || self.view().open).await;
+    }
+
+    fn view(&self) -> NodeView {
+        self.facts.views().remove(0)
+    }
+}
+
+/// A connection that breaks within a frame leaves nothing behind: what the node said before is
+/// dropped at once, and the next stream begins with the node's whole word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_that_breaks_within_a_frame_is_dialled_again_and_leaves_no_fact() {
+    let f = Followed::open().await;
+    let heard = f.facts.heard_at(&f.identity);
+    f.wire.send(Wire::Cut).unwrap();
+    f.node
+        .put(Payload::State(full_report(2, 1, &[], &[])))
+        .await;
+    until("the end of the stream", || !f.view().verified).await;
+    let view = f.view();
+    assert!(!view.open && view.roster.is_none() && view.warm.is_empty());
+    assert_eq!(
+        f.facts.heard_at(&f.identity),
+        heard,
+        "half a frame says nothing"
+    );
+    assert_eq!(f.facts.probe(&f.identity, SOON).await, Probe::NoStream);
+
+    f.wire.send(Wire::On).unwrap();
+    until("another stream", || f.node.streams() == 2).await;
+    assert!(!f.view().open, "what the last stream said is no part of it");
+    f.says_all().await;
+}
+
+/// The node behind the address is another incarnation, as after a restart whose new row the worker
+/// has not read: nothing it says is taken for the one that the worker asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_of_another_incarnation_is_no_word_of_the_node() {
+    let f = Followed::dialled().await;
+    let refused = METRICS.fact_stream_ended_total.get(FactStreamEnd::Refused);
+    assert!(f.node.put(Payload::Inventory(inventory("node-a", 2))).await);
+    until("the refusal", || {
+        METRICS.fact_stream_ended_total.get(FactStreamEnd::Refused) > refused
+    })
+    .await;
+    let view = f.view();
+    assert!(!view.verified && !view.open && view.roster.is_none());
+    assert_eq!(f.facts.heard_at(&f.identity), None);
+    assert_eq!(f.facts.probe(&f.identity, SOON).await, Probe::NoStream);
+    // The one that was asked for is taken as before.
+    until("another stream", || f.node.streams() == 2).await;
+    f.says_all().await;
+}
+
+/// Bytes that trickle are no answer until they make a frame: a probe ends in its time, and the
+/// frame counts when it is whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_that_trickles_is_no_answer_until_it_is_whole() {
+    let f = Followed::open().await;
+    let heard = f.facts.heard_at(&f.identity);
+    f.wire.send(Wire::Slow).unwrap();
+    assert!(
+        f.node
+            .put(Payload::State(full_report(2, 1, &[], &[])))
+            .await
+    );
+    let within = Duration::from_millis(200);
+    assert_eq!(f.facts.probe(&f.identity, within).await, Probe::Unreachable);
+    assert_eq!(f.facts.heard_at(&f.identity), heard);
+    until("the whole frame", || f.facts.heard_at(&f.identity) != heard).await;
+    assert!(f.view().open, "a slow stream is a stream");
+    assert_eq!(f.node.streams(), 1);
+}
+
+/// A lost tenure closes every stream, whatever each of them is about to do, and none is dialled
+/// again until the tenure is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_ends_a_stream_that_was_about_to_be_dialled_again() {
+    let f = Followed::open().await;
+    f.node.cut();
+    until("the end of the stream", || !f.view().verified).await;
+    // It waits before it dials.
+    f.facts.release();
+    assert!(f.facts.views().is_empty());
+    assert_eq!(f.facts.heard_at(&f.identity), None);
+    tokio::time::sleep(REDIAL_DELAY + Duration::from_millis(300)).await;
+    assert_eq!(f.node.streams(), 1);
+
+    f.facts.watch(std::slice::from_ref(&f.record));
+    until("a stream of the next tenure", || f.node.streams() == 2).await;
+    f.says_all().await;
+    // The stream of a node that leaves the cell is closed at the node.
+    let mut gone = f.record.clone();
+    gone.admitted = false;
+    f.facts.watch(&[gone]);
+    assert!(f.facts.views().is_empty());
+    let asks = || f.node.put(Payload::State(full_report(2, 1, &[], &[])));
+    let deadline = tokio::time::Instant::now() + SOON;
+    while asks().await {
+        assert!(tokio::time::Instant::now() < deadline, "the stream stays");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]

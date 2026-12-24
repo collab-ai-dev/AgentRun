@@ -8,7 +8,10 @@ use agentrun_internal_api::seal::SealKeys;
 use super::*;
 use crate::config::Settings;
 use crate::registry::Registry;
-use crate::testkit::{Rig, T0, lease, node_record, operation, refused, retryable, unanswered};
+use crate::testkit::{
+    ManualClock, Rig, T0, die_at_each_call, lease, node_record, operation, refused, retryable,
+    unanswered,
+};
 
 fn build(state: NodeToolkitBuildState) -> NodeToolkitBuild {
     NodeToolkitBuild {
@@ -190,7 +193,8 @@ fn recorded() -> NodeToolkitBuildRequest {
 /// A toolkit build whose plan keeps its source sealed under `sealed_with`, on a rig whose worker
 /// holds `held`; the node keeps no result of the build.
 fn sealed_op(sealed_with: &str, held: &str) -> (Rig, InternalOperationView, Registry) {
-    let rig = Rig::sealing(Settings::default(), SealKeys::parse(held).unwrap());
+    let held = SealKeys::parse(held).unwrap();
+    let rig = Rig::build(Settings::default(), held, ManualClock::following());
     let request = recorded();
     let sealed = SealKeys::parse(sealed_with)
         .unwrap()
@@ -324,4 +328,27 @@ async fn a_lost_lease_sends_no_build() {
     l.lose();
     assert!(pass(&rig.ctx, &registry, &l, view).await.is_err());
     assert!(rig.nodes.state.lock().toolkit_sends.is_empty());
+}
+
+/// A worker may die between any two of its calls: the next one sends the build that never
+/// arrived, and the toolkit is ready with its operation.
+#[tokio::test(start_paused = true)]
+async fn a_worker_may_die_at_any_call_of_a_toolkit_build() {
+    let build_of = || {
+        let (rig, view, _) = sealed_op(KEY, KEY);
+        rig.store.state.lock().registry = vec![node_record("n1", 1, true)];
+        rig.nodes.state.lock().toolkit_made = Some(build(NodeToolkitBuildState::Ready));
+        (rig, view.operation_id)
+    };
+    let calls = die_at_each_call(build_of, |rig, view, after| {
+        assert_eq!(view.status, OperationStatus::Completed);
+        assert!(after <= 30, "{after} s");
+        let ready = &rig.store.state.lock().toolkit_ready;
+        assert!(!ready.is_empty());
+        let of = |r: &(String, ToolkitReadyRequest)| (r.0.clone(), r.1.digest.clone());
+        assert!(ready.iter().all(|r| of(r) == of(&ready[0])));
+        let sends = &rig.nodes.state.lock().toolkit_sends;
+        assert!(sends.iter().all(|s| *s == sends[0]));
+    });
+    assert!(calls.await > 6);
 }

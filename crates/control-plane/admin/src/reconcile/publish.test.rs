@@ -11,7 +11,7 @@ use agentrun_artifact_format::{Blob, Frozen};
 
 use super::*;
 use crate::registry::Registry;
-use crate::testkit::{Rig, lease, node_record, operation};
+use crate::testkit::{Rig, die_at_each_call, lease, node_record, operation};
 
 fn sealed() -> SealedArtifactDescriptor {
     SealedArtifactDescriptor {
@@ -104,9 +104,11 @@ fn plan() -> TemplatePublishPlan {
 
 fn publish_op(rig: &Rig) -> InternalOperationView {
     let mut view = operation(OperationKind::TemplatePublish, 5);
+    let mut plan = plan();
+    plan.request.mutation.operation_id = view.operation_id;
     view.coordinator_plan = Some(CoordinatorPlan {
         source_node: Some(node_record("n1", 1, true).instance),
-        template_publish: Some(plan()),
+        template_publish: Some(plan),
         ..CoordinatorPlan::default()
     });
     rig.store.add_operation(view.clone());
@@ -599,4 +601,47 @@ async fn a_registration_answered_with_another_version_completes_nothing() {
     let error = ended.error.unwrap();
     assert_eq!(error.code, InternalErrorCode::LifecycleConflict);
     assert!(error.message.contains("tpl-v1"), "{}", error.message);
+}
+
+/// A worker may die between any two of its calls: the next one ends the publication as it would
+/// have, with one version of the template.
+#[tokio::test(start_paused = true)]
+async fn a_worker_may_die_at_any_call_of_a_template_s_publication() {
+    let publication = || {
+        let rig = Rig::live(crate::config::Settings::default());
+        let view = publish_op(&rig);
+        let made = disposition(Disposition::Applied, NodeOperationPhase::Applied, true);
+        {
+            let mut nodes = rig.nodes.state.lock();
+            nodes.made = Some(made);
+            nodes.publication = Some(published_status());
+        }
+        let mut store = rig.store.state.lock();
+        store.registry = vec![node_record("n1", 1, true)];
+        store.ready_record.restore_format = Some(sealed().restore_format);
+        store.ready_record.cpu_template = Some("intel-v1".to_owned());
+        drop(store);
+        (rig, view.operation_id)
+    };
+    let calls = die_at_each_call(publication, |rig, view, after| {
+        assert_eq!(view.status, OperationStatus::Completed);
+        assert!(after <= 25, "{after} s");
+        let template = &view.result.as_ref().unwrap()["template"];
+        assert_eq!(template["version"], 1);
+        assert_eq!(template["artifact_id"], "tpl-v2");
+        let store = rig.store.state.lock();
+        let versions = &store.registrations;
+        assert!(!versions.is_empty());
+        let of = |v: &StoreTemplateRegistration| {
+            let mut v = v.clone();
+            v.startup.iter_mut().for_each(|s| s.built_at = 0);
+            v
+        };
+        assert!(versions.iter().all(|v| of(v) == of(&versions[0])));
+        assert!(store.seals.iter().all(|s| *s == store.seals[0]));
+        let nodes = rig.nodes.state.lock();
+        assert!(nodes.publishes.iter().all(|p| *p == nodes.publishes[0]));
+        assert!(!nodes.readied.is_empty(), "the node waits for a word");
+    });
+    assert!(calls.await > 12);
 }

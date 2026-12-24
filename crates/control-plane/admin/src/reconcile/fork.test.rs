@@ -11,9 +11,10 @@ use super::*;
 use crate::clock::Clock;
 use crate::config::Settings;
 use crate::error::CallError;
-use crate::reconcile::Reconciler;
 use crate::registry::Registry;
-use crate::testkit::{Fake, Rig, T0, capture, lease, node_record, operation, unanswered};
+use crate::testkit::{
+    Passes, Rig, T0, capture, die_at_each_call, lease, node_record, operation, unanswered,
+};
 
 fn key(node: &str, i: u128) -> NodeInstanceKey {
     node_record(node, i, true).instance
@@ -714,57 +715,9 @@ fn open_fork(children: Vec<InternalOperationChild>, nodes: u128) -> (Rig, Intern
     (rig, view)
 }
 
-fn reconciler(rig: &Rig, holder: &str) -> Arc<Reconciler<Fake>> {
-    Arc::new(Reconciler::new(Arc::clone(&rig.ctx), holder.to_owned()))
-}
-
-/// Runs the worker `holder` beside the test until it is dropped.
-struct Worker {
-    stop: tokio::sync::watch::Sender<bool>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
-}
-
-impl Worker {
-    fn start(rig: &Rig, holder: &str) -> Self {
-        let (stop, stopped) = tokio::sync::watch::channel(false);
-        let r = reconciler(rig, holder);
-        let rounds = Arc::clone(&r);
-        let tasks = vec![
-            tokio::spawn(async move {
-                loop {
-                    let _ = rounds.round().await;
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-            }),
-            tokio::spawn(async move { r.dispatch(stopped).await }),
-        ];
-        Worker { stop, tasks }
-    }
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        let _ = self.stop.send(true);
-        for task in &self.tasks {
-            task.abort();
-        }
-    }
-}
-
 /// Waits until the fork ended; answers it and how many seconds after its acceptance.
 async fn ended(rig: &Rig) -> (InternalOperationView, u64) {
-    let id = agentrun_identity::Uuid::from_bytes(OPERATION.to_be_bytes());
-    loop {
-        let view = rig.store.operation_view(id);
-        if crate::reconcile::terminal(view.status) {
-            return (view, (rig.clock.now_ms() - T0).unsigned_abs() / 1_000);
-        }
-        assert!(
-            rig.clock.now_ms() < T0 + 3_600_000,
-            "the fork never ends: {view:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    crate::testkit::ended(rig, id11()).await
 }
 
 fn ready(view: &InternalOperationView) -> usize {
@@ -780,7 +733,7 @@ fn on(node: u128) -> Vec<NodeInstanceKey> {
 async fn a_lost_answer_costs_a_second_and_makes_no_second_child() {
     let (rig, _) = cell(vec![child(0, on(1)), child(1, on(1))], 1);
     rig.nodes.state.lock().answers_lost.insert(1, 1);
-    let _worker = Worker::start(&rig, "w/1");
+    let _worker = Passes::start(&rig, "w/1");
     let (view, after) = ended(&rig).await;
     assert_eq!(ready(&view), 2);
     assert!(after <= 3, "{after} s");
@@ -792,15 +745,50 @@ async fn a_worker_that_stops_between_a_send_and_its_answer_leaves_the_child_to_t
     let (rig, _) = cell(vec![child(0, on(1))], 1);
     let takes = Duration::from_secs(3);
     rig.nodes.state.lock().materialize_takes.insert(0, takes);
-    let first = Worker::start(&rig, "w/1");
+    let first = Passes::start(&rig, "w/1");
     tokio::time::sleep(Duration::from_secs(1)).await;
     drop(first);
-    let _next = Worker::start(&rig, "w/2");
+    let _next = Passes::start(&rig, "w/2");
     let (view, after) = ended(&rig).await;
     assert_eq!(ready(&view), 1);
     // The next worker waits for the lease of the first one, then asks the node again.
     assert!(after <= 25, "{after} s");
     assert_eq!(rig.nodes.state.lock().children.len(), 1);
+}
+
+/// A worker may die between any two of its calls: the next one ends the fork as it would have, with
+/// one sandbox a slot, wherever the first one stopped.
+#[tokio::test(start_paused = true)]
+async fn a_worker_may_die_at_any_call_of_a_fork() {
+    for is_published in [true, false] {
+        let fork = || {
+            let far = if is_published { 2 } else { 1 };
+            let children = vec![child(0, on(1)), child(1, on(1)), child(2, on(far))];
+            let (rig, view) = open_fork(children, 2);
+            if is_published {
+                publish_ready(&rig);
+            }
+            rig.nodes.state.lock().captures_take = Some(Duration::from_secs(2));
+            (rig, view.operation_id)
+        };
+        let calls = die_at_each_call(fork, |rig, view, after| {
+            assert_eq!(view.status, OperationStatus::Completed);
+            assert_eq!(ready(view), 3);
+            // The capture, and the lease of the worker that died.
+            assert!(after <= 25, "{after} s");
+            let nodes = rig.nodes.state.lock();
+            assert_eq!(nodes.children.len(), 3, "a child was made twice");
+            assert!(nodes.cancels.is_empty());
+            assert!(nodes.fork_sources.iter().all(|parent| parent == "parent"));
+            assert_eq!(nodes.captures.len(), 1, "the parent is captured once");
+            // The node gives the checkpoint up, or keeps it as an artifact that is ready.
+            let told = [&nodes.releases.len(), &nodes.readied.len()].map(|told| *told > 0);
+            assert_eq!(told, [!is_published, is_published]);
+            let seals = &rig.store.state.lock().seals;
+            assert!(seals.iter().all(|seal| *seal == seals[0]));
+        });
+        assert!(calls.await > 15);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -810,7 +798,7 @@ async fn a_child_in_flight_at_its_node_is_asked_for_again_there() {
     let script = vec![in_flight(), in_flight(), in_flight()];
     let slot = ("n1".to_owned(), 0);
     rig.nodes.state.lock().materialize.insert(slot, script);
-    let _worker = Worker::start(&rig, "w/1");
+    let _worker = Passes::start(&rig, "w/1");
     let (view, _) = ended(&rig).await;
     assert_eq!(ready(&view), 1);
     let nodes = rig.nodes.state.lock();
@@ -823,7 +811,7 @@ async fn a_child_in_flight_at_its_node_is_asked_for_again_there() {
 async fn a_node_silent_for_a_hundred_seconds_still_gives_its_child() {
     let (rig, _) = cell(vec![child(0, on(1))], 1);
     rig.nodes.state.lock().silent.insert("n1".to_owned());
-    let _worker = Worker::start(&rig, "w/1");
+    let _worker = Passes::start(&rig, "w/1");
     tokio::time::sleep(Duration::from_secs(100)).await;
     rig.nodes.state.lock().silent.clear();
     let (view, after) = ended(&rig).await;
@@ -837,7 +825,7 @@ async fn a_child_whose_node_was_replaced_ends_and_is_made_nowhere_else() {
     // The second child is under way when its node's incarnation is withdrawn.
     publish_ready(&rig);
     rig.nodes.state.lock().answers_lost.insert(1, 1_000);
-    let _worker = Worker::start(&rig, "w/1");
+    let _worker = Passes::start(&rig, "w/1");
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert!(rig.nodes.state.lock().children.len() == 2);
     rig.store.state.lock().registry[1] = node_record("n2", 2, false);
@@ -870,7 +858,7 @@ async fn a_refusal_of_one_node_sends_the_child_to_the_next_and_cancels_what_may_
         nodes.materialize.insert(slot(0), vec![unsupported]);
         nodes.materialize.insert(slot(1), vec![failed]);
     }
-    let _worker = Worker::start(&rig, "w/1");
+    let _worker = Passes::start(&rig, "w/1");
     let (view, after) = ended(&rig).await;
     assert_eq!(ready(&view), 2, "{view:?}");
     assert!(after <= 1, "both moved in one pass, not after {after} s");
@@ -888,7 +876,7 @@ async fn a_refusal_of_one_node_sends_the_child_to_the_next_and_cancels_what_may_
 async fn the_parent_s_silence_before_the_seal_ends_every_child_at_its_deadline() {
     let (rig, _) = open_fork(vec![child(0, on(1)), child(1, on(2))], 2);
     rig.nodes.state.lock().silent.insert("n1".to_owned());
-    let _worker = Worker::start(&rig, "w/1");
+    let _worker = Passes::start(&rig, "w/1");
     let (view, after) = ended(&rig).await;
     assert!((600..=606).contains(&after), "{after} s");
     assert_eq!(view.status, OperationStatus::Failed);
@@ -912,7 +900,7 @@ async fn a_parent_that_falls_silent_keeps_what_is_ready_and_is_owed_the_release(
     for slot in [2, 3] {
         rig.nodes.state.lock().answers_lost.insert(slot, 1_000);
     }
-    let worker = Worker::start(&rig, "w/1");
+    let worker = Passes::start(&rig, "w/1");
     tokio::time::sleep(Duration::from_secs(10)).await;
     rig.nodes.state.lock().silent.insert("n1".to_owned());
     let (view, after) = ended(&rig).await;
@@ -940,7 +928,7 @@ async fn a_hundred_children_go_in_one_pass_eight_at_a_node() {
     for slot in 0..100 {
         rig.nodes.state.lock().materialize_takes.insert(slot, takes);
     }
-    let _worker = Worker::start(&rig, "w/1");
+    let _worker = Passes::start(&rig, "w/1");
     let (view, after) = ended(&rig).await;
     assert_eq!(ready(&view), 100);
     assert!(after <= 1, "{after} s");
@@ -962,7 +950,7 @@ async fn a_hundred_children_that_end_within_moments_take_a_handful_of_writes() {
         let takes = Duration::from_millis(u64::from(5 + slot % 9));
         rig.nodes.state.lock().materialize_takes.insert(slot, takes);
     }
-    let _worker = Worker::start(&rig, "w/1");
+    let _worker = Passes::start(&rig, "w/1");
     let (view, _) = ended(&rig).await;
     assert_eq!(ready(&view), 100);
     let s = rig.store.state.lock();
@@ -981,7 +969,7 @@ async fn a_store_that_fails_for_two_seconds_loses_no_child_and_aborts_no_call() 
         let takes = Duration::from_millis(500 * u64::from(slot + 1));
         rig.nodes.state.lock().materialize_takes.insert(slot, takes);
     }
-    let _worker = Worker::start(&rig, "w/1");
+    let _worker = Passes::start(&rig, "w/1");
     tokio::time::sleep(Duration::from_millis(400)).await;
     rig.store
         .state
@@ -1003,7 +991,7 @@ async fn one_child_that_hangs_holds_up_no_other() {
     let (rig, _) = cell(children, 1);
     let hangs = Duration::from_secs(90);
     rig.nodes.state.lock().materialize_takes.insert(0, hangs);
-    let _worker = Worker::start(&rig, "w/1");
+    let _worker = Passes::start(&rig, "w/1");
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(ready(&rig.store.operation_view(id11())), 39, "recorded too");
     let (view, after) = ended(&rig).await;
@@ -1018,7 +1006,7 @@ async fn a_long_upload_past_the_child_deadline_writes_nothing() {
         phase: NodePublicationPhase::Uploading,
         ..published()
     });
-    let _worker = Worker::start(&rig, "w/1");
+    let _worker = Passes::start(&rig, "w/1");
     tokio::time::sleep(Duration::from_secs(700)).await;
     let before = rig.store.state.lock().updates.len();
     tokio::time::sleep(Duration::from_secs(600)).await;
@@ -1038,7 +1026,7 @@ async fn a_snapshot_of_a_slow_capture_waits_for_it() {
     let source = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(500));
     let still = capture(false);
     rig.nodes.state.lock().dispositions.insert(source, still);
-    let _worker = Worker::start(&rig, "w/1");
+    let _worker = Passes::start(&rig, "w/1");
     tokio::time::sleep(Duration::from_secs(30)).await;
     let open = rig.store.operation_view(view.operation_id);
     assert!(!crate::reconcile::terminal(open.status), "{open:?}");
@@ -1052,7 +1040,7 @@ async fn a_fork_starts_its_children_within_moments_of_its_capture() {
     // Accepted after the worker started, and no round is due for five seconds.
     let (rig, view) = open_fork(vec![child(0, on(1))], 1);
     rig.store.state.lock().operations.clear();
-    let _worker = Worker::start(&rig, "w/1");
+    let _worker = Passes::start(&rig, "w/1");
     tokio::time::sleep(Duration::from_millis(100)).await;
     rig.nodes.state.lock().captures_take = Some(Duration::from_millis(200));
     rig.store.add_operation(view);
@@ -1075,7 +1063,7 @@ async fn forks_whose_answers_are_lost_complete_long_before_their_deadline() {
             let lost = usize::from((slot * 7 + seed * 13) % 10 == 0);
             rig.nodes.state.lock().answers_lost.insert(slot, lost);
         }
-        let _worker = Worker::start(&rig, "w/1");
+        let _worker = Passes::start(&rig, "w/1");
         let (view, after) = ended(&rig).await;
         assert_eq!(ready(&view), 32);
         assert!(after < 10, "{after} s");

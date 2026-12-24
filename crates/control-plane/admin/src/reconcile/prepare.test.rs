@@ -7,7 +7,7 @@ use agentrun_internal_api::models::{
 
 use super::*;
 use crate::registry::Registry;
-use crate::testkit::{Rig, lease, node_record, operation};
+use crate::testkit::{Rig, die_at_each_call, lease, node_record, operation};
 
 fn sealed() -> SealedArtifactDescriptor {
     SealedArtifactDescriptor {
@@ -134,9 +134,11 @@ fn the_startup_record_names_the_version_and_the_shape() {
 
 fn prepare_op(rig: &Rig) -> InternalOperationView {
     let mut view = operation(OperationKind::TemplatePrepare, 5);
+    let mut request = request();
+    request.mutation.operation_id = view.operation_id;
     view.coordinator_plan = Some(CoordinatorPlan {
         target_node: Some(node_record("n1", 1, true).instance),
-        template_prepare_request: Some(request()),
+        template_prepare_request: Some(request),
         ..CoordinatorPlan::default()
     });
     rig.store.add_operation(view.clone());
@@ -287,4 +289,54 @@ async fn a_build_the_node_refuses_for_good_fails_and_a_busy_node_is_asked_again(
         failed.error.unwrap().code,
         InternalErrorCode::UnsupportedCombination
     );
+}
+
+/// A worker may die between any two of its calls: the next one ends the build as it would have,
+/// with one checkpoint under the version.
+#[tokio::test(start_paused = true)]
+async fn a_worker_may_die_at_any_call_of_a_startup_build() {
+    let build = || {
+        let rig = Rig::live(crate::config::Settings::default());
+        let view = prepare_op(&rig);
+        rig.store.state.lock().registry = vec![node_record("n1", 1, true)];
+        let made = disposition(Disposition::Applied, NodeOperationPhase::Applied, true);
+        {
+            let mut nodes = rig.nodes.state.lock();
+            nodes.made = Some(made);
+            nodes.publication = Some(NodePublicationStatus {
+                phase: NodePublicationPhase::Published,
+                manifest: Some(ArtifactManifest::default()),
+                manifest_digest: Some("sha256:00".to_owned()),
+                durable_location: Some("origin://o/roots/x".to_owned()),
+                copies: Some(Vec::new()),
+                object_count: Some(0),
+                ..NodePublicationStatus::default()
+            });
+        }
+        let mut store = rig.store.state.lock();
+        store.ready_record.restore_format = Some(sealed().restore_format);
+        store.ready_record.cpu_template = Some("intel-v1".to_owned());
+        drop(store);
+        (rig, view.operation_id)
+    };
+    let calls = die_at_each_call(build, |rig, view, after| {
+        assert_eq!(view.status, OperationStatus::Completed);
+        assert!(after <= 25, "{after} s");
+        let store = rig.store.state.lock();
+        assert!(!store.startups.is_empty());
+        let of = |s: &StoreTemplateStartupRecord| StoreTemplateStartupRecord {
+            startup: TemplateStartup {
+                built_at: 0,
+                ..s.startup.clone()
+            },
+            ..s.clone()
+        };
+        let first = of(&store.startups[0]);
+        assert!(store.startups.iter().all(|s| of(s) == first));
+        assert!(store.seals.iter().all(|s| *s == store.seals[0]));
+        let nodes = rig.nodes.state.lock();
+        assert!(nodes.prepares.iter().all(|p| *p == nodes.prepares[0]));
+        assert!(!nodes.readied.is_empty(), "the node waits for a word");
+    });
+    assert!(calls.await > 12);
 }
