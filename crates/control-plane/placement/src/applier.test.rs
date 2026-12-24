@@ -1,3 +1,4 @@
+use agentrun_metrics::{Registry, TextEncoder};
 use agentrun_scheduling::DomainId;
 
 use super::*;
@@ -31,4 +32,24 @@ async fn every_slot_is_applied_in_order_and_a_long_line_is_taken_in_batches() {
     .await;
     let expected: Vec<_> = slots.iter().map(|slot| slot.node.clone()).collect();
     assert_eq!(*applied.lock(), expected);
+}
+
+#[tokio::test]
+async fn the_longest_wait_of_a_report_is_shown() {
+    // No report of another test waits this long.
+    const WAITED: u64 = 9_000_000;
+    static SCRAPED: Registry = Registry::new();
+    SCRAPED.register_collection(&PLACEMENT_METRICS);
+    let mut view = NodeView::new(DomainId::default_domain(), 3);
+    let (inbox, waiting) = Inbox::new();
+    for (n, came) in [(0, WAITED - 5), (1, 0), (2, WAITED - 1)] {
+        let key = testkit::key(&format!("node-{n}"), 1);
+        let pulse = view.attach(key.clone(), UnixMs(0));
+        Slot::new(key, pulse).put(Update::default(), UnixMs(came), &inbox);
+    }
+    drop(inbox);
+    apply_slots(waiting, || UnixMs(WAITED), |_, _| {}).await;
+    let text = TextEncoder::encode_to_string(&SCRAPED);
+    let shown = format!("agentrun_placement_fact_slot_oldest_milliseconds {WAITED}\n");
+    assert!(text.contains(&shown), "{text}");
 }

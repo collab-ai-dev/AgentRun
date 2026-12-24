@@ -64,6 +64,7 @@ fn stock_built_for_later_takes_needs_no_caller() {
 
 #[test]
 fn a_value_sent_and_never_read_is_a_stray() {
+    let lost = PLACEMENT_METRICS.undelivered_total.get(());
     let log = Arc::new(Log::default());
     let (sender, receiver) = tokio::sync::oneshot::channel();
     sender.send(delivered(Born::Attempt, &log)).unwrap();
@@ -75,4 +76,5 @@ fn a_value_sent_and_never_read_is_a_stray() {
     drop(receiver);
     drop(sender.send(delivered(Born::Attempt, &log)));
     assert_eq!(log.0.lock().len(), 2);
+    assert!(PLACEMENT_METRICS.undelivered_total.get(()) >= lost + 2);
 }

@@ -317,6 +317,25 @@ fn a_build_is_direct_while_its_shape_is_calm_and_declined_otherwise() {
     );
 }
 
+/// The create ends; the round goes on, and nothing is held for what was not sent.
+#[test]
+fn a_create_that_cannot_be_put_on_the_wire_ends_alone() {
+    let unheard = || vec!["unheard-of".to_owned()];
+    let offers = |traits: &mut NodeTraits| traits.memory_backends = unheard();
+    let rig = Rig::new([with_traits(node("node-a", 192), offers)]);
+    let constraints = PlacementConstraints {
+        memory_backends: unheard(),
+        ..PlacementConstraints::default()
+    };
+    let failed = PLACEMENT_METRICS.dispatch_errors_total.get(());
+    let choice = rig.ask(1, PLAIN, size(16), constraints, NOW);
+    let internal = Reason::Unplaced(Unplaced::Internal);
+    assert_eq!(*why(&choice), Unsent::Fail(internal));
+    assert!(PLACEMENT_METRICS.dispatch_errors_total.get(()) > failed);
+    assert_eq!(rig.claims.count(&testkit::key("node-a", 1)), 0);
+    assert_eq!(rig.sent(2, PLAIN, NOW), "node-a");
+}
+
 #[test]
 fn a_tripped_node_takes_one_trial_a_second_and_a_create_waits_for_it() {
     let rig = Rig::new([node("node-a", 192)]);

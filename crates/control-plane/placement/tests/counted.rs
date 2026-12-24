@@ -12,13 +12,15 @@ use agentrun_cp_placement::board::FaultBoard;
 use agentrun_cp_placement::engine::{CreateKind, PlaceRequest};
 use agentrun_cp_placement::metrics::{
     AttemptLabels, AttemptResult, ChannelEnd, Charge, Evidence, Mechanism, OperationsIn,
-    PLACEMENT_METRICS, PassedOver, Requeue, ShapeState, Step, StrayReason, Take, TurnPart, WaitEnd,
+    PLACEMENT_METRICS, PassedOver, Requeue, Resync, ShapeState, Step, StrayReason, Take, TurnPart,
+    WaitEnd, WireRepair,
 };
 use agentrun_cp_placement::takes::{StockView, TakeAnswer, TakeBoard};
 use agentrun_cp_placement::view::Pulse;
 use agentrun_cp_placement::worker::{
     Membership, PlacementWorker, Strays, WorkerConfig, WorkerParts,
 };
+use agentrun_fact_wire::node::v1::StateReport;
 use agentrun_identity::{OperationId, SchedulerInstanceId, Uuid};
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{
@@ -151,6 +153,28 @@ async fn what_becomes_of_creates_is_counted() {
     assert_eq!(m.tripped_nodes.get(()), 0, "one fault each");
     drop(failing);
 
+    // One node cannot start what a create reads; another is busy, gives no wait and names what it
+    // can never change.
+    use wire::rejection_subject::Kind;
+    let origin = Kind::Origin("s3".to_owned());
+    let model = Kind::CpuTemplate("T2".to_owned());
+    for (code, over) in [
+        (wire::RejectionCode::NodeFault, origin),
+        (wire::RejectionCode::NodeBusy, model),
+    ] {
+        let refusing = cell(&["node-a"], 0).await;
+        refusing.nodes[0].on_create(OnCreate::RejectOver(code, over));
+        let refused = refusing.worker.place(request(7));
+        let _ = tokio::time::timeout(Duration::from_millis(300), refused).await;
+        if code == wire::RejectionCode::NodeFault {
+            eventually(|| m.fault_subjects.get(()) == 1).await;
+        }
+    }
+    assert_eq!(m.wire_repaired_total.get(WireRepair::WaitOfAnotherCode), 0);
+    for repair in [WireRepair::BusyWithoutWait, WireRepair::FixedSubject] {
+        assert!(m.wire_repaired_total.get(repair) > 0, "{repair:?}");
+    }
+
     // No node has room now: the create waits at three, and one offer is redeemed.
     let full = cell(&["node-a", "node-b", "node-c", "node-d"], 200).await;
     full.worker.place(request(4)).await.unwrap().accept();
@@ -196,8 +220,21 @@ async fn what_becomes_of_creates_is_counted() {
     placed.abort();
     drop(leaving);
 
-    // A node ends its channel, and one that is admitted takes no dial.
+    // A report that follows one the replica never had: a full one is asked for.
     let reached = cell(&["node-a"], 0).await;
+    let resyncs = || m.state_resyncs_total.get(Resync::Gap);
+    assert_eq!(resyncs(), 0);
+    let behind = StateReport {
+        state_seq: 5,
+        base_seq: 4,
+        beat_seq: 5,
+        ..StateReport::default()
+    };
+    let behind = wire::node_frame::Payload::State(behind);
+    reached.nodes[0].push(behind).await;
+    eventually(|| resyncs() == 1).await;
+
+    // A node ends its channel, and one that is admitted takes no dial.
     let closed = m.channels_ended_total.get(ChannelEnd::Closed);
     reached.nodes[0].end_channel();
     eventually(|| m.channels_ended_total.get(ChannelEnd::Closed) == closed + 1).await;

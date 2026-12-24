@@ -367,6 +367,40 @@ fn a_refused_create_returns_to_the_queue_and_tries_another_node() {
     assert_eq!(wire.generation, 2);
 }
 
+/// What a node reports of a tenant, with what this replica charged, is past any number: the round
+/// says so, serves the other tenants, and makes the sums again. The next report mends it.
+#[test]
+fn a_tenant_whose_use_adds_up_to_no_number_stops_no_other_tenant() {
+    let mut harness = Harness::new(1);
+    let mut round = |engine: &mut PlacementEngine, reported: u64| {
+        let mut cell = harness.view.cell().expect("a live node");
+        cell.headroom = ResourceVector::of(&[("memory", u64::MAX), ("sandbox", 9)]).unwrap();
+        cell.bound = None;
+        let usage = ResourceVector::of(&[("memory", reported)]).unwrap();
+        cell.moved = vec![(tenant(0), usage)];
+        engine.admit(Some(cell), UnixMs(10))
+    };
+    let engine = &mut harness.engine;
+    let waits =
+        |engine: &PlacementEngine, n| engine.state(operation(n)) == Some(OperationState::Queued);
+    engine.submit(request(1, 1), UnixMs(0)).unwrap();
+    round(engine, 1).unwrap();
+    assert!(!waits(engine, 1));
+    engine.submit(request(2, 1), UnixMs(0)).unwrap();
+    let other = PlaceRequest {
+        tenant: tenant(1),
+        ..request(3, 1)
+    };
+    engine.submit(other, UnixMs(0)).unwrap();
+    let rebuilt = PLACEMENT_METRICS.fairness_rebuilds_total.get(());
+    assert!(round(engine, u64::MAX).is_err());
+    assert!(PLACEMENT_METRICS.fairness_rebuilds_total.get(()) > rebuilt);
+    assert!(waits(engine, 2));
+    assert!(!waits(engine, 3));
+    round(engine, 1).unwrap();
+    assert!(!waits(engine, 2));
+}
+
 /// A build of stock under `key`.
 fn stock_build(n: u8, key: &str) -> PlaceRequest {
     PlaceRequest {
