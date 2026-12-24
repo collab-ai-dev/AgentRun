@@ -95,7 +95,8 @@ never answers an endpoint, so it reads no owner.
 
 ## List
 
-`GET /v1/sandboxes?cursor&limit&state&label=key=value&consistent` filters by repeated labels (at most 16) and states. The answer carries
+`GET /v1/sandboxes?cursor&limit&state&label=key=value&consistent` filters by repeated labels (at most 16, all of which
+a sandbox has to bear; one key with two values is `400`) and states. The answer carries
 `sandboxes`, `next_cursor`, `unreached_nodes` (how many nodes did not answer) and `anchors_unread` (whether archived sandboxes could
 not be read); archived sandboxes are listed as `paused` with `archived: true`.
 

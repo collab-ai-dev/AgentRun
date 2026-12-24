@@ -8,6 +8,7 @@
 //! deadline; the archived sandboxes are read after them, so one that is archived meanwhile is
 //! found where it went.
 
+use std::collections::HashMap;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::sync::Arc;
 use std::time::Duration;
@@ -224,6 +225,13 @@ impl Lister {
             .get() as usize;
         agentrun_domain::check_label_filters(query.labels.len())
             .map_err(|e| refuse(e.to_string()))?;
+        // A sandbox has one value of a label, and a node is asked for one.
+        let mut asked: HashMap<&str, &str> = HashMap::new();
+        for (key, value) in &query.labels {
+            if *asked.entry(key).or_insert(value) != value.as_str() {
+                return Err(refuse(format!("the label {key:?} is given two values")));
+            }
+        }
         let ask = Ask {
             after: query
                 .cursor
@@ -290,8 +298,7 @@ impl Lister {
             .iter()
             .flat_map(|state| convert::node_states(*state).iter().copied())
             .collect();
-        let labels: std::collections::HashMap<String, String> =
-            ask.query.labels.iter().cloned().collect();
+        let labels: HashMap<String, String> = ask.query.labels.iter().cloned().collect();
         let body = encode(
             "query",
             &internal::NodeSandboxQueryRequest {

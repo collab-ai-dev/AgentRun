@@ -152,6 +152,126 @@ fn one_secret_held_by_two_identities_refuses_the_tables() {
     );
 }
 
+/// Every service and a second node, each with a file of its own.
+const EVERY_IDENTITY: &str = r#"
+[operator]
+token_file = "/s/operator"
+
+[metrics_scraper]
+token_file = "/s/scraper"
+
+[migration]
+token_file = "/s/migrator"
+
+[warm_controller]
+token_file = "/s/warm"
+
+[[nodes]]
+node_id = "nodeb"
+instance_uid = "0190f0e87c1a70008000000000000002"
+identity_token_file = "/s/nodeb-id"
+control_token_file = "/s/nodeb-control"
+"#;
+
+/// The file of each identity of [`EVERY_IDENTITY`] beside those of the configuration, its token,
+/// and the words that name its holder.
+const HOLDERS: [(&str, &str, &str); 12] = [
+    ("/s/acme", "acme-token-0123456789", "tenant tenant01"),
+    ("/s/globex", "globex-token-0123456789", "tenant globex"),
+    (
+        "/s/dp",
+        "data-plane-token-0123456789",
+        "the data_plane role",
+    ),
+    (
+        "/s/operator",
+        "operator-token-0123456789",
+        "the operator role",
+    ),
+    (
+        "/s/scraper",
+        "scraper-token-0123456789",
+        "the metrics_scraper role",
+    ),
+    (
+        "/s/migrator",
+        "migrator-token-0123456789",
+        "the migrator role",
+    ),
+    (
+        "/s/warm",
+        "warm-token-0123456789",
+        "the warm_controller role",
+    ),
+    ("/s/nodea-id", "nodea-identity-0123456789", "node nodea"),
+    ("/s/nodeb-id", "nodeb-identity-0123456789", "node nodeb"),
+    (
+        "/s/nodea-control",
+        "nodea-control-0123456789",
+        "the control token of node nodea",
+    ),
+    (
+        "/s/nodeb-control",
+        "nodeb-control-0123456789",
+        "the control token of node nodeb",
+    ),
+    ("/s/store", "store-token-0123456789", "the store token"),
+];
+
+/// The configuration with every identity, and its files.
+fn full() -> (ServerConfig, MapSecrets) {
+    let config = ServerConfig::parse(&format!("{CONFIG}{EVERY_IDENTITY}")).unwrap();
+    let files = secrets();
+    for (file, token, _) in HOLDERS {
+        files.put(file, token);
+    }
+    (config, files)
+}
+
+#[test]
+fn each_file_s_tokens_name_their_own_identity() {
+    let (config, files) = full();
+    // A token that a file lists twice is one identity, and a second one is of the same.
+    files.put(
+        "/s/warm",
+        "warm-token-0123456789\nwarm-token-0123456789\nwarm-token-2-0123456789\n",
+    );
+    let read = read_secrets(&config, &files).unwrap();
+    let (tables, _) = tables(&config, &read, &ids()).unwrap();
+    let names = |token: &str| tables.keyring.authenticate(token.as_bytes());
+    for (file, token, holder) in HOLDERS {
+        let named = names(token).map(|credential| credential.to_string());
+        // A node's control token and the store's are the server's own to show: they let nobody in.
+        if file.ends_with("-control") || file == "/s/store" {
+            assert_eq!(named, None, "{file}");
+        } else {
+            assert!(named.is_some_and(|name| name.starts_with(holder)), "{file}");
+        }
+    }
+    assert_eq!(
+        names("warm-token-2-0123456789"),
+        Some(Credential::Role(Role::WarmController))
+    );
+}
+
+#[test]
+fn no_two_identities_share_a_secret_and_the_refusal_names_both() {
+    for (n, (first, token, holder)) in HOLDERS.iter().enumerate() {
+        for (second, _, other) in &HOLDERS[n + 1..] {
+            let (config, files) = full();
+            files.put(second, *token);
+            let read = read_secrets(&config, &files).unwrap();
+            let refused = tables(&config, &read, &ids());
+            let refused = refused.err().map(|error| error.to_string());
+            let refused = refused.unwrap_or_else(|| panic!("{first} and {second}"));
+            for name in [holder, other] {
+                assert!(refused.contains(name), "{first} and {second}: {refused}");
+            }
+            assert!(!refused.contains(token), "{refused}");
+        }
+    }
+}
+
 /// A tenant's file of E2B keys holds the key its clients leave and the one they move to.
 #[test]
 fn a_tenant_has_one_to_four_e2b_keys_each_its_own() {
@@ -199,7 +319,11 @@ fn a_missing_or_malformed_secret_refuses_the_read() {
         read_secrets(&config, &s).is_err(),
         "the store token is one token"
     );
-    assert!(read_secrets(&config, &MapSecrets::new()).is_err());
+    let gone = CONFIG.replace("\"/s/store\"", "\"/s/nowhere\"");
+    let gone = read_secrets(&ServerConfig::parse(&gone).unwrap(), &secrets());
+    let refused = gone.err().map(|error| error.to_string());
+    let refused = refused.unwrap_or_else(|| panic!("a file that is not there"));
+    assert!(refused.contains("/s/nowhere"), "{refused}");
 }
 
 const SEAL_KEY: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";

@@ -34,6 +34,9 @@ const SERVICES: [(&str, &str); 5] = [
     ("nodeIdentity", NODE_TOKEN),
 ];
 
+/// The metrics route, which no contract names.
+const METRICS: &str = "/internal/v1/metrics";
+
 /// The internal operations an API server serves: the others are the store's and the nodes'.
 fn own_internal() -> Vec<Operation> {
     let mut own = operations("internal");
@@ -137,6 +140,28 @@ async fn an_internal_route_lets_in_its_own_caller_and_no_other() {
                 assert_eq!(read.load(Ordering::Relaxed), 0, "{what}");
             }
         }
+    }
+}
+
+/// What a replica counts tells of every tenant.
+#[tokio::test]
+async fn the_metrics_are_the_scraper_s_alone() {
+    let cell = cell().await;
+    let mut tokens: Vec<(&str, &str, StatusCode)> = SERVICES
+        .iter()
+        .map(|(name, token)| (*name, *token, StatusCode::FORBIDDEN))
+        .collect();
+    tokens.push(("tenant", TENANT_TOKEN, StatusCode::FORBIDDEN));
+    tokens.push(("operator", OPERATOR_TOKEN, StatusCode::FORBIDDEN));
+    let near = format!("{}0", &SCRAPER_TOKEN[..SCRAPER_TOKEN.len() - 1]);
+    tokens.push(("nearly the scraper", &near, StatusCode::UNAUTHORIZED));
+    for (name, token, refused) in tokens {
+        let reply = cell.call(Method::GET, METRICS, Some(token), None).await;
+        let expected = match name {
+            "metricsScraper" => StatusCode::OK,
+            _ => refused,
+        };
+        assert_eq!(reply.status, expected, "{name}");
     }
 }
 
@@ -262,6 +287,34 @@ fn every_public_operation_has_its_row_and_no_row_is_left_over() {
         })
         .collect();
     assert_eq!(rows, contract);
+}
+
+/// A client that is generated from the contract knows each answer that a sandbox's owner, or its
+/// absence, brings to any of its routes.
+#[test]
+fn every_sandbox_operation_declares_what_its_owner_may_answer() {
+    // Ended or archived: a ticket is signed with no word of the owner, and these reads answer for
+    // a sandbox that ended too.
+    let without = |id: &str| -> &[u16] {
+        match id {
+            "issueConnectTicket" | "issueIngressTicket" | "issuePortTicket" => &[409, 410],
+            "getSandboxDiagnostics" | "listSandboxExports" => &[409],
+            _ => &[],
+        }
+    };
+    let mut asked = 0;
+    for operation in operations("public") {
+        if !operation.path.starts_with("/v1/sandboxes/{id}") {
+            continue;
+        }
+        asked += 1;
+        let missing: Vec<u16> = [401, 404, 409, 410, 503]
+            .into_iter()
+            .filter(|status| !operation.statuses.contains(status))
+            .collect();
+        assert_eq!(missing, without(&operation.id), "{}", operation.id);
+    }
+    assert!(asked > 20, "{asked} operations");
 }
 
 #[tokio::test]

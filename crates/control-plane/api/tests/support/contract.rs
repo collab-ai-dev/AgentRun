@@ -16,6 +16,8 @@ pub struct Operation {
     pub credential: Option<String>,
     /// The schema of the body it takes.
     pub body: Option<String>,
+    /// The statuses it declares.
+    pub statuses: Vec<u16>,
 }
 
 impl Operation {
@@ -112,6 +114,11 @@ pub fn operations(contract: &str) -> Vec<Operation> {
                     .and_then(|l| l.strip_suffix(": []}"))
                 {
                     operation.credential = Some(named.to_owned());
+                } else if let Some(status) = line
+                    .strip_prefix("        \"")
+                    .and_then(|l| l.split_once("\":"))
+                {
+                    operation.statuses.push(status.0.parse().unwrap());
                 } else if *line == "      requestBody:" {
                     operation.body = reference(lines[n + 4]).map(str::to_owned);
                 } else if value_of(line, "in") == Some("path") {
@@ -135,6 +142,7 @@ pub fn operations(contract: &str) -> Vec<Operation> {
             parameters: Vec::new(),
             credential: None,
             body: None,
+            statuses: Vec::new(),
         });
     }
     found

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use agentrun_cp_api::config::ServerConfig;
 use agentrun_cp_api::transport::RouterTransport;
-use axum::body::Body;
+use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
@@ -649,17 +649,34 @@ async fn an_archived_pause_answers_its_operation_and_its_events() {
     assert!(text.starts_with("event: operation\n"), "{text}");
     assert!(text.contains(&format!("id: {revision}\n")));
 
-    let ahead = cell
-        .call_with(
-            Method::GET,
-            &format!("/v1/operations/{operation}/events"),
-            Some(TENANT_TOKEN),
-            None,
-            &[("last-event-id", &(revision + 1).to_string())],
-        )
-        .await;
-    assert_eq!(ahead.status, StatusCode::CONFLICT);
-    assert_eq!(ahead.body["code"], "revision_gap");
+    // Each frame is the whole operation, so a client goes on from any revision there was.
+    let events = async |last: String| {
+        let request = Request::builder()
+            .uri(format!("/v1/operations/{operation}/events"))
+            .header(header::AUTHORIZATION, format!("Bearer {TENANT_TOKEN}"))
+            .header("last-event-id", last)
+            .body(Body::empty())
+            .unwrap();
+        let response = cell.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        if status == StatusCode::OK {
+            return (status, String::new());
+        }
+        let body = to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (status, body["code"].as_str().unwrap().to_owned())
+    };
+    for last in [0, revision] {
+        assert_eq!(events(last.to_string()).await.0, StatusCode::OK, "{last}");
+    }
+    for last in [revision + 1, u64::MAX] {
+        let refused = (StatusCode::CONFLICT, "revision_gap".to_owned());
+        assert_eq!(events(last.to_string()).await, refused, "{last}");
+    }
+    for last in ["-1", "x", "18446744073709551616"] {
+        let refused = (StatusCode::BAD_REQUEST, "invalid_request".to_owned());
+        assert_eq!(events(last.to_owned()).await, refused, "{last}");
+    }
     let _ = Arc::clone(&cell.placer);
 }
 

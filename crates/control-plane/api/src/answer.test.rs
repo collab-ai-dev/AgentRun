@@ -52,9 +52,11 @@ async fn a_retryable_429_or_503_carries_retry_after() {
     assert_eq!(response.headers()[header::RETRY_AFTER], "1");
 }
 
-/// Whatever the code: the header stands where a client is told to come back, and nowhere else.
-#[test]
-fn every_code_says_when_to_come_back_or_that_it_is_of_no_use() {
+/// Whatever the code: the header stands where a client is told to come back, and nowhere else, and
+/// the body says the same.
+#[tokio::test]
+async fn every_code_says_when_to_come_back_or_that_it_is_of_no_use() {
+    let mut told_to_wait = 0;
     for code in PublicCode::ALL {
         for kind in [OperationKind::Create, OperationKind::Other] {
             let response = error_response(&ApiError::refused(*code, "words"), kind);
@@ -63,7 +65,33 @@ fn every_code_says_when_to_come_back_or_that_it_is_of_no_use() {
             let waits = matches!(status.as_u16(), 429 | 503);
             let told = response.headers().contains_key(header::RETRY_AFTER);
             assert_eq!(told, waits, "{code:?}: {status}");
+            let body = body(response).await;
+            assert_eq!(body["code"], code.as_str());
+            assert_eq!(body["retry_after_ms"].is_u64(), told, "{body}");
+            assert!(!told || body["retryable"] == true, "{body}");
+            told_to_wait += usize::from(told);
         }
+    }
+    assert!(told_to_wait > 4, "{told_to_wait}");
+}
+
+/// A checkpoint that nobody prepared is not there however often it is asked for; one that no node
+/// restores now may be restored later.
+#[tokio::test]
+async fn a_checkpoint_nobody_prepared_is_final_and_one_no_node_restores_is_not() {
+    for (code, status, waits) in [
+        (PublicCode::SnapshotNotReady, StatusCode::CONFLICT, false),
+        (
+            PublicCode::SnapshotNotRestorable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            true,
+        ),
+    ] {
+        let response = error_response(&ApiError::refused(code, "words"), OperationKind::Create);
+        assert_eq!(response.status(), status, "{code:?}");
+        let told = response.headers().contains_key(header::RETRY_AFTER);
+        assert_eq!(told, waits, "{code:?}");
+        assert_eq!(body(response).await["retryable"], waits, "{code:?}");
     }
 }
 

@@ -83,6 +83,33 @@ async fn authentication_and_authorization() {
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
 }
 
+/// Support finds a request by the ID that its caller has, whatever the caller sent.
+#[tokio::test]
+async fn an_answer_and_its_error_name_the_request_id_the_caller_sent() {
+    let cell = Cell::new().await;
+    let sent = "0190f0e8-7c1a-7000-8000-00000000002a";
+    let name = "x-agentrun-request-id";
+    for (path, fails) in [("/v1/sandboxes", false), ("/v1/sandboxes/nope", true)] {
+        let ask = async |id: &str| {
+            let headers = [(name, id)];
+            cell.call_with(Method::GET, path, Some(TENANT_TOKEN), None, &headers)
+                .await
+        };
+        let kept = ask(sent).await;
+        assert_eq!(kept.status.is_success(), !fails, "{}", kept.body);
+        let id = kept.header(name).unwrap();
+        assert_eq!(id, sent.replace('-', ""));
+        let replaced = ask("invalid request id").await;
+        let new = replaced.header(name).unwrap();
+        assert!(agentrun_identity::Uuid::parse(new).is_ok(), "{new}");
+        assert_ne!(new, id);
+        if fails {
+            assert_eq!(kept.body["request_id"], id);
+            assert_eq!(replaced.body["request_id"], new);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_revoked_tenant_is_forbidden() {
     let cell = Cell::with(store_router(), "revoked = true").await;
@@ -639,6 +666,23 @@ async fn list_reaches_every_node_and_counts_the_unreached() {
         all.body["sandboxes"][0].get("data_plane").is_none(),
         "a list omits the data plane"
     );
+    // Either of two states, and all of two labels.
+    for (query, found) in [
+        ("state=paused&state=running&label=node%3Dnodea", 1),
+        ("label=node%3Dnodea&label=node%3Dnodea", 1),
+        ("label=node%3Dnodea&label=team%3Da", 0),
+        ("state=paused", 0),
+    ] {
+        let path = format!("/v1/sandboxes?{query}");
+        let listed = cell
+            .call(Method::GET, &path, Some(TENANT_TOKEN), None)
+            .await;
+        assert_eq!(
+            listed.body["sandboxes"].as_array().unwrap().len(),
+            found,
+            "{query}"
+        );
+    }
     let filtered = cell
         .call(
             Method::GET,
@@ -923,6 +967,8 @@ async fn a_list_refuses_what_it_would_not_filter_by() {
         "/v1/sandboxes?limit=many",
         "/v1/sandboxes?consistent=yes",
         "/v1/sandboxes?stat=running",
+        "/v1/sandboxes?limit=1&limit=2",
+        "/v1/sandboxes?label=a%3Db&label=a%3Dc",
     ] {
         let refused = list(query).await;
         assert_eq!(

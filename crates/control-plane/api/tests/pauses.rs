@@ -10,6 +10,7 @@ use std::sync::Arc;
 use agentrun_identity::{OperationId, SandboxId};
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
+use support::contract::{filled, operations, sample, sample_body};
 use support::life::{Calls, Fault, Faulty, refusing};
 use support::*;
 
@@ -290,4 +291,52 @@ async fn a_node_that_does_not_hold_the_sandbox_cannot_fail_its_pause() {
     let taken = fail(owner).await;
     assert_eq!(taken.status, StatusCode::NO_CONTENT, "{}", taken.body);
     assert_eq!(status().await, "failed");
+}
+
+/// Whatever is asked of an archived sandbox but its record, its end and its start: the same code
+/// says that a resume comes first.
+#[tokio::test]
+async fn every_verb_of_an_archived_sandbox_answers_that_it_has_to_be_resumed() {
+    let (cell, id) = cell_of(AT_ONCE).await;
+    pause(&cell, &id, "p-1", archived()).await;
+    let first = OperationId::mutation(id.tenant(), &id.to_string(), "p-1");
+    cell.archive(&cell.nodes[0], &id, Some(first)).await;
+    // The node finds a verb's sandbox among those it runs.
+    cell.nodes[0].records.lock().remove(&id.to_string());
+    let tenant = id.tenant().to_string();
+    let sample = sample("SandboxId", &tenant);
+    let mut told = 0;
+    for operation in operations("public") {
+        if !operation.path.starts_with("/v1/sandboxes/{id}") {
+            continue;
+        }
+        let expected = match &*operation.id {
+            // The samples of a run are what its node keeps, whatever became of it.
+            "getSandbox" | "deleteSandbox" | "resumeSandbox" | "getSandboxDiagnostics" => continue,
+            // A ticket is signed with no word of the owner.
+            "issueConnectTicket" | "issueIngressTicket" | "issuePortTicket" => {
+                (StatusCode::OK, Value::Null)
+            }
+            // The snapshot and the toolkit that the sample body names are looked for first.
+            "rollbackSandbox" | "createSandboxExport" => {
+                (StatusCode::NOT_FOUND, json!("not_found"))
+            }
+            _ => (StatusCode::CONFLICT, json!("explicit_resume_required")),
+        };
+        told += usize::from(expected.0 == StatusCode::CONFLICT);
+        let path = filled(&operation, &tenant, None).replace(&sample, &id.to_string());
+        let body = sample_body(&operation.id, &tenant);
+        let reply = cell
+            .call_with(
+                operation.method.clone(),
+                &path,
+                Some(TOKEN),
+                body,
+                &key("v-1"),
+            )
+            .await;
+        let answered = (reply.status, reply.body["code"].clone());
+        assert_eq!(answered, expected, "{}: {}", operation.id, reply.body);
+    }
+    assert!(told > 12, "{told}");
 }
