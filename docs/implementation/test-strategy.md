@@ -78,6 +78,7 @@ fail on.
 | Disk chains | Deltas, holds, pins, cuts, folds and rebases: the visible disk equals the model's after random operations and crashes between steps |
 | Lifecycle | Each node state machine of [lifecycle/README.md](../lifecycle/README.md#state-machines): every command in every state, with crashes at every commit point |
 | Anchors | The seven anchor transitions under concurrent callers and lost replies |
+| One sandbox's protocols | An archived resume, a kill and a restore from a replica: every order of the steps of up to two servers, the settler, the nodes and the network over the store's own transitions and the rules that serve, with one or two answers lost, calls late, servers stopped or nodes cut off; and each of four rules left out in turn, which must break a promise. A move and a fork are not in it: their order is tested call by call |
 | Collection | Condemn, deliver, decide, delete and republish, with delayed collectors: every order of events of one object with two copies, two nodes and two collectors, and each rule left out in turn, which must lose a copy; random walks of the collector over the store itself |
 | Placement | The fair order against a decision that compares every tenant; the view kept in place against the view built whole |
 
