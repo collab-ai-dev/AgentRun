@@ -467,14 +467,12 @@ async fn a_hint_the_owner_does_not_hold_is_dropped() {
         .get(&NodeId::parse("nodeb").unwrap())
         .cloned()
         .unwrap();
-    f.owner.publish(
-        &node_b,
-        &record(
-            ID,
-            "nodeb",
-            agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(2)),
-        ),
-    );
+    let moved = record(ID, "nodeb", instance(2));
+    let moved = NodeSandboxRecord {
+        tenancy: "1".to_owned(),
+        ..moved
+    };
+    f.owner.publish_anchored(&node_b, &moved, "1");
     assert!(f.derived.view().get(&sandbox()).is_some());
     f.scripted
         .answer(B, "GET", &read_path(), 404, error_body("not_found"));
@@ -705,6 +703,209 @@ async fn a_node_that_answers_as_a_later_incarnation_shows_that_the_table_is_behi
     answers_as(&f, 9, false);
     let error = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
     assert_eq!(code(error.unwrap_err()), PublicCode::OwnerUnavailable);
+    assert!(f.derived.view().get(&sandbox()).is_none());
+    // The table heard of it: the same question finds the run.
+    let mut admissions = NodeAdmissions::new();
+    let node = NodeId::parse("nodea").unwrap();
+    admissions.admit(node, instance(9), Arc::from("control-a-0123456789abc"));
+    let admissions = Arc::new(admissions);
+    f.owner.client.set_admissions(Arc::clone(&admissions));
+    let mut later = registry();
+    later.revision += 1;
+    later.nodes[0].instance.instance_uid = instance(9);
+    f.owner.nodes().set_admissions(admissions);
+    f.owner.nodes().install(later, read_at(NOW_MS + 1));
+    let found = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+    let Resolved::Node { node, .. } = found.unwrap() else {
+        panic!("not a node");
+    };
+    assert_eq!(node.instance, instance(9));
+}
+
+/// What a proxy before a node says is not the node's word, whatever its status.
+#[tokio::test]
+async fn a_404_that_is_not_a_node_s_answer_proves_nothing() {
+    let f = fixture(true);
+    for foreign in [json!("<html>404</html>"), json!({"error": "no such route"})] {
+        f.scripted.answer(A, "GET", &read_path(), 404, foreign);
+        no_anchor(&f, &sandbox());
+        let error = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+        assert_eq!(code(error.unwrap_err()), PublicCode::OwnerUnavailable);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tag_node_that_hangs_is_waited_for_within_its_own_bound() {
+    let f = fixture(true);
+    f.scripted.slow(A, Duration::from_secs(3_600));
+    no_anchor(&f, &sandbox());
+    let began = tokio::time::Instant::now();
+    let error = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+    assert_eq!(code(error.unwrap_err()), PublicCode::OwnerUnavailable);
+    assert_eq!(began.elapsed(), Duration::from_millis(200));
+}
+
+/// The row of node B at the tenancy that the anchor gave it.
+fn holds_moved(f: &Fixture) {
+    let mut row = record(ID, "nodeb", instance(2));
+    row.tenancy = "2".to_owned();
+    let row = serde_json::to_value(row).unwrap();
+    f.scripted.answer(B, "GET", &read_path(), 200, row);
+}
+
+#[tokio::test]
+async fn a_silent_birth_node_leaves_the_word_to_the_anchor_s_owner() {
+    let f = fixture(true);
+    f.scripted
+        .answer(STORE, "GET", &anchor_path(), 200, active(false));
+    holds_moved(&f);
+    let found = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+    let Resolved::Node { node, .. } = found.unwrap() else {
+        panic!("not a node");
+    };
+    assert_eq!(node.node_id.as_str(), "nodeb");
+    // Nobody asks the silent one again.
+    f.owner
+        .resolve(tenant(), sandbox(), PATIENCE)
+        .await
+        .unwrap();
+    assert_eq!(f.scripted.count(A, "GET", &read_path()), 1);
+    assert_eq!(f.scripted.count(STORE, "GET", &anchor_path()), 1);
+}
+
+#[tokio::test]
+async fn an_anchor_that_leads_nowhere_or_cannot_be_read_proves_nothing() {
+    let f = fixture(true);
+    f.scripted
+        .answer(A, "GET", &read_path(), 404, error_body("not_found"));
+    let mut elsewhere = active(false);
+    elsewhere["owner"] = json!({"node_id": "nodez", "instance_uid": instance(7)});
+    for (status, body) in [
+        (200, elsewhere),
+        (200, json!({"state": "unheard_of"})),
+        (404, json!("<html>404</html>")),
+        (500, error_body("internal")),
+        (503, error_body("owner_unavailable")),
+    ] {
+        f.scripted
+            .answer(STORE, "GET", &anchor_path(), status, body.clone());
+        let error = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+        let told = code(error.unwrap_err());
+        assert_eq!(told, PublicCode::OwnerUnavailable, "{status} {body}");
+    }
+}
+
+/// The entry of a run at the node `id`, `n` its incarnation.
+fn hint(id: &str, n: u128, tenancy: u64) -> Entry {
+    Entry {
+        sandbox_id: ID.to_owned(),
+        data_plane_address: format!("https://{id}.data.test:443"),
+        state: HintState::Running,
+        warm: None,
+        version: Version {
+            tenancy,
+            owner: Owner {
+                node_id: id.to_owned(),
+                instance: instance_text(&instance(n)),
+            },
+            seq: 9,
+        },
+    }
+}
+
+/// A higher tenancy wins over every other hint, so one of a node that is gone would stand for ever.
+#[tokio::test]
+async fn a_hint_of_a_node_that_left_the_table_gives_way_to_the_node_of_the_tag() {
+    let f = fixture(true);
+    f.derived.publish(hint("nodez", 9, 7)).unwrap();
+    holds(&f, A, "nodea", 1);
+    no_anchor(&f, &sandbox());
+    for asked in 1..=2 {
+        let found = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+        assert!(matches!(found.unwrap(), Resolved::Node { .. }));
+        assert_eq!(f.scripted.count(A, "GET", &read_path()), asked);
+        let held = f.derived.view().get(&sandbox()).expect("a hint");
+        assert_eq!(held.version.owner.node_id, "nodea");
+    }
+    assert_eq!(f.scripted.calls_to(B) + f.scripted.calls_to(STORE), 0);
+}
+
+#[tokio::test]
+async fn three_nodes_that_disown_a_sandbox_are_each_asked_once() {
+    const C: &str = "http://nodec";
+    let f = fixture(true);
+    let mut admissions = NodeAdmissions::new();
+    for (n, name) in ["nodea", "nodeb", "nodec"].into_iter().enumerate() {
+        let node = NodeId::parse(name).unwrap();
+        admissions.admit(node, instance(n as u128 + 1), Arc::from("control"));
+    }
+    let admissions = Arc::new(admissions);
+    f.owner.client.set_admissions(Arc::clone(&admissions));
+    let mut three = registry();
+    three.revision += 1;
+    let third = node_record("nodec", instance(3), "node0003", C);
+    three.nodes.push(third);
+    f.owner.nodes().set_admissions(admissions);
+    f.owner.nodes().install(three, read_at(NOW_MS + 1));
+    // The hint says node B, the tag node A, the anchor node C.
+    f.derived.publish(hint("nodeb", 2, 1)).unwrap();
+    let mut there = active(false);
+    there["owner"] = json!({"node_id": "nodec", "instance_uid": instance(3)});
+    f.scripted.answer(STORE, "GET", &anchor_path(), 200, there);
+    for origin in [A, B, C] {
+        f.scripted
+            .answer(origin, "GET", &read_path(), 404, error_body("not_found"));
+    }
+    let error = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+    assert_eq!(code(error.unwrap_err()), PublicCode::NotFound);
+    assert_eq!([A, B, C].map(|origin| f.scripted.calls_to(origin)), [1; 3]);
+    assert_eq!(f.scripted.calls_to(STORE), 1);
+}
+
+/// A hint at a higher tenancy wins over every other, in every replica: a node that states one
+/// would have the traffic of any sandbox it names.
+#[tokio::test]
+async fn a_node_s_word_alone_leads_nobody_to_a_run_it_did_not_make() {
+    let f = fixture(true);
+    let view = f.owner.nodes().view();
+    let node = |id: &str| Arc::clone(view.get(&NodeId::parse(id).unwrap()).unwrap());
+    let row = |id: &str, n, tenancy: &str| NodeSandboxRecord {
+        tenancy: tenancy.to_owned(),
+        ..record(ID, id, instance(n))
+    };
+    let led_to = || f.derived.view().get(&sandbox()).map(|held| held.version);
+
+    // The node of the tag says that the sandbox came back to it. Who asks is answered.
+    let returned = serde_json::to_value(row("nodea", 1, "5")).unwrap();
+    f.scripted.answer(A, "GET", &read_path(), 200, returned);
+    let found = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+    assert!(matches!(found.unwrap(), Resolved::Node { .. }));
+    assert_eq!(led_to(), None);
+    // Another node says that it made the sandbox, or that it was restored there.
+    for tenancy in ["0", "5"] {
+        f.owner.publish(&node("nodeb"), &row("nodeb", 2, tenancy));
+        assert_eq!(led_to(), None, "{tenancy}");
+    }
+    // The anchor names the node at another tenancy, then at this one.
+    let mut anchor = active(false);
+    anchor["owner"] = json!({"node_id": "nodea", "instance_uid": instance(1)});
+    for (tenancy, vouched) in [("4", false), ("5", true)] {
+        anchor["tenancy"] = json!(tenancy);
+        f.scripted
+            .answer(STORE, "GET", &anchor_path(), 200, anchor.clone());
+        let past = Some(Tried::Disowned(instance(1)));
+        let found = f.owner.past_hints(sandbox(), past).await;
+        assert!(matches!(found.unwrap(), Resolved::Node { .. }));
+        assert_eq!(led_to().is_some(), vouched, "{tenancy}");
+    }
+    // From here on the node's word on that stay is enough, and on no other.
+    for (tenancy, seq) in [("5", "90"), ("6", "91")] {
+        let mut later = row("nodea", 1, tenancy);
+        later.seq = seq.to_owned();
+        f.owner.publish(&node("nodea"), &later);
+        let held = led_to().unwrap();
+        assert_eq!((held.tenancy, held.seq), (5, 90), "{tenancy}");
+    }
 }
 
 #[tokio::test]

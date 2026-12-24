@@ -364,11 +364,47 @@ impl OwnerResolution {
         self.registry.table()
     }
 
-    /// Publishes the run a node holds to the local view and the directory writer.
+    /// Publishes what `node` says that it runs to the local view and the directory writer, as far as
+    /// its word goes: the ID of a run that it made bears its tag, and a run that was restored there
+    /// is led to it already. Whoever has read the anchor calls [`Self::publish_anchored`].
     pub fn publish(&self, node: &NodeEntry, record: &NodeSandboxRecord) {
-        if let Some(entry) = entry_of(node, record)
-            && let Err(error) = self.derived.publish(entry)
+        let Some(entry) = entry_of(node, record) else {
+            return;
+        };
+        let Ok(sandbox) = SandboxId::parse(&entry.sandbox_id) else {
+            return;
+        };
+        let Version { tenancy, owner, .. } = &entry.version;
+        let vouched = if *tenancy == 0 {
+            sandbox.tag() == node.tag
+        } else {
+            let view = self.derived.view().snapshot();
+            view.find(&sandbox)
+                .is_some_and(|held| held.tenancy() == *tenancy && *held.owner() == *owner)
+        };
+        if vouched {
+            self.lead_to(entry);
+        } else {
+            tracing::debug!(%sandbox, node = %node.node_id, tenancy, "a node's word alone leads nobody to it");
+        }
+    }
+
+    /// Publishes a run at `node`, which the anchor names as its owner at `tenancy`.
+    pub(crate) fn publish_anchored(
+        &self,
+        node: &NodeEntry,
+        record: &NodeSandboxRecord,
+        tenancy: &str,
+    ) {
+        if record.tenancy == tenancy
+            && let Some(entry) = entry_of(node, record)
         {
+            self.lead_to(entry);
+        }
+    }
+
+    fn lead_to(&self, entry: Entry) {
+        if let Err(error) = self.derived.publish(entry) {
             tracing::warn!(error = ?error, "a directory entry is refused");
         }
     }
@@ -628,7 +664,7 @@ impl OwnerResolution {
                 // may have been restored there in between.
                 match ask(&self.client, &node, &sandbox, OWNER_PATIENCE).await {
                     Asked::Holds(record) => {
-                        self.publish(&node, &record);
+                        self.publish_anchored(&node, &record, &active.tenancy);
                         Ok(Resolved::Node { node, record })
                     }
                     Asked::Ended(_) => Err(Unresolved::Gone),

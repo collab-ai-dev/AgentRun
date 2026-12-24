@@ -840,7 +840,8 @@ impl Drive {
             let period = self.recovery.restore_plan.replica_period_secs;
             let spec = active.restore_spec.clone();
             let record = convert::restored(active, spec, ready, period, now);
-            self.service.owner().publish(node, &record);
+            let owner = self.service.owner();
+            owner.publish_anchored(node, &record, &active.tenancy);
         }
         let run = ExecutionId::resume_execution(OperationId::from_uuid(pending.operation_id));
         let after_commit = self.committed.map(|at| at.elapsed().as_millis());

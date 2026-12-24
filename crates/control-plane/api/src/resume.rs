@@ -707,7 +707,8 @@ impl Drive {
         let Some(attempt) = active.pending.as_ref().map(|pending| pending.operation_id) else {
             return Step::Look;
         };
-        self.service.owner().publish(node, &record);
+        let owner = self.service.owner();
+        owner.publish_anchored(node, &record, &active.tenancy);
         let confirm = AnchorCommand::ConfirmAnchorCommand(internal::ConfirmAnchorCommand {
             command: internal::confirm_anchor_command::Command::Confirm,
             owner: active.owner.clone(),
