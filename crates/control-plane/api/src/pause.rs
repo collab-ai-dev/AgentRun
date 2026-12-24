@@ -191,7 +191,7 @@ impl ApiService {
             // The archive of this very pause may have committed since the operation was read: the
             // commit ends the operation with the anchor. One that is still open is not the
             // archive's, and no node will end it.
-            Ok(Sent::Archived(_)) => match self.store().operation(view.operation_id).await? {
+            Ok(Sent::Archived) => match self.store().operation(view.operation_id).await? {
                 Some(view) if crate::migration::terminal(view.status) => answer(&view, true),
                 _ => {
                     let refused = explicit_resume();
