@@ -158,7 +158,7 @@ constraint, so the database refuses a row that breaks it, whatever wrote the row
 |---|---|---|---|
 | `tenants` | `tenant_id` PK (8 base36), `name` UNIQUE, `created_at`, `policy_stamp` | API server at boot (registration by name) | `201` new, `200` existing |
 | `tenant_policies` | `tenant_id` PK FK, `body` (quota mode and limits, degradation, archive target and delay, replica period, ceilings, classes, `fork_max`, backend sets, network defaults, rate budgets) | API server from its configuration | A change moves `policy_stamp`; a policy equal to the stored one writes nothing. [Which policy may replace another](#which-policy-may-replace-another) |
-| `warm_profiles` | `tenant_id`, `source_text`, UNIQUE (`tenant_id`, `source_text`), `body` (count, shape, network), `last_failure` | API server (profiles), warm controller (failure) | The budget check of all profiles runs in the writing transaction |
+| `warm_profiles` | `tenant_id`, `source_text`, UNIQUE (`tenant_id`, `source_text`), `body` (count, shape, network), `last_failure` | API server (profiles), warm controller (failure) | The budget check of all profiles runs in the writing transaction. A profile, a network policy version or a tools release whose name in the path is malformed is refused with `400`: one such row would keep every reader from the list it is in |
 
 #### Which policy may replace another
 

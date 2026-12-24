@@ -6,6 +6,7 @@
 use agentrun_identity::SandboxId;
 use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::NodeInstanceKey;
+use agentrun_internal_api::validate::Validated;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use snafu::ResultExt;
@@ -108,6 +109,19 @@ pub(crate) fn ruled(rule: agentrun_cp_rules::Result<()>) -> Result<()> {
 /// JSON text of a model.
 pub(crate) fn to_json<T: Serialize>(what: &'static str, value: &T) -> Result<String> {
     serde_json::to_string(value).context(CorruptSnafu { what })
+}
+
+/// Refuses a record that the wire does not take. Nothing before this checks a name in a path, and
+/// a row with a malformed one would keep every reader from the whole list it is in.
+pub(crate) fn conforms<T: Serialize + Validated>(what: &'static str, record: &T) -> Result<()> {
+    let value = serde_json::to_value(record).context(CorruptSnafu { what })?;
+    match T::validate(&value) {
+        Ok(()) => Ok(()),
+        Err(violation) => refuse(
+            Refusal::InvalidRequest,
+            format!("the {what} is malformed: {violation}"),
+        ),
+    }
 }
 
 /// A model from stored JSON text.

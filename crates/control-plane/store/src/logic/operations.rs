@@ -58,7 +58,7 @@ pub struct Stored {
 
 fn stored_of(row: &Row) -> Result<Stored> {
     let mut view: InternalOperationView = from_json("operation", row.text("body")?)?;
-    view.revision = u64::try_from(row.int("revision")?).unwrap_or(0);
+    view.revision = row.count("revision")?;
     view.updated_at = row.int("updated_at")?;
     Ok(Stored {
         view,

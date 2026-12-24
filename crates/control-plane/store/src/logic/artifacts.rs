@@ -133,7 +133,7 @@ pub fn of_row(row: &Row) -> Result<Artifact> {
     let mut record = body.record;
     let state = row.text("state")?.to_owned();
     record.state = wire_state(&state)?;
-    record.refcount = u64::try_from(row.int("refcount")?).unwrap_or(0);
+    record.refcount = row.count("refcount")?;
     record.ready_revision = row
         .opt_int("ready_revision")?
         .and_then(|r| u64::try_from(r).ok());
@@ -307,7 +307,7 @@ pub fn save(tx: &mut dyn Tx, artifact: &mut Artifact, contents: bool) -> Result<
     // The refcount column moves only in place: keep what the row holds now.
     let id = [Value::text(&artifact.record.artifact_id)];
     if let Some(row) = tx.get(Table::Artifacts, &id, Lock::None)? {
-        artifact.record.refcount = u64::try_from(row.int("refcount")?).unwrap_or(0);
+        artifact.record.refcount = row.count("refcount")?;
     }
     tx.update(&row_of(artifact)?)?;
     if contents {

@@ -311,8 +311,8 @@ fn records(tx: &mut dyn Tx, versions: &[(&Name, &Version)]) -> Result<Vec<StoreT
         .map(|(name, v)| {
             let mut record = v.body.record.clone();
             record.distribution = name.level()?;
-            record.flat_disk = name.row.int("flat_disk")? != 0;
-            record.flat_memory = name.row.int("flat_memory")? != 0;
+            record.flat_disk = name.row.flag("flat_disk")?;
+            record.flat_memory = name.row.flag("flat_memory")?;
             record.startups = startups.get(v.artifact()).cloned().unwrap_or_default();
             record.startup_artifacts = record
                 .startups

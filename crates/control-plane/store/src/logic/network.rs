@@ -227,7 +227,7 @@ fn metadata_of(row: &Row, epoch: agentrun_identity::Uuid) -> Result<NetworkPolic
         },
         content_digest: row.text("digest")?.to_owned(),
         state: state_of(row.text("state")?)?,
-        revision: u64::try_from(row.int("revision")?).unwrap_or(0),
+        revision: row.count("revision")?,
         catalog_epoch: epoch,
     })
 }
@@ -318,6 +318,11 @@ pub fn publish(
     document: &NetworkPolicyDocument,
 ) -> Result<NetworkPolicyRecord> {
     let (mut catalog, catalog_row) = catalog_for_write(tx, tenant_id)?;
+    let reference = NetworkPolicyReference {
+        policy_id: policy_id.to_owned(),
+        version: version.to_owned(),
+    };
+    super::conforms("network policy's name", &reference)?;
     let digest = digest_of(document)?;
     let key = version_key(tenant_id, policy_id, version);
     if let Some(row) = tx.get(Table::NetworkPolicyVersions, &key, Lock::Update)? {
@@ -539,7 +544,7 @@ pub fn sync(
                     row.text("policy_id")?,
                     row.text("version")?,
                 );
-                cursor.after = u64::try_from(row.int("revision")?).unwrap_or(cursor.after);
+                cursor.after = row.count("revision")?;
                 if let Some(version) = tx.get(Table::NetworkPolicyVersions, &key, Lock::None)? {
                     let metadata = metadata_of(&version, catalog.epoch)?;
                     changes.retain(|m: &NetworkPolicyMetadata| m.reference != metadata.reference);

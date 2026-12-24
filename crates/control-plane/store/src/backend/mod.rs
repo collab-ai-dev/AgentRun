@@ -139,6 +139,22 @@ impl Row {
         }
     }
 
+    /// An integer column that counts: a damaged one is not read as none, which lets go of what
+    /// is still held.
+    pub fn count(&self, column: &str) -> Result<u64> {
+        let value = self.int(column)?;
+        u64::try_from(value).or_else(|_| self.mistyped(column, &Value::Int(value)))
+    }
+
+    /// An integer column that is 0 or 1.
+    pub fn flag(&self, column: &str) -> Result<bool> {
+        match self.at(column)? {
+            Value::Int(0) => Ok(false),
+            Value::Int(1) => Ok(true),
+            other => self.mistyped(column, other),
+        }
+    }
+
     /// A text column.
     pub fn text(&self, column: &str) -> Result<&str> {
         match self.at(column)? {

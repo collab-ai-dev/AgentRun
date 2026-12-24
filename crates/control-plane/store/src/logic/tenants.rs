@@ -53,6 +53,14 @@ fn draw_tenant_id() -> Option<TenantId> {
 
 /// Registers a tenant by name, or answers the tenant the name already has.
 pub fn register(tx: &mut dyn Tx, request: &TenantRegistration) -> Result<Registered> {
+    register_drawn(tx, request, draw_tenant_id)
+}
+
+fn register_drawn(
+    tx: &mut dyn Tx,
+    request: &TenantRegistration,
+    mut draw: impl FnMut() -> Option<TenantId>,
+) -> Result<Registered> {
     let existing = tx.select(
         &Select::from(Table::Tenants)
             .when(Cond::Eq("name", Value::text(&request.name)))
@@ -66,7 +74,7 @@ pub fn register(tx: &mut dyn Tx, request: &TenantRegistration) -> Result<Registe
     }
     let now = tx.now_ms()?;
     for _ in 0..TENANT_ID_DRAWS {
-        let Some(id) = draw_tenant_id() else { break };
+        let Some(id) = draw() else { break };
         let id = id.to_string();
         if tx
             .get(Table::Tenants, &[Value::text(&id)], Lock::Share)?
@@ -300,6 +308,7 @@ pub fn put_profile(
         created_at: previous.as_ref().map_or(now, |p| p.created_at),
         updated_at: now,
     };
+    super::conforms("warm profile", &profile)?;
     let row = profile_row(&profile)?;
     if previous.is_some() {
         tx.update(&row)?;
@@ -483,3 +492,7 @@ pub fn snapshot_at(tx: &mut dyn Tx, at: FeedMark, generation: i64) -> Result<Ten
         warm_templates: views,
     })
 }
+
+#[cfg(test)]
+#[path = "tenants.test.rs"]
+mod tests;

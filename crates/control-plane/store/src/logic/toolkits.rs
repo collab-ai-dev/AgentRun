@@ -403,6 +403,25 @@ pub(super) fn text_of<T: serde::Serialize>(value: &T) -> String {
         .unwrap_or_default()
 }
 
+/// Refuses an image that no guest of its system can use: a start would pin it, and find out only
+/// when its guest does not come up.
+fn check_image(image: &ToolsImage) -> Result<()> {
+    use agentrun_internal_api::models::tools_image::{Flavor, Format, System};
+    let linux = image.system == System::Linux;
+    let what = if linux != (image.flavor != Flavor::Agent) {
+        "an agent disk is for a guest that is not Linux, and a drive for one that is"
+    } else if linux != (image.format == Format::ToolsErofs) {
+        "a drive is a tools-erofs image, and an agent disk an agent-disk-fat32 one"
+    } else if (image.flavor == Flavor::Envd) != image.envd_version.is_some() {
+        "an image names the version of its SDK daemon where it holds one, and only there"
+    } else if !linux && image.sentry_revision.is_some() {
+        "an agent disk has no sentry"
+    } else {
+        return Ok(());
+    };
+    refuse(Refusal::InvalidRequest, what)
+}
+
 /// Stages a release. Staging is idempotent only when both images and kernels are equal; it
 /// refuses two kernels of one backend and architecture, and a kernel whose switcher revision is not
 /// the sentry revision of each sentry drive of its architecture.
@@ -421,6 +440,7 @@ pub fn stage(tx: &mut dyn Tx, name: &str, request: &ToolsReleaseStage) -> Result
     }
     let request = &request;
     for (i, image) in request.images.iter().enumerate() {
+        check_image(image)?;
         let key = |o: &ToolsImage| (o.system, o.architecture, o.flavor);
         if request.images[..i].iter().any(|o| key(o) == key(image)) {
             return refuse(
@@ -492,6 +512,7 @@ pub fn stage(tx: &mut dyn Tx, name: &str, request: &ToolsReleaseStage) -> Result
         created_at: tx.now_ms()?,
         activated: None,
     };
+    super::conforms("tools release", &release)?;
     tx.insert(&release_row(&release, None)?)?;
     Ok(release)
 }

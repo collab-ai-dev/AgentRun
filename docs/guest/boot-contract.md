@@ -123,7 +123,9 @@ architecture.
 ### Tools releases and pins
 
 A **tools release** is an operator's versioned set of tools images (one per system and architecture) and **guest kernels**
-(at most one per backend and architecture, at most 8: `{architecture, backend, digest, size_bytes, release, switcher_revision?}`), staged, made active and retired as a row of the control store. Staging refuses a kernel whose switcher
+(at most one per backend and architecture, at most 8: `{architecture, backend, digest, size_bytes, release, switcher_revision?}`), staged, made active and retired as a row of the control store. Staging refuses an image that no guest of its system can use: a Linux guest
+takes a `plain` or an `envd` drive in the `tools-erofs` format, every other guest an `agent` disk in `agent-disk-fat32` with no sentry, and an image names an `envd` version
+exactly where it holds one. It refuses a kernel whose switcher
 revision differs from the sentry revision of a sentry drive of its architecture, and a drive that carries a sentry without its
 revision. **A registered template version pins one image of a release for its life, and, for a Linux guest of Firecracker or
 Cloud Hypervisor, that release's kernel for its backend and architecture**; every boot of the version takes them. A release with

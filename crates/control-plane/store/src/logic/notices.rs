@@ -35,7 +35,7 @@ fn notice_of(row: &Row) -> Result<NodeNotice> {
         None => None,
     };
     Ok(NodeNotice {
-        notice_id: u64::try_from(row.int("notice_id")?).unwrap_or(0),
+        notice_id: row.count("notice_id")?,
         notice: NodeNoticeRequest {
             kind: kind_of(row.text("kind")?)?,
             subject: row.text("subject")?.to_owned(),

@@ -783,10 +783,14 @@ pub const TOOLS: &str = "tools-1";
 
 /// A Linux image of a tools release, its content named after `seed`.
 pub fn tools_image(architecture: &str, flavor: &str, seed: &str) -> Value {
-    json!({
+    let mut image = json!({
         "system": "linux", "architecture": architecture, "flavor": flavor, "digest": digest(seed),
         "size_bytes": 1024, "format": "tools-erofs", "agent_wire": "1.0"
-    })
+    });
+    if flavor == "envd" {
+        image["envd_version"] = json!("0.4.0");
+    }
+    image
 }
 
 /// A registration of `owner`/`name` whose one image is a manifest and a layer named after `id`.
