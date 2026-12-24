@@ -1654,6 +1654,13 @@ fn a_ready_answer_to_a_cancel_is_a_stray_to_kill() {
 
 /// A create waiting on three tickets, and the offer of the first ticket's node.
 fn ticketed(harness: &mut Harness) -> (u64, NodeKey, Offer) {
+    let (dispatch, nodes) = waiting(harness);
+    let offer = offer_of(operation(1), &nodes[0]);
+    (dispatch, nodes[0].clone(), offer)
+}
+
+/// A create waiting on tickets, and their nodes: each could hold it and has no room for it now.
+fn waiting(harness: &mut Harness) -> (u64, Vec<NodeKey>) {
     let mut big = request(1, 250);
     big.request = ResourceVector::of(&[("memory", 250), ("sandbox", 1)]).unwrap();
     let keys: Vec<NodeKey> = harness.view.attached().cloned().collect();
@@ -1666,18 +1673,7 @@ fn ticketed(harness: &mut Harness) -> (u64, NodeKey, Offer) {
     }
     harness.engine.submit(big, UnixMs(1)).unwrap();
     let effects = harness.round(10);
-    let (dispatch, tickets) = effects
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::Tickets {
-                dispatch, tickets, ..
-            } => Some((*dispatch, tickets.clone())),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("no tickets in {effects:?}"));
-    let node = tickets[0].parts().node.clone();
-    let offer = offer_of(operation(1), &node);
-    (dispatch, node, offer)
+    tickets_for(&effects, operation(1)).unwrap_or_else(|| panic!("no tickets in {effects:?}"))
 }
 
 #[test]
@@ -2634,6 +2630,51 @@ fn a_node_whose_clock_runs_ahead_costs_a_create_nothing_and_is_tripped() {
     let late = rejected(op, RejectionCode::RequestDeadlineExceeded);
     harness.result(answered(op, dispatch, node, late), 59_000);
     assert!(harness.board.is_empty());
+}
+
+/// A node with no place for a create's ticket is asked again after the wait it named and not
+/// before, so the create comes to the nodes behind it and not to the same three for ever.
+#[test]
+fn a_create_whose_ticket_found_no_place_goes_to_the_nodes_behind_it() {
+    let mut harness = Harness::new(4);
+    let op = operation(1);
+    let refuses = |harness: &mut Harness, dispatch, nodes: &[NodeKey], now| {
+        let busy = NodeRejection::new(
+            RejectionCode::NodeBusy,
+            RejectionPhase::TicketAdmission,
+            "every place is taken",
+        );
+        let refusals = nodes.iter().map(|node| (node.clone(), busy.clone()));
+        let outcome = TicketsOutcome::Reprobe {
+            refusals: refusals
+                .map(|(node, busy)| (node, busy.advising(700)))
+                .collect(),
+        };
+        let told = DispatchResult::Tickets {
+            operation: op,
+            dispatch,
+            outcome,
+        };
+        harness.result(told, now);
+    };
+    let (first, asked) = waiting(&mut harness);
+    let all: BTreeSet<NodeKey> = harness.view.attached().cloned().collect();
+    assert_eq!(asked.len(), 3);
+    // Its places were taken: the next round's ticket goes to the one node that was not asked.
+    refuses(&mut harness, first, &asked, 20);
+    let (second, last) = tickets_for(&harness.round(110), op).expect("a node is left");
+    let whole: BTreeSet<NodeKey> = asked.iter().chain(&last).cloned().collect();
+    assert_eq!((last.len(), whole), (1, all));
+    // It has none either: nothing is sent, and no round is woken, until a wait is over.
+    refuses(&mut harness, second, &last, 120);
+    harness.engine.take_wake();
+    for now in [210, 700] {
+        assert!(harness.round(now).is_empty(), "at {now}");
+        assert_eq!(harness.engine.state(op), Some(OperationState::Queued));
+        assert!(!harness.engine.take_wake());
+    }
+    let (_, again) = tickets_for(&harness.round(710), op).expect("the wait of three is over");
+    assert_eq!(BTreeSet::from_iter(again), BTreeSet::from_iter(asked));
 }
 
 #[test]

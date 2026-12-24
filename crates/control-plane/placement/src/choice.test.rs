@@ -131,6 +131,7 @@ impl Rig {
             grant: AdmissionGrant::first(operation(n), tenant(), now.plus(60_000), domain),
             create,
             tried: BTreeSet::new(),
+            busy: BTreeMap::new(),
             summary: AttemptSummary::default(),
             nodes: self.nodes.clone(),
             pressure: self.pressure,

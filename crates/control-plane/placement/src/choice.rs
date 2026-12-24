@@ -6,7 +6,7 @@
 //! round costs the same whatever a choice costs; a driver with one thread runs it at the round's
 //! own instant.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use agentrun_identity::{
@@ -41,6 +41,8 @@ pub struct Order {
     pub(crate) create: Arc<Create>,
     /// The nodes the operation tried.
     pub(crate) tried: BTreeSet<NodeKey>,
+    /// The nodes that had no place for its ticket, and until when each takes none.
+    pub(crate) busy: BTreeMap<NodeKey, UnixMs>,
     /// What its attempts showed so far.
     pub(crate) summary: AttemptSummary,
     pub(crate) nodes: NodeList,
@@ -127,7 +129,7 @@ impl Order {
             Mechanism::AwaitCapacity => return self.nothing(Unsent::Requeue(Requeue::NoRoom)),
             Mechanism::Tickets { fanout, room_first } => {
                 let order = ticket_order(&feasible, &immediate, room_first);
-                self.tickets(pick(order, fanout as usize, board, now), now)
+                self.wait_at(order, fanout as usize, board, now)
             }
             Mechanism::Direct => {
                 let picks = pick(immediate.iter(), 1, board, now);
@@ -136,7 +138,7 @@ impl Order {
                 } else if input.stock_build {
                     return self.nothing(Unsent::Declined);
                 } else if self.settings.offers_enabled {
-                    self.tickets(pick(feasible.iter(), 1, board, now), now)
+                    self.wait_at(feasible.iter(), 1, board, now)
                 } else {
                     return self.nothing(Unsent::Requeue(Requeue::Trial));
                 }
@@ -245,6 +247,29 @@ impl Order {
             node.incarnation,
             self.nodes.get(node)?.tag,
         ))
+    }
+
+    /// Tickets at the first `most` of `candidates` that have a place for one: a node that had none
+    /// is left alone for as long as it asked, so the create comes to the nodes behind it.
+    fn wait_at<'a>(
+        &self,
+        candidates: impl Iterator<Item = &'a Candidate>,
+        most: usize,
+        board: &FaultBoard,
+        now: UnixMs,
+    ) -> Result<Choice> {
+        let has_none = |node| self.busy.get(node).is_some_and(|until| now < *until);
+        let mut passed = false;
+        let places = candidates.filter(|candidate| {
+            let none = has_none(candidate.node());
+            passed |= none;
+            !none
+        });
+        let picks = pick(places, most, board, now);
+        if picks.first().is_none() && passed {
+            return Ok(self.nothing(Unsent::Requeue(Requeue::Refused)));
+        }
+        self.tickets(picks, now)
     }
 
     fn tickets(&self, picks: Picks<'_>, now: UnixMs) -> Result<Choice> {

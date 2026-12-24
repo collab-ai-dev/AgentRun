@@ -22,12 +22,13 @@ use agentrun_error::{InternalCode, OperationKind, PublicAnswer, PublicCode};
 use agentrun_identity::{OperationId, SandboxId, SchedulerInstanceId, TenantId};
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{
-    AdmissionGeneration, AdmissionGrant, Answer, AttemptKnowledge, AttemptSummary, ChargeEvent,
-    ChargePhase, DomainId, EnqueueRefusal, FORGET_TERMINAL_AFTER_MS, FailureClass, FairScheduler,
-    NodeErrorCode, NodeKey, OperationState, PlacementConstraints, PlacementSettings, Pressure,
-    QUEUE_LOAD_LIMIT, QueuedCreate, RECONCILE_PER_ROUND, Refusal, RefusalWeight, RejectionCode,
-    RejectionPhase, ResourceMeaning, ResourceVector, RetryDecision, Round, ShapeDigest, TenantLoad,
-    TenantTerms, UnixMs, Unplaced, WaitTicket, WarmKeyText,
+    AdmissionGeneration, AdmissionGrant, Answer, AttemptKnowledge, AttemptSummary,
+    BUSY_HOLD_MAX_MS, BUSY_HOLD_MIN_MS, ChargeEvent, ChargePhase, DomainId, EnqueueRefusal,
+    FORGET_TERMINAL_AFTER_MS, FailureClass, FairScheduler, NodeErrorCode, NodeKey, OperationState,
+    PlacementConstraints, PlacementSettings, Pressure, QUEUE_LOAD_LIMIT, QueuedCreate,
+    RECONCILE_PER_ROUND, Refusal, RefusalWeight, RejectionCode, RejectionPhase, ResourceMeaning,
+    ResourceVector, RetryDecision, Round, ShapeDigest, TenantLoad, TenantTerms, UnixMs, Unplaced,
+    WaitTicket, WarmKeyText,
 };
 use ahash::AHashMap;
 use snafu::ResultExt;
@@ -806,6 +807,8 @@ struct Operation {
     grant: Option<AdmissionGrant>,
     attempts: Vec<Attempt>,
     tried: BTreeSet<NodeKey>,
+    /// The nodes that had no place for its ticket, and until when each asked to be left alone.
+    busy: BTreeMap<NodeKey, UnixMs>,
     retries_left: u32,
     dispatch: Option<u64>,
     parked: bool,
@@ -1091,6 +1094,7 @@ impl PlacementEngine {
                 grant: None,
                 attempts: Vec::new(),
                 tried: BTreeSet::new(),
+                busy: BTreeMap::new(),
                 retries_left: self.settings.create_retries,
                 dispatch: None,
                 parked: false,
@@ -1825,6 +1829,22 @@ impl PlacementEngine {
     ) {
         for (node, refusal) in refusals {
             self.recall(node, operation, refusal, ctx, now);
+        }
+        if let Some(op) = self.operations.get_mut(&operation) {
+            // Counted from the ticket: the refusal came while the others still waited.
+            let sent = op.admitted_at;
+            op.busy.retain(|_, until| now < *until);
+            op.busy.extend(
+                refusals
+                    .iter()
+                    .filter(|(_, refusal)| refusal.code() == RejectionCode::NodeBusy)
+                    .map(|(node, refusal)| {
+                        let wait = refusal
+                            .retry_after_ms()
+                            .clamp(BUSY_HOLD_MIN_MS, BUSY_HOLD_MAX_MS);
+                        (node.clone(), sent.plus(wait))
+                    }),
+            );
         }
         if refusals
             .iter()
@@ -3218,6 +3238,7 @@ impl PlacementEngine {
             grant,
             create,
             tried: op.tried.clone(),
+            busy: op.busy.clone(),
             summary: op.summary(),
             nodes: nodes.clone(),
             pressure,

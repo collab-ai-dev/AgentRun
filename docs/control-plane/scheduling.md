@@ -369,7 +369,8 @@ node's report reaches the reply's capacity revision, on a refusal, on detach, or
 so it serves no offer); an offer arrives on the node's offer pump; offer collection takes the first valid offer, moves the operation to
 `committing` and sends `CreateWithOffer`, or for an offer of warm stock one `TakeWarm` of the sandbox it names, with the operation's own ID and the time left; then it cancels the other tickets and declines the other offers, one-way (a node's TTL covers a
 lost one). An operation whose tickets bring no offer within `ticket_reprobe_ms` (2,000) returns to the queue and walks the view again; one with no ticket left at a node it has a channel to
-returns at once. The wait matches every event by the ticket it names, so the end of an earlier generation's ticket does not end the next wait at the same node; a ticket that ends
+returns at once. A node that refused its ticket as `node_busy` gets no other of this operation until the wait the refusal names is over (100 ms to 5 s, from the ticket on), so the next tickets go to the feasible
+nodes behind it; with no node left the operation waits in the queue for the tick. The wait matches every event by the ticket it names, so the end of an earlier generation's ticket does not end the next wait at the same node; a ticket that ends
 `generation_superseded` has a newer holder and returns nothing to the queue. An offer that comes back on a new channel for a ticket still held is used; one older than its own TTL since
 it was received is skipped. The engine is told of a redeem before its call leaves, so the attempt is known while the answer is out.
 

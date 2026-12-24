@@ -366,13 +366,12 @@ async fn refused_tickets_return_the_create_at_once() {
     short.not_after = short.arrival.plus(500);
     let outcome = cell.worker.place(short).await;
     assert_eq!(outcome.unwrap_err().reason, Reason::DeadlineExceeded);
-    let tickets = cell
-        .nodes
-        .iter()
-        .map(|node| node.seen(|seen| seen.tickets.len()));
-    // A create that waited for its re-probe asks twice in that time.
-    let tickets = tickets.sum::<usize>();
-    assert!(tickets >= 12, "{tickets} tickets");
+    // A create that waited for its re-probe asks twice in that time, and one that asks the same
+    // three in every round never comes to the fourth. Each is left alone for the shortest wait.
+    for node in &cell.nodes {
+        let tickets = node.seen(|seen| seen.tickets.len());
+        assert!((3..=6).contains(&tickets), "{tickets} at {}", node.key());
+    }
 }
 
 #[tokio::test]
