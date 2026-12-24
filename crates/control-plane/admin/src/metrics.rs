@@ -261,6 +261,8 @@ pub struct AdminMetrics {
     pub oldest_notice_age_seconds: Gauge<(), 1>,
     /// Restores that no node confirmed yet, at the last whole look.
     pub pending_restores: Gauge<(), 1>,
+    /// Those of them that are past their lease: what became of them is in doubt.
+    pub restores_in_doubt: Gauge<(), 1>,
     /// Replica restores that an API server took.
     pub recoveries_total: Counter<(), 1>,
     /// Replica restores that none took, by why.
@@ -310,6 +312,7 @@ impl AdminMetrics {
             &self.open_notices,
             &self.oldest_notice_age_seconds,
             &self.pending_restores,
+            &self.restores_in_doubt,
             &self.replicas_waiting,
             &self.nodes_without_targets,
             &self.nodes_without_stream,

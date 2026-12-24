@@ -379,6 +379,7 @@ pub async fn run<P: Ports>(
     let mut from = memory.after.lock().take();
     let mut settled = 0;
     let mut waiting = 0i64;
+    let mut in_doubt = 0i64;
     let is_whole = from.is_none();
     let mut is_read = false;
     for _ in 0..PAGES {
@@ -413,11 +414,13 @@ pub async fn run<P: Ports>(
                 let (look, finished) = (&look, &finished);
                 steps.push(async move {
                     *look.memory.after.lock() = Some(a.sandbox_id.clone());
-                    look.settle(a, finished).await
+                    let is_late = a.pending.as_ref().is_some_and(|p| p.lease_until <= now);
+                    (look.settle(a, finished).await, is_late)
                 });
             }
-            each(steps, STEP_CONCURRENCY, |is_settled| {
+            each(steps, STEP_CONCURRENCY, |(is_settled, is_late)| {
                 settled += usize::from(is_settled);
+                in_doubt += i64::from(is_late && !is_settled);
             })
             .await;
         }
@@ -430,6 +433,7 @@ pub async fn run<P: Ports>(
     if is_whole && is_read {
         let left = waiting.saturating_sub(i64::try_from(settled).unwrap_or(0));
         ctx.metrics.pending_restores.set(left);
+        ctx.metrics.restores_in_doubt.set(in_doubt);
     }
     Ok(settled)
 }

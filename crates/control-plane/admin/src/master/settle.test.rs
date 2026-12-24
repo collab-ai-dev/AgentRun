@@ -406,6 +406,43 @@ async fn a_lost_target_whose_run_was_handed_out_is_waited_for() {
     assert_eq!(kinds(&rig), reverted.to_vec());
 }
 
+/// A restore whose VM could not be ended is quarantined, and its node says `restoring`: the VM may
+/// still run, so the sandbox does not go back to its archive, however long that takes. It is
+/// counted, and goes back once its row has ended.
+#[tokio::test]
+async fn a_restore_in_doubt_is_counted_and_waited_for_until_its_run_has_ended() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let now = rig.clock.now_ms();
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let anchors = vec![
+        pending("a-in-time", "n1", 1, now - 60_000, now + 60_000),
+        pending("b-late", "n1", 1, now - 7_200_000, now - 3_600_000),
+    ];
+    rig.store.state.lock().pending_anchors = anchors;
+    let answer = |state| {
+        let mut nodes = rig.nodes.state.lock();
+        for sandbox in ["a-in-time", "b-late"] {
+            nodes.restore_status.insert(sandbox.to_owned(), state);
+        }
+    };
+    let metrics = rig.ctx.metrics;
+    answer(NodeRestoreState::Restoring);
+    for _ in 0..3 {
+        let facts = RoundFacts::default();
+        assert_eq!(settled(&rig, &registry, &facts, held).await, 0);
+        assert!(kinds(&rig).is_empty());
+        assert_eq!(metrics.pending_restores.get(()), 2);
+        assert_eq!(metrics.restores_in_doubt.get(()), 1);
+    }
+    assert!(rig.nodes.state.lock().fences.is_empty());
+    answer(NodeRestoreState::Failed);
+    let facts = RoundFacts::default();
+    assert_eq!(settled(&rig, &registry, &facts, held).await, 2);
+    assert!(kinds(&rig).iter().all(|(_, kind)| *kind == "revert"));
+    assert_eq!(metrics.restores_in_doubt.get(()), 0);
+}
+
 /// Five of a hundred restores went to a node that takes every question and answers none.
 #[tokio::test(start_paused = true)]
 async fn a_node_that_answers_nothing_does_not_hold_up_the_others() {
