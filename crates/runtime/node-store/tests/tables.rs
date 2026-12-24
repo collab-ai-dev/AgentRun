@@ -8,11 +8,11 @@ use agentrun_error::{ErrorExt, InternalCode, StatusCode};
 use agentrun_identity::{ExecutionId, NodeId, NodeTag, Tenancy, Uuid};
 use agentrun_node_store::{
     ArchiveClass, ArchiveRow, ArtifactRow, BodyCodec, CancelEnd, CancelRecord, CondemnationRow,
-    CustodyCheckpointRow, CustodyRow, EncodeOwner, JsonBody, KeptCopyRow, MemoryEncodeRow,
-    MountAttachmentRow, MountPinRow, MountSessionRow, NativeAdmission, NativeMarks,
-    NetworkResource, NetworkState, NodeIdentityRow, NodeState, OperationKind, PreparedRow,
-    PublicationIntentRow, ReplicaRow, RestoreAttempt, RestoreRefusal, RootfsCutRow, RootfsHeadRow,
-    RootfsObjectRow, ServedFrom, StoreError, TemplateRow, WriterUse,
+    CustodyCheckpointRow, CustodyRow, EncodeOwner, FailureReportRow, JsonBody, KeptCopyRow,
+    MemoryEncodeRow, MountAttachmentRow, MountPinRow, MountSessionRow, NativeAdmission,
+    NativeMarks, NetworkResource, NetworkState, NodeIdentityRow, NodeState, OperationKind,
+    PreparedRow, PublicationIntentRow, ReplicaRow, RestoreAttempt, RestoreRefusal, RootfsCutRow,
+    RootfsHeadRow, RootfsObjectRow, ServedFrom, StoreError, TemplateRow, WriterUse,
 };
 use serde_json::json;
 
@@ -306,6 +306,11 @@ fn every_node_table_round_trips() {
         ask_at_ms: None,
         body: body(json!({})),
     };
+    let failure = FailureReportRow {
+        operation_id: operation,
+        due_at_ms: 15,
+        body: body(json!({"reason": "expired"})),
+    };
     let intent = PublicationIntentRow {
         artifact_id: other,
         phase: "cutting".to_owned(),
@@ -391,6 +396,7 @@ fn every_node_table_round_trips() {
                 txn.put_archive(&archive)?;
                 txn.put_memory_encode(&encode)?;
                 txn.put_kept_copy(&kept)?;
+                txn.put_failure_report(&failure)?;
                 txn.insert_publication_intent(&intent)?;
                 txn.put_rootfs_cut(&cut)?;
                 assert!(txn.insert_rootfs_head(&head)?);
@@ -434,6 +440,10 @@ fn every_node_table_round_trips() {
             assert_eq!(view.kept_copy(&checkpoint)?, Some(kept.clone()));
             assert_eq!(view.kept_copies_before(13, 10)?, vec![kept.clone()]);
             assert!(view.kept_copies_to_ask(i64::MAX, 10)?.is_empty());
+            assert_eq!(view.failure_report(&operation)?, Some(failure.clone()));
+            assert_eq!(view.failure_reports_due(15, 10)?, vec![failure.clone()]);
+            assert!(view.failure_reports_due(14, 10)?.is_empty());
+            assert_eq!(view.next_failure_report()?, Some(15));
             assert_eq!(view.publication_intent(&other)?, Some(intent.clone()));
             assert_eq!(
                 view.publication_intents_in("cutting")?,
@@ -591,6 +601,8 @@ fn every_node_table_round_trips() {
             assert!(txn.delete_template("base")?);
             assert!(txn.delete_archive(&sandbox)?);
             assert!(txn.delete_memory_encode(&checkpoint)?);
+            assert!(txn.delete_failure_report(&operation)?);
+            assert_eq!(txn.next_failure_report()?, None);
             assert!(txn.delete_publication_intent(&other)?);
             assert!(txn.delete_rootfs_cut(&operation)?);
             assert!(txn.delete_rootfs_head(&sandbox)?);

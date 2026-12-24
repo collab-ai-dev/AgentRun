@@ -5,7 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
@@ -4942,11 +4942,13 @@ pub struct FakeArchives {
     pub commits: Mutex<Vec<crate::subsystems::ArchiveAttempt>>,
     /// Every abandon asked.
     pub abandons: Mutex<Vec<crate::subsystems::ArchiveAttempt>>,
-    /// Every failure told: the sandbox and the reason.
+    /// Every failure of an archive that arrived: the sandbox and the reason.
     pub failures: Mutex<Vec<(SandboxId, String)>>,
+    /// What becomes of the next failures told; every other one is taken.
+    pub failure_answers: Mutex<VecDeque<Heard>>,
     /// The node reaches no control store: a standalone node.
     pub unavailable: std::sync::atomic::AtomicBool,
-    /// Every handoff failure told.
+    /// Every handoff failure that arrived.
     pub handoff_failures: Mutex<Vec<(SandboxId, crate::HandoffFailure)>>,
     /// Every replica round committed.
     pub rounds: Mutex<Vec<crate::subsystems::ReplicaRound>>,
@@ -4974,6 +4976,26 @@ pub struct FakeArchives {
     pub handoff_rounds: Mutex<Vec<crate::subsystems::HandoffRound>>,
     /// The next round relays fail: the target did not take them.
     pub round_refusals: std::sync::atomic::AtomicU32,
+}
+
+/// What becomes of a failure told to a [`FakeArchives`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heard {
+    /// The cell cannot take it now.
+    Refused,
+    /// It arrived, and the answer did not.
+    AnswerLost,
+    /// The cell has an answer, and is not done with it.
+    NotYet,
+}
+
+fn unanswered(what: &str) -> BoxError {
+    BoxError::new(crate::EngineError::RemoteRefused {
+        what: what.to_owned(),
+        reason: "the control store did not answer".to_owned(),
+        retryable: true,
+        location: snafu::location!(),
+    })
 }
 
 /// What a [`FakeArchives`] calls with each commit.
@@ -5046,15 +5068,23 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
         self.answer()
     }
 
-    fn fail(
-        &self,
-        attempt: &crate::subsystems::ArchiveAttempt,
-        reason: &str,
-    ) -> Result<(), BoxError> {
-        self.failures
-            .lock()
-            .push((attempt.sandbox, reason.to_owned()));
-        Ok(())
+    fn fail(&self, failed: &crate::subsystems::FailedCommit) -> Result<bool, BoxError> {
+        let answer = match self.failure_answers.lock().pop_front() {
+            Some(Heard::Refused) => return Err(unanswered("a failed commit")),
+            Some(Heard::AnswerLost) => Err(unanswered("a failed commit")),
+            Some(Heard::NotYet) => return Ok(false),
+            None => Ok(true),
+        };
+        let sandbox = failed.sandbox;
+        match failed.outcome {
+            None => self.failures.lock().push((sandbox, failed.reason.clone())),
+            Some(outcome) => {
+                let reason = failed.reason.clone().leak();
+                let failure = crate::HandoffFailure { reason, outcome };
+                self.handoff_failures.lock().push((sandbox, failure));
+            }
+        }
+        answer
     }
 
     fn handoff(
@@ -5092,17 +5122,6 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
             bytes: 4096,
             fetched_bytes: 4096,
         })
-    }
-
-    fn fail_handoff(
-        &self,
-        attempt: &crate::subsystems::ArchiveAttempt,
-        failure: crate::HandoffFailure,
-    ) -> Result<(), BoxError> {
-        self.handoff_failures
-            .lock()
-            .push((attempt.sandbox, failure));
-        Ok(())
     }
 
     fn copy_needed(&self, _: SandboxId, _: ArtifactId) -> Result<bool, BoxError> {

@@ -400,7 +400,8 @@ async fn archive_abandon(
 
 /// A node tells an archived pause's operation why its archive did not commit: the operation,
 /// which must be the sandbox's pause, ends failed with the reason's error. An ended operation
-/// stays as it ended.
+/// stays as it ended. The node tells it until it hears that the store has it, or that nothing
+/// waits for it.
 async fn archive_fail(
     Axum(s): Axum<State>,
     Extension(node): Extension<NodeId>,
@@ -454,6 +455,7 @@ async fn archive_fail(
                         tracing::warn!(%node, %sandbox, %error, "a node reported the end of a migration that is not its own");
                         return Err(error);
                     }
+                    Err(error) if !error.is_final() => return Err(error),
                     // A migration whose handoff committed is the store's to settle.
                     Ok(_) | Err(_) => return Ok(Answer::no_content()),
                 }

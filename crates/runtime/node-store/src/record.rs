@@ -15,9 +15,9 @@ pub(crate) mod text;
 
 pub use node_rows::{
     ArchiveClass, ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow,
-    EncodeOwner, KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow, MountSessionRow,
-    NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow, RootfsHeadRow,
-    RootfsObjectRow, TemplateRow,
+    EncodeOwner, FailureReportRow, KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow,
+    MountSessionRow, NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow,
+    RootfsHeadRow, RootfsObjectRow, TemplateRow,
 };
 pub use operation::{
     OperationDraft, OperationEntry, OperationKind, OperationPhase, OperationRecord, QuiesceRecord,

@@ -142,6 +142,13 @@ CREATE TABLE kept_copies (
 CREATE INDEX kept_copies_kept_at ON kept_copies (kept_at) WHERE ask_at IS NULL;
 CREATE INDEX kept_copies_ask_at ON kept_copies (ask_at) WHERE ask_at IS NOT NULL;
 
+CREATE TABLE failure_reports (
+    operation_id TEXT PRIMARY KEY NOT NULL,
+    due_at INTEGER NOT NULL,
+    body BLOB NOT NULL
+);
+CREATE INDEX failure_reports_due_at ON failure_reports (due_at);
+
 CREATE TABLE publication_intents (
     artifact_id TEXT PRIMARY KEY NOT NULL,
     phase TEXT NOT NULL,
@@ -243,6 +250,7 @@ CREATE INDEX custody_checkpoints_attempt ON custody_checkpoints (attempt_id);
 /// record.
 pub(crate) const FORGET_SANDBOXES: &str = "
 DELETE FROM archives;
+DELETE FROM failure_reports;
 DELETE FROM memory_encodes WHERE owner = 'pause';
 DELETE FROM mount_pins;
 DELETE FROM mount_attachments;

@@ -14,9 +14,9 @@ use crate::metrics::WriterUse;
 use crate::readers::ReaderPool;
 use crate::record::{
     ArchiveClass, ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow,
-    KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow, MountSessionRow,
-    NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow, RootfsHeadRow,
-    RootfsObjectRow, TemplateRow,
+    FailureReportRow, KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow,
+    MountSessionRow, NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow,
+    RootfsHeadRow, RootfsObjectRow, TemplateRow,
 };
 use crate::writer::StoreWriter;
 
@@ -180,6 +180,12 @@ impl NodeView<'_> {
         kept_copies_to_ask(now_ms: i64, limit: usize) -> Vec<KeptCopyRow> = node_sql::kept_to_ask;
         /// How many kept copies other nodes were told to read.
         kept_for_others() -> u64 = node_sql::kept_for_others;
+        /// The report owed to an operation.
+        failure_report(id: &OperationId) -> Option<FailureReportRow> = node_sql::get_failure;
+        /// Up to `limit` failure reports due at `now_ms`, earliest first.
+        failure_reports_due(now_ms: i64, limit: usize) -> Vec<FailureReportRow> = node_sql::failures_due;
+        /// When the next failure report is due.
+        next_failure_report() -> Option<i64> = node_sql::next_failure;
         /// A publication intent.
         publication_intent(id: &ArtifactId) -> Option<PublicationIntentRow> = node_sql::get_intent;
         /// The publication intents in a phase.
@@ -376,6 +382,10 @@ impl NodeTxn<'_> {
         put_kept_copy(row: &KeptCopyRow) -> () = node_sql::put_kept;
         /// Removes a kept copy.
         delete_kept_copy(id: &ArtifactId) -> bool = node_sql::delete_kept;
+        /// Writes a failure report.
+        put_failure_report(row: &FailureReportRow) -> () = node_sql::put_failure;
+        /// Removes a failure report.
+        delete_failure_report(id: &OperationId) -> bool = node_sql::delete_failure;
         /// Removes a publication intent.
         delete_publication_intent(id: &ArtifactId) -> bool = node_sql::delete_intent;
         /// Writes a disk cut.

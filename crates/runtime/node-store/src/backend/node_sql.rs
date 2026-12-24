@@ -7,9 +7,9 @@ use crate::backend::{SqlResult, enum_col, opt_text_col, schema, text_col, u64_co
 use crate::body::JsonBody;
 use crate::record::{
     ArchiveClass, ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow,
-    EncodeOwner, KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow, MountSessionRow,
-    NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow, RootfsHeadRow,
-    RootfsObjectRow, TemplateRow,
+    EncodeOwner, FailureReportRow, KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow,
+    MountSessionRow, NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow,
+    RootfsHeadRow, RootfsObjectRow, TemplateRow,
 };
 
 fn body(row: &Row<'_>, index: usize) -> SqlResult<JsonBody> {
@@ -410,6 +410,67 @@ pub(crate) fn delete_kept(conn: &Connection, id: &ArtifactId) -> SqlResult<bool>
     changed(
         conn,
         "DELETE FROM kept_copies WHERE artifact_id = ?1",
+        [id.to_string()],
+    )
+}
+
+// ---------------------------------------------------------------- failure reports
+
+const FAILURE: &str = "SELECT operation_id, due_at, body FROM failure_reports";
+
+fn failure(row: &Row<'_>) -> SqlResult<FailureReportRow> {
+    Ok(FailureReportRow {
+        operation_id: text_col(row, 0, "operation_id", OperationId::parse)?,
+        due_at_ms: row.get(1)?,
+        body: body(row, 2)?,
+    })
+}
+
+pub(crate) fn put_failure(conn: &Connection, row: &FailureReportRow) -> SqlResult<()> {
+    conn.prepare_cached(
+        "INSERT INTO failure_reports (operation_id, due_at, body) VALUES (?1, ?2, ?3)
+         ON CONFLICT (operation_id) DO UPDATE SET
+             due_at = excluded.due_at, body = excluded.body",
+    )?
+    .execute(params![
+        row.operation_id.to_string(),
+        row.due_at_ms,
+        row.body.as_bytes()
+    ])?;
+    Ok(())
+}
+
+pub(crate) fn get_failure(
+    conn: &Connection,
+    id: &OperationId,
+) -> SqlResult<Option<FailureReportRow>> {
+    conn.prepare_cached(&format!("{FAILURE} WHERE operation_id = ?1"))?
+        .query_row([id.to_string()], failure)
+        .optional()
+}
+
+pub(crate) fn failures_due(
+    conn: &Connection,
+    now_ms: i64,
+    limit: usize,
+) -> SqlResult<Vec<FailureReportRow>> {
+    collect(
+        conn,
+        &format!("{FAILURE} WHERE due_at <= ?1 ORDER BY due_at LIMIT ?2"),
+        params![now_ms, limit as i64],
+        failure,
+    )
+}
+
+pub(crate) fn next_failure(conn: &Connection) -> SqlResult<Option<i64>> {
+    conn.prepare_cached("SELECT MIN(due_at) FROM failure_reports")?
+        .query_row([], |row| row.get(0))
+}
+
+pub(crate) fn delete_failure(conn: &Connection, id: &OperationId) -> SqlResult<bool> {
+    changed(
+        conn,
+        "DELETE FROM failure_reports WHERE operation_id = ?1",
         [id.to_string()],
     )
 }

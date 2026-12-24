@@ -580,8 +580,12 @@ fn a_resume_clears_a_due_archive_and_goes_on() {
     let resumed = node.engine().resume(id, mutation()).unwrap();
     assert_eq!(resumed.state(), NodeState::Running);
     assert_eq!(stage(&node, id), None);
-    // The operation the archive was for is told, or it would wait for its deadline.
-    assert_eq!(node.archives.failures.lock().len(), 1);
+    // The operation the archive was for is told, or it would wait for its deadline; the resume
+    // itself does not wait for the control plane to hear it.
+    assert!(node.archives.failures.lock().is_empty());
+    assert_eq!(node.engine().report_failures(), 1);
+    let told = node.archives.failures.lock().clone();
+    assert_eq!(told, [(id, "resumed".to_owned())]);
 }
 
 #[test]
@@ -602,6 +606,10 @@ fn a_resume_of_a_committing_archive_abandons_it_first() {
     let resumed = node.engine().resume(id, mutation()).unwrap();
     assert_eq!(resumed.state(), NodeState::Running);
     assert_eq!(node.archives.abandons.lock().len(), 1);
+    // The abandon ended the attempt; its operation is told that no other comes.
+    assert_eq!(node.engine().report_failures(), 1);
+    let told = node.archives.failures.lock().clone();
+    assert_eq!(told, [(id, "resumed".to_owned())]);
 }
 
 #[test]

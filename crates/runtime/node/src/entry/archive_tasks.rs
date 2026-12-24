@@ -5,7 +5,8 @@
 //! archive brought forward, the end of a sandbox and the end of a step. Each archive that has
 //! work is stepped on a thread of its own, so one whose call to the control store hangs holds up
 //! no other; a handoff, whose guest is stopped for every wait, has threads nothing else takes.
-//! An idle node has none.
+//! One more thread tells the cell of the commits that will not come, while there are any to tell
+//! of. An idle node has none.
 
 use std::time::Duration;
 
@@ -95,12 +96,13 @@ impl<D: Driver + 'static> Engine<D> {
                     for class in ArchiveClass::ALL {
                         due.extend(view.archives_due(class, now, PASS + held)?);
                     }
-                    Ok((named, due, view.next_archive_due(now)?))
+                    let failure = view.next_failure_report()?;
+                    Ok((named, due, view.next_archive_due(now)?, failure))
                 })
                 .inspect_err(|error| tracing::warn!(%error, "the archives do not read"))
                 .ok()
         };
-        let Some((named, due, next)) = read else {
+        let Some((named, due, next, failure)) = read else {
             for name in names {
                 tasks.wake.keep(name);
             }
@@ -130,8 +132,12 @@ impl<D: Driver + 'static> Engine<D> {
         let until = next.map_or(LOOK, |next| {
             Duration::from_millis(u64::try_from(next.saturating_sub(now)).unwrap_or(0))
         });
+        let failures = self.dispatch_failures(failure, now, running);
         let (_, rest) = tasks.held();
-        until.min(LOOK).min(rest.unwrap_or(LOOK))
+        until
+            .min(LOOK)
+            .min(rest.unwrap_or(LOOK))
+            .min(failures.unwrap_or(LOOK))
     }
 
     /// Names every archive to the loop: what ended while the process was away named none.

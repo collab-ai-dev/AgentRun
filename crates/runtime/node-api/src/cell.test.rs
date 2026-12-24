@@ -3,7 +3,7 @@
 use agentrun_artifact_format::ObjectName;
 use agentrun_identity::{ArtifactId, CopyId, OperationId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models as internal;
-use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt};
+use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt, FailedCommit};
 
 use super::{
     Held, SPEC_KEYS, abandon_answer, archive_abandon, archive_fail, commit_answer,
@@ -29,20 +29,53 @@ fn attempt(operation: Option<OperationId>) -> ArchiveAttempt {
 }
 
 #[test]
-fn an_abandon_names_the_attempt_and_a_fail_only_an_operation_s_archive() {
+fn an_abandon_names_the_attempt() {
     let id = Uuid::now_v7();
-    let node_own = attempt(None);
-    let abandon = archive_abandon(&node_own, id);
+    let abandon = archive_abandon(&attempt(None), id);
     assert_eq!(abandon.archive_attempt_id, id);
     assert_eq!(abandon.tenancy, "3");
     assert_eq!(abandon.commit_not_after, 1_000);
-    assert!(archive_fail(&node_own, "lost").is_none());
+}
+
+#[test]
+fn a_failure_names_its_operation_its_reason_and_where_a_handoff_left_the_sandbox() {
+    use agentrun_node::HandoffOutcome as Left;
+    use internal::ArchiveFailure as F;
     let operation = OperationId::from_uuid(Uuid::now_v7());
-    let fail = archive_fail(&attempt(Some(operation)), "lost");
-    assert!(
-        fail.is_some_and(|fail| fail.operation_id == operation.uuid()
-            && fail.failure == internal::ArchiveFailure::PublicationFailed)
-    );
+    let told = |reason: &str, outcome| {
+        let fail = archive_fail(&FailedCommit {
+            operation,
+            sandbox: attempt(None).sandbox,
+            reason: reason.to_owned(),
+            outcome,
+        });
+        assert_eq!(fail.operation_id, operation.uuid());
+        assert_eq!(fail.sandbox_id, attempt(None).sandbox.to_string());
+        assert!(fail.message.contains(reason), "{}", fail.message);
+        (fail.failure, fail.outcome)
+    };
+    for (reason, failure) in [
+        ("publication_failed", F::PublicationFailed),
+        ("resumed", F::Resumed),
+        ("sandbox_ended", F::SandboxEnded),
+    ] {
+        assert_eq!(told(reason, None), (failure, None));
+    }
+    let paused = Some(internal::HandoffOutcome::PausedOnSource);
+    for (reason, failure) in [
+        ("stop_timeout", F::Expired),
+        ("source_failed", F::PublicationFailed),
+        ("not_converging", F::NotConverging),
+        ("aborted", F::Resumed),
+        ("target_failed", F::TargetFailed),
+    ] {
+        let left = Some(Left::PausedOnSource);
+        assert_eq!(told(reason, left), (failure, paused));
+    }
+    let running = Some(internal::HandoffOutcome::RunningOnSource);
+    assert_eq!(told("aborted", Some(Left::RunningOnSource)).1, running);
+    let ended = Some(internal::HandoffOutcome::Ended);
+    assert_eq!(told("aborted", Some(Left::Ended)).1, ended);
 }
 
 #[test]

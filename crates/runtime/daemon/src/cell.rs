@@ -25,11 +25,11 @@ use agentrun_internal_api::models as internal;
 use agentrun_node::PolicyReadSource;
 use agentrun_node::policies::{self, PolicyCatalog};
 use agentrun_node::subsystems::{
-    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, ReplicaAnswer, ReplicaRound,
+    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, FailedCommit, ReplicaAnswer, ReplicaRound,
 };
 use agentrun_node_api::cell::{
     NodeAddresses, abandon_answer, archive_abandon, archive_fail, commit_answer, ended_run,
-    handoff_fail, replica_answer,
+    replica_answer,
 };
 use agentrun_node_api::{
     NodeApi, NodeApiSettings, PeerKey, PolicyMiss, PolicyRead, TemplateHoldings, WeakNodeApi,
@@ -441,27 +441,6 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
         Ok(decided)
     }
 
-    fn fail_handoff(
-        &self,
-        attempt: &ArchiveAttempt,
-        failure: agentrun_node::HandoffFailure,
-    ) -> std::result::Result<(), BoxError> {
-        let Some(request) = handoff_fail(attempt, failure) else {
-            return Ok(());
-        };
-        let (status, bytes) = self
-            .runtime
-            .block_on(self.client.post("/internal/v1/archives:fail", &request))?;
-        if status.is_success() {
-            Ok(())
-        } else {
-            Err(unanswered(format!(
-                "archives:fail answered {status}: {}",
-                String::from_utf8_lossy(&bytes)
-            )))
-        }
-    }
-
     fn handoff_round(
         &self,
         round: &agentrun_node::subsystems::HandoffRound,
@@ -531,21 +510,24 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
         Ok(answer.outcome == internal::ReplicaReleaseOutcome::Released)
     }
 
-    fn fail(&self, attempt: &ArchiveAttempt, reason: &str) -> std::result::Result<(), BoxError> {
-        let Some(request) = archive_fail(attempt, reason) else {
-            return Ok(());
-        };
-        let (status, bytes) = self
-            .runtime
-            .block_on(self.client.post("/internal/v1/archives:fail", &request))?;
+    fn fail(&self, failed: &FailedCommit) -> std::result::Result<bool, BoxError> {
+        let path = "/internal/v1/archives:fail";
+        let request = archive_fail(failed);
+        let (status, bytes) = self.runtime.block_on(self.client.post(path, &request))?;
         if status.is_success() {
-            Ok(())
-        } else {
-            Err(unanswered(format!(
-                "archives:fail answered {status}: {}",
-                String::from_utf8_lossy(&bytes)
-            )))
+            return Ok(true);
         }
+        let answer = String::from_utf8_lossy(&bytes);
+        if status.is_server_error() || registration_required(status, &bytes) {
+            return Err(unanswered(format!("{path} answered {status}: {answer}")));
+        }
+        tracing::info!(operation = %failed.operation, %status, %answer, "the cell refused the report of a failed commit");
+        // Nothing waits there for a word that is unknown, malformed or too late. Any other
+        // refusal may pass: a node that started again is not admitted yet.
+        Ok(matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST | StatusCode::CONFLICT
+        ))
     }
 }
 

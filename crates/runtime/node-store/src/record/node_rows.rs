@@ -125,6 +125,17 @@ pub struct KeptCopyRow {
     pub body: JsonBody,
 }
 
+/// The word an operation of the cell waits for: its archive, or its handoff, will not commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailureReportRow {
+    /// The operation: an archived pause, or a migration.
+    pub operation_id: OperationId,
+    /// When it is sent next, Unix milliseconds.
+    pub due_at_ms: i64,
+    /// The report's record.
+    pub body: JsonBody,
+}
+
 /// A publication the node owes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicationIntentRow {

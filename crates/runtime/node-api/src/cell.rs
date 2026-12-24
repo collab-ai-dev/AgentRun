@@ -533,36 +533,33 @@ impl<D: Driver + 'static> NodeApi<D> {
     }
 }
 
-/// `archives:fail` of a handoff that did not move its sandbox: the migration is told why and
-/// where the sandbox is.
-pub fn handoff_fail(
-    attempt: &ArchiveAttempt,
-    failure: agentrun_node::HandoffFailure,
-) -> Option<internal::ArchiveFailRequest> {
-    let handoff = attempt.handoff.as_ref()?;
-    let reason = match failure.reason {
-        "stop_timeout" => internal::ArchiveFailure::Expired,
-        "source_failed" => internal::ArchiveFailure::PublicationFailed,
-        "not_converging" => internal::ArchiveFailure::NotConverging,
-        "aborted" => internal::ArchiveFailure::Resumed,
+/// `archives:fail` of `failed`: the operation is told why its archive did not commit, and a
+/// migration where its sandbox is, too.
+pub fn archive_fail(
+    failed: &agentrun_node::subsystems::FailedCommit,
+) -> internal::ArchiveFailRequest {
+    use agentrun_node::HandoffOutcome as Left;
+    let outcome = failed.outcome.map(|outcome| match outcome {
+        Left::RunningOnSource => internal::HandoffOutcome::RunningOnSource,
+        Left::PausedOnSource => internal::HandoffOutcome::PausedOnSource,
+        Left::Ended => internal::HandoffOutcome::Ended,
+    });
+    let failure = match failed.reason.as_str() {
+        "resumed" | "aborted" => internal::ArchiveFailure::Resumed,
         "sandbox_ended" => internal::ArchiveFailure::SandboxEnded,
-        _ => internal::ArchiveFailure::TargetFailed,
+        "stop_timeout" => internal::ArchiveFailure::Expired,
+        "not_converging" => internal::ArchiveFailure::NotConverging,
+        "source_failed" => internal::ArchiveFailure::PublicationFailed,
+        _ if outcome.is_some() => internal::ArchiveFailure::TargetFailed,
+        _ => internal::ArchiveFailure::PublicationFailed,
     };
-    Some(internal::ArchiveFailRequest {
-        operation_id: handoff.migration,
-        sandbox_id: attempt.sandbox.to_string(),
-        failure: reason,
-        outcome: Some(match failure.outcome {
-            agentrun_node::HandoffOutcome::RunningOnSource => {
-                internal::HandoffOutcome::RunningOnSource
-            }
-            agentrun_node::HandoffOutcome::PausedOnSource => {
-                internal::HandoffOutcome::PausedOnSource
-            }
-            agentrun_node::HandoffOutcome::Ended => internal::HandoffOutcome::Ended,
-        }),
-        message: format!("the handoff did not commit: {}", failure.reason),
-    })
+    internal::ArchiveFailRequest {
+        operation_id: failed.operation.uuid(),
+        sandbox_id: failed.sandbox.to_string(),
+        failure,
+        outcome,
+        message: format!("no commit comes: {}", failed.reason),
+    }
 }
 
 /// The engine's reading of a `replicas:commit` answer.
@@ -593,25 +590,6 @@ pub fn archive_abandon(
         archive_attempt_id: attempt_id,
         commit_not_after: attempt.commit_not_after_ms,
     }
-}
-
-/// `archives:fail` of an archive an operation owns; none for the node's own archive.
-pub fn archive_fail(
-    attempt: &ArchiveAttempt,
-    reason: &str,
-) -> Option<internal::ArchiveFailRequest> {
-    let operation = attempt.operation?;
-    Some(internal::ArchiveFailRequest {
-        operation_id: operation.uuid(),
-        sandbox_id: attempt.sandbox.to_string(),
-        failure: match reason {
-            "resumed" => internal::ArchiveFailure::Resumed,
-            "sandbox_ended" => internal::ArchiveFailure::SandboxEnded,
-            _ => internal::ArchiveFailure::PublicationFailed,
-        },
-        outcome: None,
-        message: reason.to_owned(),
-    })
 }
 
 /// `runs:ended` of `run`.

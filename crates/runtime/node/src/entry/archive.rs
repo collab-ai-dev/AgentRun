@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use agentrun_error::ErrorExt as _;
 use agentrun_identity::{ArtifactId, OperationId, SandboxId};
 use agentrun_node_store::{
-    ArchiveClass, ArchiveRow, BodyCodec, KeptCopyRow, NodeState, SandboxEntry, WriterUse,
+    ArchiveClass, ArchiveRow, BodyCodec, FailureReportRow, KeptCopyRow, NodeState, SandboxEntry,
+    WriterUse,
 };
 use agentrun_publication::{EncodeOrder, StepClass};
 use agentrun_vmm_driver::Driver;
@@ -27,6 +28,7 @@ use snafu::ResultExt;
 pub use crate::engine::{ArchiveOwner, ArchivePlan};
 use crate::engine::{Core, Engine, HandoffRecord};
 use crate::entry::archive_tasks::LOOK;
+use crate::entry::failures;
 use crate::entry::handoff::{HandoffFailure, HandoffOutcome, Owed};
 use crate::entry::publish::{JobPhase, PublicationKind, PublicationOrder};
 use crate::entry::{end_run, ended_draft};
@@ -148,6 +150,14 @@ impl Archive {
                 ArchiveClass::Archive
             },
         })
+    }
+
+    /// What the operation that owns the archive is told of its end for `reason`; none where the
+    /// archive is the node's own.
+    fn failure(&self, reason: &str, now_ms: i64) -> Result<Option<FailureReportRow>> {
+        (self.record.owner == ArchiveOwner::Operation)
+            .then(|| failures::of_archive(self.record.operation_id, self.sandbox, reason, now_ms))
+            .transpose()
     }
 
     /// When the archive looks at its publication again by itself: the publication's end wakes
@@ -418,15 +428,31 @@ fn write_archive<D: Driver + 'static>(core: &Core<D>, archive: &Archive) -> Resu
 }
 
 fn delete_archive<D: Driver + 'static>(core: &Core<D>, archive: &Archive) -> Result<()> {
+    end_archive(core, archive, None)
+}
+
+/// Ends the archive's row, and owes `failure` from the same write on: whoever waits for the
+/// commit is told, whatever becomes of this process.
+fn end_archive<D: Driver + 'static>(
+    core: &Core<D>,
+    archive: &Archive,
+    failure: Option<FailureReportRow>,
+) -> Result<()> {
     core.check_alive()?;
     kp::before_commit(&archive.record.operation_id);
     core.store
         .node()
         .write(WriterUse::StepRecords, |txn| {
+            if let Some(failure) = &failure {
+                txn.put_failure_report(failure)?;
+            }
             txn.delete_archive(&archive.sandbox)
         })
         .context(StoreSnafu)?;
     kp::after_commit(&archive.record.operation_id);
+    if failure.is_some() {
+        core.archive_tasks.wake.nudge();
+    }
     Ok(())
 }
 
@@ -549,6 +575,7 @@ impl<D: Driver + 'static> Engine<D> {
                 Err(error) => tracing::warn!(%sandbox, %error, "an archive's step failed"),
             }
         }
+        self.report_failures();
         report
     }
 
@@ -594,9 +621,11 @@ impl<D: Driver + 'static> Engine<D> {
             .map(|archive| (archive.stage, archive.record.handoff.clone())))
     }
 
+    /// Owes the migration of `attempt` the end of its handoff.
     pub(crate) fn tell_handoff(&self, attempt: &ArchiveAttempt, failure: HandoffFailure) {
-        if let Err(error) = self.core.archives.fail_handoff(attempt, failure) {
-            tracing::info!(sandbox = %attempt.sandbox, %error, "a handoff's failure was not told");
+        if let Some(handoff) = &attempt.handoff {
+            let migration = OperationId::from_uuid(handoff.migration);
+            failures::owe_handoff(&self.core, migration, attempt.sandbox, failure);
         }
     }
 
@@ -619,7 +648,7 @@ impl<D: Driver + 'static> Engine<D> {
             ) {
                 self.keep_copy(&archive)?;
             }
-            if archive.record.handoff.is_some() {
+            let failure = if let Some(handoff) = &archive.record.handoff {
                 self.end_held(&archive.sandbox, archive.record.operation_id);
                 // Its migration would wait for a commit that cannot come. Where the commit came
                 // all the same, the store has ended the migration with the sandbox.
@@ -627,14 +656,14 @@ impl<D: Driver + 'static> Engine<D> {
                     reason: "sandbox_ended",
                     outcome: HandoffOutcome::Ended,
                 };
-                self.tell_handoff(&archive.attempt(self), failure);
-            } else if archive.record.owner == ArchiveOwner::Operation
-                && let Err(error) = core.archives.fail(&archive.attempt(self), "sandbox_ended")
-            {
-                tracing::info!(sandbox = %archive.sandbox, %error, "an ended sandbox's archive operation was not told");
-            }
+                let migration = OperationId::from_uuid(handoff.migration);
+                let owed = failures::of_handoff(migration, archive.sandbox, failure, now)?;
+                Some(owed)
+            } else {
+                archive.failure("sandbox_ended", now)?
+            };
             self.cancel_archive_publication(&archive);
-            delete_archive(core, &archive)?;
+            end_archive(core, &archive, failure)?;
             report.ended += 1;
             return Ok(None);
         };
@@ -1069,7 +1098,10 @@ impl<D: Driver + 'static> Engine<D> {
             tracing::info!(artifact = %archive.artifact, %error, "a rolled-back handoff's export waits for the sweep");
         }
         set_state(core, entry, &archive.record.operation_id, NodeState::Paused)?;
-        delete_archive(core, archive)?;
+        // The migration hears of it even where this process ends before the rollback does.
+        let migration = OperationId::from_uuid(handoff.migration);
+        let owed = failures::of_rollback(migration, archive.sandbox, reason, core.now_ms())?;
+        end_archive(core, archive, Some(owed))?;
         report.ended += 1;
         kp::kp_hr(&archive.record.operation_id);
         let entry = core
@@ -1101,10 +1133,8 @@ impl<D: Driver + 'static> Engine<D> {
         match archive.record.owner {
             // A handoff's failures are its own (its rollback); one met here ends the archive.
             ArchiveOwner::Operation | ArchiveOwner::Handoff => {
-                if let Err(error) = core.archives.fail(&archive.attempt(self), reason) {
-                    tracing::info!(sandbox = %archive.sandbox, %error, "an archive's failure was not told");
-                }
-                delete_archive(core, &archive)?;
+                let failure = archive.failure(reason, core.now_ms())?;
+                end_archive(core, &archive, failure)?;
                 report.ended += 1;
             }
             ArchiveOwner::Node => {
@@ -1211,12 +1241,8 @@ impl<D: Driver + 'static> Engine<D> {
                 if archive.stage == ArchiveStage::Publishing {
                     self.cancel_archive_publication(&archive);
                 }
-                if archive.record.owner == ArchiveOwner::Operation
-                    && let Err(error) = core.archives.fail(&archive.attempt(self), "resumed")
-                {
-                    tracing::info!(%sandbox, %error, "an overtaken archive's operation was not told");
-                }
-                delete_archive(core, &archive)
+                let failure = archive.failure("resumed", core.now_ms())?;
+                end_archive(core, &archive, failure)
             }
             ArchiveStage::Committing | ArchiveStage::Abandoning => {
                 let answered = if core.archives.available() {
@@ -1234,10 +1260,17 @@ impl<D: Driver + 'static> Engine<D> {
                             location: snafu::location!(),
                         })
                     }
-                    Ok(ArchiveAnswer::Abandoned | ArchiveAnswer::Superseded) => {
+                    Ok(answer @ (ArchiveAnswer::Abandoned | ArchiveAnswer::Superseded)) => {
                         set_state(core, entry, &archive.record.operation_id, NodeState::Paused)?;
                         self.cancel_archive_publication(&archive);
-                        delete_archive(core, &archive)
+                        // An abandon ends the attempt and not the operation.
+                        let failure = match answer {
+                            ArchiveAnswer::Abandoned => {
+                                archive.failure("resumed", core.now_ms())?
+                            }
+                            _ => None,
+                        };
+                        end_archive(core, &archive, failure)
                     }
                     Ok(ArchiveAnswer::Deleted) => {
                         end_run(

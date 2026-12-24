@@ -275,6 +275,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) jobs: crate::entry::publish::JobTurns,
     /// The archives' loop.
     pub(crate) archive_tasks: crate::entry::archive_tasks::ArchiveTasks,
+    /// Whether a thread tells the cell of the archives and handoffs that did not commit.
+    pub(crate) telling_failures: AtomicBool,
     /// The replicas' loop.
     pub(crate) replica_tasks: crate::entry::replica_tasks::ReplicaTasks,
     pub(crate) pulls: crate::entry::pull::Pulls,
@@ -508,6 +510,7 @@ impl<D: Driver + 'static> Engine<D> {
             startup_builds: Mutex::new(AHashSet::new()),
             jobs: crate::entry::publish::JobTurns::new(),
             archive_tasks: crate::entry::archive_tasks::ArchiveTasks::new(),
+            telling_failures: AtomicBool::new(false),
             replica_tasks: crate::entry::replica_tasks::ReplicaTasks::new(),
             pulls: crate::entry::pull::Pulls::new(),
             marks: crate::entry::admit::Marks::new(

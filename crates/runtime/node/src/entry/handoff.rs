@@ -36,6 +36,7 @@ use agentrun_node_store::{NodeState, OperationDraft, SandboxEntry, WriterUse};
 use agentrun_vmm_driver::{Capture, CaptureRequest, Driver};
 use ahash::AHashMap;
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::engine::{Core, Engine, HandoffRecord, LiveVm};
@@ -99,7 +100,8 @@ pub struct HandoffFailure {
 }
 
 /// Where a handoff that did not move its sandbox left it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HandoffOutcome {
     /// The guest runs again on this node.
     RunningOnSource,
@@ -226,26 +228,15 @@ pub(crate) fn tell_rounds_failure<D: Driver + 'static>(
     run: &PauseRun,
     reason: &'static str,
 ) {
-    let attempt = crate::subsystems::ArchiveAttempt {
-        sandbox: entry.sandbox_id,
-        artifact: run.artifact_id,
-        tenancy: entry.record.tenancy.0,
-        attempt: 0,
-        operation: Some(run.operation.operation_id),
-        commit_not_after_ms: 0,
-        location: None,
-        copies: Vec::new(),
-        held_root: None,
-        manifest_digest: None,
-        handoff: run.handoff.as_deref().cloned(),
+    let Some(handoff) = run.handoff.as_deref() else {
+        return;
     };
     let failure = HandoffFailure {
         reason,
         outcome: HandoffOutcome::RunningOnSource,
     };
-    if let Err(error) = core.archives.fail_handoff(&attempt, failure) {
-        tracing::info!(sandbox = %entry.sandbox_id, %error, "a handoff's failure was not told");
-    }
+    let migration = OperationId::from_uuid(handoff.migration);
+    crate::entry::failures::owe_handoff(core, migration, entry.sandbox_id, failure);
 }
 
 impl<D: Driver + 'static> Engine<D> {

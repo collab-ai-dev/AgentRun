@@ -38,6 +38,12 @@ fn settle(node: &FakeNode) {
     }
 }
 
+/// What the migrations were told, once what is due was sent.
+fn told(node: &FakeNode) -> Vec<(SandboxId, crate::HandoffFailure)> {
+    node.engine().report_failures();
+    node.archives.handoff_failures.lock().clone()
+}
+
 fn state(node: &FakeNode, id: SandboxId) -> NodeState {
     node.engine().get(id).unwrap().state()
 }
@@ -125,7 +131,7 @@ fn a_refused_commit_is_never_a_rollback_alone() {
         "with the network it had"
     );
     assert!(engine.handoff_of(&id).unwrap().is_none());
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
     assert_eq!(node.archives.abandons.lock().len(), 2);
@@ -338,7 +344,7 @@ fn a_paused_handoff_that_does_not_commit_stays_paused() {
         .extend([Some(ArchiveAnswer::Superseded)]);
     settle(&node);
     assert_eq!(state(&node, id), NodeState::Paused);
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].1.outcome, HandoffOutcome::PausedOnSource);
     assert_eq!(told[0].1.reason, "aborted");
@@ -393,7 +399,7 @@ fn a_restart_ends_the_held_vm_and_a_rollback_restores_the_checkpoint() {
         "restored from its checkpoint"
     );
     assert_eq!(node.host.live_of(id).len(), 1);
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
 }
 
@@ -662,7 +668,7 @@ fn rounds_that_do_not_converge_abort_the_move_and_the_guest_runs_on() {
         0,
         "the guest never stopped"
     );
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].1.reason, "not_converging");
     assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
@@ -754,7 +760,7 @@ fn rounds_that_cannot_go_back_refuse_the_capture() {
         .unwrap_err();
     assert_eq!(state(&node, id), NodeState::Running);
     assert_eq!(calls(&node, "checkpoint_held"), 0);
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
 }
 
@@ -788,7 +794,7 @@ fn a_crash_in_a_round_ends_the_delivery_and_recovery_runs_the_guest_on() {
     assert_eq!(state(&node, id), NodeState::Running);
     assert_eq!(node.host.live_of(id).len(), 1);
     assert_eq!(calls(&node, "checkpoint_held"), 0);
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
 }
@@ -1185,7 +1191,7 @@ fn a_guest_over_a_closure_the_node_cannot_send_refuses_the_move_before_the_stop(
     );
     assert_eq!(calls(&node, "take_round"), 0);
     assert!(!node.engine().holds_vm(&id), "no stop holds a VM");
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].1.reason, "source_failed");
     assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
@@ -1212,7 +1218,7 @@ fn a_handoff_whose_publication_cannot_start_rolls_back_at_once() {
     serve_unheld(&node, row.record.snapshot.as_ref().unwrap().artifact_id);
     engine.handoff_pause(id, mutation(), record(false)).unwrap();
     settle(&node);
-    let told = node.archives.handoff_failures.lock().clone();
+    let told = told(&node);
     assert_eq!(told.len(), 1, "the migration hears of it");
     assert_eq!(told[0].1.reason, "source_failed");
     assert_eq!(told[0].1.outcome, HandoffOutcome::PausedOnSource);

@@ -79,8 +79,27 @@ unarchive a checkpoint the store committed. An attempt carries a fixed `commit_n
 
 | Owner | Who it is | An attempt that cannot commit (`abandoned`, an abandon answering `abandoned` after `expired`, a lost commit or a refusal) |
 |---|---|---|
-| An operation | An archived pause the API answered `202`, observed through its operation | Ends the archive: the sandbox stays a local pause, and the node tells the operation why with a best-effort `POST /internal/v1/archives:fail` naming `publication_failed`, `expired`, `resumed`, `not_converging` or `target_failed`. The store takes the word only of the node that holds the sandbox (of either side for a migration): the check and the end are one transaction, any other node is answered `403`, and an operation that has ended is answered as it ended. An operation nobody tells ends at its own deadline |
+| An operation | An archived pause the API answered `202`, observed through its operation | Ends the archive: the sandbox stays a local pause, and the node tells the operation why ([below](#the-word-of-a-failed-commit)). The store takes the word only of the node that holds the sandbox (of either side for a migration): the check and the end are one transaction, any other node is answered `403`, and an operation that has ended is answered as it ended |
 | The node | The node's own archive after the tenant's archive delay; nobody observes it | Arms a fresh attempt, so the checkpoint never stays on the node for good |
+
+### The word of a failed commit
+
+An archived pause and a migration wait for a commit. Where none comes, the node owes the cell the word, a
+`POST /internal/v1/archives:fail` naming `publication_failed`, `expired`, `resumed`, `sandbox_ended`, `not_converging` or
+`target_failed`. The write that ends the archive's row records it (`failure_reports`,
+[node/store.md](../node/store.md)), so a restart forgets none. The archives' loop sends it at once, on a thread of its own and
+under no sandbox's lock: a resume that overtakes an archive does not wait for the cell.
+
+| The cell | The node |
+|---|---|
+| Answers `204`, or `400`, `404` or `409` | Is done: the operation ended, now or before, or nothing waits for the word |
+| Answers another refusal: a node that started again is not admitted yet, or the sandbox left it | Sends it again after 60 s; the operation's own end settles it |
+| Does not answer, or answers `5xx` | Sends it again after 10 s, and every other one with it |
+
+A word that arrives twice changes nothing. A handoff's also says where the sandbox is
+([lifecycle/migration.md](migration.md)), which is known only once it is rolled back: its row waits 120 s for that, and where the
+process ended in between, the sandbox's own row answers (test
+`a_failure_is_told_until_the_cell_has_taken_it_and_a_restart_forgets_none`).
 
 An expired attempt that is still publishing has its publication cancelled. A publication that does not
 start for a reason that may pass (a layer the node must fetch first, a store that is busy) is started again

@@ -136,6 +136,58 @@ async fn a_move_its_source_rolled_back_gives_the_target_its_room_back() {
     holds(target, 0).await;
 }
 
+/// The source tells the end of its handoff until it hears that the store has it: one the store did
+/// not write is no `204`.
+#[tokio::test]
+async fn the_end_of_a_move_that_the_store_did_not_write_is_not_taken() {
+    let (cell, sandbox) = cell().await;
+    let source = &cell.nodes[0];
+    let started = migrate(&cell, &sandbox, "one", None).await;
+    holds(&cell.nodes[1], 1).await;
+    let way = Faulty::new(&cell);
+    let text = config_text(cell.dir.path(), MIGRATION);
+    let replica = cell.replica_of(&way, &text).await;
+    let report = async |replica: &Arc<ApiServer>| {
+        let body = json!({
+            "operation_id": started["migration_id"],
+            "sandbox_id": sandbox.to_string(),
+            "failure": "expired",
+            "outcome": "running_on_source",
+            "message": "m",
+        });
+        let (path, token) = ("/internal/v1/archives:fail", Some(&*source.identity_token));
+        call_at(
+            &replica.router(),
+            Method::POST,
+            path,
+            token,
+            Some(body),
+            &[],
+        )
+        .await
+    };
+    let status = async || status_of(&cell, &started).await["status"].clone();
+    for (fault, written) in [(Fault::Unreached, false), (Fault::AnswerLost, true)] {
+        // The operation is read, and then its end is written.
+        way.arm(1, fault);
+        let lost = report(&replica).await;
+        let calls = way.take();
+        assert!(calls[1].contains("migration-failure"), "{calls:?}");
+        assert_eq!(
+            lost.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            lost.body
+        );
+        assert_eq!(lost.body["retryable"], true, "{}", lost.body);
+        assert_eq!(status().await == "failed", written, "{fault:?}");
+    }
+    let ended = status_of(&cell, &started).await;
+    let taken = report(&cell.server).await;
+    assert_eq!(taken.status, StatusCode::NO_CONTENT, "{}", taken.body);
+    assert_eq!(status_of(&cell, &started).await, ended, "told twice");
+}
+
 #[tokio::test]
 async fn an_aborted_move_gives_the_target_its_room_back() {
     let (cell, sandbox) = cell().await;

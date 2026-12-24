@@ -258,7 +258,8 @@ A rollback cancels the publication and reclaims what the handoff linked for the 
 held VM runs again. The rollback gives the sandbox the deadline it had running, and does not start
 a sandbox whose deadline passed while it was stopped.
 
-**The outcome a rollback reports** (`archives:fail`'s `outcome`): `running_on_source` where the guest runs again; `ended` where
+**The outcome a rollback reports** (`archives:fail`'s `outcome`, sent until the cell has taken it,
+[archive.md](archive.md#the-word-of-a-failed-commit)): `running_on_source` where the guest runs again; `ended` where
 the row cannot run again; `paused_on_source` for any other start failure (the sandbox stays paused with its checkpoint) and for a
 paused handoff that fails, which stopped nothing. Running a held VM again goes in this order:
 

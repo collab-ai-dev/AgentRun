@@ -20,6 +20,7 @@ pub(crate) mod ended;
 pub(crate) mod environment;
 pub(crate) mod epoch;
 mod exports;
+pub(crate) mod failures;
 pub(crate) mod flat_build;
 pub(crate) mod fork;
 pub(crate) mod handoff;

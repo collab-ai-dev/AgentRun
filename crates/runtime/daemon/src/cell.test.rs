@@ -3,10 +3,10 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use agentrun_identity::{ArtifactId, SandboxId, TenantId, Uuid};
+use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::PolicyReadSource;
-use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt, ArchiveAuthority};
+use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, FailedCommit};
 use agentrun_vmm_simulated::SimBackend;
 use axum::Json;
 use axum::routing::post;
@@ -130,8 +130,61 @@ fn an_abandon_reaches_the_cell_with_the_node_s_token_and_names_its_attempt() {
     );
     // A commit before the node's interfaces exist is no answer; nor is a refusal of the cell.
     assert!(archives.commit(&attempt()).is_err());
-    // The node's own archive has no operation to tell why it failed.
-    assert!(archives.fail(&attempt(), "lost").is_ok());
+}
+
+#[test]
+fn the_word_of_a_failed_commit_is_owed_until_the_cell_is_done_with_it() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let refusal = |code: &str| {
+        serde_json::json!({"code": code, "message": "no", "retryable": false, "request_id": Uuid::now_v7()}).to_string()
+    };
+    // What the cell answers, and whether the word is still owed after it: none where the node has
+    // no answer.
+    let cases = [
+        (204, String::new(), Some(true)),
+        (404, refusal("not_found"), Some(true)),
+        (409, refusal("lifecycle_conflict"), Some(true)),
+        (400, refusal("invalid_request"), Some(true)),
+        (403, refusal("forbidden"), Some(false)),
+        (429, refusal("capacity_unavailable"), Some(false)),
+        (409, refusal("node_registration_required"), None),
+        (503, "busy".to_owned(), None),
+        (500, String::new(), None),
+    ];
+    for (status, body, done) in cases {
+        let answer = (http::StatusCode::from_u16(status).unwrap(), body);
+        let address = runtime.block_on(async {
+            let router = axum::Router::new().route(
+                "/internal/v1/archives:fail",
+                post(move || async move { answer }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, router).await });
+            address
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let cell = format!("http://{address}");
+        let bound = Duration::from_secs(5);
+        let client = CellClient::new(&cell, "node-token".into(), None, bound).unwrap();
+        let archives: CellArchives<SimBackend> = CellArchives::new(
+            client,
+            AttemptNames::under(dir.path()),
+            Arc::new(OnceLock::new()),
+            runtime.handle().clone(),
+        );
+        let heard = archives.fail(&FailedCommit {
+            operation: OperationId::from_uuid(Uuid::now_v7()),
+            sandbox: attempt().sandbox,
+            reason: "publication_failed".to_owned(),
+            outcome: None,
+        });
+        assert_eq!(heard.ok(), done, "{status}");
+    }
 }
 
 #[test]

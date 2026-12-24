@@ -902,6 +902,19 @@ pub enum ArchiveAnswer {
     StaleCopies(Vec<agentrun_artifact_format::ObjectName>),
 }
 
+/// An archive or a handoff that did not commit, as the operation that waits for it is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedCommit {
+    /// The archived pause, or the migration.
+    pub operation: OperationId,
+    /// The sandbox.
+    pub sandbox: SandboxId,
+    /// Why it did not commit.
+    pub reason: String,
+    /// Where a handoff left the sandbox; none for an archive, whose sandbox stays where it is.
+    pub outcome: Option<crate::entry::HandoffOutcome>,
+}
+
 /// A run that ended at its node and may have an anchor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndedRun {
@@ -961,8 +974,10 @@ pub trait ArchiveAuthority: Send + Sync {
     fn commit(&self, attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError>;
     /// `archives:abandon`.
     fn abandon(&self, attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError>;
-    /// `archives:fail`, best effort: tells the archive's operation why it ended.
-    fn fail(&self, attempt: &ArchiveAttempt, reason: &str) -> Result<(), BoxError>;
+    /// `archives:fail`: tells the operation of an archive, or the migration of a handoff, that no
+    /// commit comes. Answers whether the cell is done with it: it has taken the word, or it
+    /// knows of nothing that waits for it.
+    fn fail(&self, failed: &FailedCommit) -> Result<bool, BoxError>;
     /// Whether a handoff's closure reaches its target over the peer transport alone: the node
     /// states a peer endpoint, which the target's hold imports from. Else the handoff's
     /// publication goes to the origin, which the target reads.
@@ -973,16 +988,6 @@ pub trait ArchiveAuthority: Send + Sync {
     fn handoff(&self, attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError> {
         let _ = attempt;
         Err(no_archives())
-    }
-    /// `archives:fail` of a handoff, best effort: tells the migration why the sandbox did not
-    /// move and where it is.
-    fn fail_handoff(
-        &self,
-        attempt: &ArchiveAttempt,
-        failure: crate::entry::HandoffFailure,
-    ) -> Result<(), BoxError> {
-        let _ = (attempt, failure);
-        Ok(())
     }
     /// `archives:handoff-round`: the cell asks the plan's target to fetch a round of a running
     /// handoff from this node. An error is a round the target did not take.
@@ -1032,8 +1037,8 @@ impl ArchiveAuthority for NoArchives {
         Err(no_archives())
     }
 
-    fn fail(&self, _attempt: &ArchiveAttempt, _reason: &str) -> Result<(), BoxError> {
-        Ok(())
+    fn fail(&self, _failed: &FailedCommit) -> Result<bool, BoxError> {
+        Ok(true)
     }
 }
 
