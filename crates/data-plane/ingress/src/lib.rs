@@ -33,6 +33,7 @@ mod crowd;
 mod descriptors;
 mod drain;
 mod error;
+mod headers;
 mod metrics;
 mod node_table;
 mod owner_client;

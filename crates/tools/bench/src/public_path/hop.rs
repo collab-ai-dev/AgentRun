@@ -2,7 +2,7 @@
 //! the public ingress and a node's owner ingress, each its production code on a runtime of its own,
 //! so that the processor time of each is counted alone. The client and the guest are on a third.
 //!
-//! - `request`: a 2 KiB request and a 1 KiB answer on kept client connections, by concurrency:
+//! - `request`: a 2 KiB request with a browser's headers and a 1 KiB answer on kept client connections, by concurrency:
 //!   microseconds to the whole answer, and the processor time of each hop for a request.
 //! - `up`, `down`: a WebSocket that moves bulk data one way, by the number of tunnels: MiB/s
 //!   together, and the processor time of each hop for a GiB.
@@ -38,6 +38,36 @@ mod record;
 const MIB: usize = 1 << 20;
 const REQUEST_BYTES: usize = 2 * 1024;
 const ANSWER_BYTES: usize = 1024;
+/// What a browser sends beside its request.
+const BROWSER_HEADERS: [(&str, &str); 18] = [
+    ("connection", "keep-alive"),
+    (
+        "sec-ch-ua",
+        "\"Chromium\";v=\"140\", \"Not=A?Brand\";v=\"24\"",
+    ),
+    ("sec-ch-ua-mobile", "?0"),
+    ("sec-ch-ua-platform", "\"macOS\""),
+    (
+        "user-agent",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+    ),
+    ("content-type", "application/json"),
+    ("accept", "application/json, text/plain, */*"),
+    ("origin", "https://app.example.com"),
+    ("referer", "https://app.example.com/projects/1/files"),
+    ("sec-fetch-site", "same-origin"),
+    ("sec-fetch-mode", "cors"),
+    ("sec-fetch-dest", "empty"),
+    ("accept-encoding", "gzip, deflate, br, zstd"),
+    ("accept-language", "en-US,en;q=0.9"),
+    ("cache-control", "no-cache"),
+    ("pragma", "no-cache"),
+    ("priority", "u=1, i"),
+    (
+        "cookie",
+        "theme=dark; session=0123456789abcdef0123456789abcdef",
+    ),
+];
 /// What a client writes to a tunnel at once.
 const CHUNK_BYTES: usize = 8 * 1024;
 
@@ -275,11 +305,14 @@ async fn requests(address: std::net::SocketAddr, requests: usize) -> Result<Vec<
     let body = Bytes::from(vec![b'b'; REQUEST_BYTES]);
     let mut took = Vec::with_capacity(requests);
     for _ in 0..requests {
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method("POST")
             .uri(&path)
-            .header("host", "app")
-            .body(Full::new(body.clone()))?;
+            .header("host", "app");
+        for (name, value) in BROWSER_HEADERS {
+            request = request.header(name, value);
+        }
+        let request = request.body(Full::new(body.clone()))?;
         let started = Instant::now();
         sender.ready().await?;
         let answer = sender.send_request(request).await?;

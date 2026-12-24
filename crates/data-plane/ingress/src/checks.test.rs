@@ -197,18 +197,3 @@ fn an_upgrade_to_another_protocol_is_a_plain_request() {
     let shape = check(&parts(Method::GET, &no_protocol)).unwrap();
     assert_eq!(shape.upgrade, None);
 }
-
-#[test]
-fn connection_tokens_are_read_from_every_header() {
-    let p = parts(
-        Method::GET,
-        &[
-            ("connection", "Keep-Alive , X-Foo"),
-            ("connection", "upgrade"),
-        ],
-    );
-    assert_eq!(
-        connection_tokens(&p.headers),
-        vec!["keep-alive", "x-foo", "upgrade"]
-    );
-}

@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 
 use agentrun_identity::RequestId;
 use agentrun_relay::{
-    CopyEnd, Direction, NOT_HERE_HEADER, NOT_SWITCHED_HEADER, ORIGIN_CLAIMS, Silence, StallBody,
-    StallBounds, StallTable, StallWatch, Unanswered, await_head, copy_both,
+    CopyEnd, Direction, NOT_HERE_HEADER, NOT_SWITCHED_HEADER, Silence, StallBody, StallBounds,
+    StallTable, StallWatch, Unanswered, await_head, copy_both,
 };
 use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
 use agentrun_ticket::{
@@ -38,10 +38,10 @@ use agentrun_ticket::{
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::header::{
-    CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, COOKIE, HOST, LOCATION, REFERRER_POLICY,
+    CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, HOST, LOCATION, REFERRER_POLICY,
     SEC_WEBSOCKET_ACCEPT, SET_COOKIE, UPGRADE,
 };
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Empty};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
@@ -52,11 +52,12 @@ use snafu::ResultExt;
 
 use crate::admission::{Admission, AdmissionBounds, RelayPermit};
 use crate::body::{BodySlot, client_body};
-use crate::checks::{self, connection_tokens};
+use crate::checks;
 use crate::connection::{ClientConnection, Open, OpenBody};
 use crate::crowd::{ClientBounds, Clients};
 use crate::drain::{Drain, Phase};
 use crate::error::{ConnectionLimitSnafu, RequestError, SdkPortSnafu, TicketSnafu};
+use crate::headers::{strip_client, strip_hop_by_hop};
 use crate::metrics::{
     AnswerCode, CutSide, EVENTS, ForwardOutcome, IngressEvent, METRICS, REQUESTS, RequestPhase,
     count_cut,
@@ -65,29 +66,11 @@ use crate::owner_client::{OwnerClients, Sent};
 use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLookup};
 use crate::reload::Live;
 use crate::request_log::{RequestLine, RequestLog};
-use crate::route::{
-    self, ACCESS_TOKEN_HEADER, Domains, IngressOrigin, Redirect, Route, SDK_DAEMON_PORT, host_name,
-};
+use crate::route::{self, Domains, IngressOrigin, Redirect, Route, SDK_DAEMON_PORT, host_name};
 use crate::streams::OwnerStream;
 
 /// The header that carries the verified ticket to the owner.
 pub const CAPABILITY_HEADER: &str = "x-agentrun-capability";
-
-/// The prefix of the headers only the ingress and owners write.
-const INTERNAL_PREFIX: &str = "x-agentrun-";
-
-/// Hop-by-hop headers: never forwarded either way.
-const HOP_BY_HOP: [&str; 9] = [
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-];
 
 /// The silence that stands for none: longer than a process lives.
 const NO_SILENCE: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
@@ -272,18 +255,6 @@ struct Forward {
     slot: Arc<BodySlot>,
     client: Arc<ClientConnection>,
     open: Open,
-}
-
-/// Removes the hop-by-hop headers and every header `Connection` names.
-pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
-    for token in connection_tokens(headers) {
-        if let Ok(name) = HeaderName::from_bytes(token.as_bytes()) {
-            headers.remove(name);
-        }
-    }
-    for name in HOP_BY_HOP {
-        headers.remove(name);
-    }
 }
 
 /// Sends a browser to another URL. No cache keeps the answer: it names a ticket.
@@ -545,7 +516,8 @@ impl<C: ControlPlane> PublicIngress<C> {
         };
         let headers = self.forward_headers(
             &live.forwarding,
-            &parts,
+            std::mem::take(&mut parts.headers),
+            &parts.method,
             &route,
             &shape.host,
             upgrade,
@@ -583,7 +555,8 @@ impl<C: ControlPlane> PublicIngress<C> {
     fn forward_headers(
         &self,
         forwarding: &ForwardingKey,
-        parts: &http::request::Parts,
+        mut headers: HeaderMap,
+        method: &Method,
         route: &Route,
         host: &str,
         upgrade: bool,
@@ -592,30 +565,14 @@ impl<C: ControlPlane> PublicIngress<C> {
         now: i64,
         request_id: RequestId,
     ) -> Result<HeaderMap, RequestError> {
-        let mut headers = parts.headers.clone();
-        strip_hop_by_hop(&mut headers);
-        headers.remove(COOKIE);
-        if route.origin == IngressOrigin::Sdk {
-            headers.remove(ACCESS_TOKEN_HEADER);
-        }
-        for name in ORIGIN_CLAIMS {
-            headers.remove(name);
-        }
-        let internal: Vec<HeaderName> = headers
-            .keys()
-            .filter(|name| name.as_str().starts_with(INTERNAL_PREFIX))
-            .cloned()
-            .collect();
-        for name in internal {
-            headers.remove(name);
-        }
+        strip_client(&mut headers, route.origin);
         let metadata = ForwardedMetadata {
             at: now,
             client,
             scheme: self.settings.scheme,
             sandbox_id: &route.sandbox_text,
             port: route.port,
-            method: parts.method.as_str(),
+            method: method.as_str(),
             path: &route.guest_path,
             host,
             ticket: token,
@@ -651,9 +608,9 @@ impl<C: ControlPlane> PublicIngress<C> {
             forward.route.sandbox_text, forward.route.port, forward.route.guest_path
         );
         let mut request = Request::new(forward.slot.lend());
-        *request.uri_mut() = uri
-            .parse()
+        *request.uri_mut() = Uri::try_from(uri)
             .map_err(|_| RequestError::malformed("the path cannot be forwarded"))?;
+        // Another owner may have to follow this one.
         *request.headers_mut() = forward.headers.clone();
         *request.method_mut() = forward.method.clone();
         if OwnerClients::is_tls(origin) {
@@ -912,7 +869,3 @@ impl<C: ControlPlane> PublicIngress<C> {
         ))
     }
 }
-
-#[cfg(test)]
-#[path = "proxy.test.rs"]
-mod tests;

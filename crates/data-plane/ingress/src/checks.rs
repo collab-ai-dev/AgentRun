@@ -4,12 +4,13 @@
 
 use agentrun_tls::{HEAD_BYTES, HEAD_HEADERS, header_bytes};
 use http::header::{
-    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, HOST, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION,
+    AUTHORIZATION, CONTENT_LENGTH, HOST, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION,
     TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, Method, Version, request};
 
 use crate::error::RequestError;
+use crate::headers::connection_tokens;
 
 /// What the checks found of a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,18 +23,6 @@ pub struct Shape {
 
 fn malformed(reason: &'static str) -> RequestError {
     RequestError::malformed(reason)
-}
-
-/// The tokens of every `Connection` header, lower case.
-pub fn connection_tokens(headers: &HeaderMap) -> Vec<String> {
-    headers
-        .get_all(CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(|t| t.trim().to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect()
 }
 
 fn head_bytes(parts: &request::Parts) -> usize {
