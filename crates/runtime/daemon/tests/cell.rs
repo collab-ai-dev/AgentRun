@@ -228,6 +228,11 @@ fn a_managed_node_registers_through_a_tag_conflict_and_a_taken_tag_and_adopts_th
                 .unwrap()
                 .contains(&serde_json::json!("backend.simulated"))
         );
+        let guests: Vec<&str> = (body["capabilities"].as_array().unwrap().iter())
+            .filter_map(|name| name.as_str()?.strip_prefix("guest."))
+            .collect();
+        let architecture = std::env::consts::ARCH;
+        assert_eq!(guests, ["linux", &format!("linux.{architecture}")]);
         assert!(
             !body["catalog"]["descriptors"]
                 .as_array()

@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_domain::NodeCapability;
 use agentrun_identity::{NodeId, NodeTag};
 use agentrun_internal_api::models::NodeRecord;
 use agentrun_internal_api::path::InternalPath;
@@ -86,6 +87,8 @@ pub struct NodeEntry {
     pub cpu_templates: Vec<String>,
     /// The memory it sells, in bytes.
     pub memory_bytes: u64,
+    /// Whether it takes the disk of a guest that runs on, apart from its memory.
+    pub captures_disks: bool,
 }
 
 /// A node's peer endpoint as its registration stated it.
@@ -130,6 +133,9 @@ impl NodeEntry {
                 )
                 .collect(),
             memory_bytes: record.allocatable.get("memory").copied().unwrap_or(0),
+            captures_disks: record
+                .capabilities
+                .contains(&NodeCapability::DiskCapture.to_string()),
         })
     }
 

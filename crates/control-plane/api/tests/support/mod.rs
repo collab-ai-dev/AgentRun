@@ -168,7 +168,7 @@ impl FakeNode {
             "beat_interval_secs": 5,
             "sent_at": 0,
             "catalog": {"revision": 1, "descriptors": []},
-            "capabilities": [],
+            "capabilities": ["backend.simulated", "capture.disk", "guest.linux", "guest.linux.x86_64"],
             "allocatable": {},
             "network": {
                 "egress_connect_v4": true, "egress_connect_v6": false, "nat64": false,
@@ -1038,7 +1038,9 @@ pub fn stated(node: &FakeNode, disk_mib: u64) -> Arc<NodeSnapshot> {
             node.key(),
             NodeTag::parse(&node.tag).unwrap(),
             Arc::new(NodeTraits {
-                capabilities: vec!["backend.simulated".to_owned()],
+                capabilities: ["backend.simulated", "guest.linux", "guest.linux.x86_64"]
+                    .map(str::to_owned)
+                    .to_vec(),
                 cpu_templates: vec!["t2".to_owned()],
                 restore_formats: ["firecracker", "simulated"]
                     .map(|family| RestoreFormat {
@@ -1241,7 +1243,7 @@ control_token_file = "/s/nodeb-control"
 }
 
 /// Stages the tools release `r1`, as the admin worker does: an image that runs SDK daemon 0.4.0,
-/// and a plain one.
+/// a plain one, and the agent's disk of a macOS guest.
 pub async fn stage_tools(store: &Router) {
     let body = json!({"images": [{
         "system": "linux", "architecture": "x86_64", "flavor": "envd", "digest": TOOLS_DIGEST,
@@ -1250,6 +1252,10 @@ pub async fn stage_tools(store: &Router) {
         "system": "linux", "architecture": "x86_64", "flavor": "plain",
         "digest": format!("sha256:{}", "e".repeat(64)),
         "size_bytes": 1, "format": "tools-erofs", "agent_wire": "1.2"
+    }, {
+        "system": "macos", "architecture": "x86_64", "flavor": "agent",
+        "digest": format!("sha256:{}", "f".repeat(64)),
+        "size_bytes": 1, "format": "agent-disk-fat32", "agent_wire": "1.2"
     }]});
     let request = Request::builder()
         .method(Method::PUT)

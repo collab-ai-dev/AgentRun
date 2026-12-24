@@ -1389,9 +1389,11 @@ mod restore {
                 .create(&fixture.caller, create(request))
                 .await;
             let placed = fixture.placer.placed.lock().pop().unwrap();
-            let asked = &placed.constraints.required_capabilities;
-            assert_eq!(asked[0], "backend.firecracker", "the version's own backend");
-            assert_eq!(asked[1..], needs);
+            let asked = placed.constraints.required_capabilities.iter();
+            let (reached, own): (Vec<&String>, Vec<&String>) =
+                asked.partition(|name| name.starts_with("egress_connect"));
+            assert_eq!(own, ["backend.firecracker", "guest.linux"], "the version's");
+            assert_eq!(reached, needs);
             // The node keeps them with the sandbox: its restores ask the same.
             let workload: internal::NodeWorkload =
                 serde_json::from_slice(&placed.workload).unwrap();

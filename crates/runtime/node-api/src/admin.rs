@@ -189,6 +189,7 @@ fn capabilities<D: Driver + 'static>(shared: &Shared<D>) -> Vec<&'static str> {
         (matrix.overlay_pmem, "overlay_pmem"),
         (matrix.restore_private_map, "restore_private_map"),
         (matrix.dirty_tracking, "dirty_tracking"),
+        (matrix.disk_capture, "disk_capture"),
         (matrix.restored_clock_continues, "restored_clock_continues"),
         (matrix.cpu_template_catalog, "cpu_template_catalog"),
         (matrix.process_pool, "process_pool"),

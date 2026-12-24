@@ -4,6 +4,7 @@
 //! serves and withdrawn while it is down, and an assembled root is always served), and when the
 //! node gains or loses an address family of its network.
 
+use agentrun_domain::NodeCapability;
 use agentrun_fact_wire::FACT_PLANE;
 use agentrun_fact_wire::convert::wire_resource_vector;
 use agentrun_fact_wire::limits;
@@ -33,16 +34,30 @@ pub(crate) struct Standing {
     pub(crate) reached: Vec<internal::NodeNetworkRequirement>,
 }
 
-/// The capabilities the node states: the settings', its backend's, the vCPU kind its restore
-/// format names (`virt.hardware`, `virt.pvm`) and what its network reaches, sorted, once each.
+/// The capabilities the node states: the settings', its backend's, the guests it boots (none
+/// where it has nothing to boot a registered template from), whether it cuts a disk alone, the
+/// vCPU kind its restore format names (`virt.hardware`, `virt.pvm`) and what its network reaches,
+/// sorted, once each.
 pub(crate) fn capabilities<D: Driver + 'static>(
     engine: &Engine<D>,
     settings: &NodeApiSettings,
     reached: &[internal::NodeNetworkRequirement],
 ) -> Vec<String> {
-    let backend = engine.driver().capabilities().backend.as_str();
+    let matrix = engine.driver().capabilities();
+    let mut stated = vec![NodeCapability::Backend(matrix.backend.as_str())];
+    if let Some(base) = &engine.settings().guest_base {
+        let system = base.runtime.os.as_str();
+        stated.push(NodeCapability::GuestSystem(system));
+        stated.push(NodeCapability::Guest(
+            system,
+            base.runtime.architecture.as_str(),
+        ));
+    }
+    if matrix.disk_capture {
+        stated.push(NodeCapability::DiskCapture);
+    }
     let mut capabilities = settings.capabilities.clone();
-    capabilities.push(format!("backend.{backend}"));
+    capabilities.extend(stated.iter().map(ToString::to_string));
     capabilities.extend(reached.iter().map(ToString::to_string));
     if let Some(virt) = engine.driver().restore_format_key().projected().virt() {
         capabilities.push(format!("virt.{}", virt.as_str()));

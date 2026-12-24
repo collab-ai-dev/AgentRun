@@ -265,6 +265,7 @@ fn entry(kind: Option<NodeKind>) -> NodeEntry {
         kind,
         cpu_templates: Vec::new(),
         memory_bytes: 64 << 30,
+        captures_disks: true,
     }
 }
 

@@ -340,6 +340,16 @@ fn only_shape(record: &internal::StoreTemplateRecord) -> Option<&internal::Templ
     }
 }
 
+/// Whether the version `record` boots firmware from a whole disk, and no kernel over layers.
+pub(crate) fn boots_firmware(record: &internal::StoreTemplateRecord) -> bool {
+    record.runtime.as_ref().is_some_and(|runtime| {
+        matches!(
+            runtime.boot,
+            internal::TemplateRuntimeBoot::TemplateFirmwareBoot(_)
+        )
+    })
+}
+
 impl CreateSettings {
     /// The vCPUs and the memory of a boot that names `vcpus` and `mem_mib`: the defaults where it
     /// names none, and for a version that boots at one shape that shape, with a refusal of any
@@ -2110,6 +2120,7 @@ fn boot_needs(record: &internal::StoreTemplateRecord) -> Result<Needs> {
             .as_ref()
             .and_then(|tools| targets::wire_major(&tools.image.agent_wire)),
         backend: Some(record.backend),
+        guest: Some(targets::guest_capability(record.runtime.as_ref())),
         ..Needs::default()
     })
 }

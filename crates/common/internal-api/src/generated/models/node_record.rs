@@ -26,6 +26,7 @@ pub struct NodeRecord {
     pub updated_at: i64,
     #[serde(rename = "catalog")]
     pub catalog: models::NodeResourceCatalog,
+    /// What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it.
     #[serde(rename = "capabilities")]
     pub capabilities: Vec<String>,
     #[serde(rename = "allocatable")]

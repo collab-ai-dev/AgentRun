@@ -1979,7 +1979,19 @@ impl ApiService {
                 "a sandbox with a toolkit mount or an export path publishes no template",
             ));
         }
+        if !node.captures_disks {
+            return Err(unsupported(
+                "the sandbox's node does not take the disk of a guest that runs on, which a template \
+                 is published from",
+            ));
+        }
         let source = self.source_version(caller, &record.template_ref).await?;
+        // A whole disk has no change over its layers to publish.
+        if crate::create::boots_firmware(&source) {
+            return Err(unsupported(
+                "a version whose root is a whole disk publishes no template from its sandboxes",
+            ));
+        }
         if source.origin != request.origin {
             return Err(unsupported(
                 "the origin does not hold the source version's objects",

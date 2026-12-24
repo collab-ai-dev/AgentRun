@@ -145,7 +145,7 @@ format it saves in and its current CPU template: a node that qualified a second 
 4. 
 
    The API server picks one live placeable node of the class that meets every constraint of a create that boots the version (its VMM
-backend, the origin, the agent's wire, the tenant's kind of node and roots) and has the room now, by every resource a create takes:
+backend, the guest system and architecture that its runtime names, the origin, the agent's wire, the tenant's kind of node and roots) and has the room now, by every resource a create takes:
 nearest the template's bytes, then most free memory. Where no node meets the constraints the request is refused with what they lack
 (`409`); where those that do have no room, `503`. The node is told the class and refuses the build where its own is another by then
 (it started again under another VMM or CPU template); the operation then fails with that answer.
@@ -244,6 +244,9 @@ states, for each checkpoint, its class, whether it is ready and how many live pl
 cell whether some ready checkpoint restores on a node of it. Both are asked of the constraints a restore of the checkpoint is placed by,
 so the read and the placement cannot disagree. They count the nodes the caller's creates may run on, are computed on each read and never
 stored, and are absent while the replica hears no node.
+
+A publication is refused before its operation (`unsupported_combination`) where the sandbox's node does not state `capture.disk`
+([contracts/fact-plane.md](../contracts/fact-plane.md#capabilities)), and where the sandbox booted a whole disk, which has no layers to publish a change over.
 
 What a node published is checked before the version is registered: every manifest parses, the root's has the digest that the node names, there
 is a copy of exactly the objects the manifests name, and the version is found by a copy of the root's disk chain document. Anything else ends

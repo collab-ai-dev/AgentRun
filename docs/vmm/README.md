@@ -125,6 +125,7 @@ a guest restored from an image reads first; it is advice.
 | vhost-user-fs | No | Yes for Linux | No |
 | Memory at restore | Private map; memory device when proved | Private map; memory device | None |
 | Free page reporting, dirty tracking | Yes, yes | Yes for Linux, yes | No |
+| A running guest's disk cut apart from its memory | Yes | No | Yes |
 | vCPU resize, memory grow and shrink | Yes, after their proofs | Yes for Linux, after their proofs | Yes |
 | Hotplug | No | Yes for Linux (`vm.add-fs`) | No |
 | Network | Inherited TAP queue (required) | TAP queue sent over the API socket; a restore takes it as its owner left it | Inherited TAP queue |

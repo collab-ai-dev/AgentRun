@@ -38,7 +38,6 @@ use agentrun_identity::{ExecutionId, OperationId, SandboxId};
 use agentrun_node_config::RemoteBlockSettings;
 use agentrun_node_store::{BodyCodec, OperationPhase, RootfsCutRow, WriterUse};
 use agentrun_vmm_driver::{Driver, RootCut};
-use agentrun_vmm_ir::Backend;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
@@ -572,10 +571,12 @@ impl<D: Driver + 'static> Engine<D> {
         }
         check_accepts(&entry, Command::Snapshot)?;
         crate::entry::check_run(&entry, mutation.run)?;
-        if core.driver.capabilities().backend == Backend::CloudHypervisor {
-            return Err(unsupported(
-                "a frozen cut of a Cloud Hypervisor guest's disk",
-            ));
+        let matrix = core.driver.capabilities();
+        if !matrix.disk_capture {
+            return Err(unsupported(format!(
+                "a frozen cut of a {} guest's disk",
+                matrix.backend
+            )));
         }
         let Some(execution) = entry.record.execution_id else {
             return Err(EngineError::invalid("a running row names no execution"));

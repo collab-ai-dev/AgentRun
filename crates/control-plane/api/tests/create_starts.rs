@@ -101,7 +101,10 @@ async fn a_boot_of_a_name_names_the_exact_version_and_what_its_node_must_present
     assert_eq!(registered["manifest_digest"], digest("manifest-1"));
 
     let needs = &request.constraints;
-    assert_eq!(needs.required_capabilities, ["backend.simulated"]);
+    assert_eq!(
+        needs.required_capabilities,
+        ["backend.simulated", "guest.linux.x86_64"]
+    );
     assert_eq!(needs.origin.as_deref(), Some("o1"));
     let preferred = needs.registered_template.as_ref().map(ToString::to_string);
     assert_eq!(preferred.as_deref(), Some(artifact.as_str()));
@@ -680,6 +683,56 @@ async fn an_accepted_publication_says_what_is_captured_and_until_when() {
         let release = &request["startup"]["tools"]["release"];
         assert_eq!(release, "r1", "{request}");
     }
+}
+
+/// The node would refuse it once the operation runs, and the owner would learn it there.
+#[tokio::test]
+async fn a_publication_that_its_node_cannot_take_writes_no_operation() {
+    let cell = Cell::new().await;
+    let source = register_template(&cell.store, cell.tenant(), "python", 1).await;
+    let id = cell.create().await;
+    let node = &cell.nodes[0];
+    let state = |change: &dyn Fn(&mut Value)| {
+        let mut body = node.registration();
+        change(&mut body);
+        let register = "/internal/v1/nodes/register";
+        async {
+            let made = cell
+                .call(
+                    Method::POST,
+                    register,
+                    Some(&node.identity_token),
+                    Some(body),
+                )
+                .await;
+            assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+            cell.server.refresh_nodes().await.unwrap();
+        }
+    };
+    let publish = async || {
+        let body = json!({"name": "mine", "origin": "o1"});
+        let path = format!("/v1/sandboxes/{id}:template");
+        cell.call_with(
+            Method::POST,
+            &path,
+            Some(TENANT_TOKEN),
+            Some(body),
+            &key("p-1"),
+        )
+        .await
+    };
+    if let Some(record) = node.records.lock().get_mut(&id.to_string()) {
+        record.template_ref = source;
+    }
+    state(&|body| body["capabilities"] = json!(["backend.simulated", "guest.linux"])).await;
+    let refused = publish().await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(refused.body["code"], "unsupported_combination");
+    // The key made nothing: it takes a request that can be served.
+    state(&|_| {}).await;
+    let accepted = publish().await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+    assert_ne!(accepted.header("idempotency-replayed"), Some("true"));
 }
 
 #[tokio::test]

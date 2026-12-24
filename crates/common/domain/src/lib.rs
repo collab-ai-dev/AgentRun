@@ -17,6 +17,7 @@ mod idempotency;
 mod limits;
 mod mount;
 mod network;
+mod node_capability;
 mod placement;
 mod shape;
 mod template;
@@ -48,6 +49,7 @@ pub use network::{
     ADAPTER_PROFILE_VERSION, DNS_SERVERS_MAX, GuestNetworkShape, check_dns_servers,
     parse_egress_mode,
 };
+pub use node_capability::NodeCapability;
 pub use placement::{BUSY_RETRY_AFTER_MS, NODE_BEAT, TicketBounds};
 pub use shape::{
     BootShape, MEMORY_STEP_MIB, MemResize, MemResizeMode, RESIZABLE_VCPUS_MAX, Size, VcpusResize,

@@ -26,7 +26,7 @@ before it sends any fact; past its stream limit it refuses `resource_exhausted` 
 
 | Direction | Message | Meaning |
 |---|---|---|
-| Node → consumer | `inventory` | Catalog, allocatable, capabilities (including `virt.*`), CPU templates, origins, restore formats, the memory backends and root realizations served now and those withdrawn while the remote process is down, the agent wires it restores, live mount providers and their limits, the peer endpoint key |
+| Node → consumer | `inventory` | Catalog, allocatable, [capabilities](#capabilities), CPU templates, origins, restore formats, the memory backends and root realizations served now and those withdrawn while the remote process is down, the agent wires it restores, live mount providers and their limits, the peer endpoint key |
 | Node → consumer | `state` | A state report: full, or the changes since the last one on the stream |
 | Node → consumer | `roster` | A roster delta or reset |
 | Node → consumer | `compressed` | One of the three above, deflated |
@@ -36,6 +36,21 @@ before it sends any fact; past its stream limit it refuses `resource_exhausted` 
 
 `sequence` rises strictly on each stream; a frame that does not advance it is refused. Dictionary additions ride in the report or delta that first
 uses them.
+
+## Capabilities
+
+What a node can do beside what the other fields of its inventory say, by name. The registration carries the same list. A sender that needs one
+asks no node that does not state it, and its refusal names what is missing.
+
+| Name | The node | Asked by |
+|---|---|---|
+| `backend.<vmm>` | Runs this VMM (`firecracker`, `cloud-hypervisor`, `simulated`) | A boot of a registered template, a startup build |
+| `guest.<system>`, `guest.<system>.<architecture>` | Boots guests of this system (`linux`, `android`, `windows`, `macos`) and architecture. A node boots one, that of its guest base | The same. A template whose root names no runtime is a Linux guest, and asks for `guest.linux` alone |
+| `capture.disk` | Takes the disk of a guest that runs on, apart from its memory ([node/disks/chains.md](../node/disks/chains.md#frozen-cuts)) | A publication of a template from a sandbox: the sandbox's own node states it, or no operation is written |
+| `virt.hardware`, `virt.pvm` | Is of this kind | Every start, by the tenant's policy or the memory it restores |
+| `egress_connect_v4` and the other network requirements | Reaches this on its network | A sandbox whose effective network needs it |
+
+A restore asks for no guest: the restore format and the CPU template say which nodes read its memory.
 
 ## State report sections
 

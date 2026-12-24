@@ -35,6 +35,7 @@ fn entry_of(n: u16, incarnation: u8) -> Arc<NodeEntry> {
         cpu_templates: Vec::new(),
         kind: None,
         memory_bytes: 0,
+        captures_disks: true,
     })
 }
 

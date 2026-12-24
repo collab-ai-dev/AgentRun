@@ -72,7 +72,7 @@ message NodeInventory {
   uint64 inventory_revision = 6;
   ResourceCatalog catalog = 7;
   ResourceVector allocatable = 8;
-  repeated string capabilities = 9;         // e.g. "virt.hardware", "virt.pvm", "backend.firecracker"
+  repeated string capabilities = 9;         // "virt.<kind>", "backend.<vmm>", "guest.<system>", "guest.<system>.<architecture>", "capture.disk", and network requirements
   uint32 beat_interval_secs = 10;
   NodeCpu cpu = 11;
   repeated RestoreFormat restore_formats = 12;

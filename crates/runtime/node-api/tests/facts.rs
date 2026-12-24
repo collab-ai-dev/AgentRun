@@ -156,6 +156,10 @@ async fn a_stream_opens_with_the_inventory_a_full_report_and_a_roster_reset() {
             .capabilities
             .contains(&"virt.hardware".to_owned())
     );
+    // The simulated backend cuts a disk; this node has nothing to boot a registered template from.
+    let stated = &inventory.traits.capabilities;
+    assert!(stated.contains(&"capture.disk".to_owned()), "{stated:?}");
+    assert!(!stated.iter().any(|name| name.starts_with("guest.")));
     assert_eq!(inventory.traits.root_realizations, ["assembled"]);
     let FactEvent::State(changes) = stream.next().await else {
         panic!("then a full report");

@@ -7,7 +7,7 @@ mod support;
 
 use std::sync::Arc;
 
-use agentrun_scheduling::{MEMORY, NodeSnapshot, NodeTraits, ResourceVector};
+use agentrun_scheduling::{DISK, MEMORY, NodeSnapshot, NodeTraits, ResourceVector, SANDBOX, VCPU};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use support::life::Calls;
@@ -94,6 +94,51 @@ async fn a_class_with_no_live_node_is_a_conflict_and_leaves_no_operation() {
     // The key made nothing: it takes a request that can be served.
     let accepted = build(&cell, json!({"node_class": class("t2")}), "c-1").await;
     assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+}
+
+/// A node of the version's guests is not always the one with the most room.
+#[tokio::test]
+async fn a_build_goes_only_to_a_node_that_boots_the_guest_at_its_one_shape() {
+    let cell = Cell::new().await;
+    let runtime = json!({"runtime": {
+        "platform": {"os": "macos", "architecture": "x86_64"},
+        "boot": {
+            "kind": "uefi", "firmware_state": "volatile",
+            "firmware": {"sha256": "a".repeat(64), "size_bytes": 4_194_304},
+            "disk": {"logical_sector_bytes": 512, "physical_sector_bytes": 4_096},
+            "vm_shape": {"vcpus": 4, "memory_mib": 8_192}
+        }
+    }});
+    register_template_of(&cell.store, cell.tenant(), "python", 1, runtime).await;
+    let guest = "guest.macos.x86_64";
+    restate(&cell, 1, |fact, traits| {
+        fact.free = ResourceVector::of(&[
+            (SANDBOX, 9),
+            (VCPU, 9_000),
+            (MEMORY, 9 << 30),
+            (DISK, 9 << 40),
+        ])
+        .unwrap();
+        traits
+            .capabilities
+            .extend(["guest.macos", guest].map(str::to_owned));
+        traits.capabilities.sort();
+    });
+    let accepted = build(&cell, json!({}), "g-1").await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+    let (node, request) = plan(&cell, &accepted).await;
+    assert_eq!(node, "nodeb");
+    assert_eq!(request["resources"]["vcpus"], 4);
+    assert_eq!(request["resources"]["mem_mib"], 8_192);
+
+    let other = build(&cell, json!({"vcpus": 2}), "g-2").await;
+    assert_eq!(other.status, StatusCode::BAD_REQUEST, "{}", other.body);
+    // Without that node nobody boots it, however long the owner waits.
+    restate(&cell, 1, |fact, _| fact.placeable = false);
+    let refused = build(&cell, json!({}), "g-2").await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    let message = refused.body["message"].as_str().unwrap();
+    assert!(message.contains(guest), "{message}");
 }
 
 #[tokio::test]

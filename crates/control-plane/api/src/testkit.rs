@@ -554,6 +554,7 @@ pub(crate) fn node(
         cpu_templates: templates.iter().map(|t| (*t).to_owned()).collect(),
         kind: None,
         memory_bytes: memory_mib * MIB,
+        captures_disks: true,
     }
 }
 
@@ -638,7 +639,9 @@ pub(crate) fn facts(
 ) -> Arc<NodeSnapshot> {
     let traits = NodeTraits {
         kind: node.kind,
-        capabilities: vec!["backend.firecracker".to_owned()],
+        capabilities: ["backend.firecracker", "guest.linux", "guest.linux.x86_64"]
+            .map(str::to_owned)
+            .to_vec(),
         cpu_templates: node.cpu_templates.clone(),
         restore_formats: node
             .restore_format

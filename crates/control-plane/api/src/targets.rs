@@ -10,9 +10,11 @@ use std::sync::Arc;
 
 use agentrun_cp_placement::nodes::NodeList;
 use agentrun_cp_placement::planner::{Start, StartAnswer};
+use agentrun_domain::NodeCapability;
 use agentrun_error::PublicCode;
 use agentrun_identity::{ArtifactId, InstanceId, OperationId};
 use agentrun_internal_api::models as internal;
+use agentrun_internal_api::models::template_platform;
 use agentrun_scheduling::{
     DISK, MEMORY, MountDemand, NATIVE_NETWORK_SLOTS, NodeKey, NodeKind, NodeSnapshot,
     PlacementConstraints, ResourceVector, RestoreFormat, SANDBOX, Unmet, VCPU, VirtRequirement,
@@ -189,6 +191,9 @@ pub struct Needs {
     /// The VMM a boot's template was made for, whose kernel it carries; a restore's is its
     /// memory's.
     pub backend: Option<internal::NodeBackend>,
+    /// The guest it boots, by the capability of a node that boots it; none for a restore, whose
+    /// guest is its memory's.
+    pub guest: Option<String>,
     /// What its mounts ask of each live-mount provider.
     pub mounts: Vec<MountDemand>,
     /// What its network needs of a node.
@@ -227,6 +232,7 @@ impl Needs {
         Ok(PlacementConstraints {
             // All else that a node may lack has a constraint of its own below.
             required_capabilities: (self.backend.map(backend_capability).into_iter())
+                .chain(self.guest)
                 .chain(self.network)
                 .collect(),
             pinned_node: None,
@@ -283,6 +289,7 @@ impl Restore<'_> {
             origin: None,
             agent_wire_major: None,
             backend: None,
+            guest: None,
             mounts: mount_demands(self.mounts),
             network: named(self.network),
             memory: self.memory,
@@ -333,7 +340,28 @@ fn backend_capability(backend: internal::NodeBackend) -> String {
         internal::NodeBackend::CloudHv => "cloud-hypervisor",
         internal::NodeBackend::Simulated => "simulated",
     };
-    format!("backend.{vmm}")
+    NodeCapability::Backend(vmm).to_string()
+}
+
+/// The capability of a node that boots the guests of a template of `runtime`. A template that
+/// names none has Linux guests, and does not say of which architecture.
+pub fn guest_capability(runtime: Option<&internal::TemplateRuntime>) -> String {
+    match runtime {
+        None => NodeCapability::GuestSystem("linux").to_string(),
+        Some(runtime) => {
+            let system = match runtime.platform.os {
+                template_platform::Os::Linux => "linux",
+                template_platform::Os::Android => "android",
+                template_platform::Os::Windows => "windows",
+                template_platform::Os::Macos => "macos",
+            };
+            let architecture = match runtime.platform.architecture {
+                template_platform::Architecture::X8664 => "x86_64",
+                template_platform::Architecture::Aarch64 => "aarch64",
+            };
+            NodeCapability::Guest(system, architecture).to_string()
+        }
+    }
 }
 
 fn other_kind(virt: VirtRequirement, kind: NodeKind) -> ApiError {

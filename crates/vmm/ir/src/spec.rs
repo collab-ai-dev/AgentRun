@@ -356,6 +356,16 @@ pub enum GuestArch {
     Aarch64,
 }
 
+impl GuestArch {
+    /// The architecture's text.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            GuestArch::X86_64 => "x86_64",
+            GuestArch::Aarch64 => "aarch64",
+        }
+    }
+}
+
 impl From<agentrun_artifact_format::Architecture> for GuestArch {
     fn from(arch: agentrun_artifact_format::Architecture) -> Self {
         match arch {
