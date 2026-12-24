@@ -478,6 +478,40 @@ async fn a_node_that_answers_nothing_does_not_hold_up_the_others() {
     );
 }
 
+/// Every resume whose node is gone comes before the ones whose nodes answer: nobody waits for it,
+/// and the round is over once each lost node had its two seconds.
+#[tokio::test(start_paused = true)]
+async fn a_resume_at_a_node_that_speaks_waits_for_no_silent_node() {
+    let rig = Rig::live(crate::config::Settings::default());
+    let held = rig.hold().await;
+    let now = rig.clock.now_ms();
+    let lost: Vec<u128> = (1..=40).collect();
+    let registry = cell(&rig, 200, &lost);
+    let id = |n: u128| format!("s{n:03}");
+    let anchor = |n| pending(&id(n), &format!("n{n}"), n, now - 20_000, now + 800_000);
+    rig.store.state.lock().pending_anchors = (1..=60).map(anchor).collect();
+    {
+        let mut nodes = rig.nodes.state.lock();
+        let never = |n: &u128| (format!("n{n}"), Duration::from_secs(3_600));
+        nodes.answers_take = lost.iter().map(never).collect();
+        let runs = |n| (id(n), NodeRestoreState::Running);
+        nodes.restore_status = (41..=60).map(runs).collect();
+    }
+    let facts = RoundFacts::of(&rig.ctx);
+    let memory = SettleMemory::default();
+    let start = tokio::time::Instant::now();
+    let mut round = Box::pin(run(&rig.ctx, &registry, &facts, &memory, held));
+    let first = tokio::time::timeout(Duration::from_millis(100), &mut round).await;
+    assert!(first.is_err());
+    assert_eq!(kinds(&rig).len(), 20);
+    round.await.unwrap();
+    assert!(
+        start.elapsed() <= Duration::from_millis(2_500),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
 /// A round whose time runs out leaves the rest to the next one, and not the same ones again.
 #[tokio::test(start_paused = true)]
 async fn a_round_that_is_cut_goes_on_behind_the_last_one_it_came_to() {

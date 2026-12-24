@@ -1,9 +1,11 @@
 //! The pending-resume settler: an anchor whose archived resume nobody finished. It reads pending
 //! anchors 256 at a time, skips an attempt younger than 10 s and one of a move, whose own driver
-//! settles it, and asks each target how the restore stands, 16 at a time and each for two seconds
-//! at most. A target that did not answer is not asked about another run in the same round, and a
-//! round whose time runs out goes on there. What is known of the target decides, by the rule that
-//! a resume uses too ([`agentrun_cp_rules::settle`]):
+//! settles it, and asks each target how the restore stands, each for two seconds at most: 16 at a
+//! time of those that speak, and beside them 64 at a time of those that do not, so that no caller
+//! whose node would answer waits behind one that is gone. A target that did not answer is not
+//! asked about another run in the same round, and a round whose time runs out goes on there. What
+//! is known of the target decides, by the rule that a resume uses too
+//! ([`agentrun_cp_rules::settle`]):
 //!
 //! | The evidence | The settler |
 //! |---|---|
@@ -50,6 +52,9 @@ pub const PAGE: u32 = 256;
 
 /// Pages one round reads at most.
 pub const PAGES: usize = 16;
+
+/// Targets that are silent to this worker asked at once: such a question costs little but its wait.
+const SILENT_CONCURRENCY: usize = 64;
 
 /// How young an attempt the settler leaves to its own resume. Whoever wrote it sent its restore
 /// long before, so one that its target does not know by then never comes.
@@ -189,6 +194,19 @@ fn contact(view: Option<&NodeView>, now_ms: i64) -> Contact {
     }
 }
 
+/// The sandbox that each of a page's two queues came to last; none behind its end.
+type Begun = Mutex<[Option<String>; 2]>;
+
+/// One of a page's two queues.
+#[derive(Clone, Copy)]
+struct Queue<'a> {
+    begun: &'a Begun,
+    /// Its place in `begun`.
+    own: usize,
+    /// The anchors that are settled at once.
+    limit: usize,
+}
+
 /// What a round settles by.
 struct Look<'a, P: Ports> {
     ctx: &'a Context<P>,
@@ -234,6 +252,16 @@ impl<'a, P: Ports> Look<'a, P> {
             moving,
             now_ms,
             round_ms,
+        }
+    }
+
+    /// Takes that `queue` came to `sandbox`, or to its end. A round that is cut goes on behind the
+    /// queue that is less far.
+    fn come_to(&self, queue: Queue<'_>, sandbox: Option<&String>) {
+        let mut begun = queue.begun.lock();
+        begun[queue.own] = sandbox.cloned();
+        if let Some(least) = begun.iter().flatten().min() {
+            *self.memory.after.lock() = Some(least.clone());
         }
     }
 
@@ -304,6 +332,36 @@ impl<'a, P: Ports> Look<'a, P> {
             true if self.was_mirrored(anchor).await => Evidence::Shown,
             true => Evidence::Silent,
         }
+    }
+
+    /// Settles `anchors`, as many at once as their queue has; answers of each whether it was, and
+    /// whether its lease is over.
+    async fn settle_all(
+        &self,
+        anchors: Vec<&ActiveAnchor>,
+        finished: &Finished,
+        queue: Queue<'_>,
+    ) -> Vec<(bool, bool)> {
+        let mut steps = Vec::with_capacity(anchors.len());
+        for anchor in anchors {
+            steps.push(self.take_on(anchor, finished, queue));
+        }
+        let mut ended = Vec::with_capacity(steps.len());
+        each(steps, queue.limit, |step| ended.push(step)).await;
+        self.come_to(queue, None);
+        ended
+    }
+
+    async fn take_on(
+        &self,
+        anchor: &ActiveAnchor,
+        finished: &Finished,
+        queue: Queue<'_>,
+    ) -> (bool, bool) {
+        self.come_to(queue, Some(&anchor.sandbox_id));
+        let pending = anchor.pending.as_ref();
+        let is_late = pending.is_some_and(|p| p.lease_until <= self.now_ms);
+        (self.settle(anchor, finished).await, is_late)
     }
 
     /// Settles one pending anchor where it can be; answers whether it did.
@@ -409,20 +467,24 @@ pub async fn run<P: Ports>(
         if !actives.is_empty() {
             let look = Look::of(ctx, registry, facts, memory, round_ms).await;
             let finished = Finished::of(facts, &actives);
-            let mut steps = Vec::with_capacity(actives.len());
-            for a in &actives {
-                let (look, finished) = (&look, &finished);
-                steps.push(async move {
-                    *look.memory.after.lock() = Some(a.sandbox_id.clone());
-                    let is_late = a.pending.as_ref().is_some_and(|p| p.lease_until <= now);
-                    (look.settle(a, finished).await, is_late)
-                });
-            }
-            each(steps, STEP_CONCURRENCY, |(is_settled, is_late)| {
+            let (speaking, silent) = actives.iter().partition(|a| {
+                let view = facts.view(&NodeIdentity::of_key(&a.owner));
+                contact(view, now) == Contact::Live
+            });
+            let begun = Mutex::default();
+            let of = |own, limit| Queue {
+                begun: &begun,
+                own,
+                limit,
+            };
+            let (speaking, silent) = tokio::join!(
+                look.settle_all(speaking, &finished, of(0, STEP_CONCURRENCY)),
+                look.settle_all(silent, &finished, of(1, SILENT_CONCURRENCY)),
+            );
+            for (is_settled, is_late) in speaking.into_iter().chain(silent) {
                 settled += usize::from(is_settled);
                 in_doubt += i64::from(is_late && !is_settled);
-            })
-            .await;
+            }
         }
         memory.after.lock().clone_from(&from);
         if from.is_none() {

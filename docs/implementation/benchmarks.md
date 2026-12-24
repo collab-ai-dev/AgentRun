@@ -333,13 +333,13 @@ or an API server 5 ms, and what the worker computes takes nothing. A node that n
 | Warm profiles of two sandboxes | 20 | 2,000 |
 | Open startup builds; resumes that nobody finished | 10; 10 | 2,000; 2,000 |
 
-Calls and time, on 2026-12-25 at `bdf83006`:
+Calls and time, on 2026-12-25 at `bdf83006`; the judgement of a new holder with the change of the same day that asks the silent nodes apart:
 
 | Round | Small: store, Redis, nodes, API servers | Time | Large: store, Redis, nodes, API servers | Bodies | Time |
 |---|---|---|---|---|---|
 | Contacts, of a new holder | 2, 20, 0, 0 | 4 ms | 3, 2,000, 0, 0 | 226 KiB | 128 ms |
 | Contacts, nothing changed | 2, 0, 0, 0 | 2 ms | 3, 0, 0, 0 | 222 KiB | 3 ms |
-| Judgement, of a new holder | 22, 1, 30, 0 | 24 ms | 2,045, 120, 3,960, 0 | 1.5 MiB | 7.0 s |
+| Judgement, of a new holder | 22, 1, 30, 0 | 24 ms | 2,045, 120, 3,960, 0 | 1.5 MiB | 3.0 s |
 | Judgement, nothing changed | 10, 1, 0, 0 | 11 ms | 29, 40, 0, 0 | 957 KiB | 54 ms |
 | Judgement, the silent nodes silent for an hour | 11, 1, 0, 0 | 12 ms | 31, 80, 40, 0 | 960 KiB | 5.1 s |
 | Moves, none open | 4, 0, 0, 0 | 4 ms | 4, 0, 0, 0 | 0 | 4 ms |
@@ -350,9 +350,10 @@ Calls and time, on 2026-12-25 at `bdf83006`:
 
 - **A cell at rest costs a few calls whatever its size.** What grows is the quota: a question about the sandboxes that moved for each 1,024 of
   them, and a write of the counters for each 256 tenants, every 30 s.
-- **The two long judgement rounds wait for the 40 silent nodes.** A new holder reads the resumes of the silent nodes first here, the worst
-  order: 16 questions at once wait 2 s each, so the first resume is settled after 2.0 s and all of them after 6.7 s, which is within the
-  step's 10 s and beyond the round's period of 5 s. Later the round waits once for the probes' 5 s.
+- **The two long judgement rounds wait for the 40 silent nodes.** A new holder asks the nodes that spoke lately about their resumes 16 at a
+  time, and the silent ones beside them 64 at a time, for 2 s each: the first resume is settled after 8 ms and all of them after 2.7 s.
+  Later the round waits once for the probes' 5 s, all at once. That wait has no lower bound here: on a stream that is held open one
+  probe without an answer makes a node unreachable, so a shorter one would judge a slow node.
 - The first warm round spreads its questions over 5 s on purpose. A warm create takes a node longer than 5 ms, so the time to fill a cell is
   that of its virtual machines and not the one of this table.
 

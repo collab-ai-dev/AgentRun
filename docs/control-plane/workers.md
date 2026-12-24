@@ -125,7 +125,7 @@ fails holds up no other. Inside a step the calls run side by side, and one that 
 | Contacts | The nodes' last contacts to the store, up to 1,024 in one transaction | 5 s | 1 |
 | | The expiry rows of each node whose roster changed since they were written, to the Redis deadline mirror; two calls that fail end it until the next pass | 5 s | 16 |
 | Judgement | [Reap](#lost-node-reap) | The probe's timeout and 5 s | 16 |
-| | [Settle](#pending-resume-settler): a pending resume has a user who waits, so it goes before what no user waits for | 10 s | 16 |
+| | [Settle](#pending-resume-settler): a pending resume has a user who waits, so it goes before what no user waits for | 10 s | 16, and 64 that are silent |
 | | [Template targets](#template-targets) | 5 s | 32 |
 | | Quota, every `quota_reconcile_interval_secs` ([control-plane/facts.md](facts.md#quota-reconciliation)) | 5 s | 4 |
 | | [Prune](#pruning) | 2 s | 1 |
@@ -186,8 +186,8 @@ about sandboxes, so a dead node with nothing left to reap costs its dial and one
 ### Pending-resume settler
 
 A pending anchor whose resume nobody finished: read pending anchors 256 at a time; skip an attempt younger than 10 s, and one of a move whose handoff is not finished: its
-[handoff round](#handoff-round) settles it. While that list cannot be read, no attempt is settled. Ask each target's `restore-status`, 16 at a time and for 2 s at most, and decide by the rule
-that a resume uses ([lifecycle/archive.md](../lifecycle/archive.md#settling-a-pending-restore)): confirm a run that the target reports restored, or that a roster or the
+[handoff round](#handoff-round) settles it. While that list cannot be read, no attempt is settled. Ask each target's `restore-status` for 2 s at most, 16 at a time of the targets that speak and, beside them, 64 at a time of those that are silent
+to this worker, so that no caller whose node answers waits behind a lost one. Decide by the rule that a resume uses ([lifecycle/archive.md](../lifecycle/archive.md#settling-a-pending-restore)): confirm a run that the target reports restored, or that a roster or the
 mirrored deadlines showed past its start; revert a failed attempt; fence one that the target does not know, and revert once it is fenced; pass over a target that is lost.
 
 A target is lost when the registry withdrew it, when this round's probe found it unreachable, or when it is silent to this worker: its stream went stale and a question
