@@ -477,7 +477,7 @@ async fn patch<D: Driver + 'static>(
             lifecycle: request
                 .lifecycle
                 .as_ref()
-                .map(crate::start::public_lifecycle),
+                .map(crate::start::public_lifecycle_patch),
         };
         record_verb(
             &shared,

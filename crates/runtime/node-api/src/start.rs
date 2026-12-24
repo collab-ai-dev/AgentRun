@@ -263,6 +263,18 @@ fn node_export(export: &agentrun_node::ExportEntry) -> internal::NodeExport {
     }
 }
 
+/// What a patch of the cell changes of a lifecycle.
+pub(crate) fn lifecycle_patch(asked: &internal::LifecyclePolicy) -> agentrun_node::LifecyclePatch {
+    let policy = lifecycle_policy(asked);
+    agentrun_node::LifecyclePatch {
+        ttl_secs: asked.ttl_secs,
+        on_expiry: asked.on_expiry.map(|_| policy.on_expiry),
+        expiry_pause_kind: policy.expiry_pause_kind,
+        auto_resume: asked.auto_resume,
+        idle_timeout_secs: asked.idle_timeout_secs,
+    }
+}
+
 /// The lifecycle policy of the wire's effective lifecycle.
 pub(crate) fn lifecycle_policy(policy: &internal::LifecyclePolicy) -> LifecyclePolicy {
     LifecyclePolicy {
@@ -1516,6 +1528,20 @@ pub(crate) fn public_start(
         network: request.network.clone(),
         default_network,
     })
+}
+
+/// What a public patch changes of a lifecycle.
+pub(crate) fn public_lifecycle_patch(
+    asked: &public::LifecycleRequest,
+) -> agentrun_node::LifecyclePatch {
+    let policy = public_lifecycle(asked);
+    agentrun_node::LifecyclePatch {
+        ttl_secs: asked.ttl_secs,
+        on_expiry: asked.on_expiry.map(|_| policy.on_expiry),
+        expiry_pause_kind: policy.expiry_pause_kind,
+        auto_resume: asked.auto_resume,
+        idle_timeout_secs: asked.idle_timeout_secs,
+    }
 }
 
 /// The lifecycle policy a public request names.

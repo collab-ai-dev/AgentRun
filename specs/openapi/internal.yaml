@@ -4803,6 +4803,7 @@ components:
             - {$ref: "#/components/schemas/InternalError"}
             - {type: "null"}
         archive_target: {$ref: "#/components/schemas/ArchiveTarget"}
+        archive_after_secs: {type: integer, format: int64, minimum: 0, description: "How long after a pause of its own the node archives the sandbox: 0 at once, absent never."}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
     InternalOperationView:
       type: object
@@ -5645,6 +5646,7 @@ components:
         remote_memory: {$ref: "#/components/schemas/RemoteMemoryBackends"}
         rootfs: {$ref: "#/components/schemas/RootfsRealizations"}
         archive_target: {$ref: "#/components/schemas/ArchiveTarget"}
+        archive_after_secs: {type: integer, format: int64, minimum: 0, description: "How long after a pause of its own the node archives the sandbox: 0 at once, absent never."}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
     NodeMaterializeResult:
       type: object
@@ -6360,13 +6362,14 @@ components:
     NodeSandboxPatchRequest:
       type: object
       additionalProperties: false
+      description: labels replaces every label. lifecycle holds the members that change, which the node lays over the row's under its lock; a member that is absent stays as it is.
       required: [mutation]
       properties:
         mutation: {$ref: "#/components/schemas/NodeMutationRequest"}
         labels:
           type: object
           additionalProperties: {type: string}
-        effective_lifecycle: {$ref: "#/components/schemas/LifecyclePolicy"}
+        lifecycle: {$ref: "#/components/schemas/LifecyclePolicy"}
     NodeSandboxQueryRequest:
       type: object
       additionalProperties: false

@@ -1331,7 +1331,7 @@ async fn a_patch_relabels_a_live_row_and_replays() {
     let body = json!({
         "mutation": mutation(tenant()),
         "labels": {"team": "a"},
-        "effective_lifecycle": {"ttl_secs": 900, "on_expiry": "pause", "auto_resume": false},
+        "lifecycle": {"ttl_secs": 900, "on_expiry": "pause"},
     });
     let path = format!("/internal/v1/sandboxes/{sandbox}");
     let patched = call(
@@ -1346,7 +1346,9 @@ async fn a_patch_relabels_a_live_row_and_replays() {
     assert_eq!(patched.status, StatusCode::OK, "{:#}", patched.body);
     valid::<internal::NodeSandboxRecord>(&patched.body);
     assert_eq!(patched.body["labels"]["team"], "a");
-    assert_eq!(patched.body["effective_lifecycle"]["ttl_secs"], 900);
+    let lifecycle = &patched.body["effective_lifecycle"];
+    assert_eq!(lifecycle["ttl_secs"], 900);
+    assert_eq!(lifecycle["on_expiry"], "pause");
     let again = call(&router, "PATCH", &path, Some(CONTROL), &[], Some(body)).await;
     assert!(again.replayed());
     let other = call(

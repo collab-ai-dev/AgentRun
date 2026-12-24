@@ -90,14 +90,7 @@ fn a_mutation_names_its_operation_by_tenant_resource_and_key() {
 }
 
 #[test]
-fn a_lifecycle_patch_merges_over_the_lifecycle_in_force() {
-    let current = internal::LifecyclePolicy {
-        ttl_secs: Some(100),
-        on_expiry: Some(internal::ExpiryAction::Kill),
-        auto_resume: Some(true),
-        expiry_pause_kind: None,
-        idle_timeout_secs: Some(5),
-    };
+fn a_lifecycle_patch_names_what_changes_and_nothing_else() {
     let asked = public::LifecycleRequest {
         ttl_secs: Some(200),
         on_expiry: None,
@@ -105,16 +98,32 @@ fn a_lifecycle_patch_merges_over_the_lifecycle_in_force() {
         auto_resume: Some(false),
         idle_timeout_secs: None,
     };
-    let merged = merge_lifecycle(&current, &asked).unwrap();
-    assert_eq!(merged.ttl_secs, Some(200));
-    assert_eq!(merged.on_expiry, Some(internal::ExpiryAction::Kill));
-    assert_eq!(merged.auto_resume, Some(false));
-    assert_eq!(merged.idle_timeout_secs, Some(5));
+    let sent = serde_json::to_value(lifecycle_patch(&asked).unwrap()).unwrap();
+    assert_eq!(
+        sent,
+        serde_json::json!({"ttl_secs": 200, "auto_resume": false})
+    );
     let too_long = public::LifecycleRequest {
         ttl_secs: Some(10_000_000),
+        ..asked.clone()
+    };
+    assert_eq!(
+        code_of(lifecycle_patch(&too_long)),
+        PublicCode::InvalidRequest
+    );
+    let kind = public::LifecycleRequest {
+        expiry_pause_kind: Some(public::PauseKind::Memory),
         ..asked
     };
-    assert!(merge_lifecycle(&current, &too_long).is_err());
+    assert!(lifecycle_patch(&kind).is_ok(), "the node knows the expiry");
+    let killed = public::LifecycleRequest {
+        on_expiry: Some(public::ExpiryAction::Kill),
+        ..kind
+    };
+    assert_eq!(
+        code_of(lifecycle_patch(&killed)),
+        PublicCode::UnsupportedCombination
+    );
 }
 
 #[test]

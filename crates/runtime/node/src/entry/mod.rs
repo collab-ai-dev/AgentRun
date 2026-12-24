@@ -100,7 +100,7 @@ pub use holding::{RootHolding, RootImage, RootShape, StartupHolding};
 pub use hydration::{DistributionLevel, FlatAsk, HYDRATION_TICK, HeldStartup, HydrationReport};
 pub use kill::KillOutcome;
 pub use maintenance::{HeadStore, MaintenanceReport};
-pub use patch::PatchRequest;
+pub use patch::{LifecyclePatch, PatchRequest};
 pub use policy_update::{MAX_BUDGET as MAX_POLICY_BUDGET, MAX_PREPARATIONS, PolicyUpdate};
 pub use prefetch::{RoundPrefetch, RoundPrefetched};
 pub use prepare::{BUILD_GRACE, build_lifecycle};

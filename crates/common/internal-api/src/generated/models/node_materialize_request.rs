@@ -42,6 +42,9 @@ pub struct NodeMaterializeRequest {
     pub rootfs: Vec<models::RootfsRealization>,
     #[serde(rename = "archive_target")]
     pub archive_target: models::ArchiveTarget,
+    /// How long after a pause of its own the node archives the sandbox: 0 at once, absent never.
+    #[serde(rename = "archive_after_secs", skip_serializing_if = "Option::is_none")]
+    pub archive_after_secs: Option<u64>,
     #[serde(
         rename = "replica_period_secs",
         skip_serializing_if = "Option::is_none"
@@ -89,6 +92,7 @@ impl NodeMaterializeRequest {
             remote_memory,
             rootfs,
             archive_target,
+            archive_after_secs: None,
             replica_period_secs: None,
         }
     }

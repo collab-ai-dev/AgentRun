@@ -780,7 +780,10 @@ async fn patch_inner<D: Driver + 'static>(
     let patch = PatchRequest {
         mutation,
         labels: request.labels.map(|labels| labels.into_iter().collect()),
-        lifecycle: request.effective_lifecycle.as_ref().map(lifecycle_policy),
+        lifecycle: request
+            .lifecycle
+            .as_ref()
+            .map(crate::start::lifecycle_patch),
     };
     record_verb(
         shared,
@@ -2078,6 +2081,8 @@ async fn materialize_inner<D: Driver + 'static>(
         options: StartOptions {
             network,
             archive_target: Some(request.archive_target.to_string()),
+            archive_after_secs: request.archive_after_secs,
+            replica_period_secs: request.replica_period_secs,
             fork_child: true,
             roots: crate::start::root_set(&request.rootfs),
             ..StartOptions::default()

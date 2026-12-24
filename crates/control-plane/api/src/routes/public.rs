@@ -189,7 +189,8 @@ fn list_query(uri: &Uri) -> Result<ListQuery> {
                 })?,
             ),
             "label" => {
-                let (k, v) = value.split_once('=').ok_or_else(|| {
+                let pair = value.split_once('=').filter(|(key, _)| !key.is_empty());
+                let (k, v) = pair.ok_or_else(|| {
                     ApiError::refused(PublicCode::InvalidRequest, "a label filter is key=value")
                 })?;
                 labels.push((k.to_owned(), v.to_owned()));

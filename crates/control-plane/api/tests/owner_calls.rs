@@ -60,13 +60,13 @@ async fn a_verb_with_a_good_hint_is_one_call() {
             json!({"labels": {"a": "b"}}),
             vec!["nodea PATCH sandboxes"],
         ),
-        // These bodies are built from the owner's record.
         (
             Method::PATCH,
             "",
             json!({"lifecycle": {"ttl_secs": 60}}),
-            vec!["nodea GET sandboxes", "nodea PATCH sandboxes"],
+            vec!["nodea PATCH sandboxes"],
         ),
+        // These bodies are built from the owner's record.
         (
             Method::POST,
             ":resize",

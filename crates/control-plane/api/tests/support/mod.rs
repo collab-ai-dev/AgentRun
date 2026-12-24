@@ -730,14 +730,23 @@ async fn node_patch(
     let request: internal::NodeSandboxPatchRequest = serde_json::from_slice(&body).unwrap();
     node.journaled(&request.mutation, || {
         let mut records = node.records.lock();
-        let Some(record) = records.get_mut(&id) else {
+        // A row whose run went elsewhere is not the sandbox.
+        let here = |record: &&mut internal::NodeSandboxRecord| {
+            record.state != internal::NodeSandboxLifecycle::TerminalLocal
+        };
+        let Some(record) = records.get_mut(&id).filter(here) else {
             return refusal(StatusCode::NOT_FOUND, "not_found");
         };
         if let Some(labels) = &request.labels {
             record.labels = labels.clone();
         }
-        if let Some(lifecycle) = &request.effective_lifecycle {
-            record.effective_lifecycle = lifecycle.clone();
+        if let Some(asked) = &request.lifecycle {
+            let kept = &mut record.effective_lifecycle;
+            kept.ttl_secs = asked.ttl_secs.or(kept.ttl_secs);
+            kept.on_expiry = asked.on_expiry.or(kept.on_expiry);
+            kept.auto_resume = asked.auto_resume.or(kept.auto_resume);
+            kept.expiry_pause_kind = asked.expiry_pause_kind.or(kept.expiry_pause_kind);
+            kept.idle_timeout_secs = asked.idle_timeout_secs.or(kept.idle_timeout_secs);
         }
         let answer = record.clone();
         drop(records);

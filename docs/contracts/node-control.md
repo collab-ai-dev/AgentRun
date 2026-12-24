@@ -44,7 +44,7 @@ toolkit build and `checkpoint-rootfs` answer `202` and run on; their operation i
 | Verb | Purpose |
 |---|---|
 | `GET /internal/v1/sandboxes/{id}`, `POST /internal/v1/sandboxes/query` | One record; records by IDs, labels and states for a list |
-| `PATCH /internal/v1/sandboxes/{id}` | Labels and lifecycle |
+| `PATCH /internal/v1/sandboxes/{id}` | Labels, replaced, and the members of the `lifecycle` that change: the node lays them over the row under its lock, so two patches at once both hold |
 | `POST .../{id}:kill` | Kill, idempotent by operation |
 | `POST .../{id}:pause` | Pause (local or archived, with the archive target and delay) |
 | `POST .../{id}:resume`, `:rollback`, `:resize`, `:touch` | As the public routes |

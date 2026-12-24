@@ -315,7 +315,9 @@ async fn a_restore_and_a_fork_s_child_start_on_no_node_of_another_kind() {
             "labels": {},
             "remote_memory": ["device"],
             "rootfs": ["assembled"],
-            "archive_target": "none",
+            "archive_target": "object_storage",
+            "archive_after_secs": 90,
+            "replica_period_secs": 60,
         })
     };
     for (virt, outcome) in [("pvm", "rejected"), ("hardware", "ready"), ("any", "ready")] {
@@ -325,6 +327,15 @@ async fn a_restore_and_a_fork_s_child_start_on_no_node_of_another_kind() {
         valid::<internal::NodeMaterializeResult>(&answer.body);
         assert_eq!(answer.body["outcome"], outcome, "{:#}", answer.body);
         assert_eq!(answer.body["slot"], 3);
+        if outcome == "ready" {
+            // The child is protected and archived as the tenant's policy says of every sandbox.
+            let child = answer.body["sandbox"]["sandbox_id"].as_str().unwrap();
+            let row = node.engine().get(SandboxId::parse(child).unwrap()).unwrap();
+            let record = &row.entry().record;
+            assert_eq!(record.replica_period_secs, Some(60));
+            assert_eq!(record.archive_after_secs, Some(90));
+            assert_eq!(record.archive_target.as_deref(), Some("object_storage"));
+        }
     }
     body["virt"] = json!("hardware");
     let restored = restore(&body).await;

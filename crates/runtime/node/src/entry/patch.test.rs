@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use agentrun_node_store::{ExpiryAction, NodeState};
 
-use super::PatchRequest;
+use super::{LifecyclePatch, PatchRequest};
 use crate::testing::{FakeNode, mutation};
-use crate::{EngineError, LifecyclePolicy, PauseRequest};
+use crate::{EngineError, PauseRequest};
 
 fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -15,18 +15,63 @@ fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn lifecycle(ttl_secs: u64) -> LifecyclePolicy {
-    LifecyclePolicy {
+fn lifecycle(ttl_secs: u64) -> LifecyclePatch {
+    LifecyclePatch {
         ttl_secs: Some(ttl_secs),
-        on_expiry: ExpiryAction::Pause,
+        on_expiry: Some(ExpiryAction::Pause),
         expiry_pause_kind: Some("memory".to_owned()),
-        auto_resume: false,
+        auto_resume: Some(false),
         idle_timeout_secs: Some(0),
     }
 }
 
+/// Two callers who change one member each both have their way, whichever is first.
 #[test]
-fn a_patch_replaces_labels_and_lifecycle_and_restarts_nothing() {
+fn a_patch_changes_the_members_it_names_and_no_other() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = node.create();
+    let patch = |lifecycle: LifecyclePatch| {
+        let patch = PatchRequest {
+            mutation: mutation(),
+            labels: None,
+            lifecycle: Some(lifecycle),
+        };
+        let patched = engine.patch(id, patch);
+        patched.map(|view| view.entry().record.lifecycle.clone())
+    };
+    patch(lifecycle(600)).unwrap();
+    let longer = LifecyclePatch {
+        ttl_secs: Some(900),
+        ..LifecyclePatch::default()
+    };
+    let after = patch(longer).unwrap();
+    assert_eq!(after.ttl_secs, Some(900));
+    assert_eq!(after.on_expiry, ExpiryAction::Pause);
+    assert_eq!(after.expiry_pause_kind.as_deref(), Some("memory"));
+    assert!(!after.auto_resume);
+    let kind = LifecyclePatch {
+        expiry_pause_kind: Some("filesystem_only".to_owned()),
+        ..LifecyclePatch::default()
+    };
+    let after = patch(kind.clone()).unwrap();
+    assert_eq!(after.expiry_pause_kind.as_deref(), Some("filesystem_only"));
+    assert_eq!(after.ttl_secs, Some(900));
+    // An expiry that kills pauses nothing: the kind goes, and is not taken again.
+    let kill = LifecyclePatch {
+        on_expiry: Some(ExpiryAction::Kill),
+        ..LifecyclePatch::default()
+    };
+    assert_eq!(patch(kill).unwrap().expiry_pause_kind, None);
+    let refused = patch(kind).unwrap_err();
+    assert!(
+        matches!(refused, EngineError::Unsupported { .. }),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_patch_of_labels_and_lifecycle_restarts_nothing() {
     let node = FakeNode::new();
     let engine = node.engine();
     let id = node.create();

@@ -886,6 +886,14 @@ fn a_cache_bound_on_an_uncached_mount_is_refused() {
         );
     }
 
+    // The node finds a mount by its name.
+    let other = serde_json::json!({"guest_path": "/other"});
+    let twice = serde_json::json!([
+        volume("read_only", serde_json::json!({})),
+        volume("read_only", other)
+    ]);
+    refused(&create_with(twice, true), "mounts[1].name");
+
     // The hold budget is 1 ms to 600 s.
     let mut request = create_with(
         serde_json::json!([volume("exclusive", serde_json::json!({}))]),

@@ -10585,6 +10585,10 @@ fn check_internal_operation_child(v: &Value, at: &At<'_>) -> R {
             "archive_target" => {
                 check_archive_target(x337, at338)?;
             }
+            "archive_after_secs" => {
+                refuse(!(is_integer(x337)), at338, "not integer")?;
+                refuse(below(x337, 0), at338, "below 0")?;
+            }
             "replica_period_secs" => {
                 check_replica_period_secs(x337, at338)?;
             }
@@ -13711,6 +13715,10 @@ fn check_node_materialize_request(v: &Value, at: &At<'_>) -> R {
             "archive_target" => {
                 check_archive_target(x618, at619)?;
             }
+            "archive_after_secs" => {
+                refuse(!(is_integer(x618)), at619, "not integer")?;
+                refuse(below(x618, 0), at619, "below 0")?;
+            }
             "replica_period_secs" => {
                 check_replica_period_secs(x618, at619)?;
             }
@@ -16250,7 +16258,7 @@ fn check_node_sandbox_patch_request(v: &Value, at: &At<'_>) -> R {
                     refuse(!(x827.is_string()), at828, "not string")?;
                 }
             }
-            "effective_lifecycle" => {
+            "lifecycle" => {
                 check_lifecycle_policy(x824, at825)?;
             }
             _ => {

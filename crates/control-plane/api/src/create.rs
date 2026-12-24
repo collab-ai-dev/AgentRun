@@ -127,7 +127,14 @@ fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Res
             "a create with a provider's mount names live_fs, and one with none names none",
         ));
     }
+    let mut names = std::collections::BTreeSet::new();
     for (i, mount) in request.mounts.iter().flatten().enumerate() {
+        if !names.insert(&mount.name) {
+            return Err(invalid(format!(
+                "mounts[{i}].name: a mount before it has the name {}",
+                mount.name
+            )));
+        }
         if mount.guest_path.is_none() {
             return Err(invalid(format!("mounts[{i}].guest_path: required")));
         }

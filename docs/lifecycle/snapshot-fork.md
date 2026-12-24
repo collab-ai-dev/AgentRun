@@ -45,7 +45,8 @@ A fork is a durable control-store operation that the admin worker's fork coordin
 ([control-plane/workers.md](../control-plane/workers.md#fork-coordinator)).
 
 1. The API server checks `count` against the tenant's `fork_max` and the parent's shape against the
-sandbox ceiling. It refuses a `spread` that needs a second node when `publish` is false.
+sandbox ceiling. It refuses a `spread` that needs a second node when `publish` is false, also under
+`relax`: that is about a cell with too few nodes, and a checkpoint that is not published leaves its node nowhere.
 
 2. It ranks candidates for each child and writes the operation with the plan. The plan records the
 acceptance time, which every child ID derives from.

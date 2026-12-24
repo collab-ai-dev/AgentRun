@@ -46,6 +46,36 @@ async fn running(cell: &Cell, vcpus: u32, limits: Value) -> String {
     id
 }
 
+/// A plan that was lowered holds for the children of a sandbox that is older than it.
+#[tokio::test]
+async fn a_fork_starts_no_child_above_the_ceiling() {
+    let cell = cell().await;
+    for (vcpus, status) in [(5, StatusCode::BAD_REQUEST), (4, StatusCode::ACCEPTED)] {
+        let id = running(&cell, vcpus, of_class(u64::from(vcpus))).await;
+        let sent = || {
+            let verbs = cell.nodes[0].verbs.lock();
+            verbs
+                .iter()
+                .filter(|(verb, _)| verb == "fork-source")
+                .count()
+        };
+        let before = sent();
+        let fork = format!("/v1/sandboxes/{id}:fork");
+        let reply = post(&cell, &fork, json!({"count": 1}), "f").await;
+        assert_eq!(reply.status, status, "{}", reply.body);
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(reply.body["code"], "invalid_request");
+            // It runs on as it is and may be saved: a snapshot starts nothing.
+            assert_eq!(sent(), before);
+            let snapshot = format!("/v1/sandboxes/{id}:snapshot");
+            let saved = post(&cell, &snapshot, json!({}), "s").await;
+            assert_eq!(saved.status, StatusCode::ACCEPTED, "{}", saved.body);
+        }
+        let mut records = cell.nodes[0].records.lock();
+        records.remove(&id);
+    }
+}
+
 /// The class's limits for `vcpus`.
 fn of_class(vcpus: u64) -> Value {
     json!({

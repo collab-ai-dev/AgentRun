@@ -25,7 +25,7 @@
 | `pause_kind`, `resume_mode` | How it paused (`memory`, `filesystem_only`) and how it resumes (`memory_restore`, `cold_boot`); `null` while running |
 | `checkpoint_artifact_id` | The checkpoint it resumes from, while paused |
 | `survives_node_failure` | Whether a replica or an archive protects it |
-| `served_from` | On a create's answer: `warm`, `snapshot` or `template` |
+| `served_from` | On a create's answer: `warm`, `snapshot` or `template`. No other answer has it, a resume's neither: its `placement: local` is how a caller asks for no archive |
 | `connect_ticket`, `ticket_expires_at` | On a create's and a take's answer: the first connect ticket and its end ([Tickets](#tickets)) |
 | `application_start` | The outcome of the application's start on a create, a resume or a take: `started` for a boot of a template that declares an application and for a restore or take that asked for a restart, `restored` for a restore or a take of warm stock, `none` for a boot of a template that declares none; a replayed create answers what its source says (`restored` for a restore, whatever its restart) |
 | `data_plane` | `{mode: redirect, endpoint, protocol: sandbox-vsock-http-upgrade-v1}`: the owner node's data-plane address. A create, take, resume, restore and rollback answer name it, and so does a single-sandbox `GET`; a list and an archived record omit it |
@@ -121,7 +121,7 @@ walk: a caller that needs every sandbox starts the list again, or asks with `con
 
 | Route | Body | Answer |
 |---|---|---|
-| `PATCH /v1/sandboxes/{id}` | `labels?`, `lifecycle?` | `200` with the record; a lifecycle patch of a running sandbox restarts nothing |
+| `PATCH /v1/sandboxes/{id}` | `labels?`, `lifecycle?` | `200` with the record. `labels` replaces them all; of `lifecycle` the members named change and the others stay. An `expiry_pause_kind` with an expiry that kills is refused `unsupported_combination`; a change of the expiry to `kill` drops the kind. A lifecycle patch of a running sandbox restarts nothing |
 | `DELETE /v1/sandboxes/{id}` | — | `200` with the final record; kills a running sandbox, deletes a paused one's checkpoint, cancels an unborn attempt at its node; a repeat answers the final record |
 
 A kill of a sandbox that never moved writes no tombstone ([lifecycle/delete-expiry.md](../../lifecycle/delete-expiry.md)).

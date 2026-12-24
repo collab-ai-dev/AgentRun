@@ -991,6 +991,8 @@ async fn a_list_refuses_what_it_would_not_filter_by() {
         "/v1/sandboxes?stat=running",
         "/v1/sandboxes?limit=1&limit=2",
         "/v1/sandboxes?label=a%3Db&label=a%3Dc",
+        "/v1/sandboxes?label=a",
+        "/v1/sandboxes?label=%3Da",
     ] {
         let refused = list(query).await;
         assert_eq!(
@@ -1000,6 +1002,71 @@ async fn a_list_refuses_what_it_would_not_filter_by() {
             refused.body
         );
         assert_eq!(refused.body["code"], "invalid_request", "{query}");
+    }
+}
+
+/// The node carries out what the caller asked, and what it was not asked it is not told.
+#[tokio::test]
+async fn a_pause_and_a_capture_pass_their_fields_on() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let sent = |verb: &str| -> Vec<Value> {
+        let verbs = cell.nodes[0].verbs.lock();
+        let of_it = verbs.iter().filter(|(name, _)| name == verb);
+        of_it.map(|(_, body)| body.clone()).collect()
+    };
+    let asked = json!({
+        "drop_page_cache": true, "hook_timeout_ms": 1_500, "memory_compression": "zstd:3",
+    });
+    for (n, (verb, to, of)) in [
+        ("pause", "pause", json!({"retention": "node_local"})),
+        ("fork", "fork-source", json!({"count": 1, "publish": true})),
+        ("snapshot", "fork-source", json!({})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (told, fields) in [(false, json!({})), (true, asked.clone())] {
+            let mut body = of.clone();
+            let members = fields.as_object().unwrap().clone();
+            body.as_object_mut().unwrap().extend(members);
+            let before = sent(to).len();
+            let path = format!("/v1/sandboxes/{id}:{verb}");
+            let name = format!("p-{n}-{told}");
+            let done = cell
+                .call_with(
+                    Method::POST,
+                    &path,
+                    Some(TENANT_TOKEN),
+                    Some(body),
+                    &key(&name),
+                )
+                .await;
+            assert!(done.status.is_success(), "{verb}: {}", done.body);
+            let asked_for = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while sent(to).len() == before {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            });
+            asked_for.await.expect("the node is asked");
+            let got = sent(to).pop().unwrap();
+            for (field, value) in asked.as_object().unwrap() {
+                let absent = json!(null);
+                let got = got
+                    .get(field)
+                    .filter(|got| **got != json!(false))
+                    .unwrap_or(&absent);
+                assert_eq!(got, if told { value } else { &absent }, "{verb}: {field}");
+            }
+            if verb == "pause" {
+                // A node that is told nothing would archive for a tenant that keeps no archive.
+                assert!(got["archive_target"].is_string(), "{got}");
+            }
+            let mut records = cell.nodes[0].records.lock();
+            let record = records.get_mut(&id.to_string()).unwrap();
+            record.state = agentrun_internal_api::models::NodeSandboxLifecycle::Running;
+            record.execution_id = Some(agentrun_identity::Uuid::from_bytes([7; 16]));
+        }
     }
 }
 
@@ -1061,6 +1128,35 @@ async fn a_fork_is_an_operation_after_its_checks() {
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
 }
 
+/// Unpublished, no child leaves the parent's node: one a node is not possible, and a caller that
+/// would rather have it than not is told so and is not surprised.
+#[tokio::test]
+async fn a_spread_over_nodes_needs_a_published_checkpoint() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let path = format!("/v1/sandboxes/{id}:fork");
+    for spread in ["reject", "relax"] {
+        for (count, status) in [(2, StatusCode::BAD_REQUEST), (1, StatusCode::ACCEPTED)] {
+            let body = json!({"count": count,
+                "spread": {"max_per_node": 1, "when_unsatisfiable": spread}});
+            let name = format!("{spread}-{count}");
+            let reply = cell
+                .call_with(
+                    Method::POST,
+                    &path,
+                    Some(TENANT_TOKEN),
+                    Some(body),
+                    &key(&name),
+                )
+                .await;
+            assert_eq!(reply.status, status, "{name}: {}", reply.body);
+            if status == StatusCode::BAD_REQUEST {
+                assert_eq!(reply.body["code"], "unsupported_combination");
+            }
+        }
+    }
+}
+
 /// The captures that the cell's first node was asked for: the operation of each.
 fn captures(cell: &Cell) -> Vec<String> {
     let verbs = cell.nodes[0].verbs.lock();
@@ -1106,6 +1202,54 @@ async fn an_accepted_fork_has_its_parent_captured_at_once_and_once() {
     assert_eq!(fork("f-1").await.status, StatusCode::ACCEPTED);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(captures(&cell).len(), 1);
+}
+
+/// A child reads its memory and its root as the fork says, and as the tenant's policy does where
+/// the fork says nothing.
+#[tokio::test]
+async fn the_children_of_a_fork_read_as_it_or_its_tenant_says() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let read = async |name: &str, body: Value| {
+        let path = format!("/v1/sandboxes/{id}:fork");
+        let accepted = cell
+            .call_with(
+                Method::POST,
+                &path,
+                Some(TENANT_TOKEN),
+                Some(body),
+                &key(name),
+            )
+            .await;
+        assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+        let operation = accepted.body["operation_id"].as_str().unwrap();
+        let path = format!("/internal/v1/operations/{operation}");
+        let view = store_admin(&cell.store, Method::GET, &path, Value::Null).await;
+        let children = view["children"].as_array().unwrap().clone();
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0]["remote_memory"], children[1]["remote_memory"]);
+        (
+            children[0]["remote_memory"].clone(),
+            children[0]["rootfs"].clone(),
+        )
+    };
+    let own = read("own", json!({"count": 2})).await;
+    let narrow = json!({"count": 2, "remote_memory": ["device"], "root": ["assembled"]});
+    let asked = read("asked", narrow).await;
+    assert_eq!(asked, (json!(["device"]), json!(["assembled"])));
+    assert_ne!(own, asked, "the tenant may use more than one of each");
+    let none = json!({"count": 2, "spread": {"max_per_node": 0, "when_unsatisfiable": "relax"}});
+    let path = format!("/v1/sandboxes/{id}:fork");
+    let refused = cell
+        .call_with(
+            Method::POST,
+            &path,
+            Some(TENANT_TOKEN),
+            Some(none),
+            &key("n"),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
 }
 
 /// The children of the operation `id` in the store: each one's nodes and its state.
@@ -1420,6 +1564,28 @@ hold_margin_secs = 180
 "#;
 
 #[tokio::test]
+async fn an_evacuation_names_a_node_of_the_cell_and_an_end_within_a_week() {
+    let cell = Cell::with(store_router(), MIGRATION).await;
+    cell.placer.drains.lock().insert(cell.nodes[0].key(), true);
+    let start = async |node: &str, secs: u64| {
+        let body = json!({"node_id": node, "deadline_secs": secs});
+        let path = "/internal/v1/evacuations";
+        cell.call(Method::POST, path, Some(MIGRATOR_TOKEN), Some(body))
+            .await
+    };
+    for (node, secs, status) in [
+        ("nodea", 0, StatusCode::BAD_REQUEST),
+        ("nodea", 604_801, StatusCode::BAD_REQUEST),
+        ("nodez", 600, StatusCode::NOT_FOUND),
+        ("nodea", 1, StatusCode::ACCEPTED),
+        ("nodea", 604_800, StatusCode::ACCEPTED),
+    ] {
+        let reply = start(node, secs).await;
+        assert_eq!(reply.status, status, "{node} for {secs} s: {}", reply.body);
+    }
+}
+
+#[tokio::test]
 async fn an_evacuation_is_accepted_only_at_a_node_its_operator_drained() {
     let cell = Cell::with(store_router(), MIGRATION).await;
     let node = cell.nodes[0].key();
@@ -1543,6 +1709,16 @@ async fn node_registration_checks_the_identity() {
         )
         .await;
     assert_eq!(mismatch.status, StatusCode::FORBIDDEN);
+    // The IDs of a node's sandboxes carry its tag.
+    for tag in ["", "NODE0001", "node001", "node-001"] {
+        let mut body = a.registration();
+        body["node_tag"] = json!(tag);
+        let path = "/internal/v1/nodes/register";
+        let refused = cell
+            .call(Method::POST, path, Some(&a.identity_token), Some(body))
+            .await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{tag}");
+    }
     let mut slow = a.registration();
     slow["beat_interval_secs"] = json!(10);
     let refused = cell

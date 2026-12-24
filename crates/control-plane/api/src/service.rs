@@ -743,35 +743,19 @@ impl ApiService {
             path: &path,
             deadline: nodes::FAST,
         };
-        let body = |lifecycle| {
-            encode(
-                "patch",
-                &internal::NodeSandboxPatchRequest {
-                    mutation: mutation.clone(),
-                    labels: request.labels.clone(),
-                    effective_lifecycle: lifecycle,
-                },
-            )
-            .map(Some)
+        let patch = internal::NodeSandboxPatchRequest {
+            mutation: mutation.clone(),
+            labels: request.labels.clone(),
+            lifecycle: request
+                .lifecycle
+                .as_ref()
+                .map(lifecycle_patch)
+                .transpose()?,
         };
-        let (node, answer) = match &request.lifecycle {
-            None => {
-                self.on_owner::<internal::NodeSandboxRecord>(caller, sandbox, call, body(None)?)
-                    .await?
-            }
-            Some(asked) => {
-                let owner = self.owner_node(caller, sandbox).await?;
-                let (node, _, answer) = self
-                    .on_owner_record::<internal::NodeSandboxRecord>(
-                        sandbox,
-                        owner,
-                        call,
-                        |record| body(Some(merge_lifecycle(&record.effective_lifecycle, asked)?)),
-                    )
-                    .await?;
-                (node, answer)
-            }
-        };
+        let body = encode("patch", &patch)?;
+        let (node, answer) = self
+            .on_owner::<internal::NodeSandboxRecord>(caller, sandbox, call, Some(body))
+            .await?;
         Ok(Reply {
             status: StatusCode::OK,
             body: convert::record(&answer.body, Some(&node.data_plane_address))?,
@@ -1028,6 +1012,16 @@ impl ApiService {
                 "the sandbox has no running guest",
             ));
         }
+        if request.count > 0 {
+            // Each child is a sandbox of the parent's size, which the tenant may not start any
+            // more where its ceiling was lowered since. A snapshot starts nothing.
+            check_size_ceiling(
+                policy.sandbox_vcpus_max,
+                policy.sandbox_mem_mib_max,
+                Some(record.resources.vcpus),
+                Some(record.resources.mem_mib),
+            )?;
+        }
         let parent_key = internal::NodeInstanceKey {
             node_id: parent.node_id.to_string(),
             instance_uid: parent.instance,
@@ -1046,7 +1040,6 @@ impl ApiService {
         if let Some(spread) = &request.spread
             && !request.publish
             && request.count > spread.max_per_node
-            && spread.when_unsatisfiable == public::fork_spread::WhenUnsatisfiable::Reject
         {
             return Err(ApiError::refused(
                 PublicCode::UnsupportedCombination,
@@ -1130,6 +1123,7 @@ impl ApiService {
                 remote_memory: remote_memory.clone(),
                 rootfs: rootfs.clone(),
                 archive_target: policy.archive_target,
+                archive_after_secs: crate::pause::own_pause_delay(policy),
                 replica_period_secs: policy.replica_period_secs,
             })
             .collect();
@@ -1865,28 +1859,20 @@ impl ApiService {
     }
 }
 
-/// A lifecycle patch merged over the lifecycle in force.
-pub fn merge_lifecycle(
-    current: &internal::LifecyclePolicy,
-    asked: &public::LifecycleRequest,
-) -> Result<internal::LifecyclePolicy> {
+/// What a patch changes of the lifecycle: its node lays the members over those in force, under
+/// the sandbox's lock, so that two patches at once both hold.
+pub fn lifecycle_patch(asked: &public::LifecycleRequest) -> Result<internal::LifecyclePolicy> {
     if let Some(ttl) = asked.ttl_secs {
         agentrun_domain::TtlSecs::new(ttl)
             .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
     }
-    Ok(internal::LifecyclePolicy {
-        ttl_secs: asked.ttl_secs.or(current.ttl_secs),
-        on_expiry: match asked.on_expiry {
-            Some(action) => Some(same_shape("expiry", &action)?),
-            None => current.on_expiry,
-        },
-        auto_resume: asked.auto_resume.or(current.auto_resume),
-        expiry_pause_kind: match asked.expiry_pause_kind {
-            Some(kind) => Some(same_shape("pause kind", &kind)?),
-            None => current.expiry_pause_kind,
-        },
-        idle_timeout_secs: asked.idle_timeout_secs.or(current.idle_timeout_secs),
-    })
+    if asked.expiry_pause_kind.is_some() && asked.on_expiry == Some(public::ExpiryAction::Kill) {
+        return Err(ApiError::refused(
+            PublicCode::UnsupportedCombination,
+            "expiry_pause_kind needs on_expiry pause",
+        ));
+    }
+    same_shape("a lifecycle patch", asked)
 }
 
 impl ApiService {
