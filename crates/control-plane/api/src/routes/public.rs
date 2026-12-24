@@ -1,13 +1,15 @@
 //! The public tenant API, `/v1`: the gate of the router proves the tenant, authorizes it against
 //! its policy and checks the route group's rate; then the route reads its body and runs.
 
+use std::sync::Arc;
+
 use agentrun_api::models as public;
 use agentrun_domain::WarmProfileId;
 use agentrun_error::{OperationKind, PublicCode};
 use agentrun_identity::{ArtifactId, SandboxId};
 use axum::Router;
 use axum::extract::{Extension, Path, State as Axum};
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 
@@ -17,6 +19,7 @@ use super::{State, idempotency_key, tenant_route};
 use crate::answer::{Answer, decode_public};
 use crate::body::Received;
 use crate::error::{ApiError, Result};
+use crate::events::Opener;
 use crate::policy::TenantCaller;
 use crate::service::{ForkPlan, ListQuery, Paused};
 
@@ -670,20 +673,27 @@ async fn operation_events(
                 ));
             }
         };
+        let place = s.events.place(caller.tenant)?;
         let first = s.service.operation(caller.tenant, id).await?;
-        if last > first.revision || (last != 0 && first.revision - last > 1) {
+        if last > first.revision {
             return Err(ApiError::refused(
                 PublicCode::RevisionGap,
-                "the revision is no longer held; refetch the operation",
+                "the operation has no such revision; refetch it",
             ));
         }
-        Ok((id, first, last))
+        let opener = Opener {
+            credential: headers
+                .get(header::AUTHORIZATION)
+                .map(|bearer| (header::AUTHORIZATION, bearer.clone()))
+                .into_iter()
+                .collect(),
+            auth: Arc::clone(&s.auth),
+            stopping: s.stopping.clone(),
+        };
+        Ok(crate::events::stream(place, opener, id, first, last))
     }
     .await;
-    match opened {
-        Ok((id, first, last)) => crate::events::stream(s.clone(), caller.tenant, id, first, last),
-        Err(error) => crate::answer::error_response(&error, OTHER),
-    }
+    opened.unwrap_or_else(|error| crate::answer::error_response(&error, OTHER))
 }
 
 // ---- snapshots

@@ -2065,6 +2065,24 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/InternalOperationView"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/operations:query:
+    post:
+      operationId: postInternalOperationsQuery
+      summary: Read the operations that have changed since the revisions a reader holds
+      security:
+        - {internalBearer: []}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/OperationQuery"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OperationChanges"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/operations/{operation_id}:
     get:
       operationId: getInternalOperationsOperationId
@@ -4686,11 +4704,17 @@ components:
       properties:
         code: {$ref: "#/components/schemas/InternalErrorCode"}
         message: {type: string}
+        public_detail:
+          type: string
+          maxLength: 512
+          description: >-
+            What the peer says to the tenant whose request it refused. It names no node, address, path of a host or
+            other tenant. The message is for the operator and goes to the log only.
         retryable: {type: boolean}
         request_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
     InternalErrorCode:
       type: string
-      enum: [invalid_request, unsupported_combination, unauthenticated, forbidden, not_found, lifecycle_conflict, node_registration_required, idempotency_conflict, operation_superseded, anchor_superseded, auth_epoch_conflict, explicit_resume_required, gone, quota_exceeded, capacity_unavailable, owner_unavailable, create_outcome_ambiguous, operation_outcome_ambiguous, artifact_unavailable, publication_failed, restoring, revision_gap, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, snapshot_not_ready, snapshot_not_restorable, no_warm, stock_held, warm_ceiling, warm_not_ready, internal]
+      enum: [invalid_request, unsupported_combination, unauthenticated, forbidden, not_found, lifecycle_conflict, not_capturable, node_registration_required, idempotency_conflict, operation_superseded, anchor_superseded, auth_epoch_conflict, explicit_resume_required, gone, quota_exceeded, capacity_unavailable, owner_unavailable, create_outcome_ambiguous, operation_outcome_ambiguous, artifact_unavailable, publication_failed, restoring, revision_gap, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, snapshot_not_ready, snapshot_not_restorable, no_warm, stock_held, warm_ceiling, warm_not_ready, internal]
       x-internal-only: [node_registration_required, anchor_superseded, auth_epoch_conflict, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, no_warm, stock_held, warm_ceiling, warm_not_ready]
     InternalOperationChild:
       type: object
@@ -6740,6 +6764,15 @@ components:
       properties:
         global_revision: {type: integer, format: int64, minimum: 1}
         operation: {$ref: "#/components/schemas/InternalOperationView"}
+    OperationChanges:
+      type: object
+      additionalProperties: false
+      required: [operations]
+      properties:
+        operations:
+          description: The asked operations whose revision is above the one held; one that is unchanged or unknown is left out.
+          type: array
+          items: {$ref: "#/components/schemas/InternalOperationView"}
     OperationEventBatch:
       type: object
       additionalProperties: false
@@ -6761,6 +6794,17 @@ components:
         error: {$ref: "#/components/schemas/InternalError"}
     OperationId: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
     OperationKind: {type: string, enum: [pause, fork, template_prepare, template_publish, migrate, toolkit_build]}
+    OperationKnown:
+      type: object
+      additionalProperties: false
+      required: [operation_id, revision]
+      properties:
+        operation_id: {$ref: "#/components/schemas/OperationId"}
+        revision:
+          description: The newest revision the reader holds.
+          type: integer
+          format: int64
+          minimum: 0
     OperationLease:
       type: object
       additionalProperties: false
@@ -6779,6 +6823,15 @@ components:
         ttl_secs: {type: integer, format: int64, minimum: 1, maximum: 3600}
     OperationPhase: {type: string, enum: [validating, checkpointing, distributing, finalizing]}
     OperationStatus: {type: string, enum: [accepted, running, completed, failed, reconciling]}
+    OperationQuery:
+      type: object
+      additionalProperties: false
+      required: [operations]
+      properties:
+        operations:
+          type: array
+          maxItems: 512
+          items: {$ref: "#/components/schemas/OperationKnown"}
     OperationUpdateRequest:
       type: object
       additionalProperties: false

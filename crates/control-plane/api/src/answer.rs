@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use agentrun_api::validate::Validated;
-use agentrun_error::{ErrorBody, ErrorExt, HttpStatus, OperationKind, PublicAnswer, PublicCode};
+use agentrun_error::{ErrorBody, ErrorExt, HttpStatus, OperationKind, PublicCode};
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -115,20 +115,10 @@ impl IntoResponse for Answer {
     }
 }
 
-/// Whether `error`, answered as `answer`, is a failure to be logged and no refusal: a defect, or
-/// something the server needs that does not answer.
-pub fn is_failure(error: &ApiError, answer: PublicAnswer) -> bool {
-    answer.code == PublicCode::Internal
-        || error.is_unreachable()
-        || (answer == PublicAnswer::DEPENDENCY_AWAY && !matches!(error, ApiError::Refused { .. }))
-}
-
 /// The public error answer of `error` for an operation of `kind`.
 pub fn error_response(error: &ApiError, kind: OperationKind) -> Response {
+    error.note(kind);
     let answer = error.public_answer(kind);
-    if is_failure(error, answer) {
-        tracing::warn!(error = ?error, "a request failed");
-    }
     let wait = (answer.retryable
         && matches!(
             answer.status,

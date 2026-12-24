@@ -144,6 +144,9 @@ pub enum PauseOutcome {
 /// Each native operation is the one a native route runs, with the caller's authorization, and fails with the
 /// native route's answer ([`NativeError`]). A mutation carries the idempotency key the facade minted for it.
 pub trait FacadeBackend: Send + Sync + 'static {
+    /// A place among the calls that are open, given back when dropped.
+    type Place: Send;
+
     /// Authorizes the tenant `key` belongs to, of the keys configured now: none where nobody has it, and
     /// `forbidden` for a stale credential epoch or a revoked tenant. The time a lookup takes says nothing of
     /// a configured key.
@@ -151,6 +154,10 @@ pub trait FacadeBackend: Send + Sync + 'static {
 
     /// Checks one call against the tenant's budget of its group, in the replica's own limiter.
     fn check_rate(&self, caller: &Caller, group: RateGroup) -> RateDecision;
+
+    /// Takes a place for a call whose rate was admitted; refuses where the tenant, or the replica, has as
+    /// many calls open as it may.
+    fn enter(&self, caller: &Caller, group: RateGroup) -> Result<Self::Place, NativeError>;
 
     /// The current time, in Unix milliseconds.
     fn now_unix_ms(&self) -> u64;

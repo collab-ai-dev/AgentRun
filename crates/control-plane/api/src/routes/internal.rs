@@ -440,18 +440,37 @@ async fn archive_fail(
 /// publication that failed is not retryable: its closure changed or left the node, which no
 /// wait changes.
 fn archive_failure_error(request: &internal::ArchiveFailRequest) -> internal::InternalError {
-    let (code, retryable) = match request.failure {
-        internal::ArchiveFailure::PublicationFailed => {
-            (internal::InternalErrorCode::PublicationFailed, false)
-        }
-        internal::ArchiveFailure::Expired => (internal::InternalErrorCode::AttemptExpired, true),
-        internal::ArchiveFailure::Resumed => {
-            (internal::InternalErrorCode::LifecycleConflict, false)
-        }
-        internal::ArchiveFailure::SandboxEnded => (internal::InternalErrorCode::Gone, false),
-        internal::ArchiveFailure::NotConverging | internal::ArchiveFailure::TargetFailed => {
-            (internal::InternalErrorCode::CapacityUnavailable, true)
-        }
+    let (code, retryable, told) = match request.failure {
+        internal::ArchiveFailure::PublicationFailed => (
+            internal::InternalErrorCode::PublicationFailed,
+            false,
+            "the checkpoint could not be published",
+        ),
+        internal::ArchiveFailure::Expired => (
+            internal::InternalErrorCode::AttemptExpired,
+            true,
+            "the checkpoint was not published in time",
+        ),
+        internal::ArchiveFailure::Resumed => (
+            internal::InternalErrorCode::LifecycleConflict,
+            false,
+            "the sandbox was resumed before its checkpoint was published",
+        ),
+        internal::ArchiveFailure::NotConverging => (
+            internal::InternalErrorCode::CapacityUnavailable,
+            true,
+            "the sandbox writes faster than its rounds can copy",
+        ),
+        internal::ArchiveFailure::TargetFailed => (
+            internal::InternalErrorCode::CapacityUnavailable,
+            true,
+            "the node that was to take the sandbox failed",
+        ),
+        internal::ArchiveFailure::SandboxEnded => (
+            internal::InternalErrorCode::Gone,
+            false,
+            "the sandbox ended before its checkpoint was published",
+        ),
     };
     internal::InternalError {
         code,
@@ -460,6 +479,7 @@ fn archive_failure_error(request: &internal::ArchiveFailRequest) -> internal::In
         } else {
             request.message.clone()
         },
+        public_detail: Some(told.to_owned()),
         retryable,
         request_id: agentrun_telemetry::request_id_or_new().uuid(),
     }

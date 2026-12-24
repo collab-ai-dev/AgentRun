@@ -178,6 +178,7 @@ fn only_the_typed_answer_asks_for_a_registration_again() {
     let body = serde_json::to_vec(&internal::InternalError {
         code: internal::InternalErrorCode::NodeRegistrationRequired,
         message: "register".into(),
+        public_detail: None,
         retryable: true,
         request_id: Uuid::now_v7(),
     })
@@ -405,6 +406,7 @@ fn a_failed_hint_waits_again_and_a_registration_required_answer_is_heard() {
                     Json(internal::InternalError {
                         code: internal::InternalErrorCode::NodeRegistrationRequired,
                         message: "register first".into(),
+                        public_detail: None,
                         retryable: true,
                         request_id: Uuid::now_v7(),
                     }),

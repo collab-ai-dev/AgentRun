@@ -36,7 +36,7 @@ pub use client::{
 };
 pub use endpoint::Endpoint;
 pub use error::{Error, Result};
-pub use operations::{OperationEvent, OperationEvents, is_terminal};
+pub use operations::{OperationEvents, is_terminal};
 pub use page::{Page, PageQuery, Pager};
 pub use policies::{PolicyQuery, Published};
 pub use retry::RetryPolicy;

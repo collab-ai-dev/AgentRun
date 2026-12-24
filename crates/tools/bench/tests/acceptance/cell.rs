@@ -902,6 +902,10 @@ impl Cell {
             let placer: agentrun_cp_api::server::PlacerFactory = Box::new(move |nodes, client| {
                 let pool =
                     PooledConnector::<tonic::body::Body>::new(worker_identity, node_connections);
+                let strays = Arc::new(agentrun_cp_api::placement::StrayReaper::new(
+                    Arc::clone(nodes),
+                    Arc::clone(client),
+                )?);
                 let worker = PlacementWorker::start(
                     WorkerConfig {
                         settings: placement_settings,
@@ -912,16 +916,13 @@ impl Cell {
                         keyring: Arc::new(AdmittedTokens::new(Arc::clone(client))),
                         membership: Arc::new(TableMembership::new(Arc::clone(nodes))),
                         clock: Arc::new(WorkerClock),
-                        strays: Some(Arc::new(agentrun_cp_api::placement::StrayReaper::new(
-                            Arc::clone(nodes),
-                            Arc::clone(client),
-                        )?)),
+                        strays: Some(Arc::clone(&strays) as Arc<_>),
                     },
                 )
                 .map_err(|source| {
                     agentrun_cp_api::ApiError::config(format!("the placement worker: {source}"))
                 })?;
-                Ok(Arc::new(WorkerPlacer::new(worker)) as Arc<dyn Placer>)
+                Ok(Arc::new(WorkerPlacer::new(worker, strays)) as Arc<dyn Placer>)
             });
             let facts = PooledConnector::<tonic::body::Body>::new(
                 identity.clone(),

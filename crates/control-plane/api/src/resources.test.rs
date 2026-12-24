@@ -238,27 +238,21 @@ fn a_distribution_counts_each_node_holding_each_level_and_form_once() {
         ("node-d", None),
         ("node-e", Some(&other)),
     ];
-    let names = |names: &[&str]| {
-        names
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect::<Vec<_>>()
-    };
     let held = Held::of(artifact, Some(public::DistributionLevel::Hot), nodes);
     assert_eq!(
         held,
         Held {
-            head: names(&["node-a", "node-c"]),
-            hot: names(&["node-c"]),
-            disk: names(&["node-b", "node-c"]),
-            full: Vec::new(),
-            flat_disk: names(&["node-b"]),
-            flat_memory: names(&["node-c"]),
+            head: 2,
+            hot: 1,
+            disk: 2,
+            full: 0,
+            flat_disk: 1,
+            flat_memory: 1,
         }
     );
     // Asked at `full`, a warmed node holding its root whole holds `full`.
     let held = Held::of(artifact, Some(public::DistributionLevel::Full), nodes);
-    assert_eq!(held.full, names(&["node-c"]));
+    assert_eq!(held.full, 1);
 }
 
 #[test]

@@ -32,6 +32,7 @@ use agentrun_scheduling::{Share, TenantTerms, Weight};
 use ahash::{AHashMap, AHashSet};
 use axum::Router;
 use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Auth, Tables};
 use crate::body::BodyMemory;
@@ -42,6 +43,7 @@ use crate::config::{MigrationSection, ServerConfig, TenantSection};
 use crate::create::{CreateBoundary, CreateSettings};
 use crate::derived::{AnyBackend, Derived};
 use crate::error::{ApiError, Result};
+use crate::events::{OperationWatch, StreamBounds};
 use crate::facade::FacadeService;
 use crate::facts::{FactDialer, FactPlane};
 use crate::keyring::{Credential, Keyring, Role, tokens_of};
@@ -49,7 +51,7 @@ use crate::list::{ListSettings, Lister};
 use crate::metrics::{API_EVENTS, API_REQUESTS, ApiEvent};
 use crate::nodes::{NodeAdmissions, NodeClient, NodeTable};
 use crate::owner::OwnerResolution;
-use crate::placement::Placer;
+use crate::placement::{Placer, StrayReaper};
 use crate::policy::PolicyHolder;
 use crate::proofs::ObjectProofs;
 use crate::push::{AT_ONCE, PolicyPush, Wanted, each, goes_back};
@@ -481,6 +483,8 @@ pub struct ApiServer {
     catalog: Arc<Catalog>,
     tools: Arc<ToolsCatalog>,
     facade: Option<(PathPrefix, FacadeConfig)>,
+    /// The strays that takes of warm stock left.
+    strays: Arc<StrayReaper>,
 }
 
 impl std::fmt::Debug for ApiServer {
@@ -488,6 +492,9 @@ impl std::fmt::Debug for ApiServer {
         f.debug_struct("ApiServer").finish_non_exhaustive()
     }
 }
+
+/// How often a replica that stops looks whether its requests left anything.
+const SETTLE_LOOK: Duration = Duration::from_millis(50);
 
 fn now_ms(clock: &dyn Clock) -> u64 {
     clock.unix_ms()
@@ -555,7 +562,9 @@ impl ApiServer {
             }
         }
         let (tables, admissions) = tables(&config, &secrets, &ids)?;
-        let rate = Arc::new(TenantRate::new(Arc::clone(&parts.clock)));
+        let rate =
+            TenantRate::new(Arc::clone(&parts.clock)).with_open_max(config.api.max_in_flight);
+        let rate = Arc::new(rate);
         rate.install(config.placement.replicas, rate_limits(&config, &ids));
         let auth = Arc::new(Auth::new(tables, Arc::clone(&policies), Arc::clone(&rate)));
         let admissions = Arc::new(admissions);
@@ -611,6 +620,7 @@ impl ApiServer {
             Arc::clone(&parts.clock),
         ));
         let placer = (parts.placer)(&nodes, &client)?;
+        let strays = Arc::new(StrayReaper::new(Arc::clone(&nodes), Arc::clone(&client))?);
         placer.set_terms(&all_terms(&config, &ids)?)?;
         let tickets = Arc::new(
             TicketIssue::new(
@@ -658,10 +668,7 @@ impl ApiServer {
                 client: Arc::clone(&client),
                 refills: Arc::default(),
                 builds: Arc::default(),
-                strays: Arc::new(crate::placement::StrayReaper::new(
-                    Arc::clone(&nodes),
-                    Arc::clone(&client),
-                )?),
+                strays: Arc::clone(&strays) as Arc<_>,
             }),
         );
         let service = Arc::new(
@@ -693,6 +700,7 @@ impl ApiServer {
             .with_toolkit_seal(secrets.toolkit_seal.clone())
             .with_policies(Arc::clone(&policies)),
         );
+        let events_store = Arc::clone(&store);
         let state = Arc::new(Shared {
             resources: Arc::new(
                 Resources::new(
@@ -713,7 +721,14 @@ impl ApiServer {
             client,
             store,
             placer,
-            stopping: std::sync::atomic::AtomicBool::new(false),
+            stopping: CancellationToken::new(),
+            events: Arc::new(OperationWatch::new(
+                events_store,
+                StreamBounds {
+                    tenant: config.api_server.event_streams_per_tenant,
+                    replica: config.api_server.event_streams_max,
+                },
+            )),
             bodies: Arc::new(BodyMemory::new(config.api.body_memory_mib << 20)),
             registry: parts.registry,
             placement_max_staleness_secs: PLACEMENT_MAX_STALENESS_SECS,
@@ -753,6 +768,7 @@ impl ApiServer {
             catalog,
             tools,
             facade,
+            strays,
         });
         if from_store && let Err(error) = server.keep_boot_snapshot().await {
             tracing::warn!(error = ?error, "the boot snapshot was not written");
@@ -869,9 +885,19 @@ impl ApiServer {
     /// The replica stops: `/readyz` says so from here on, and every other request is served as
     /// before.
     pub fn stops(&self) {
-        self.state
-            .stopping
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.state.stopping.cancel();
+    }
+
+    /// Waits, for `most`, until what this replica sent for requests that are gone can leave no
+    /// sandbox that nobody has: each attempt's end is known and each stray is killed. Whether that
+    /// came in time; what is left lives until its TTL.
+    pub async fn settles(&self, most: Duration) -> bool {
+        let settled = async {
+            while self.state.placer.unsettled() + self.strays.waiting() > 0 {
+                tokio::time::sleep(SETTLE_LOOK).await;
+            }
+        };
+        tokio::time::timeout(most, settled).await.is_ok()
     }
 
     /// The whole router: every route, the request edge, and the facade under its prefix.
@@ -1227,6 +1253,8 @@ impl ApiServer {
         tasks.restarted("directory keeper", move || {
             Arc::clone(&facts).keep_directory(every)
         });
+        let events = Arc::clone(&self.state.events);
+        tasks.restarted("operation watch", move || Arc::clone(&events).run());
         let push = Arc::clone(&self.push);
         tasks.restarted("policy push", move || Arc::clone(&push).run());
         let quota = Arc::clone(&self.quota);
@@ -1325,7 +1353,7 @@ fn rate_limits(
     config
         .tenants
         .iter()
-        .filter_map(|t| Some((*ids.get(&t.name)?, t.rate_limits?)))
+        .filter_map(|t| Some((*ids.get(&t.name)?, t.rate_limits.unwrap_or_default())))
         .collect()
 }
 

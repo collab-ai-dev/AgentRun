@@ -1556,6 +1556,7 @@ async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
             error: stock_held.then(|| internal::InternalError {
                 code: internal::InternalErrorCode::StockHeld,
                 message: "a probe holds the idle stock of the key".to_owned(),
+                public_detail: None,
                 retryable: true,
                 request_id: crate::answer::request_id(),
             }),
@@ -1754,6 +1755,7 @@ async fn disposition_inner<D: Driver + 'static>(
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or_default()
                             .to_owned(),
+                        public_detail: None,
                         retryable: value
                             .get("retryable")
                             .and_then(serde_json::Value::as_bool)
@@ -2105,6 +2107,7 @@ async fn materialize_inner<D: Driver + 'static>(
                 error: Some(internal::InternalError {
                     code: wire.code,
                     message: wire.message,
+                    public_detail: wire.public_detail,
                     retryable: wire.retryable,
                     request_id: crate::answer::request_id(),
                 }),

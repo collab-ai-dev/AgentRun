@@ -2,6 +2,7 @@
 //! snapshot and the tenants' limiters, each swapped whole by a reload.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_cp_e2b::{E2bKey, RateDecision, RateGroup};
 use agentrun_error::PublicCode;
@@ -13,7 +14,10 @@ use axum::http::HeaderMap;
 use crate::error::{ApiError, Result};
 use crate::keyring::{Credential, Keyring, Role};
 use crate::policy::{PolicyHolder, TenantCaller, authorize_tenant};
-use crate::rate::TenantRate;
+use crate::rate::{Crowded, InFlight, TenantRate};
+
+/// What a request is told to wait that found too many open.
+const CROWDED_RETRY: Duration = Duration::from_secs(1);
 
 /// What a reload installs whole.
 #[derive(Debug, Default)]
@@ -122,6 +126,22 @@ impl Auth {
                 "the credential is not a node's",
             )),
         }
+    }
+
+    /// A place for one request of `tenant` among those that are open.
+    pub fn enter(&self, tenant: TenantId, group: RateGroup) -> Result<InFlight> {
+        let (code, words) = match self.rate.enter(tenant, group) {
+            Ok(place) => return Ok(place),
+            Err(Crowded::Tenant) => (
+                PublicCode::RateLimited,
+                "the tenant has too many requests open",
+            ),
+            Err(Crowded::Replica) => (
+                PublicCode::CapacityUnavailable,
+                "the server has too many requests open",
+            ),
+        };
+        Err(ApiError::refused(code, words).with_retry_after(CROWDED_RETRY))
     }
 
     /// Checks one request of `tenant` against its budget.

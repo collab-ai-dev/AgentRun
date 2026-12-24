@@ -9,7 +9,8 @@ fn answered(code: InternalErrorCode, retryable: bool) -> ApiError {
     AnsweredSnafu {
         peer: Peer::Node("node-a".to_owned()),
         code,
-        message: "the node says so".to_owned(),
+        message: "node-a: /var/lib/agentrun/vms is busy".to_owned(),
+        detail: None,
         retryable,
         retry_after: None,
     }
@@ -24,7 +25,64 @@ fn a_public_code_a_peer_answers_keeps_its_row() {
         PublicCode::LifecycleConflict
     );
     assert_eq!(e.http_status(), HttpStatus::CONFLICT);
-    assert_eq!(e.public_message(OperationKind::Other), "the node says so");
+    // What the node says is for the operator, but for the words it writes for the tenant.
+    assert_eq!(
+        e.public_message(OperationKind::Other),
+        generic_message(PublicCode::LifecycleConflict)
+    );
+}
+
+fn told(code: InternalErrorCode, words: &str) -> ApiError {
+    let mut e = answered(code, false);
+    if let ApiError::Answered { detail, .. } = &mut e {
+        *detail = Some(words.to_owned());
+    }
+    e
+}
+
+#[test]
+fn a_tenant_reads_the_words_a_peer_wrote_for_it_and_none_that_name_the_node() {
+    let words = |e: &ApiError| e.public_message(OperationKind::Other);
+    let busy = "live_fs_busy: /data is open";
+    assert_eq!(words(&told(InternalErrorCode::NotCapturable, busy)), busy);
+    let fixed = generic_message(PublicCode::NotCapturable);
+    let long = "x".repeat(PUBLIC_DETAIL_MAX + 1);
+    for unusable in ["", "node-a is busy", &long] {
+        let e = told(InternalErrorCode::NotCapturable, unusable);
+        assert_eq!(words(&e), fixed);
+    }
+    // A failure of the cell is never explained.
+    assert_eq!(
+        words(&told(InternalErrorCode::Internal, "the disk is broken")),
+        generic_message(PublicCode::Internal)
+    );
+}
+
+#[test]
+fn a_peer_s_refusal_of_this_server_is_no_refusal_of_the_tenant() {
+    for code in [
+        InternalErrorCode::Unauthenticated,
+        InternalErrorCode::Forbidden,
+    ] {
+        let e = answered(code, true);
+        assert!(e.is_peer_credential_refused());
+        let answer = e.public_answer(OperationKind::Other);
+        assert_eq!(answer, PublicCode::Internal.answer(), "{code}");
+        assert!(!answer.retryable);
+    }
+    // Where the peer tells the tenant why, it refuses what the tenant asked for.
+    let e = told(InternalErrorCode::Forbidden, "the name is another tenant's");
+    assert!(!e.is_peer_credential_refused());
+    assert_eq!(e.public_code(OperationKind::Other), PublicCode::Forbidden);
+}
+
+#[test]
+fn every_public_code_has_a_text_of_its_own() {
+    let texts: std::collections::BTreeSet<&str> = PublicCode::ALL
+        .iter()
+        .map(|code| generic_message(*code))
+        .collect();
+    assert_eq!(texts.len(), PublicCode::ALL.len());
 }
 
 #[test]
@@ -51,7 +109,7 @@ fn retryability_picks_the_condition_of_the_row() {
 #[test]
 fn an_internal_code_maps_by_the_operation_that_met_it() {
     assert_eq!(
-        peer_status(InternalErrorCode::AnchorSuperseded, false),
+        peer_status(InternalErrorCode::AnchorSuperseded, None, false),
         StatusCode::Internal(agentrun_error::InternalCode::AnchorSuperseded)
     );
     let e = answered(InternalErrorCode::AnchorSuperseded, false);
@@ -154,6 +212,7 @@ fn a_call_that_never_left_or_met_a_recovery_began_nothing() {
         peer: Peer::Node("node-a".to_owned()),
         code,
         message: String::new(),
+        detail: None,
         retryable,
         retry_after: None,
         location: snafu::location!(),

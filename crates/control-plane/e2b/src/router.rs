@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use agentrun_error::OperationKind;
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
@@ -18,7 +19,7 @@ use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 
-use crate::backend::{Caller, FacadeBackend, RateVerdict};
+use crate::backend::{Caller, FacadeBackend, RateGroup, RateVerdict};
 use crate::config::{BODY_LIMIT, FacadeConfig};
 use crate::error::{
     FacadeError, InvalidSnafu, NotServedSnafu, RateLimitedSnafu, Result, TooLargeSnafu, invalid,
@@ -182,7 +183,16 @@ async fn rate_check<B: FacadeBackend>(
     };
     let decision = state.facade.backend.check_rate(&caller, group);
     let mut response = match decision.verdict {
-        RateVerdict::Admitted => next.run(request).await,
+        RateVerdict::Admitted => match state.facade.backend.enter(&caller, group) {
+            Ok(_place) => next.run(request).await,
+            Err(error) => {
+                let kind = match group {
+                    RateGroup::Create => OperationKind::Create,
+                    _ => OperationKind::Other,
+                };
+                FacadeError::native("the call", kind, error).into_response()
+            }
+        },
         RateVerdict::Limited { retry_after_secs } => RateLimitedSnafu {
             retry_after_secs: retry_after_secs.max(1),
         }

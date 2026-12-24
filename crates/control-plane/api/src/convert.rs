@@ -378,7 +378,7 @@ pub fn ready_descriptor(
 
 /// The public code and retryability of a stored error.
 fn public_answer(error: &internal::InternalError) -> agentrun_error::PublicAnswer {
-    crate::error::peer_status(error.code, error.retryable)
+    crate::error::peer_status(error.code, error.public_detail.as_deref(), error.retryable)
         .public_answer(agentrun_error::OperationKind::Other)
         .unwrap_or_else(|| PublicCode::Internal.answer())
 }
@@ -496,16 +496,11 @@ pub fn operation(view: &internal::InternalOperationView) -> Result<public::Opera
         },
     };
     let error = view.error.as_ref().map(|error| {
+        let detail = error.public_detail.as_deref();
         let answer = public_answer(error);
         public::ErrorBody {
             code: public_code(answer.code),
-            message: if crate::error::tells_its_cause(error.code, answer) {
-                error.message.clone()
-            } else if answer.code == PublicCode::Internal {
-                crate::error::generic_message(answer.code).to_owned()
-            } else {
-                crate::error::DEPENDENCY_AWAY.to_owned()
-            },
+            message: crate::error::peer_message(error.code, answer, detail, None),
             retryable: answer.retryable,
             request_id: error.request_id.to_string(),
             sandbox_ids: None,

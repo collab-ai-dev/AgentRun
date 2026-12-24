@@ -293,6 +293,11 @@ pub(super) fn post_operation(c: &Call<'_>) -> Result<Reply> {
     })
 }
 
+pub(super) fn post_operations_query(c: &Call<'_>) -> Result<Reply> {
+    let query: models::OperationQuery = c.body()?;
+    c.read(|tx| operations::changed(tx, &query))
+}
+
 pub(super) fn get_pending_operations(c: &Call<'_>) -> Result<Reply> {
     let q: PendingQuery = c.query()?;
     let after = q.after.unwrap_or(0);

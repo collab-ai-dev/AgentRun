@@ -6,7 +6,9 @@
 use std::any::Any;
 use std::path::PathBuf;
 
-use agentrun_error::{ErrorExt, PublicAnswer, PublicCode, StatusCode, stack_trace_debug};
+use agentrun_error::{
+    ErrorExt, PUBLIC_DETAIL_MAX, PublicAnswer, PublicCode, StatusCode, bounded, stack_trace_debug,
+};
 use agentrun_internal_api::models::InternalErrorCode;
 use snafu::{Location, Snafu};
 
@@ -364,6 +366,17 @@ impl ErrorExt for StoreError {
             StatusCode::Public(PublicAnswer::DEPENDENCY_AWAY)
         } else {
             StatusCode::Public(PublicCode::Internal.answer())
+        }
+    }
+
+    fn public_detail(&self) -> Option<String> {
+        match self {
+            StoreError::Refused {
+                message,
+                told: true,
+                ..
+            } => Some(bounded(message, PUBLIC_DETAIL_MAX).to_owned()),
+            _ => None,
         }
     }
 

@@ -41,6 +41,24 @@ without a credential and with each wrong one.
 The memory is taken as the body arrives, in steps of 64 KiB, and given back when the body is decoded. A create that waits for its
 sandbox holds none of it.
 
+**Connections and open requests.** Each connection and each open request holds memory and a descriptor, so each has a bound:
+
+| Bound | Value | Past it |
+|---|---|---|
+| Connections of a replica | `api.max_connections` | The next one waits in the kernel's queue |
+| Connections of one client address (an IPv4 address, an IPv6 network of 64 bits) | `api.max_connections_per_address`; none for a peer with a certificate of the cell, nor behind a trusted proxy | Closed |
+| The head of a request | 10 s from its first byte, 32 KiB | Closed; `431` |
+| A connection without a request | 120 s | Closed after its last answer |
+| An answer the client does not take | 60 s | Closed |
+| HTTP/2 | 128 requests a connection; a ping every 30 s, answered in 10 s | Refused by the protocol; closed |
+| Requests a tenant has open at a replica | `rate_limits.max_in_flight`, one count for creates and one for the rest | `429 rate_limited`, `Retry-After: 1` |
+| Requests of all tenants open at a replica | `api.max_in_flight` | `503 capacity_unavailable`, `Retry-After: 1` |
+
+A create is open while it waits for a node and a guest, so creates have their own count: a tenant whose creates all wait still reads, pauses and
+deletes. A request counts until its client has taken the answer or gone. Node and service calls count in neither bound: a node commits its archives
+while tenants overload the replica. Event streams have [bounds of their own](../contracts/api/README.md#synchronous-answers-and-operations). A replica raises its limit
+of descriptors to the hard limit at the start, and refuses to start where that is below what its connections and nodes may need.
+
 **An identifier in a path.** The first act of a route is to parse each identifier its path holds into its typed form: no text of
 a request goes on. A sandbox, operation or template name that does not parse is absent (`404 not_found`), as another tenant's is;
 a snapshot, toolkit or warm-profile ID that does not parse answers `400 invalid_request`. A snapshot or toolkit ID states its
@@ -49,9 +67,18 @@ part by part, each value percent-encoded as one segment or one query value: a va
 the query.
 
 `/readyz` answers ready when the placement engine can run a round, which needs one live admitted node. A replica that stops answers it with
-`503` and serves everything else on for `api.lame_duck_secs`; then it accepts no connection and finishes the requests in flight, for 10 s at most.
-A second signal ends the wait. Give the load balancer of the tenants a probe whose period is shorter than the wait, and the process 20 s to stop. The Kubernetes Service names no such probe:
-nodes register through it, and a cell with no live node has no ready replica.
+`503` and serves everything else on for `api.lame_duck_secs`. Give the load balancer of the tenants a probe whose period is shorter than that. The Kubernetes
+Service names no such probe: nodes register through it, and a cell with no live node has no ready replica.
+
+**A stop** has four steps, and a second signal goes straight to the last:
+
+1. `/readyz` answers `503`, event streams end, and each HTTP/1.1 answer tells its client to open another connection. Everything is served, for `api.lame_duck_secs`.
+2. The replica accepts no connection, and each open one ends with its last request.
+3. It waits for the open requests, for `api.stop_drain_secs`: longer than `placement.create_wait_timeout_secs`, so that no create is cut.
+4. It cuts what is left, as if those clients had gone, and waits for at most 5 s until each sandbox their creates left is killed. A pause or a resume that is
+cut goes on at its node, and the client's repeat with the same idempotency key gets its answer.
+
+Give the process the sum of the three waits and 5 s more to stop: 90 s with the defaults.
 
 ## Tasks
 
@@ -210,7 +237,7 @@ tenant's budget divided by `placement.replicas`; `agentrun_api_rate_limit_reques
 
 | Section | Holds |
 |---|---|
-| `api` | `listen`, `transport`, `body_memory_mib`, `lame_duck_secs` |
+| `api` | `listen`, `transport`, `body_memory_mib`, `lame_duck_secs`, `stop_drain_secs`, `max_connections`, `max_connections_per_address`, `max_in_flight` |
 | `tls` | The replica's certificate, key and CA |
 | `classes` | Each class's disk and egress limits |
 | `api_server` | Replica ID, public and ingress endpoints, defaults for shape, lifecycle and network, timing bounds, boot snapshot settings |
@@ -233,7 +260,10 @@ port of each sandbox ([ingress.md](ingress.md#origins)). Without it the URL is a
 
 - `api.body_memory_mib` 256 (32 to 65,536): the memory of the request bodies a replica reads at once.
 
-- `api.lame_duck_secs` 5 (0 to 60): how long a stopping replica answers `/readyz` with `503` and serves on.
+- A [stop](#one-server-every-route): `api.lame_duck_secs` 5 (0 to 60) and `api.stop_drain_secs` 75 (0 to 3,600).
+
+- What is open at once: `api.max_connections` 8,192 (16 to 1,048,576), `api.max_connections_per_address` 2,048 (0 for no bound) and `api.max_in_flight` 16,384 (1 to 1,048,576).
+Lower the bound of an address where clients reach the replica directly: the default leaves room for a balancer whose few addresses hide every client.
 
 - Defaults of a create: `default_vcpus` 2, `default_mem_mib` 2,048, `default_disk_mib` 4,096, `default_runtime_profile` `default`,
 `default_ttl_secs` 3,600, and `default_network` ([operations/configuration.md](../operations/configuration.md#retention-and-the-create-wait)).
@@ -243,7 +273,8 @@ slow node's time and never waits out a hung one; `warm_refill_max_in_flight` 64 
 (1 to 3,600); `boot_snapshot_interval_secs` 60 (1 to 86,400); `boot_store_deadline_ms` (1 to 600,000); `boot_snapshot_max_age_secs` 86,400 (60 to 31,536,000); `publication_deadline_secs`
 6 hours and `pause_operation_ttl_secs` (each 1 to 86,400); `restore_lease_secs` (1 to 3,600) with `restore_fence_after_ms` below
 it; `archived_resume_timeout_secs` (1 to 3,600); `tag_question_timeout_ms` (1 to below the 15 s fast deadline);
-`directory_batch_max` (1 to 65,536) and `directory_pending_max` (1 to 1,048,576); `ticket_ttl_secs` 300; `resizable_vcpus_max`
+`directory_batch_max` (1 to 65,536) and `directory_pending_max` (1 to 1,048,576); `event_streams_per_tenant` 64 and
+`event_streams_max` 4,096 (each 1 to 65,536); `ticket_ttl_secs` 300; `resizable_vcpus_max`
 (1 to 32).
 
 - What the artifact planner gives a node: `max_starting_per_node` 16 (1 to 65,536) and `min_free_disk_mib` 1 (1 to 2^30)

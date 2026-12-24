@@ -1,5 +1,5 @@
 a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../package-lock.json
-b9b9b1bcb48389f63209ec777b05846cb6a338e0e148f840e136e15022909735  ../../../specs/openapi/public.yaml
+0adf62ea152725c291c753c5d2f35b08569c87d55bf487df30d5dffbdd263cd5  ../../../specs/openapi/public.yaml
 3e7645b00a5b332a5832e224e33ad55cf9993974dbe14cdcbf9c631249de841c  ../../../tools/codegen/lib/checks.mjs
 5e32db1fb48fc6580435c7a412026852a71e8f57cadbb29a78bfc955761b164b  ../../../tools/codegen/lib/document.mjs
 c565ecbf7b93a3a1db75f36c9c5e187fcfed6e349f39e2f2af2446ff5b4995b8  ../../../tools/codegen/lib/generate.mjs
@@ -25,7 +25,7 @@ a096a42f5381830c0a5dc7561cd41130df4aae1b0926f9c323fbda3f4a195022  src/generated/
 3859fa68cd1df26469e3d304602a2ba416902fd36767229a031acbb99c715b05  src/generated/models/data_plane.rs
 8e88d8871d8c656f416d7b69eb43c00ecbd266f120c3c6495814e0168633c6b8  src/generated/models/delivery.rs
 dc6c5c0b11883cadd016fb05afd934c46f32f7a9392eedee194f0983604c7354  src/generated/models/disk_atime.rs
-ad87302be2d6177c1ed9ae14c48af7f8573aeff651e78e90ecd2c32dc7002f0a  src/generated/models/distribution_holders.rs
+e328c83d74563e0ab6c5735318aac0792861538fe417a98450ae7caed6eebf2d  src/generated/models/distribution_holders.rs
 e307eff83c1954e5bd35e74724842f6a3ad70f8b25637fc7ed3f6437ef07f158  src/generated/models/distribution_level.rs
 b9ba5aecbb25bab4a492ba4107d54c035c334679e763a7b5a1a2e918bde4b9d9  src/generated/models/effective_network.rs
 9257f58d33a9f2cad564f61c11f6cd31ec86a197dfc9ea721911ec0a7da0e56c  src/generated/models/egress_mode.rs
@@ -159,7 +159,7 @@ c5345b180ee4a8483fc7b21d2a599a4b302f9cea46e091a62624776943df71ff  src/generated/
 3efee80e57188903fcc20a01a6eb10405e5fd15e28ffa88ef80d64acaf1091e9  src/generated/models/template.rs
 76d5cf36a5104d77fc59095a232474e27a98164bbee83830b50d92a8be7844f2  src/generated/models/template_coverage.rs
 f08888ac7753fa94c07cbbc66321885212b6ec5f245639761ed97192806377a6  src/generated/models/template_disk_sectors.rs
-ad6f17701dbf44bd5af6b2d3adada2df2b3a14d6d314fdbc793f9e128e140da6  src/generated/models/template_distribution.rs
+a8816c310c298602ec98ef0c85eb5a417fe4ae6b6a69173e49a8122e2882afbf  src/generated/models/template_distribution.rs
 88812180932811e9513029817b0941dae763f0259096bb29b105dda41fc7e5f4  src/generated/models/template_distribution_request.rs
 d103e389ef233c98eb3050dde48d0b4dde41e8b8b323811e889ab689943de50d  src/generated/models/template_expiry_hook_abort.rs
 dfaa6cb728b898593c7ae71a1e6304ca765aeed07aec3595dddd88142a45c44b  src/generated/models/template_firmware.rs
@@ -208,4 +208,4 @@ af747082ae3548721379c0ee79fd676c4690a61fabd14397b1f934ad2f536dfc  src/generated/
 cc3996d8517102b5154512d07d7a5b2be759a6b5563eecee62216f7fc5abad2b  src/generated/models/warm_profile_request.rs
 5b373d86b1df3b1af3e9fec9841414d5bb268f823458e07ffad672dd4974e914  src/generated/models/warm_restore_start.rs
 2fd3d455d288e5f5e32c41ac3ffba9f50e32be447b6cd6caa05e8945825028cb  src/generated/models/warm_source.rs
-ca6c38ae83eb5ac2fda2d7a3a461312fed9f9629e61f5156c4f8b8de410b2435  src/generated/validate.rs
+fe162fd5da91591b8b9003b7be1236f31142d966fb5d7896f86a897d3dcddf8f  src/generated/validate.rs

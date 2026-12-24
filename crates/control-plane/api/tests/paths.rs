@@ -15,7 +15,7 @@ use axum::extract::Request;
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use serde_json::{Value, json};
-use support::contract::{Operation, filled, operations, sample};
+use support::contract::{Operation, filled, operations, sample, sample_body};
 use support::*;
 
 /// The calls a peer received, as `method path?query`.
@@ -252,48 +252,6 @@ async fn a_warm_profile_id_is_checked_before_anything_is_written() {
         }
     }
     assert_eq!(*calls.lock(), Vec::<String>::new());
-}
-
-/// A body `operation` takes, so a refusal of the request is a refusal of its path. A new
-/// operation with a body is added here.
-fn sample_body(operation: &str, tenant: &str) -> Option<Value> {
-    let epoch = "0".repeat(32);
-    Some(match operation {
-        "patchSandbox" => json!({"labels": {"a": "b"}}),
-        "pauseSandbox"
-        | "resumeSandbox"
-        | "snapshotSandbox"
-        | "touchSandbox"
-        | "dumpSandboxSentries"
-        | "prepareTemplateStartup" => json!({}),
-        "forkSandbox" => json!({"count": 1}),
-        "rollbackSandbox" => json!({"snapshot_id": sample("ArtifactId", tenant)}),
-        "resizeSandbox" => json!({"vcpus": 1}),
-        "publishSandboxTemplate" => json!({"name": "base", "origin": "o1"}),
-        "updateSandboxEnvironment" => json!({
-            "expected_epoch": epoch, "expected_revision": 0, "mode": "patch", "env": {},
-            "remove": []
-        }),
-        "restartSandboxApplication" => json!({
-            "expected_epoch": epoch, "expected_revision": 0, "expected_generation": 0
-        }),
-        "updateSandboxNetworkPolicy" => json!({
-            "expected_revision": 1, "policy": {"restrictions": []}
-        }),
-        "createSandboxExport" => json!({"toolkit": sample("ArtifactId", tenant), "as": "kit"}),
-        "issueIngressTicket" => json!({"port": 80}),
-        "registerTemplate" => json!({
-            "backend": "firecracker", "manifest_digest": format!("sha256:{}", "1".repeat(64)),
-            "manifest": {}, "chain": "{}", "origin": "o1", "root": {"name": "a", "copy": "b"}, "copies": []
-        }),
-        "setTemplateDistribution" => json!({"level": "disk"}),
-        "setWarmProfile" => json!({
-            "source": {"kind": "boot", "template": format!("{tenant}/base")}, "count": 1
-        }),
-        "publishNetworkPolicyVersion" => json!({"allow": {"mode": "none"}, "deny": []}),
-        "setToolkitDistribution" => json!({"pushed": true}),
-        _ => return None,
-    })
 }
 
 #[tokio::test]

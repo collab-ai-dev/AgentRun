@@ -259,8 +259,8 @@ or `full` (disk and memory whole). A first registration gives the name `hot` whi
 most 1,024 (a full set answers `503`). Beyond its level, a request may ask settled forms of the startup checkpoints: `flat_disk` (at `disk`
 and `full`, asked there by default) and `flat_memory` (at `full`). A form asked at another level is refused (`invalid_request`): that
 level holds no whole disk, or no whole memory, to settle it from. The admin worker pushes the set to every node whose last accepted set
-differs, when the template generation moves and at least every 30 s. `GET .../distribution` counts the nodes holding each level and form, from
-the holdings they last reported. **A start never waits for distribution.**
+differs, when the template generation moves and at least every 30 s. `GET .../distribution` answers the owner alone how many nodes the
+distribution asks and how many hold each level and form, from the holdings they last reported; it names no node. **A start never waits for distribution.**
 
 ## Tools releases
 

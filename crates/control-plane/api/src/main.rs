@@ -7,7 +7,9 @@
 
 use agentrun_allocator as _;
 
+use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,9 +18,10 @@ use agentrun_cp_api::clock::SystemClock;
 use agentrun_cp_api::config::ServerConfig;
 use agentrun_cp_api::derived::AnyBackend;
 use agentrun_cp_api::facts::{FactDialer, TlsFactDialer};
+use agentrun_cp_api::listen::{self, ConnectionBounds, Stop};
 use agentrun_cp_api::metrics::{API_EVENTS, API_METRICS, API_REQUESTS, REPLICA_METRICS};
 use agentrun_cp_api::placement::{
-    AdmittedTokens, NoPlacement, Placer, TableMembership, WorkerPlacer,
+    AdmittedTokens, NoPlacement, Placer, StrayReaper, TableMembership, WorkerPlacer,
 };
 use agentrun_cp_api::server::{ApiServer, FileSecrets, Parts};
 use agentrun_cp_api::times::CREATE_METRICS;
@@ -53,8 +56,12 @@ struct Flags {
 
 static REGISTRY: Registry = Registry::new();
 
-/// How long a stopping replica lets the requests in flight end before it cuts them.
-const STOP_DRAIN: Duration = Duration::from_secs(10);
+/// How long a stopping replica waits, after it cut the requests that still ran, for the sandboxes
+/// they leave to be killed.
+const STOP_SETTLE: Duration = Duration::from_secs(5);
+
+/// How long the connections that were cut may take to end.
+const STOP_CUT: Duration = Duration::from_secs(1);
 
 /// How long the exit waits for blocking calls that still run.
 const STOP_BLOCKING: Duration = Duration::from_secs(1);
@@ -225,6 +232,7 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
             return Ok(Arc::new(NoPlacement) as Arc<dyn Placer>);
         };
         let pool = PooledConnector::<tonic::body::Body>::new(identity, node_connections);
+        let strays = Arc::new(StrayReaper::new(Arc::clone(nodes), Arc::clone(client))?);
         let worker = PlacementWorker::start(
             WorkerConfig {
                 settings: placement_settings,
@@ -236,19 +244,28 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
                 keyring: Arc::new(AdmittedTokens::new(Arc::clone(client))),
                 membership: Arc::new(TableMembership::new(Arc::clone(nodes))),
                 clock: Arc::new(WorkerClock),
-                strays: Some(Arc::new(agentrun_cp_api::placement::StrayReaper::new(
-                    Arc::clone(nodes),
-                    Arc::clone(client),
-                )?)),
+                strays: Some(Arc::clone(&strays) as Arc<_>),
             },
         )
         .map_err(|source| {
             agentrun_cp_api::ApiError::config(format!("the placement worker: {source}"))
         })?;
-        Ok(Arc::new(WorkerPlacer::new(worker)) as Arc<dyn Placer>)
+        Ok(Arc::new(WorkerPlacer::new(worker, strays)) as Arc<dyn Placer>)
     });
     let listen = config.api.listen;
-    let lame_duck = Duration::from_secs(config.api.lame_duck_secs);
+    let bounds = ConnectionBounds {
+        connections: config.api.max_connections,
+        per_address: match config.api.transport.as_str() {
+            // Every client has the proxy's address.
+            "trusted-proxy" => 0,
+            _ => config.api.max_connections_per_address,
+        },
+    };
+    listen::raise_descriptors(config.descriptors()).map_err(|e| e.to_string())?;
+    let times = StopTimes {
+        lame_duck: Duration::from_secs(config.api.lame_duck_secs),
+        drain: Duration::from_secs(config.api.stop_drain_secs),
+    };
     let mode = config.transport().map_err(|e| e.to_string())?;
     let boot = ApiServer::boot(
         config,
@@ -295,28 +312,36 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     .await
     .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     tracing::info!(%listen, "serving");
-    let stop = Arc::new(tokio::sync::Notify::new());
-    let stopped = Arc::clone(&stop);
-    let serving = axum::serve(listener, server.router())
-        .with_graceful_shutdown(async move { stopped.notified().await });
-    let mut serving = std::pin::pin!(serving.into_future());
+    let stop = Stop::default();
+    let serving = listen::serve(listener, server.router(), bounds, stop.clone());
+    let mut serving = std::pin::pin!(serving);
     let mut lost = None;
     let served = tokio::select! {
-        ended = &mut serving => ended,
-        () = stop_signal(&mut terminate, &mut interrupt) => {
-            tracing::info!(lame_duck_secs = lame_duck.as_secs(), "stopping: not ready any more");
-            server.stops();
-            let again = stop_signal(&mut terminate, &mut interrupt);
-            stops_after(serving, lame_duck, again, &stop).await
-        }
+        ended = &mut serving => Some(ended),
+        () = stop_signal(&mut terminate, &mut interrupt) => None,
         ended = tasks.ended() => {
             tracing::error!(task = ended.task, why = %ended.why, "the replica cannot serve on: stopping");
             lost = Some(ended);
-            server.stops();
-            let signal = stop_signal(&mut terminate, &mut interrupt);
-            stops_after(serving, lame_duck, signal, &stop).await
+            None
         }
     };
+    let served = match served {
+        Some(ended) => ended,
+        None => {
+            tracing::info!(
+                lame_duck_secs = times.lame_duck.as_secs(),
+                drain_secs = times.drain.as_secs(),
+                "stopping: not ready any more"
+            );
+            server.stops();
+            stop.leaving.cancel();
+            let again = async { stop_signal(&mut terminate, &mut interrupt).await };
+            stops(serving, times, again, &stop).await
+        }
+    };
+    if !server.settles(STOP_SETTLE).await {
+        tracing::warn!("a sandbox that no client was told of may be left: it runs until its TTL");
+    }
     // The other replicas learn of the last requests from what this one still has to send.
     tasks.stop().await;
     agentrun_telemetry::finish_export(exporter);
@@ -328,33 +353,40 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     }
 }
 
-/// Serves on for `lame_duck`, or until `now`: the balancers read that the replica is not ready and
-/// send no new connection by the time it accepts none. Then it finishes what is in flight.
-async fn stops_after(
-    mut serving: std::pin::Pin<&mut impl Future<Output = std::io::Result<()>>>,
+/// The bounds of a stop's first two steps.
+#[derive(Clone, Copy)]
+struct StopTimes {
     lame_duck: Duration,
-    now: impl Future<Output = ()>,
-    stop: &tokio::sync::Notify,
-) -> std::io::Result<()> {
-    tokio::select! {
-        ended = &mut serving => return ended,
-        () = tokio::time::sleep(lame_duck) => {}
-        () = now => {}
-    }
-    tracing::info!(
-        drain_secs = STOP_DRAIN.as_secs(),
-        "stopping: no connection is accepted"
-    );
-    stop.notify_one();
-    drained(serving).await
+    drain: Duration,
 }
 
-/// Waits for the requests in flight, for the drain at most.
-async fn drained(serving: impl Future<Output = std::io::Result<()>>) -> std::io::Result<()> {
-    tokio::time::timeout(STOP_DRAIN, serving)
+/// Serves on for the lame duck: the balancers read that the replica is not ready and send no new
+/// connection by the time it accepts none. Then it finishes the requests that are open, for the
+/// drain at most, and cuts the rest. `now` ends both waits.
+async fn stops(
+    mut serving: Pin<&mut impl Future<Output = io::Result<()>>>,
+    times: StopTimes,
+    now: impl Future<Output = ()>,
+    stop: &Stop,
+) -> io::Result<()> {
+    let mut now = std::pin::pin!(now);
+    let hurried = tokio::select! {
+        ended = &mut serving => return ended,
+        () = tokio::time::sleep(times.lame_duck) => false,
+        () = &mut now => true,
+    };
+    tracing::info!("stopping: no connection is accepted");
+    stop.finish.cancel();
+    if !hurried {
+        tokio::select! {
+            ended = &mut serving => return ended,
+            () = tokio::time::sleep(times.drain) => {}
+            () = now => {}
+        }
+    }
+    stop.cut.cancel();
+    tracing::warn!("stopping: requests that still ran are cut");
+    tokio::time::timeout(STOP_CUT, serving)
         .await
-        .unwrap_or_else(|_| {
-            tracing::warn!("requests still ran at the end of the drain");
-            Ok(())
-        })
+        .unwrap_or(Ok(()))
 }

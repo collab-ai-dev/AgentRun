@@ -5,7 +5,7 @@ use agentrun_identity::{SandboxId, TenantId};
 
 use super::*;
 use crate::clock::ManualClock;
-use crate::config::{PauseBudget, RateBudget, RateLimits, RateMode};
+use crate::config::{MaxInFlight, PauseBudget, RateBudget, RateLimits, RateMode};
 
 fn tenant() -> TenantId {
     TenantId::parse("tenant01").unwrap()
@@ -400,4 +400,61 @@ fn a_full_pause_map_drops_the_sandboxes_whose_budget_is_full_again() {
     clock.advance_ms(9_000);
     assert!(admitted(&rate, RateGroup::Pause(sandbox(0))));
     assert_eq!(held(&rate), (1, PAUSE_PRUNE_AT));
+}
+
+fn at_most(create: u32, other: u32) -> RateLimits {
+    RateLimits {
+        max_in_flight: MaxInFlight { create, other },
+        ..RateLimits::default()
+    }
+}
+
+#[test]
+fn a_tenant_has_as_many_requests_open_as_it_may_and_creates_apart() {
+    let (rate, _) = limiter(at_most(2, 1), 4);
+    let enter = |group| rate.enter(tenant(), group);
+    // The bound is each replica's own: it is not divided.
+    let first = enter(RateGroup::Create).unwrap();
+    let _second = enter(RateGroup::Create).unwrap();
+    for _ in 0..3 {
+        assert_eq!(enter(RateGroup::Create).unwrap_err(), Crowded::Tenant);
+    }
+    // Creates that all wait leave the others their room.
+    let read = enter(RateGroup::Read).unwrap();
+    assert_eq!(enter(RateGroup::Delete).unwrap_err(), Crowded::Tenant);
+    drop(read);
+    drop(first);
+    let _third = enter(RateGroup::Create).unwrap();
+    let _delete = enter(RateGroup::Delete).unwrap();
+    assert_eq!(enter(RateGroup::Create).unwrap_err(), Crowded::Tenant);
+}
+
+#[test]
+fn a_reload_changes_the_bound_and_keeps_what_is_open() {
+    let (rate, _) = limiter(at_most(2, 2), 1);
+    let enter = || rate.enter(tenant(), RateGroup::Create);
+    let first = enter().unwrap();
+    let second = enter().unwrap();
+    rate.install(1, [(tenant(), at_most(1, 2))]);
+    assert_eq!(enter().unwrap_err(), Crowded::Tenant);
+    drop(first);
+    assert_eq!(enter().unwrap_err(), Crowded::Tenant);
+    drop(second);
+    let _third = enter().unwrap();
+    rate.install(1, [(tenant(), at_most(2, 2))]);
+    let _fourth = enter().unwrap();
+    assert_eq!(enter().unwrap_err(), Crowded::Tenant);
+}
+
+#[test]
+fn a_replica_has_a_bound_for_all_its_tenants() {
+    let rate = TenantRate::new(Arc::new(ManualClock::new(1_000))).with_open_max(2);
+    rate.install(1, [(tenant(), at_most(8, 8))]);
+    let other = TenantId::parse("tenant02").unwrap();
+    let first = rate.enter(tenant(), RateGroup::Create).unwrap();
+    let _second = rate.enter(other, RateGroup::Read).unwrap();
+    let refused = rate.enter(tenant(), RateGroup::Read).unwrap_err();
+    assert_eq!(refused, Crowded::Replica);
+    drop(first);
+    assert!(rate.enter(tenant(), RateGroup::Read).is_ok());
 }

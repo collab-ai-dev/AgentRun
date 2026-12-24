@@ -14,7 +14,7 @@ Every public error answers this body, on the cell's API servers and on a standal
 | Field | Type | Meaning |
 |---|---|---|
 | `code` | string: one of [Public codes](#public-codes), or on a data-plane route one of [Data-plane errors](#data-plane-errors) | The closed code |
-| `message` | string | Human text; never a dependency's raw message, which is logged instead |
+| `message` | string | Human text: the server's own words, a peer's [public detail](#what-a-peer-says-to-a-tenant), or the fixed text of the code. Never a peer's message, which is logged instead |
 | `retryable` | bool | Whether the same request may succeed later |
 | `request_id` | UUID text | The request's ID ([contracts/api/README.md](api/README.md#headers)) |
 | `sandbox_ids` | array of sandbox IDs, optional | Only on a failed create: every attempt it dispatched. A delete of each is safe. |
@@ -35,7 +35,7 @@ Every public error answers this body, on the cell's API servers and on a standal
 | `idempotency_conflict` | 409 | no | The key was used with another semantic digest |
 | `operation_superseded` | 409 | no | A newer operation replaced this one |
 | `explicit_resume_required` | 409 | no | The sandbox is paused and the call needs a running guest that it does not resume |
-| `revision_gap` | 409 | no | An event stream's revision is no longer held; refetch the snapshot |
+| `revision_gap` | 409 | no | `Last-Event-ID` is above the operation's revision; refetch the snapshot |
 | `snapshot_not_ready` | 503 or 409 | yes or no | The checkpoint is not ready: 503 and retryable while it is being prepared, else 409 and not retryable |
 | `not_capturable` | 409 | no; yes where its reason is a busy holder | A capture the sandbox's mounts, disks or devices do not allow now; the message names the reason ([node/mounts.md](../node/mounts.md#eligibility)) |
 | `gone` | 410 | no | A tombstone, or the ended row of the node that ended the run |
@@ -70,6 +70,23 @@ cause's own code and retryability. Only a failure whose outcome is unknown answe
 
 5. **No internal code leaks.** Internal codes map to public codes by the table below; the public
 contract cannot name one, and a check fails the build if it does.
+
+## What a peer says to a tenant
+
+The store, a node and the admin worker answer an error as `{code, message, public_detail, retryable, request_id}`.
+
+- `message` is for the operator. It may name a node, an address, a path of the host or a table. The API server writes it to its log with
+  the request ID and the first 1 KiB of it, at `warn` where the answer is a failure of the cell and at `info` where it is a refusal. No public body carries it.
+- `public_detail` is optional, at most 512 bytes, and written for the tenant: why a sandbox cannot be captured, what its hook said, which
+  limit it met. A public body carries it as its `message`. The API server does not use one that is too long or names the node that wrote it.
+- Without a detail, a public body carries the fixed text of its code.
+
+**A peer never judges the tenant's credential.** The API server admitted the tenant itself. So `unauthenticated` of a peer, and `forbidden`
+without a detail, say that the peer refused the API server: the tenant reads `internal` (500, not retryable), and
+`agentrun_events_total{event="peer_credential_refused"}` counts it. `forbidden` with a detail refuses what the tenant asked, for
+example to name an object of another tenant.
+
+An answer that is no error body, for example of a proxy, is no answer: the call may have been done, and nothing is "absent".
 
 ## Internal codes
 
@@ -114,8 +131,8 @@ worker and nodes ([contracts/node-control.md](node-control.md), [contracts/place
 
 ### The node's answers on the wire
 
-A node answers an error as `{code, message, retryable, request_id}`, with `Retry-After` in whole seconds, at least 1, on a
-retryable one. Its HTTP mapping:
+A node answers an error [with a message and a public detail](#what-a-peer-says-to-a-tenant), and with `Retry-After` in whole seconds,
+at least 1, on a retryable one. Its HTTP mapping:
 
 | Node error | Code | Status | Retryable |
 |---|---|---|---|
@@ -125,6 +142,7 @@ retryable one. Its HTTP mapping:
 | A conflict, a stale fence or run, a claimed snapshot, a template name held for other content | `lifecycle_conflict` | 409 | no |
 | Archived; a sandbox that resumes only when asked | `explicit_resume_required` | 409 | no |
 | An idempotency conflict | `idempotency_conflict` | 409 | no |
+| A capture that the mounts, disks or devices do not allow | `not_capturable` | 409 | where its reason is a busy holder |
 | Capacity, the warm ceiling, busy, a spent budget, a create's host fault | `capacity_unavailable` | 503 | yes |
 | An admission cancelled, expired, fenced | `attempt_cancelled`, `attempt_expired`, `lifecycle_conflict` | 409 | no |
 | A fault, an artifact or remote process unavailable, an origin error other than integrity | `artifact_unavailable` | 503 | yes |

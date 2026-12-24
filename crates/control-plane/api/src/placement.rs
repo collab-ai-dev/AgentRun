@@ -46,6 +46,12 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
         Box::pin(async { true })
     }
 
+    /// What may still leave a sandbox nobody has: creates whose attempts are not all known to have
+    /// ended, and strays not killed yet.
+    fn unsettled(&self) -> usize {
+        0
+    }
+
     /// Whether the engine can run a round: it turned lately and one admitted node is live.
     fn is_ready(&self) -> bool;
 
@@ -148,6 +154,7 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
 /// The placement worker as the placement step.
 pub struct WorkerPlacer<D: NodeDialer> {
     worker: PlacementWorker<D>,
+    strays: Arc<StrayReaper>,
 }
 
 impl<D: NodeDialer> std::fmt::Debug for WorkerPlacer<D> {
@@ -159,13 +166,18 @@ impl<D: NodeDialer> std::fmt::Debug for WorkerPlacer<D> {
 }
 
 impl<D: NodeDialer> WorkerPlacer<D> {
-    /// The step over a started worker.
-    pub fn new(worker: PlacementWorker<D>) -> Self {
-        WorkerPlacer { worker }
+    /// The step over a started worker, whose strays go to `strays`.
+    pub fn new(worker: PlacementWorker<D>, strays: Arc<StrayReaper>) -> Self {
+        WorkerPlacer { worker, strays }
     }
 }
 
 impl<D: NodeDialer> Placer for WorkerPlacer<D> {
+    fn unsettled(&self) -> usize {
+        // The worker first: what it lets go of between the two is with the strays by then.
+        self.worker.unsettled() + self.strays.waiting()
+    }
+
     fn place(&self, request: PlaceRequest, wait: Duration) -> BoxFuture<'_, Delivery> {
         // The worker's answer carries its attempt ledger: a failed create names each attempt.
         Box::pin(self.worker.place_within(request, wait))
@@ -376,6 +388,12 @@ impl StrayReaper {
             runtime,
             backlog: Arc::default(),
         })
+    }
+
+    /// The strays that are not killed yet.
+    pub fn waiting(&self) -> usize {
+        let backlog = self.backlog.lock();
+        backlog.waiting.len() + backlog.killing
     }
 
     /// Kills `sandbox` at `node`, and answers how that ended. Only what the node itself says ends

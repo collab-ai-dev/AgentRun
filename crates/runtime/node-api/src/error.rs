@@ -277,6 +277,10 @@ impl ErrorExt for NodeApiError {
         }
     }
 
+    fn public_detail(&self) -> Option<String> {
+        self.engine().and_then(ErrorExt::public_detail)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

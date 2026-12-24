@@ -68,6 +68,7 @@ fn only_a_no_warm_naming_stock_held_is_asked_again() {
         error: code.map(|code| internal::InternalError {
             code,
             message: "held".to_owned(),
+            public_detail: None,
             retryable: true,
             request_id: agentrun_identity::Uuid::now_v7(),
         }),

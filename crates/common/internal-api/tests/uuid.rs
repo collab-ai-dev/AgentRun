@@ -22,6 +22,7 @@ fn a_uuid_field_writes_its_text() {
     let error = InternalError {
         code: InternalErrorCode::NotFound,
         message: "no".to_owned(),
+        public_detail: None,
         retryable: false,
         request_id: id,
     };

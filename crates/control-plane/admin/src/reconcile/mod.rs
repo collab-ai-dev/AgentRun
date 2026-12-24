@@ -72,8 +72,21 @@ pub fn terminal(status: OperationStatus) -> bool {
     matches!(status, OperationStatus::Completed | OperationStatus::Failed)
 }
 
-/// An internal error body the worker writes.
+/// An error the worker writes in its own `words`, which the operation's tenant reads too.
 pub fn internal_error(
+    code: InternalErrorCode,
+    words: &'static str,
+    retryable: bool,
+) -> InternalError {
+    InternalError {
+        public_detail: Some(words.to_owned()),
+        ..untold_error(code, words, retryable)
+    }
+}
+
+/// An error whose `message` another process wrote or that quotes one: it is for the operator, and
+/// the tenant reads the text of `code`.
+pub fn untold_error(
     code: InternalErrorCode,
     message: impl Into<String>,
     retryable: bool,
@@ -81,6 +94,7 @@ pub fn internal_error(
     InternalError {
         code,
         message: message.into(),
+        public_detail: None,
         retryable,
         request_id: agentrun_identity::Uuid::now_v7(),
     }

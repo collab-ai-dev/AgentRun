@@ -478,6 +478,7 @@ fn error(e: &StoreError) -> Response {
     let body = InternalError {
         code: e.wire_code(),
         message: e.to_string(),
+        public_detail: agentrun_error::ErrorExt::public_detail(e),
         retryable: e.retryable(),
         request_id: agentrun_telemetry::request_id_or_new().uuid(),
     };
@@ -494,6 +495,7 @@ fn refused(status: StatusCode, message: impl Into<String>) -> Response {
             InternalErrorCode::InvalidRequest
         },
         message: message.into(),
+        public_detail: None,
         retryable,
         request_id: agentrun_telemetry::request_id_or_new().uuid(),
     };

@@ -96,6 +96,36 @@ pub struct ApiSection {
     /// more connections: longer than its balancer takes to see it.
     #[serde(default = "d_lame_duck_secs")]
     pub lame_duck_secs: u64,
+    /// How long a replica that stops then waits for the requests that are open, before it drops
+    /// them: a create may wait for `placement.create_wait_timeout_secs`.
+    #[serde(default = "d_stop_drain_secs")]
+    pub stop_drain_secs: u64,
+    /// Connections open at once; the next ones wait in the listener's backlog.
+    #[serde(default = "d_max_connections")]
+    pub max_connections: usize,
+    /// Connections of one client address open at once, 0 for no bound. A peer with a certificate
+    /// of the cell, and every peer behind a trusted proxy, is no client address.
+    #[serde(default = "d_max_connections_per_address")]
+    pub max_connections_per_address: usize,
+    /// Requests of all tenants open at once.
+    #[serde(default = "d_max_in_flight")]
+    pub max_in_flight: usize,
+}
+
+fn d_stop_drain_secs() -> u64 {
+    75
+}
+
+fn d_max_connections() -> usize {
+    8_192
+}
+
+fn d_max_connections_per_address() -> usize {
+    2_048
+}
+
+fn d_max_in_flight() -> usize {
+    16_384
 }
 
 fn d_lame_duck_secs() -> u64 {
@@ -323,6 +353,12 @@ pub struct ApiServerSection {
     /// Directory changes waiting for Redis at most.
     #[serde(default = "d_directory_pending_max")]
     pub directory_pending_max: usize,
+    /// Event streams of operations one tenant holds open here at most.
+    #[serde(default = "d_event_streams_per_tenant")]
+    pub event_streams_per_tenant: usize,
+    /// Event streams of operations open here at most.
+    #[serde(default = "d_event_streams_max")]
+    pub event_streams_max: usize,
     /// The largest resizable vCPU count a create may declare.
     #[serde(default = "d_resizable_vcpus_max")]
     pub resizable_vcpus_max: u32,
@@ -389,6 +425,14 @@ fn d_directory_pending_max() -> usize {
 fn d_resizable_vcpus_max() -> u32 {
     32
 }
+fn d_event_streams_per_tenant() -> usize {
+    64
+}
+
+fn d_event_streams_max() -> usize {
+    4_096
+}
+
 fn d_max_starting_per_node() -> u32 {
     PlannerSettings::default().max_starting_per_node
 }
@@ -818,6 +862,28 @@ pub struct RateLimits {
     pub mutate: Option<RateBudget>,
     /// `:pause`, a budget per sandbox.
     pub pause_per_sandbox: Option<PauseBudget>,
+    /// The requests that may be open at once. Enforced in shadow mode too.
+    #[serde(default)]
+    pub max_in_flight: MaxInFlight,
+}
+
+/// The requests of a tenant that one replica holds open at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MaxInFlight {
+    /// Creates and forks, which wait for a node and a guest.
+    pub create: u32,
+    /// Every other request.
+    pub other: u32,
+}
+
+impl Default for MaxInFlight {
+    fn default() -> Self {
+        MaxInFlight {
+            create: 1_024,
+            other: 1_024,
+        }
+    }
 }
 
 /// `[[tenants]]`.
@@ -1039,6 +1105,15 @@ impl ServerConfig {
         })
     }
 
+    /// The descriptors a replica of this configuration may need: one for each connection it
+    /// accepts, its connections to each node, and what else it opens.
+    pub fn descriptors(&self) -> u64 {
+        const OF_A_NODE: usize = 4;
+        const BESIDE: usize = 1_024;
+        let need = self.api.max_connections + self.nodes.len() * OF_A_NODE + BESIDE;
+        u64::try_from(need).unwrap_or(u64::MAX)
+    }
+
     /// Checks every rule a start refuses.
     pub fn check(&self) -> Result<()> {
         let refuse = |reason: String| Err(ApiError::config(reason));
@@ -1097,6 +1172,18 @@ impl ServerConfig {
             65_536,
         )?;
         bounded("api.lame_duck_secs", self.api.lame_duck_secs, 0, 60)?;
+        bounded("api.stop_drain_secs", self.api.stop_drain_secs, 0, 3_600)?;
+        for (name, value, least) in [
+            ("api.max_connections", self.api.max_connections, 16),
+            (
+                "api.max_connections_per_address",
+                self.api.max_connections_per_address,
+                0,
+            ),
+            ("api.max_in_flight", self.api.max_in_flight, 1),
+        ] {
+            bounded(name, value as u64, least, 1_048_576)?;
+        }
         bounded("api_server.list_deadline_ms", s.list_deadline_ms, 1, 60_000)?;
         bounded(
             "api_server.boot_snapshot_interval_secs",
@@ -1145,6 +1232,18 @@ impl ServerConfig {
             s.directory_pending_max as u64,
             1,
             1_048_576,
+        )?;
+        bounded(
+            "api_server.event_streams_per_tenant",
+            s.event_streams_per_tenant as u64,
+            1,
+            65_536,
+        )?;
+        bounded(
+            "api_server.event_streams_max",
+            s.event_streams_max as u64,
+            1,
+            65_536,
         )?;
         bounded(
             "api_server.resizable_vcpus_max",
@@ -1442,6 +1541,12 @@ fn check_limits(what: &str, limits: &RateLimits) -> Result<()> {
                 "{what}: rate_limits.{group} needs a rate and burst above 0 and a period of 1 to 3600 s"
             )));
         }
+    }
+    let MaxInFlight { create, other } = limits.max_in_flight;
+    if create == 0 || other == 0 {
+        return Err(ApiError::config(format!(
+            "{what}: rate_limits.max_in_flight needs create and other above 0"
+        )));
     }
     if let Some(pause) = limits.pause_per_sandbox
         && (pause.limit == 0 || !(1..=RATE_PERIOD_MAX_SECS).contains(&pause.period_secs))

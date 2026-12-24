@@ -42,6 +42,7 @@ pub mod fence;
 pub mod keyring;
 pub mod kill;
 pub mod list;
+pub mod listen;
 pub mod metrics;
 pub mod migration;
 pub mod nodes;

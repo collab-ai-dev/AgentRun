@@ -1,13 +1,14 @@
 //! Durable cluster operations: create and exact replay, fenced milestones, leases, failures, and
 //! the pending feed the admin worker's coordinators read.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use agentrun_internal_api::models::{
     ExpiredOperationPage, HandoffOutcome, InternalError, InternalOperationView,
-    MigrationFailureRequest, OperationCreateRequest, OperationEvent, OperationEventBatch,
-    OperationFailureRequest, OperationKind, OperationLease, OperationLeaseRequest, OperationPhase,
-    OperationStatus, OperationUpdateRequest, SandboxProgress,
+    MigrationFailureRequest, OperationChanges, OperationCreateRequest, OperationEvent,
+    OperationEventBatch, OperationFailureRequest, OperationKind, OperationLease,
+    OperationLeaseRequest, OperationPhase, OperationQuery, OperationStatus, OperationUpdateRequest,
+    SandboxProgress,
 };
 use serde_json::Value as Json;
 
@@ -268,6 +269,29 @@ pub fn get(
         Some(stored) => Ok(stored.view),
         None => refuse(Refusal::NotFound, format!("no operation {operation_id}")),
     }
+}
+
+/// The operations of `query` whose revision is above the one it names, in one read of their rows.
+pub fn changed(tx: &mut dyn Tx, query: &OperationQuery) -> Result<OperationChanges> {
+    let known: BTreeMap<agentrun_identity::Uuid, u64> = query
+        .operations
+        .iter()
+        .map(|known| (known.operation_id, known.revision))
+        .collect();
+    let mut operations = Vec::new();
+    if !known.is_empty() {
+        let ids = known.keys().map(|id| Value::text(id.to_string())).collect();
+        let rows =
+            tx.select(&Select::from(Table::Operations).when(Cond::In("operation_id", ids)))?;
+        for row in &rows {
+            let view = stored_of(row)?.view;
+            let held = known.get(&view.operation_id);
+            if held.is_some_and(|held| view.revision > *held) {
+                operations.push(view);
+            }
+        }
+    }
+    Ok(OperationChanges { operations })
 }
 
 fn same_milestone(view: &InternalOperationView, update: &OperationUpdateRequest) -> bool {
@@ -691,6 +715,7 @@ pub fn supersede(
     stored.view.error = Some(InternalError {
         code: agentrun_internal_api::models::InternalErrorCode::OperationSuperseded,
         message: message.to_owned(),
+        public_detail: None,
         retryable: false,
         request_id: agentrun_identity::Uuid::default(),
     });

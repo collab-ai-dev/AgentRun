@@ -22,6 +22,7 @@ use crate::clock::Clock;
 use crate::error::{ApiError, native};
 use crate::metrics::{FacadeStart, REPLICA_METRICS};
 use crate::policy::TenantCaller;
+use crate::rate::InFlight;
 use crate::service::{ApiService, ListQuery, Paused};
 use crate::tools::ToolsCatalog;
 
@@ -73,6 +74,8 @@ fn other(error: ApiError) -> NativeError {
 }
 
 impl FacadeBackend for FacadeService {
+    type Place = InFlight;
+
     fn authorize(&self, key: &E2bKey) -> Result<Option<Caller>, NativeError> {
         let caller = self.auth.facade_tenant(key).map_err(other)?;
         Ok(caller.map(|caller| Caller {
@@ -83,6 +86,10 @@ impl FacadeBackend for FacadeService {
 
     fn check_rate(&self, caller: &Caller, group: RateGroup) -> RateDecision {
         self.auth.check_rate(caller.tenant, group)
+    }
+
+    fn enter(&self, caller: &Caller, group: RateGroup) -> Result<InFlight, NativeError> {
+        self.auth.enter(caller.tenant, group).map_err(other)
     }
 
     fn now_unix_ms(&self) -> u64 {

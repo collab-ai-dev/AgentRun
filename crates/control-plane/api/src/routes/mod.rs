@@ -3,7 +3,6 @@
 //! its prefix.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agentrun_cp_e2b::{RateDecision, RateHeaders, RateVerdict};
@@ -15,6 +14,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use tokio_util::sync::CancellationToken;
 
 use crate::answer::{
     Answer, IDEMPOTENCY_KEY, RATE_LIMIT_LIMIT, RATE_LIMIT_REMAINING, RATE_LIMIT_RESET,
@@ -23,6 +23,7 @@ use crate::answer::{
 use crate::auth::Auth;
 use crate::body::BodyMemory;
 use crate::error::{ApiError, Result};
+use crate::events::OperationWatch;
 use crate::facts::FactPlane;
 use crate::nodes::{NodeClient, NodeTable};
 use crate::placement::Placer;
@@ -58,8 +59,11 @@ pub struct Shared {
     pub store: Arc<StoreClient>,
     /// The placement step, for readiness.
     pub placer: Arc<dyn Placer>,
-    /// The replica stops: it is not ready, whatever its placement step says.
-    pub stopping: AtomicBool,
+    /// The replica stops: it is not ready, whatever its placement step says, and its event
+    /// streams end.
+    pub stopping: CancellationToken,
+    /// The operations that have an event stream here.
+    pub events: Arc<OperationWatch>,
     /// The memory request bodies are read into.
     pub bodies: Arc<BodyMemory>,
     /// The registry the metrics route encodes.
@@ -89,7 +93,7 @@ async fn healthz() -> Response {
 }
 
 async fn readyz(axum::extract::State(state): axum::extract::State<State>) -> Response {
-    let not_ready = if state.stopping.load(Ordering::Acquire) {
+    let not_ready = if state.stopping.is_cancelled() {
         "the replica stops"
     } else if state.placer.is_ready() {
         return (StatusCode::OK, "ready").into_response();
@@ -176,7 +180,8 @@ fn internal_code(code: PublicCode) -> InternalErrorCode {
         .unwrap_or(InternalErrorCode::Internal)
 }
 
-/// The internal error body of an error, on an internal route: a peer's answer passes through.
+/// The internal error body of an error, on an internal route: a peer's answer passes through,
+/// but for its refusal of this server's credential, which says nothing of the caller's.
 pub fn internal_error(error: &ApiError) -> Response {
     let (code, message, retryable, wait) = match error {
         ApiError::Answered {
@@ -185,12 +190,12 @@ pub fn internal_error(error: &ApiError) -> Response {
             retryable,
             retry_after,
             ..
-        } => (*code, message.clone(), *retryable, *retry_after),
+        } if !error.is_peer_credential_refused() => {
+            (*code, message.clone(), *retryable, *retry_after)
+        }
         other => {
             let answer = other.public_answer(OperationKind::Other);
-            if crate::answer::is_failure(other, answer) {
-                tracing::warn!(error = ?other, "an internal route failed");
-            }
+            other.note(OperationKind::Other);
             (
                 internal_code(answer.code),
                 other.public_message(OperationKind::Other),
@@ -202,6 +207,10 @@ pub fn internal_error(error: &ApiError) -> Response {
     let body = InternalError {
         code,
         message,
+        public_detail: match error {
+            ApiError::Answered { detail, .. } => detail.clone(),
+            _ => None,
+        },
         retryable,
         request_id: agentrun_telemetry::request_id_or_new().uuid(),
     };

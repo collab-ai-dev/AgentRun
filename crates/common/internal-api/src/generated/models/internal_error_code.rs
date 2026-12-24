@@ -16,6 +16,8 @@ pub enum InternalErrorCode {
     NotFound,
     #[serde(rename = "lifecycle_conflict")]
     LifecycleConflict,
+    #[serde(rename = "not_capturable")]
+    NotCapturable,
     #[serde(rename = "node_registration_required")]
     NodeRegistrationRequired,
     #[serde(rename = "idempotency_conflict")]
@@ -83,6 +85,7 @@ impl std::fmt::Display for InternalErrorCode {
             Self::Forbidden => write!(f, "forbidden"),
             Self::NotFound => write!(f, "not_found"),
             Self::LifecycleConflict => write!(f, "lifecycle_conflict"),
+            Self::NotCapturable => write!(f, "not_capturable"),
             Self::NodeRegistrationRequired => write!(f, "node_registration_required"),
             Self::IdempotencyConflict => write!(f, "idempotency_conflict"),
             Self::OperationSuperseded => write!(f, "operation_superseded"),

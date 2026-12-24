@@ -36,6 +36,7 @@ fn refusal(code: internal::InternalErrorCode) -> Response {
         Json(internal::InternalError {
             code,
             message: "refused".into(),
+            public_detail: None,
             retryable: false,
             request_id: Uuid::now_v7(),
         }),

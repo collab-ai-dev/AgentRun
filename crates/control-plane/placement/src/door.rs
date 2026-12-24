@@ -267,6 +267,19 @@ impl Door {
         Some(receiver)
     }
 
+    /// The operations of which an attempt may still make a sandbox: each that has one under way,
+    /// and each whose caller was answered, or left, before the end of every attempt was known.
+    pub(crate) fn unsettled(&self) -> usize {
+        let open = |caller: &&Caller| {
+            let may_have_one = !caller.sent.is_empty() || caller.waiter.is_none();
+            may_have_one && !matches!(caller.end, End::Known)
+        };
+        self.callers
+            .iter()
+            .map(|part| part.lock().values().filter(open).count())
+            .sum()
+    }
+
     /// Whether the engine ended: nothing is known here any more.
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)

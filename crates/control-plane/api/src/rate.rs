@@ -11,7 +11,7 @@
 //! no free burst.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use agentrun_cp_e2b::{RateDecision, RateGroup, RateHeaders, RateVerdict};
 use agentrun_identity::{SandboxId, TenantId};
@@ -22,7 +22,7 @@ use parking_lot::Mutex;
 
 use crate::clock::Clock;
 use crate::config::{PauseBudget, RateBudget, RateLimits, RateMode};
-use crate::metrics::{API_METRICS, DecisionLabel, GroupLabel, ModeLabel, RateLabels};
+use crate::metrics::{API_METRICS, DecisionLabel, GroupLabel, ModeLabel, RateLabels, Scope};
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
@@ -227,9 +227,40 @@ impl PauseBuckets {
     }
 }
 
+/// The requests of a tenant that are open: its creates, and all others.
+type Open = [CachePadded<AtomicUsize>; 2];
+
+/// Whose bound a request met.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Crowded {
+    /// The tenant's.
+    Tenant,
+    /// The replica's.
+    Replica,
+}
+
+/// A request that is open, until dropped.
+#[derive(Debug)]
+pub struct InFlight {
+    replica: Arc<AtomicUsize>,
+    /// The count of a tenant the table names, and the request's place in it.
+    tenant: Option<(Arc<Open>, usize)>,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.replica.fetch_sub(1, Ordering::Relaxed);
+        if let Some((open, class)) = &self.tenant {
+            open[*class].fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct TenantBuckets {
     limits: RateLimits,
+    /// Kept over a reload: the requests that are open give their places back to it.
+    open: Arc<Open>,
     groups: [Option<Bucket>; GROUPS],
     pause: Option<PauseBuckets>,
 }
@@ -242,6 +273,7 @@ impl TenantBuckets {
                 gcra: Gcra::pause(p),
                 tats: Mutex::new(PauseTats::new(AHashMap::new())),
             }),
+            open: Arc::default(),
             limits,
         }
     }
@@ -249,6 +281,7 @@ impl TenantBuckets {
     /// The buckets of `limits`, each starting where the old budget's left it.
     fn carried(limits: RateLimits, replicas: u32, old: &TenantBuckets, now: u64) -> Self {
         let mut fresh = TenantBuckets::new(limits, replicas);
+        fresh.open = Arc::clone(&old.open);
         for (new, old) in fresh.groups.iter_mut().zip(old.groups.iter()) {
             if let (Some(new), Some(old)) = (new.as_mut(), old.as_ref()) {
                 let tat = old.tat.load(Ordering::Acquire);
@@ -281,6 +314,9 @@ struct RateTable {
 #[derive(Debug)]
 pub struct TenantRate {
     table: ArcSwap<RateTable>,
+    /// The requests of every tenant that are open, and the most there may be.
+    open: Arc<AtomicUsize>,
+    open_max: usize,
     clock: Arc<dyn Clock>,
 }
 
@@ -292,8 +328,16 @@ impl TenantRate {
                 replicas: 1,
                 tenants: AHashMap::new(),
             }),
+            open: Arc::default(),
+            open_max: usize::MAX,
             clock,
         }
+    }
+
+    /// The limiter of a replica that holds at most `open_max` requests of its tenants at once.
+    pub fn with_open_max(mut self, open_max: usize) -> Self {
+        self.open_max = open_max;
+        self
     }
 
     /// Installs every tenant's limits for a replica of `replicas`. A tenant whose limits did not
@@ -312,6 +356,40 @@ impl TenantRate {
             tenants.insert(tenant, buckets);
         }
         self.table.store(Arc::new(RateTable { replicas, tenants }));
+    }
+
+    /// Takes a place for one request of `tenant` in `group`. A create waits for its node and its
+    /// guest, so creates have a bound of their own: however many wait, the tenant's other requests
+    /// go on.
+    pub fn enter(&self, tenant: TenantId, group: RateGroup) -> Result<InFlight, Crowded> {
+        let refused = |crowded, scope| {
+            API_METRICS.requests_crowded_out_total.with(scope).inc();
+            Err(crowded)
+        };
+        // Each count is raised first and dropped with the place, whatever the answer.
+        let before = self.open.fetch_add(1, Ordering::Relaxed);
+        let mut place = InFlight {
+            replica: Arc::clone(&self.open),
+            tenant: None,
+        };
+        if before >= self.open_max {
+            return refused(Crowded::Replica, Scope::Replica);
+        }
+        let table = self.table.load();
+        let Some(buckets) = table.tenants.get(&tenant) else {
+            return Ok(place);
+        };
+        let bounds = buckets.limits.max_in_flight;
+        let (class, most) = match group {
+            RateGroup::Create => (0, bounds.create),
+            _ => (1, bounds.other),
+        };
+        let before = buckets.open[class].fetch_add(1, Ordering::Relaxed);
+        place.tenant = Some((Arc::clone(&buckets.open), class));
+        if before >= most as usize {
+            return refused(Crowded::Tenant, Scope::Tenant);
+        }
+        Ok(place)
     }
 
     /// Checks one request of `tenant` in `group`.

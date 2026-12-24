@@ -563,6 +563,28 @@ impl ErrorExt for EngineError {
         }
     }
 
+    fn public_detail(&self) -> Option<String> {
+        match self {
+            // What the sandbox's own guest did or said, or what holds its mounts.
+            EngineError::NotCapturable { reason, .. } => Some(reason.clone()),
+            EngineError::HookAborted { reason, .. } => {
+                Some(format!("the guest's hook refused the capture: {reason}"))
+            }
+            EngineError::StartFailed { reason, .. } => {
+                Some(format!("the application did not start: {reason}"))
+            }
+            EngineError::EnvdNotReady { reason, .. } => {
+                Some(format!("the SDK daemon did not come up: {reason}"))
+            }
+            EngineError::Conflict { state, command, .. } => Some(format!(
+                "the sandbox is {} and refuses {command}",
+                state.short_name()
+            )),
+            EngineError::Subsystem { error, .. } => error.public_detail(),
+            _ => None,
+        }
+    }
+
     fn retry_after(&self) -> Option<Duration> {
         match self {
             EngineError::Recovering { .. } | EngineError::Halted { .. } => {

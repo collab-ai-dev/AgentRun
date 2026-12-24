@@ -175,6 +175,7 @@ fn answered(code: internal::InternalErrorCode, retryable: bool) -> ApiError {
         peer: Peer::Node("node-a".to_owned()),
         code,
         message: "refused".to_owned(),
+        detail: None,
         retryable,
         retry_after: None,
         location: snafu::location!(),

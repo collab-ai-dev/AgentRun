@@ -9,6 +9,14 @@ listen = "0.0.0.0:8443"
 # `tls` serves the public API over the certificate below; `loopback-cleartext` only on a
 # loopback address, behind a TLS front.
 transport = "tls"
+# A stop: `/readyz` answers 503 while everything is served for `lame_duck_secs`, longer than the
+# balancer takes to see it; then open requests get `stop_drain_secs`, longer than a create waits.
+lame_duck_secs = 5
+stop_drain_secs = 75
+# Connections open at once, of one client address and in all, and requests of all tenants.
+max_connections = 8192
+max_connections_per_address = 2048
+max_in_flight = 16384
 
 [tls]
 certificate_file = "/etc/agentrun/tls/api.crt"
@@ -45,6 +53,9 @@ lost_declare_after_secs = 600
 evict_after_secs = 3600
 directory_batch_max = 512
 directory_pending_max = 16384
+# Event streams of operations one replica holds: of one tenant, and of all.
+event_streams_per_tenant = 64
+event_streams_max = 4096
 resizable_vcpus_max = 32
 # A restore of a checkpoint goes to no node with this many starts under way, nor to one with less
 # free disk, in MiB, in either of its trees.
@@ -214,6 +225,8 @@ create = { rate = 50, burst = 100 }
 delete = { rate = 50, burst = 100 }
 ticket = { rate = 100, burst = 200 }
 mutate = { rate = 50, burst = 100 }
+# Requests open at once at each replica: creates wait for a guest, so they have their own count.
+max_in_flight = { create = 1024, other = 1024 }
 # Each sandbox's own budget of pauses, not divided among the replicas.
 pause_per_sandbox = { limit = 10, period_secs = 60 }
 

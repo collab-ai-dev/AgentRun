@@ -870,7 +870,7 @@ paths:
     get:
       operationId: streamOperationEvents
       summary: Stream an operation's latest snapshot as server-sent events
-      description: "Sends `event: operation` with `id` the revision whenever the revision moved by one, a keep-alive comment otherwise and every 15 s, and `event: revision_gap` then the end when more than one revision passed between two polls. An end state does not end the stream."
+      description: "Sends `event: operation` with the newest snapshot, and `id` its revision, whenever a newer one was read, and a keep-alive comment after 15 s of silence. The stream ends after an end state, 30 minutes after its open, when the server stops, and when the credential is no longer admitted. A client that has seen no end state opens it again with `Last-Event-ID`."
       security:
         - {tenantBearer: []}
       parameters:
@@ -892,6 +892,10 @@ paths:
           content:
             text/event-stream:
               schema: {type: string}
+        "204":
+          description: "`Last-Event-ID` is the revision of an end state: nothing follows."
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
         "400": {$ref: "#/components/responses/BadRequest"}
         "401": {$ref: "#/components/responses/Unauthenticated"}
         "403": {$ref: "#/components/responses/Forbidden"}
@@ -1994,9 +1998,7 @@ components:
       required: [level, nodes]
       properties:
         level: {$ref: "#/components/schemas/DistributionLevel"}
-        nodes:
-          type: array
-          items: {type: string}
+        nodes: {type: integer, format: int32, minimum: 0}
     DistributionLevel: {type: string, enum: [head, hot, disk, full]}
     EffectiveNetwork:
       type: object
@@ -3270,7 +3272,7 @@ components:
         physical_sector_bytes: {type: integer, format: int32, minimum: 1}
     TemplateDistribution:
       type: object
-      required: [level, flat_disk, flat_memory, holders, flat_disk_nodes, flat_memory_nodes]
+      required: [level, flat_disk, flat_memory, wanted_nodes, holders, flat_disk_nodes, flat_memory_nodes]
       properties:
         level:
           oneOf:
@@ -3279,16 +3281,17 @@ components:
           description: The level asked; null once withdrawn.
         flat_disk: {type: boolean}
         flat_memory: {type: boolean}
+        wanted_nodes:
+          type: integer
+          format: int32
+          minimum: 0
+          description: The nodes the distribution asks; 0 once withdrawn.
         holders:
           type: array
-          description: The nodes that hold each level.
+          description: How many nodes hold each level.
           items: {$ref: "#/components/schemas/DistributionHolders"}
-        flat_disk_nodes:
-          type: array
-          items: {type: string}
-        flat_memory_nodes:
-          type: array
-          items: {type: string}
+        flat_disk_nodes: {type: integer, format: int32, minimum: 0}
+        flat_memory_nodes: {type: integer, format: int32, minimum: 0}
     TemplateDistributionRequest:
       type: object
       additionalProperties: false

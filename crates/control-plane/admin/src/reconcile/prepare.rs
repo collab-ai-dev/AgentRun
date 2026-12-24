@@ -21,7 +21,7 @@ use crate::context::{Context, Ports};
 use crate::error::{MalformedSnafu, Result};
 use crate::nodes::NodeApi;
 use crate::reconcile::publication::{self, Published, seal_request};
-use crate::reconcile::{Lease, call, fail_with, internal_error, milestone};
+use crate::reconcile::{Lease, call, fail_with, internal_error, milestone, untold_error};
 use crate::registry::Registry;
 use crate::store::StoreApi;
 
@@ -211,7 +211,7 @@ pub async fn pass<P: Ports>(
             Ok(())
         }
         Published::Failed(reason) => {
-            let error = internal_error(InternalErrorCode::PublicationFailed, reason.clone(), false);
+            let error = untold_error(InternalErrorCode::PublicationFailed, reason.clone(), false);
             milestone(&ctx.store, lease, &view, |u| {
                 u.status = OperationStatus::Failed;
                 u.phase = OperationPhase::Finalizing;

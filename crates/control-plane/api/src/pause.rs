@@ -239,6 +239,7 @@ impl ApiService {
                 code: same_shape("error code", &answer.code.to_string())
                     .unwrap_or(internal::InternalErrorCode::Internal),
                 message: refused.public_message(OperationKind::Other),
+                public_detail: Some(refused.public_message(OperationKind::Other)),
                 request_id: OperationId::new_create().uuid(),
                 ..internal::InternalError::default()
             },

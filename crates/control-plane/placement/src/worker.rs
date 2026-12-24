@@ -759,6 +759,12 @@ impl<D: NodeDialer> PlacementWorker<D> {
         }
     }
 
+    /// The creates, answered or abandoned, of which an attempt may still make a sandbox. It looks
+    /// at each create that is open: a replica that stops asks it.
+    pub fn unsettled(&self) -> usize {
+        self.shared.door.unsettled()
+    }
+
     /// The answer to a caller whose engine did not say how its create ended: a sandbox may exist,
     /// and the attempts that left name it.
     fn unsaid(&self, operation: OperationId) -> Delivery {

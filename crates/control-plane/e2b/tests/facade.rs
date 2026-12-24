@@ -261,6 +261,17 @@ async fn a_spent_budget_answers_429_and_runs_nothing() {
 }
 
 #[tokio::test]
+async fn a_tenant_with_too_many_calls_open_is_refused_and_runs_nothing() {
+    let h = Harness::new();
+    h.backend.crowd();
+    let reply = h.call("POST", "/sandboxes", Some(sdk_create("base"))).await;
+    assert_eq!(reply.status, 429);
+    assert_eq!(reply.error_message(), "too many requests open");
+    assert_eq!(reply.header("retry-after"), Some("1"));
+    assert!(h.backend.calls().is_empty());
+}
+
+#[tokio::test]
 async fn a_shadow_limiter_sends_no_ratelimit_header() {
     let h = Harness::new();
     h.backend.set_rate(RateDecision::UNLIMITED);

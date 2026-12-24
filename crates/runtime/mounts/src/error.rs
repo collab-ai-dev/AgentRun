@@ -331,6 +331,10 @@ impl ErrorExt for MountError {
         }
     }
 
+    fn public_detail(&self) -> Option<String> {
+        self.not_capturable().map(ToString::to_string)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

@@ -23,7 +23,7 @@ pub use agentrun_error_macro::stack_trace_debug;
 pub use body::{BodyCode, ErrorBody};
 pub use data_plane::DataPlaneCode;
 pub use disposition::Disposition;
-pub use ext::{ErrorExt, StatusCode};
+pub use ext::{ErrorExt, PUBLIC_DETAIL_MAX, StatusCode, bounded};
 pub use internal::{Handler, InternalCode, OperationKind};
 pub use public::{Condition, HttpStatus, PublicAnswer, PublicCode, UnknownCode};
 pub use stack::{BoxError, StackError};

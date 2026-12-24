@@ -37,7 +37,7 @@ use crate::error::{CallResult, MalformedSnafu, Result};
 use crate::nodes::{NodeApi, NodeTarget};
 use crate::reconcile::prepare::{Build, judge as judge_build};
 use crate::reconcile::publication::{self, Published, seal_request};
-use crate::reconcile::{Lease, call, fail_with, internal_error, milestone};
+use crate::reconcile::{Lease, call, fail_with, internal_error, milestone, untold_error};
 use crate::registry::Registry;
 use crate::store::StoreApi;
 
@@ -157,9 +157,10 @@ pub fn classify(result: &CallResult<NodeMaterializeResult>) -> ChildOutcome {
         },
         Err(e) if e.unknown() => ChildOutcome::Unknown,
         Err(e) => {
-            let error = e.body().cloned().unwrap_or_else(|| {
-                internal_error(InternalErrorCode::Internal, e.to_string(), false)
-            });
+            let error = e
+                .body()
+                .cloned()
+                .unwrap_or_else(|| untold_error(InternalErrorCode::Internal, e.to_string(), false));
             if error.retryable {
                 ChildOutcome::Refused(error)
             } else {

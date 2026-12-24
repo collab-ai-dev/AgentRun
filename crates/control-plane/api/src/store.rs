@@ -8,8 +8,8 @@ use std::time::Duration;
 use agentrun_identity::SandboxId;
 use agentrun_internal_api::models::{
     InternalError, InternalOperationView, NodeRecord, NodeRegistrySnapshot, NodeWatchBatch,
-    OperationCreateRequest, SandboxAnchor, TenantPolicy, TenantPolicySnapshot, TenantRecord,
-    TenantRegistration,
+    OperationChanges, OperationCreateRequest, OperationQuery, SandboxAnchor, TenantPolicy,
+    TenantPolicySnapshot, TenantRecord, TenantRegistration,
 };
 use agentrun_internal_api::path::InternalPath;
 use agentrun_internal_api::validate::Validated;
@@ -23,6 +23,7 @@ use tokio::sync::watch;
 use agentrun_error::PublicCode;
 
 use crate::error::{ApiError, Peer, Result};
+use crate::metrics::{API_EVENTS, ApiEvent};
 use crate::template_catalog;
 use crate::transport::{PeerReply, PeerRequest, PeerTransport};
 
@@ -39,14 +40,21 @@ pub fn refusal_of(peer: Peer, reply: &PeerReply) -> ApiError {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(Duration::from_secs);
     match serde_json::from_slice::<InternalError>(&reply.body) {
-        Ok(body) => ApiError::Answered {
-            peer,
-            code: body.code,
-            message: body.message,
-            retryable: body.retryable,
-            retry_after,
-            location: snafu::location!(),
-        },
+        Ok(body) => {
+            let answered = ApiError::Answered {
+                peer,
+                code: body.code,
+                message: body.message,
+                detail: body.public_detail,
+                retryable: body.retryable,
+                retry_after,
+                location: snafu::location!(),
+            };
+            if answered.is_peer_credential_refused() {
+                API_EVENTS.record(ApiEvent::PeerCredentialRefused);
+            }
+            answered
+        }
         Err(_) => ApiError::Unreachable {
             peer,
             sent: true,
@@ -327,6 +335,14 @@ impl StoreClient {
     ) -> Result<Option<InternalOperationView>> {
         self.find(&InternalPath::new("/internal/v1/operations").segment(operation))
             .await
+    }
+
+    /// The operations of `query` that have moved past the revision it names of each.
+    pub async fn changed_operations(&self, query: &OperationQuery) -> Result<OperationChanges> {
+        let body = encode("operation query", query)?;
+        let path = InternalPath::new("/internal/v1/operations:query");
+        let (_, changes) = self.call(Method::POST, &path, Some(body)).await?;
+        Ok(changes)
     }
 
     /// The operation that an earlier request of the same key created, where there is one: a repeat

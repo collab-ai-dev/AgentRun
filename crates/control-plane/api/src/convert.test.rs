@@ -108,6 +108,7 @@ fn an_operation_maps_its_status_and_error() {
         error: Some(internal::InternalError {
             code: internal::InternalErrorCode::AnchorSuperseded,
             message: "superseded".into(),
+            public_detail: None,
             retryable: false,
             request_id: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
         }),

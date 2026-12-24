@@ -92,6 +92,7 @@ struct State {
     epochs: HashMap<TenantId, u64>,
     revoked: Vec<TenantId>,
     rate: Option<RateDecision>,
+    is_crowded: bool,
     rate_checks: Vec<RateGroup>,
     failures: HashMap<&'static str, VecDeque<NativeError>>,
     calls: Vec<Call>,
@@ -258,6 +259,11 @@ impl Memory {
 
     pub fn set_rate(&self, decision: RateDecision) {
         self.state.lock().rate = Some(decision);
+    }
+
+    /// The tenant has as many calls open as it may.
+    pub fn crowd(&self) {
+        self.state.lock().is_crowded = true;
     }
 
     pub fn set_default_network(&self, network: NetworkInput) {
@@ -452,6 +458,8 @@ fn find<'a>(
 }
 
 impl FacadeBackend for Memory {
+    type Place = ();
+
     fn authorize(&self, key: &E2bKey) -> Result<Option<Caller>, NativeError> {
         let key = std::str::from_utf8(key.as_bytes()).unwrap();
         let Some((tenant, credential_epoch)) = self.keys.get(key).copied() else {
@@ -477,6 +485,14 @@ impl FacadeBackend for Memory {
         let mut s = self.state.lock();
         s.rate_checks.push(group);
         s.rate.unwrap_or(RateDecision::UNLIMITED)
+    }
+
+    fn enter(&self, _caller: &Caller, _group: RateGroup) -> Result<(), NativeError> {
+        if self.state.lock().is_crowded {
+            return Err(refuse(PublicCode::RateLimited, "too many requests open")
+                .with_retry_after(std::time::Duration::from_secs(1)));
+        }
+        Ok(())
     }
 
     fn now_unix_ms(&self) -> u64 {

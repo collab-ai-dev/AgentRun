@@ -2457,11 +2457,16 @@ pub fn refusal(why: &Reason) -> ApiError {
             "the guest did not become ready",
         ),
         Reason::Unsupported => unsupported("no node of this cell can ever take the create"),
-        // A field of the caller's that is wrong is refused by its name before the placement, so
-        // this one is between the API server and a node.
-        Reason::Rejected { .. } => invalid(
-            "the cell refused the create as invalid; the reason is in its log under the request ID",
-        ),
+        // A node's words are for the operator: they may name the node's own files.
+        Reason::Rejected {
+            code,
+            detail,
+            by_node: true,
+        } => {
+            tracing::info!(%code, ?detail, "a node refused a create for good");
+            invalid(format!("the create was refused: {code}"))
+        }
+        Reason::Rejected { detail, .. } => invalid(format!("the create was refused: {detail}")),
         other => ApiError::answer(other.public_answer(), describe(other)),
     }
 }

@@ -1,14 +1,17 @@
 //! Answers: the node's wire answer of an error on the node control and admin routes, the public
 //! error body of an error on the standalone public routes, and the JSON success answers.
 //!
-//! A node answers an error as `{code, message, retryable, request_id}`, with `Retry-After` in
-//! whole seconds, at least 1, on a retryable one. The code and status follow the error's closed
-//! code: an internal code by the node's table, a public code as its own row says.
+//! A node answers an error as `{code, message, public_detail, retryable, request_id}`, with
+//! `Retry-After` in whole seconds, at least 1, on a retryable one. The message is for the
+//! operator; the detail, where there is one, is what the tenant reads. The code and status follow
+//! the error's closed code: an internal code by the node's table, a public code as its own row
+//! says.
 
 use std::time::Duration;
 
 use agentrun_error::{
-    BodyCode, ErrorBody, ErrorExt, InternalCode, OperationKind, PublicCode, StatusCode,
+    BodyCode, ErrorBody, ErrorExt, InternalCode, OperationKind, PUBLIC_DETAIL_MAX, PublicCode,
+    StatusCode, bounded,
 };
 use agentrun_internal_api::models::{InternalError, InternalErrorCode};
 use axum::response::{IntoResponse, Response};
@@ -33,8 +36,10 @@ pub struct WireAnswer {
     pub retryable: bool,
     /// The wait `Retry-After` advises, on a retryable answer.
     pub retry_after: Option<Duration>,
-    /// Human text.
+    /// The text for the operator.
     pub message: String,
+    /// The text for the tenant.
+    pub public_detail: Option<String>,
 }
 
 fn status(code: u16) -> http::StatusCode {
@@ -139,6 +144,9 @@ pub fn node_answer(error: &dyn ErrorExt, kind: OperationKind) -> WireAnswer {
         retryable,
         retry_after,
         message: error.to_string(),
+        public_detail: error
+            .public_detail()
+            .map(|text| bounded(&text, PUBLIC_DETAIL_MAX).to_owned()),
     }
 }
 
@@ -148,6 +156,7 @@ impl WireAnswer {
         InternalError {
             code: self.code,
             message: self.message.clone(),
+            public_detail: self.public_detail.clone(),
             retryable: self.retryable,
             request_id,
         }

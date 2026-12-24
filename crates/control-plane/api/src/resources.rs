@@ -339,8 +339,9 @@ pub fn template_version(
     })
 }
 
-/// The distribution of the template `record` names, with the nodes of `nodes` that hold each
-/// level and settled form of its latest version, from the holdings they last reported.
+/// The distribution of the template `record` names, with how many of `nodes` hold each level and
+/// settled form of its latest version, from the holdings they last reported. A tenant reads no
+/// node's name.
 fn distribution(
     record: &internal::StoreTemplateRecord,
     nodes: &NodeList,
@@ -349,6 +350,7 @@ fn distribution(
         .distribution
         .map(|l| same_shape("distribution level", &l))
         .transpose()?;
+    let node_ids: BTreeSet<&str> = nodes.iter().map(|node| node.key.node_id.as_str()).collect();
     let held = Held::of(
         &record.artifact_id,
         level,
@@ -356,48 +358,54 @@ fn distribution(
             .iter()
             .map(|node| (node.key.node_id.as_str(), node.holdings.as_ref())),
     );
+    let holders = |level, nodes| public::DistributionHolders { level, nodes };
     Ok(public::TemplateDistribution {
         level,
         flat_disk: record.flat_disk,
         flat_memory: record.flat_memory,
+        wanted_nodes: level.map_or(0, |_| count(&node_ids)),
         holders: vec![
-            public::DistributionHolders::new(public::DistributionLevel::Head, held.head),
-            public::DistributionHolders::new(public::DistributionLevel::Hot, held.hot),
-            public::DistributionHolders::new(public::DistributionLevel::Disk, held.disk),
-            public::DistributionHolders::new(public::DistributionLevel::Full, held.full),
+            holders(public::DistributionLevel::Head, held.head),
+            holders(public::DistributionLevel::Hot, held.hot),
+            holders(public::DistributionLevel::Disk, held.disk),
+            holders(public::DistributionLevel::Full, held.full),
         ],
         flat_disk_nodes: held.flat_disk,
         flat_memory_nodes: held.flat_memory,
     })
 }
 
-/// The nodes holding each level and settled form of one template, each named once, in order.
+fn count(nodes: &BTreeSet<&str>) -> u32 {
+    u32::try_from(nodes.len()).unwrap_or(u32::MAX)
+}
+
+/// How many nodes hold each level and settled form of one template, each node counted once.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Held {
     /// Its head.
-    head: Vec<String>,
+    head: u32,
     /// Its hot data.
-    hot: Vec<String>,
+    hot: u32,
     /// Its root whole: encoded in the remote plane or realized flat.
-    disk: Vec<String>,
+    disk: u32,
     /// Its root whole and, asked at `full`, its startup checkpoints' chains whole.
-    full: Vec<String>,
+    full: u32,
     /// Its startup checkpoints' disks laid out flat.
-    flat_disk: Vec<String>,
+    flat_disk: u32,
     /// Its startup checkpoints' memory decoded flat.
-    flat_memory: Vec<String>,
+    flat_memory: u32,
 }
 
 impl Held {
-    /// The nodes of `nodes` (each named with its holdings) holding the template `artifact`, asked
-    /// at `level`. A node states its startup checkpoints warmed by what the level asks of them,
-    /// so only a `full` ask makes a warmed node hold `full`.
+    /// The nodes of `nodes` (each named with its holdings) that hold the template `artifact`,
+    /// asked at `level`. A node states its startup checkpoints warmed by what the level asks of
+    /// them, so only a `full` ask makes a warmed node hold `full`.
     fn of<'a>(
         artifact: &str,
         level: Option<public::DistributionLevel>,
         nodes: impl IntoIterator<Item = (&'a str, Option<&'a SharedMap<Arc<str>, Holding>>)>,
     ) -> Self {
-        let mut sets: [std::collections::BTreeSet<&str>; 6] = Default::default();
+        let mut sets: [BTreeSet<&str>; 6] = Default::default();
         let full = level == Some(public::DistributionLevel::Full);
         for (node, holdings) in nodes {
             let Some(held) = holdings.and_then(|holdings| holdings.get(artifact)) else {
@@ -405,24 +413,19 @@ impl Held {
             };
             let flags = held.flags;
             let whole = flags.encoded || flags.realized;
-            for (index, holds) in [
+            let holds = [
                 flags.head,
                 flags.hot,
                 whole,
                 whole && flags.hot && full,
                 flags.flat_disk,
                 flags.flat_memory,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if holds {
-                    sets[index].insert(node);
-                }
+            ];
+            for (set, _) in sets.iter_mut().zip(holds).filter(|(_, holds)| *holds) {
+                set.insert(node);
             }
         }
-        let [head, hot, disk, full, flat_disk, flat_memory] =
-            sets.map(|set| set.into_iter().map(str::to_owned).collect());
+        let [head, hot, disk, full, flat_disk, flat_memory] = sets.each_ref().map(count);
         Held {
             head,
             hot,
@@ -1263,6 +1266,10 @@ impl Resources {
         nodes: &NodeList,
     ) -> Result<Answer> {
         let record = self.template(caller, owner, name, None).await?;
+        // Where a template is distributed is its owner's to know.
+        if caller.tenant.as_str() != owner {
+            return Err(ApiError::refused(PublicCode::NotFound, "no such template"));
+        }
         Answer::ok(&distribution(&record, nodes)?)
     }
 

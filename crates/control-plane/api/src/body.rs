@@ -5,13 +5,15 @@
 //! time, and out of a memory whose shares are counted. One caller cannot fill the memory the
 //! others need, and a caller nobody knows never gets here.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use agentrun_error::{HttpStatus, OperationKind, PublicAnswer, PublicCode};
 use agentrun_identity::TenantId;
 use ahash::AHashMap;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{FromRequest, Request};
 use axum::http::header;
 use axum::response::Response;
@@ -36,6 +38,43 @@ const ARRIVES: Duration = Duration::from_secs(30);
 
 /// How many bytes are taken out of the memory at a time.
 const STEP: usize = 64 << 10;
+
+/// The body of an answer, with a guard that is dropped when the body is.
+#[derive(Debug)]
+pub struct Guarded<G> {
+    body: Body,
+    _guard: G,
+}
+
+impl<G> Guarded<G> {
+    /// `body` with its `guard`.
+    pub fn new(body: Body, guard: G) -> Self {
+        Guarded {
+            body,
+            _guard: guard,
+        }
+    }
+}
+
+impl<G: Unpin> HttpBody for Guarded<G> {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, axum::Error>>> {
+        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
 
 /// Whose share of the memory a body is held in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

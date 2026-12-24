@@ -216,3 +216,23 @@ fn a_closed_door_names_what_left_for_whoever_waits() {
     assert_eq!(ended.unnamed, [node(1)]);
     assert!(!ended.leaves_no_sandbox());
 }
+
+#[test]
+fn a_create_is_unsettled_from_its_first_attempt_until_the_end_of_each_is_known() {
+    let door = Door::new();
+    let _waits = [1, 2].map(|n| door.submit(create(n, 0)).unwrap());
+    assert_eq!(door.unsettled(), 0, "nothing was sent for them");
+    let sent = Sent {
+        node: node(0),
+        sandbox: None,
+    };
+    door.sending(operation(1), sent.clone());
+    door.sending(operation(2), sent);
+    assert_eq!(door.unsettled(), 2);
+    // An answer with an attempt in doubt settles nothing.
+    door.settle(operation(1), cancelled(), false);
+    door.settle(operation(2), cancelled(), true);
+    assert_eq!(door.unsettled(), 1);
+    door.ended(operation(1));
+    assert_eq!(door.unsettled(), 0);
+}

@@ -12,7 +12,7 @@ use agentrun_internal_api::models::{
 use crate::context::{Context, Ports};
 use crate::error::Result;
 use crate::nodes::{NodeApi, NodeTarget};
-use crate::reconcile::{Lease, call, internal_error};
+use crate::reconcile::{Lease, call, untold_error};
 use crate::store::StoreApi;
 
 /// Where a publication stands.
@@ -184,7 +184,7 @@ pub async fn seal<P: Ports>(
         "the store refused an artifact's seal"
     );
     Ok(Some(refused.body().cloned().unwrap_or_else(|| {
-        internal_error(
+        untold_error(
             InternalErrorCode::LifecycleConflict,
             format!("artifact {artifact_id} was not sealed"),
             false,

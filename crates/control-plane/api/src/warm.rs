@@ -1626,7 +1626,7 @@ async fn handed_over(ask: Ask) -> Handed {
                     if error.peer_code() == Some(internal::InternalErrorCode::Forbidden) {
                         Handed::Forbidden(ApiError::refused(
                             PublicCode::Forbidden,
-                            error.public_message(agentrun_error::OperationKind::Create),
+                            crate::error::generic_message(PublicCode::Forbidden),
                         ))
                     } else {
                         Handed::Refused

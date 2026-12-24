@@ -91,6 +91,7 @@ pub const ROUTES: &[Route] = routes! {
     DELETE "/internal/v1/registry/nodes/{node_id}/incarnations/{instance_uid}" => delete_incarnation [AdminWorker];
     PUT "/internal/v1/reap-leases/{cell_id}" => put_tenure [AdminWorker Collector] Record;
     POST "/internal/v1/operations" => post_operation [ApiServer] Document;
+    POST "/internal/v1/operations:query" => post_operations_query [ApiServer] Document;
     GET "/internal/v1/operations/pending" => get_pending_operations [AdminWorker];
     GET "/internal/v1/operations/expired" => get_expired_operations [AdminWorker];
     GET "/internal/v1/operations/{operation_id}" => get_operation [ApiServer AdminWorker];

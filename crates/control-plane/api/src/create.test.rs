@@ -68,14 +68,19 @@ fn every_unplaced_create_has_its_public_answer() {
     );
     let rejected = Reason::Rejected {
         code: RejectionCode::InvalidRequest,
-        detail: "/var/lib/agentrun/images/a1: the CPU template t2s of 10.0.0.7".to_owned(),
+        detail: "offer_invalid_or_expired is not legal in direct_create: gone".to_owned(),
+        by_node: true,
     };
     assert_eq!(code(rejected.clone()).0, PublicCode::InvalidRequest);
-    let message = refusal(&rejected).public_message(OperationKind::Create);
-    assert!(message.contains("under the request ID"), "{message}");
-    for of_the_node in ["/var/lib", "t2s", "10.0.0.7"] {
-        assert!(!message.contains(of_the_node), "{message}");
-    }
+    // The 400 names a node's code and not its words, and says why the server refuses a create.
+    assert_eq!(
+        refusal(&rejected).to_string(),
+        "the create was refused: invalid_request"
+    );
+    assert_eq!(
+        refusal(&Reason::rejected("the create asks for no resource")).to_string(),
+        "the create was refused: the create asks for no resource"
+    );
 }
 
 #[test]

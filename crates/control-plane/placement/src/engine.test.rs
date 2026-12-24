@@ -803,12 +803,13 @@ fn a_final_refusal_fails_the_create() {
         ),
         20,
     );
-    // The create fails with the node's code and its detail, which the caller reads.
+    // The create fails with the node's code and its detail, which the log keeps.
     assert_eq!(
         refused(&effects),
         Some(Err(&Reason::Rejected {
             code: RejectionCode::InvalidRequest,
             detail: "a workload is 1 byte to 64 KiB".to_owned(),
+            by_node: true,
         }))
     );
     assert_eq!(harness.engine.state(op), Some(OperationState::Failed));
@@ -831,7 +832,7 @@ fn a_direct_create_s_settlement_names_the_code_its_phase_rewrote() {
         "no live offer for the operation",
     );
     let effects = harness.event(NodeEvent::Settled { node, reply }, 30);
-    let Some(Err(Reason::Rejected { code, detail })) = refused(&effects) else {
+    let Some(Err(Reason::Rejected { code, detail, .. })) = refused(&effects) else {
         panic!("not rejected: {effects:?}");
     };
     assert_eq!(*code, RejectionCode::InvalidRequest);

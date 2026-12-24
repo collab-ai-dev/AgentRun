@@ -10,16 +10,17 @@
 //! caller's retry sends the build, and a node that keeps no result 30 s past the operation's
 //! start fails it. A plan's node no longer admitted is never sent the build.
 
+use agentrun_error::{PUBLIC_DETAIL_MAX, bounded};
 use agentrun_internal_api::models::{
-    ArtifactProgress, ArtifactProgressState, InternalErrorCode, InternalOperationView,
-    NodeToolkitBuild, NodeToolkitBuildState, OperationPhase, OperationStatus, ToolkitBuildPlan,
-    ToolkitFailRequest, ToolkitReadyRequest,
+    ArtifactProgress, ArtifactProgressState, InternalError, InternalErrorCode,
+    InternalOperationView, NodeToolkitBuild, NodeToolkitBuildState, OperationPhase,
+    OperationStatus, ToolkitBuildPlan, ToolkitFailRequest, ToolkitReadyRequest,
 };
 
 use crate::context::{Context, Ports};
 use crate::error::{CallError, MalformedSnafu, Result};
 use crate::nodes::{NodeApi, NodeTarget};
-use crate::reconcile::{Lease, call, fail_with, internal_error, milestone};
+use crate::reconcile::{Lease, call, fail_with, milestone, untold_error};
 use crate::registry::Registry;
 use crate::store::StoreApi;
 
@@ -227,7 +228,11 @@ pub async fn pass<P: Ports>(
                 .toolkit_fail(&stage.artifact_id, &request)
                 .await
                 .map_err(call("settle a toolkit failed"))?;
-            let error = internal_error(InternalErrorCode::ArtifactUnavailable, message, false);
+            let code = InternalErrorCode::ArtifactUnavailable;
+            let error = InternalError {
+                public_detail: Some(bounded(&message, PUBLIC_DETAIL_MAX).to_owned()),
+                ..untold_error(code, message, false)
+            };
             fail_with(&ctx.store, lease, &view, error).await.map(|_| ())
         }
     }

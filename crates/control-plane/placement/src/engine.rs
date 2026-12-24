@@ -194,6 +194,8 @@ pub enum Reason {
         /// What the refusal says: the node's detail, which names a code its phase rewrote, or
         /// why the engine refused the request.
         detail: String,
+        /// Whether a node said it: its words are for the operator.
+        by_node: bool,
     },
     /// Its deadline passed.
     DeadlineExceeded,
@@ -296,6 +298,7 @@ impl Reason {
         Reason::Rejected {
             code: RejectionCode::InvalidRequest,
             detail: detail.into(),
+            by_node: false,
         }
     }
 
@@ -2254,6 +2257,7 @@ impl PlacementEngine {
                     let why = Reason::Rejected {
                         code: refusal.code(),
                         detail: refusal.detail().to_owned(),
+                        by_node: true,
                     };
                     self.fail(operation, why, true, now);
                 } else {

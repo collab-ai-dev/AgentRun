@@ -153,6 +153,16 @@ pub enum StrayEndLabel {
     Dropped,
 }
 
+/// Whose bound a request or an event stream met.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "scope")]
+pub enum Scope {
+    /// The tenant's.
+    Tenant,
+    /// The replica's.
+    Replica,
+}
+
 /// Why a replica read the whole node registry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "why")]
@@ -181,6 +191,14 @@ pub enum UnknownTagLabel {
 #[derive(Collection)]
 #[metrics(prefix = "agentrun_api_")]
 pub struct ApiMetrics {
+    /// Connections open at the listener.
+    pub connections: Gauge,
+    /// Times the listener waited for a connection to end before it accepted the next one.
+    pub connection_waits_total: Counter,
+    /// Connections closed at once because their client address has as many as it may.
+    pub connections_refused_total: Counter,
+    /// Requests refused because their tenant or the replica has as many open as it may.
+    pub requests_crowded_out_total: Counter<Scope, { Scope::CARDINALITY }>,
     /// Each request a tenant rate limit checked, by group, mode and decision.
     pub rate_limit_requests_total: Counter<RateLabels, { RateLabels::CARDINALITY }>,
     /// Owner resolutions, by the step that answered.
@@ -320,6 +338,10 @@ pub struct ReplicaMetrics {
     pub policies_stale: Gauge,
     /// Template versions read for a create, by where the read was answered.
     pub template_reads_total: Counter<TemplateReadSource, { TemplateReadSource::CARDINALITY }>,
+    /// Event streams of operations the replica holds open.
+    pub operation_streams: Gauge,
+    /// Event streams refused because their tenant or the replica holds too many.
+    pub operation_streams_refused_total: Counter<Scope, { Scope::CARDINALITY }>,
     /// The registered names the replica's template catalog holds.
     pub template_catalog_names: Gauge,
     /// The bytes of those names as the store encodes them.
@@ -355,6 +377,8 @@ pub enum ApiEvent {
     PolicyRefused,
     /// A background task ended, and was started again or ended the process.
     TaskEnded,
+    /// The store or a node refused the credential of this server.
+    PeerCredentialRefused,
 }
 
 impl agentrun_telemetry::EdgeEvent for ApiEvent {

@@ -122,11 +122,19 @@ digest is `409 idempotency_conflict`.
 `failed`, `cancelled`), `revision`, the resource it acts on, its result or its error, and `created_at_ms`, `updated_at_ms`. A fork that asked for children also has `fork`, in
 every state: `requested`, `ready`, `failed` and `pending` children, `ready_nodes` and `max_ready_per_node` (how the ready ones are spread over
 nodes, two incarnations of a node being one; no node is named), and `failures`, the failed children counted by public code and `retryable`.
-`GET /v1/operations/{id}/events` is a server-sent event stream of **the operation's latest snapshot**: the store keeps one row per operation and no
-history, so the stream polls it every second and sends `event: operation` with `id` the revision whenever the revision moved by one, a keep-alive
-comment otherwise (and every 15 s), and `event: revision_gap` followed by the stream's end when more than one revision passed between two polls. An
-end state does not end the stream. `Last-Event-ID` (a u64, 0 when absent) is checked once at the open: a revision above the current one, or a nonzero
-one more than one behind, answers `409 revision_gap`; the client then refetches the snapshot. A cluster operation is kept `operations.retention_secs` after it ends.
+`GET /v1/operations/{id}/events` is a server-sent event stream of **the operation's latest snapshot**: `event: operation` with `id` the
+revision whenever a newer snapshot was read, and a keep-alive comment after 15 s of silence. The store keeps one row per operation and no
+history, so a snapshot replaces the ones before it and a stream may skip a revision. A replica reads the operations that have a stream once a
+second, up to 512 in one read of the store, whatever the number of streams. A stream ends:
+
+- after the snapshot of an end state;
+- 30 minutes after its open, and when the replica stops;
+- when the credential it was opened with is no longer admitted, asked at each event and each keep-alive.
+
+A client that has seen no end state opens the stream again with `Last-Event-ID` (a u64, 0 when absent). A revision above the current one
+answers `409 revision_gap`: the client refetches the snapshot. The revision of an end state answers `204`: nothing follows. A replica holds at
+most `api_server.event_streams_per_tenant` (64) streams of one tenant and `api_server.event_streams_max` (4,096) in all; past either, an open
+answers `429 rate_limited` with `Retry-After`. A cluster operation is kept `operations.retention_secs` after it ends.
 
 ## Rate limits
 
@@ -139,6 +147,10 @@ spreads over the replicas ([control-plane/api-servers.md](../../control-plane/ap
 `429 rate_limited` ("retry after N s") with `Retry-After`; in the enforced mode every checked answer carries the `RateLimit-*` headers;
 `mode = "shadow"` counts and admits and sends no `RateLimit-*` header and never `Retry-After`. A reload installs new budgets at
 once, counting what the old budget admitted within its window again at the new rate, so a reload gives no free burst.
+
+**Open requests.** `max_in_flight = {create, other}` bounds the requests a tenant has open at one replica: creates and forks, and every other request
+but the event streams. Both are 1,024 for a tenant that names none, are not divided by the replicas, and hold in shadow mode too. A request past its
+bound answers `429 rate_limited` with `Retry-After: 1`, after its rate was checked and spent.
 
 **The budget.** `{rate > 0, burst? (the rate by default, > 0), period_secs? (1 by default, 1 to 3,600)}`; a pause budget is
 `{limit > 0, period_secs 1 to 3,600}` with a burst of its limit. A group the tenant does not name, or a tenant with no

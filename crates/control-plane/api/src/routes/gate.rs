@@ -10,6 +10,7 @@ use std::sync::Arc;
 use agentrun_cp_e2b::RateGroup;
 use agentrun_error::{OperationKind, PublicCode};
 use agentrun_identity::SandboxId;
+use axum::body::Body;
 use axum::extract::{MatchedPath, RawPathParams, Request, State as Axum};
 use axum::http::Method;
 use axum::middleware::Next;
@@ -17,7 +18,7 @@ use axum::response::Response;
 
 use super::{State, insert_rate_headers, internal_error, rate_limited, split_verb};
 use crate::answer::error_response;
-use crate::body::{self, BodyRules, Holder, Shape, close_unread};
+use crate::body::{self, BodyRules, Guarded, Holder, Shape, close_unread};
 use crate::error::ApiError;
 use crate::keyring::Role;
 
@@ -72,6 +73,7 @@ const PATCH: Method = Method::PATCH;
 const DELETE: Method = Method::DELETE;
 
 const SANDBOX: &str = "/v1/sandboxes/{id}";
+const EVENTS: &str = "/v1/operations/{id}/events";
 const TEMPLATE: &str = "/v1/templates/{owner}/{name}";
 const DISTRIBUTION: &str = "/v1/templates/{owner}/{name}/distribution";
 const PROFILE: &str = "/v1/warm-profiles/{profile_id}";
@@ -108,7 +110,7 @@ pub const PUBLIC: &[Row] = &[
     row(POST,   "/v1/sandboxes/{id}/connect", "",                 Group::Ticket, body::SMALL),
     row(POST,   "/v1/sandboxes/{id}/ingress", "",                 Group::Ticket, body::SMALL),
     row(GET,    "/v1/operations/{id}", "",                        Group::Read,   body::SMALL),
-    row(GET,    "/v1/operations/{id}/events", "",                 Group::Read,   body::SMALL),
+    row(GET,    EVENTS,          "",          Group::Read,   body::SMALL),
     row(GET,    "/v1/snapshots", "",                              Group::List,   body::SMALL),
     row(GET,    "/v1/snapshots/{artifact_id}", "",                Group::Read,   body::SMALL),
     row(DELETE, "/v1/snapshots/{artifact_id}", "",                Group::Delete, body::SMALL),
@@ -214,6 +216,14 @@ pub async fn tenant_gate(
         close_unread(&mut refused, sends);
         return refused;
     }
+    // An event stream has a bound of its own, and is open for as long as its operation runs.
+    let place = match row.path {
+        EVENTS => None,
+        _ => match state.auth.enter(caller.tenant, group) {
+            Ok(place) => Some(place),
+            Err(error) => return refuse(error),
+        },
+    };
     request.extensions_mut().insert(BodyRules {
         limit: row.body,
         holder: Holder::Tenant(caller.tenant),
@@ -223,7 +233,11 @@ pub async fn tenant_gate(
     request.extensions_mut().insert(caller);
     let mut response = next.run(request).await;
     insert_rate_headers(&mut response, decision.headers);
-    response
+    match place {
+        // A client that takes its answer slowly is still being served.
+        Some(place) => response.map(|body| Body::new(Guarded::new(body, place))),
+        None => response,
+    }
 }
 
 fn let_in(state: &State, request: &mut Request, holder: Holder, limit: usize) {
