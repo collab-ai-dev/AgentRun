@@ -163,7 +163,8 @@ async fn the_rates_follow_the_vcpus_and_a_sandbox_s_own_rate_stays() {
             let id = running(&cell, from, has.clone()).await;
             if route == "resume" {
                 let pause = format!("/v1/sandboxes/{id}:pause");
-                let paused = post(&cell, &pause, json!({}), "p").await;
+                let here = json!({"retention": "node_local"});
+                let paused = post(&cell, &pause, here, "p").await;
                 assert_eq!(paused.status, StatusCode::OK, "{}", paused.body);
             }
             let path = format!("/v1/sandboxes/{id}:{route}");
