@@ -51,6 +51,7 @@ use crate::policy::PolicyHolder;
 use crate::push::{AT_ONCE, PolicyPush, Wanted, each, goes_back};
 use crate::quota::QuotaGate;
 use crate::rate::TenantRate;
+use crate::registry::{NodeRegistry, ReadStart};
 use crate::resources::Resources;
 use crate::routes::{Shared, State};
 use crate::service::{ApiService, ListSettings};
@@ -63,8 +64,12 @@ use crate::transport::PeerTransport;
 /// How often the policy snapshot is polled.
 pub const POLICY_REFRESH: Duration = Duration::from_secs(5);
 
-/// How often the node registry is read.
+/// How often the node registry's feed is read, and the longest pause while the store is away.
 pub const NODES_REFRESH: Duration = Duration::from_secs(1);
+const NODES_REFRESH_MAX: Duration = Duration::from_secs(10);
+
+/// How often a registry nobody can read is logged.
+const NODES_WARN_EVERY: Duration = Duration::from_secs(60);
 
 /// How often the tools releases are read.
 pub const TOOLS_REFRESH: Duration = Duration::from_secs(5);
@@ -543,8 +548,16 @@ impl ApiServer {
         let rate = Arc::new(TenantRate::new(Arc::clone(&parts.clock)));
         rate.install(config.placement.replicas, rate_limits(&config, &ids));
         let auth = Arc::new(Auth::new(tables, Arc::clone(&policies), Arc::clone(&rate)));
+        let admissions = Arc::new(admissions);
         let nodes = Arc::new(NodeTable::new());
-        nodes.install(&snapshot.nodes, &admissions);
+        nodes.set_admissions(Arc::clone(&admissions));
+        nodes.install(snapshot.nodes, snapshot.nodes_read);
+        let registry = Arc::new(NodeRegistry::new(
+            Arc::clone(&nodes),
+            Arc::clone(&store),
+            Arc::clone(&parts.clock),
+            Duration::from_millis(config.placement.clock_skew_allowance_ms),
+        ));
         let client = Arc::new(NodeClient::new(Arc::clone(&parts.transport), admissions));
         let derived_config = DerivedConfig {
             key_prefix: config
@@ -571,10 +584,11 @@ impl ApiServer {
         ));
         let derived = Arc::new(Derived::new(backend, derived_config).map_err(derived_error)?);
         let owner = Arc::new(OwnerResolution::new(
-            Arc::clone(&nodes),
+            registry,
             Arc::clone(&client),
             Arc::clone(&store),
             Arc::clone(&derived),
+            Arc::clone(&parts.clock),
             Duration::from_millis(config.api_server.tag_question_timeout_ms),
         ));
         let placer = (parts.placer)(&nodes, &client)?;
@@ -680,7 +694,7 @@ impl ApiServer {
             tools,
             facade,
         });
-        if from_store && let Err(error) = server.write_boot_snapshot(&snapshot) {
+        if from_store && let Err(error) = server.keep_boot_snapshot().await {
             tracing::warn!(error = ?error, "the boot snapshot was not written");
         }
         Ok(server)
@@ -725,7 +739,7 @@ impl ApiServer {
         store: &Arc<StoreClient>,
         clock: &dyn Clock,
     ) -> Result<BootSnapshot> {
-        let nodes_read_at_ms = now_ms(clock);
+        let nodes_read = ReadStart::now(clock);
         let (policies, nodes, tools) = tokio::join!(
             store.policy_snapshot(None),
             store.nodes_snapshot(),
@@ -757,7 +771,7 @@ impl ApiServer {
             tenants,
             policies,
             nodes,
-            nodes_read_at_ms,
+            nodes_read,
             tools: tools.ok(),
         })
     }
@@ -874,7 +888,10 @@ impl ApiServer {
             .rate()
             .install(config.placement.replicas, rate_limits(&config, &ids));
         self.auth.install(tables);
-        self.state.client.set_admissions(admissions);
+        // The client first: a node the table names is then one it has a token for.
+        let admissions = Arc::new(admissions);
+        self.state.client.set_admissions(Arc::clone(&admissions));
+        self.state.nodes.set_admissions(admissions);
         self.state.store.set_token(Arc::clone(&secrets.store_token));
         self.state
             .service
@@ -896,9 +913,9 @@ impl ApiServer {
         self.state
             .service
             .owner()
-            .refresh_nodes()
+            .registry()
+            .refresh()
             .await
-            .map(|_| ())
             .map_err(|why| ApiError::Unreachable {
                 peer: crate::Peer::Store,
                 sent: true,
@@ -924,21 +941,26 @@ impl ApiServer {
                 created_at: 0,
             })
             .collect();
-        let nodes_read_at_ms = now_ms(self.clock.as_ref());
-        let nodes = self.state.store.nodes_snapshot().await?;
-        self.write_boot_snapshot(&BootSnapshot {
+        // Counted before the read: a change between the two is written at the next call.
+        let changes = self.state.nodes.changes();
+        let Some((nodes, nodes_read)) = self.state.nodes.registry() else {
+            return Ok(());
+        };
+        let snapshot = BootSnapshot {
             tenants,
             policies: policies.snapshot().clone(),
             nodes,
-            nodes_read_at_ms,
+            nodes_read,
             tools: self.tools.releases(),
-        })
+        };
+        self.write_boot_snapshot(&snapshot, changes)
     }
 
-    fn write_boot_snapshot(&self, snapshot: &BootSnapshot) -> Result<()> {
+    /// Writes `snapshot`, whose nodes are those of the table at its change `nodes`.
+    fn write_boot_snapshot(&self, snapshot: &BootSnapshot, nodes: u64) -> Result<()> {
         let from = KeptFrom {
             policies: snapshot.policies.revision,
-            nodes: snapshot.nodes.revision,
+            nodes,
             tenants: snapshot.tenants.len(),
             tools: self.tools.changes(),
         };
@@ -1041,13 +1063,34 @@ impl ApiServer {
         });
         let this = Arc::clone(self);
         tasks.vital("node registry watch", async move {
-            let mut tick = tokio::time::interval(NODES_REFRESH);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let registry = Arc::clone(this.state.service.owner().registry());
+            let mut pause = NODES_REFRESH;
+            let mut said: Option<tokio::time::Instant> = None;
             loop {
-                tick.tick().await;
-                if let Err(error) = this.refresh_nodes().await {
-                    tracing::debug!(error = %error, "the node registry was not read");
+                match registry.refresh().await {
+                    Ok(()) => {
+                        if said.take().is_some() {
+                            tracing::info!("the node registry is read again");
+                        }
+                        pause = NODES_REFRESH;
+                    }
+                    Err(error) => {
+                        if said.is_none_or(|at| at.elapsed() >= NODES_WARN_EVERY) {
+                            tracing::warn!(
+                                error,
+                                "the node registry was not read: the replica keeps its table"
+                            );
+                            said = Some(tokio::time::Instant::now());
+                        }
+                        pause = (pause * 2).min(NODES_REFRESH_MAX);
+                    }
                 }
+                if let Some(age) = registry.age() {
+                    crate::metrics::REPLICA_METRICS
+                        .node_table_age_seconds
+                        .set_duration(age);
+                }
+                tokio::time::sleep(pause).await;
             }
         });
         let writer = Arc::clone(self.derived.writer());

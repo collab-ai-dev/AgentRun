@@ -80,6 +80,30 @@ pub enum StrayEndLabel {
     Dropped,
 }
 
+/// Why a replica read the whole node registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "why")]
+pub enum RegistryReadLabel {
+    /// It held none, or one of an earlier process.
+    First,
+    /// Its feed is checked against the whole from time to time.
+    Periodic,
+    /// A page of the feed did not follow from what it held.
+    Refused,
+}
+
+/// What a tag no node of the table bears came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "answer")]
+pub enum UnknownTagLabel {
+    /// No registered node bears it: the anchor alone decides.
+    Absent,
+    /// A registry read found its node.
+    Found,
+    /// The ID may be younger than the table: the caller tries again.
+    Behind,
+}
+
 /// The API server's families.
 #[derive(Collection)]
 #[metrics(prefix = "agentrun_api_")]
@@ -97,6 +121,12 @@ pub struct ApiMetrics {
     pub quota_charges_left_total: Counter,
     /// Acquires that met a full quota counter nobody had corrected in time.
     pub quota_uncounted_total: Counter,
+    /// Rows the node registry's feed answered.
+    pub node_feed_rows_total: Counter,
+    /// Reads of the whole node registry, by why.
+    pub node_registry_reads_total: Counter<RegistryReadLabel, { RegistryReadLabel::CARDINALITY }>,
+    /// Sandbox IDs whose tag no node of the table bears, by what came of them.
+    pub unknown_tags_total: Counter<UnknownTagLabel, { UnknownTagLabel::CARDINALITY }>,
 }
 
 /// The process's API server families.
@@ -119,6 +149,11 @@ pub struct ReplicaMetrics {
     /// How long ago the store last vouched for the tenant policy snapshot this replica serves
     /// from.
     pub policy_snapshot_age_seconds: Gauge,
+    /// How long ago the newest read of the whole node registry was sent.
+    pub node_table_age_seconds: Gauge,
+    /// Registered nodes whose incarnation this replica's configuration does not admit: it calls
+    /// none of them.
+    pub nodes_unadmitted: Gauge,
     /// Configured tenants whose policy the store has neither taken nor refused yet.
     pub policies_unpushed: Gauge,
     /// Configured tenants whose file states an older credential epoch than the store holds: their

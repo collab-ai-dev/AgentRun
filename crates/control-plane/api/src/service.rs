@@ -2161,7 +2161,8 @@ impl ApiService {
             });
         }
         let mut sandboxes = Vec::new();
-        let mut unreached = Vec::new();
+        // What runs at a node this replica may not call is missing from the page as well.
+        let mut unreached: Vec<String> = view.unadmitted().map(ToString::to_string).collect();
         while let Some(joined) = calls.join_next().await {
             let Ok((node, answer)) = joined else { continue };
             match answer {

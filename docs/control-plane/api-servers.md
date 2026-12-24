@@ -54,7 +54,7 @@ the query.
 
 | Task | What it does |
 |---|---|
-| Node registry watch | Reads the admitted node identities from the store every second; registrations and fencing only. A registration this replica accepts is in its table before the node is answered, unless that read fails |
+| Node registry watch | Keeps [the node table](#the-node-table) every second; registrations and fencing only |
 | Fact plane | Dials every admitted node's fact stream ([control-plane/facts.md](facts.md)) |
 | Placement supervisor | Dials every admitted node's placement channel once a second and sets readiness |
 | Policy refresh | Polls the tenant policy snapshot every 5 s with the held revision as `If-None-Match`, and does nothing else: no other store call delays a revocation |
@@ -70,6 +70,26 @@ the query.
 | Redis connector | Connects in the background when the replica started without Redis |
 | Boot snapshot keeper | Writes the boot snapshot again every `boot_snapshot_interval_secs` (60) where a policy, a node, a tenant or a tools release changed |
 | Reloader | Reloads tenants, credentials and the node table on `SIGHUP` |
+
+### The node table
+
+The table has two sources. The store's registry says which incarnation of a node is registered, and where it answers. The
+configuration's `nodes` says which incarnations this replica may call, and with which token. The replica keeps both and derives the
+table from them, so a reload and a registry read can end in either order.
+
+The replica reads the whole registry at its start. Then it reads the store's node watch each second, at most 256 rows after its
+cursor, and a full page is followed at once by the next. A quiet cell costs one empty answer a second whatever its size. The
+replica reads the whole registry again when a page does not follow from what it holds (a restored database answers a lower
+revision), and every 10 minutes ± 20% to check the feed. An answer to a read that was sent before the newest one is dropped. While
+the store does not answer, the replica keeps its table and asks again after 2 s, doubling to 10 s.
+`agentrun_node_table_age_seconds` shows it.
+
+A registration that this replica accepts is in its table before the node is answered.
+
+**A registered node whose incarnation the configuration does not admit stays known.** It is never called and never placed on. Its
+sandboxes are `503 owner_unavailable`, not absent, and a list names it unreached. This is the state of every replica that an operator
+has not reloaded yet after a node joined or its host started again: `agentrun_nodes_unadmitted` counts them, and a value that stays
+above 0 for 10 minutes means a reload that is missing or was refused.
 
 The replica watches its tasks. When the policy refresh, the node registry watch or the directory writer ends, the replica stops
 with an error and its supervisor starts it again: a replica that misses every later revocation is of no use. Every other task

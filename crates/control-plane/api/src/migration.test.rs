@@ -112,12 +112,14 @@ fn a_holder_is_named_by_the_peer_endpoint_its_incarnation_registered() {
     });
     let silent = crate::testkit::node_record("nodeb", instance, "node0002", "node-b.test:8443");
     let table = crate::nodes::NodeTable::new();
+    let admissions = std::sync::Arc::new(admissions);
+    table.set_admissions(std::sync::Arc::clone(&admissions));
     table.install(
-        &NodeRegistrySnapshot {
+        NodeRegistrySnapshot {
             revision: 1,
             nodes: vec![stated, silent],
         },
-        &admissions,
+        crate::testkit::read_at(1),
     );
     let view = table.view();
     let key = |node: &str| internal::NodeInstanceKey {
@@ -160,8 +162,10 @@ fn a_handoff_s_target_is_a_holder_once_and_never_its_own_source() {
         std::sync::Arc::from("control-token-b-0123456789"),
     );
     let table = crate::nodes::NodeTable::new();
+    let admissions = std::sync::Arc::new(admissions);
+    table.set_admissions(std::sync::Arc::clone(&admissions));
     table.install(
-        &internal::NodeRegistrySnapshot {
+        internal::NodeRegistrySnapshot {
             revision: 1,
             nodes: vec![crate::testkit::node_record(
                 "nodeb",
@@ -170,7 +174,7 @@ fn a_handoff_s_target_is_a_holder_once_and_never_its_own_source() {
                 "node-b.test:8443",
             )],
         },
-        &admissions,
+        crate::testkit::read_at(1),
     );
     let view = table.view();
     let target = view.nodes().next().unwrap();

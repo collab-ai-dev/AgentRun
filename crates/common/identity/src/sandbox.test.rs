@@ -32,3 +32,18 @@ fn serde_refuses_another_spelling() {
             .is_err()
     );
 }
+
+#[test]
+fn only_an_id_of_the_v7_layout_hints_its_time() {
+    let tenant = TenantId::parse("t0a1b2c3").unwrap();
+    let tag = NodeTag::parse("n9x8y7w6").unwrap();
+    let id = SandboxId::standalone_create(tenant, tag);
+    assert_eq!(
+        id.time_hint_ms(),
+        Uuid::from_bytes(id.id_bytes()).time_hint_ms()
+    );
+    assert!(id.time_hint_ms().unwrap() > 1_600_000_000_000);
+    let mut bytes = id.to_binary();
+    bytes[6] = 0x40;
+    assert_eq!(SandboxId::from_binary(&bytes).unwrap().time_hint_ms(), None);
+}

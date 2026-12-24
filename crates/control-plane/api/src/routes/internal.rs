@@ -232,7 +232,9 @@ async fn register(
                 rootfs: request.rootfs,
                 peer: request.peer,
             };
-            s.store.register_node(&record).await?;
+            let stored = s.store.register_node(&record).await?;
+            // The feed may be held back by another writer of the store.
+            s.nodes.learn(stored);
             let (_, decided): (_, internal::CondemnationList) = s
                 .store
                 .call(
@@ -241,9 +243,6 @@ async fn register(
                     None,
                 )
                 .await?;
-            if let Err(why) = s.service.owner().refresh_nodes().await {
-                tracing::warn!(reason = %why, "the node table was not read after a registration");
-            }
             Answer::ok(&internal::NodeRegistrationAccepted {
                 view_epoch: s.nodes.view().revision(),
                 condemnations: decided.condemnations,

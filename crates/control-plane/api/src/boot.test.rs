@@ -20,7 +20,10 @@ fn boot() -> BootSnapshot {
                 "http://nodea",
             )],
         },
-        nodes_read_at_ms: 77,
+        nodes_read: ReadStart {
+            monotonic_ns: None,
+            unix_ms: 77,
+        },
         tools: Some(internal::ToolsReleases {
             releases: Vec::new(),
         }),

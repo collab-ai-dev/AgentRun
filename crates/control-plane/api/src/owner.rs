@@ -5,32 +5,35 @@
 //!    is the candidate, and proves itself only when its node answers. A node that says "not held"
 //!    has the hint dropped by version, and resolution goes on from step 3.
 //! 3. The node the ID's tag names, bounded by `tag_question_timeout_ms`; a run it holds is the
-//!    owner and is published to the directory.
+//!    owner and is published to the directory. A node this replica may not call is unavailable,
+//!    never "not held".
 //! 4. The anchor.
 //!
 //! Steps 3 and 4 run once per sandbox per replica at a time (singleflight). Only a node's control
-//! API, by a decoded answer, or the anchor can make a sandbox absent. A tag that names no node of
-//! the table makes the replica read the store's registry again: a sandbox's birth node registers
-//! before it mints any ID, so a tag the registry read after the request does not know names no
-//! sandbox (no time hint of the ID is read).
+//! API, by a decoded answer, or the anchor can make a sandbox absent. Of a tag that names no node
+//! of the table, [`NodeRegistry::tag_node`] says whether the table is new enough to prove it.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_cp_derived::{Entry, Hint, HintState, Owner, Version, Warm};
 use agentrun_error::PublicCode;
-use agentrun_identity::{NodeTag, SandboxId, TenantId};
+use agentrun_identity::{SandboxId, TenantId};
 use agentrun_internal_api::models::{
     ArchivedAnchor, InternalErrorCode, NodeSandboxLifecycle, NodeSandboxRecord, SandboxAnchor,
 };
 use agentrun_internal_api::path::InternalPath;
-use agentrun_singleflight::{Flight, FlightGroup};
+use agentrun_singleflight::FlightGroup;
+use ahash::AHashMap;
 use http::{Method, StatusCode};
+use parking_lot::Mutex;
 
+use crate::clock::Clock;
 use crate::derived::Derived;
 use crate::error::{ApiError, Result};
 use crate::metrics::{API_METRICS, ResolutionStep};
-use crate::nodes::{NodeAdmissions, NodeClient, NodeEntry, NodeTable};
+use crate::nodes::{NodeClient, NodeEntry, NodeTable};
+use crate::registry::{NodeRegistry, TagNode};
 use crate::store::{StoreClient, decode_reply, refusal_of};
 
 /// Where a sandbox is.
@@ -180,66 +183,85 @@ pub fn entry_of(node: &NodeEntry, record: &NodeSandboxRecord) -> Option<Entry> {
 enum TagSaid {
     NotHeld,
     Unavailable(String),
+    /// No registered node bears the tag.
+    NoNode,
+}
+
+/// The sandboxes found absent a moment ago: a client that asks again and again for one no node
+/// can have made costs the store one read a second.
+#[derive(Debug, Default)]
+struct Absent {
+    until_ns: Mutex<AHashMap<SandboxId, u64>>,
+}
+
+impl Absent {
+    /// The most sandboxes remembered.
+    const MAX: usize = 4_096;
+    /// How long each is, in nanoseconds.
+    const FOR_NS: u64 = 1_000_000_000;
+
+    fn holds(&self, sandbox: &SandboxId, now_ns: u64) -> bool {
+        self.until_ns
+            .lock()
+            .get(sandbox)
+            .is_some_and(|until| now_ns < *until)
+    }
+
+    fn insert(&self, sandbox: SandboxId, now_ns: u64) {
+        let mut absent = self.until_ns.lock();
+        if absent.len() >= Self::MAX {
+            absent.retain(|_, until| now_ns < *until);
+            if absent.len() >= Self::MAX {
+                absent.clear();
+            }
+        }
+        absent.insert(sandbox, now_ns.saturating_add(Self::FOR_NS));
+    }
 }
 
 /// The owner resolver of a replica.
 #[derive(Debug)]
 pub struct OwnerResolution {
-    nodes: Arc<NodeTable>,
+    registry: Arc<NodeRegistry>,
     client: Arc<NodeClient>,
     store: Arc<StoreClient>,
     derived: Arc<Derived>,
+    clock: Arc<dyn Clock>,
     tag_timeout: Duration,
     flights: FlightGroup<SandboxId, std::result::Result<Resolved, Unresolved>>,
-    refreshes: FlightGroup<(), std::result::Result<u64, String>>,
+    absent: Absent,
 }
 
 impl OwnerResolution {
-    /// A resolver over the replica's node table, node client, store client and derived state.
+    /// A resolver over the replica's node registry, node client, store client and derived state.
     pub fn new(
-        nodes: Arc<NodeTable>,
+        registry: Arc<NodeRegistry>,
         client: Arc<NodeClient>,
         store: Arc<StoreClient>,
         derived: Arc<Derived>,
+        clock: Arc<dyn Clock>,
         tag_timeout: Duration,
     ) -> Self {
         OwnerResolution {
-            nodes,
+            registry,
             client,
             store,
             derived,
+            clock,
             tag_timeout,
             flights: FlightGroup::new(),
-            refreshes: FlightGroup::new(),
+            absent: Absent::default(),
         }
+    }
+
+    /// The node registry.
+    pub fn registry(&self) -> &Arc<NodeRegistry> {
+        &self.registry
     }
 
     /// The node table.
     pub fn nodes(&self) -> &Arc<NodeTable> {
-        &self.nodes
-    }
-
-    /// Reads the store's node registry and installs it: the table then holds every registration
-    /// the store answered before this call. One read runs at a time, and callers share one.
-    pub async fn refresh_nodes(&self) -> std::result::Result<u64, String> {
-        // A read in flight may have left the store before what this caller must see. It waits
-        // for that one's end, then takes the answer of the next, which began after its call.
-        match self.refreshes.join(()) {
-            Flight::Leader(leader) => return leader.complete(self.read_nodes().await),
-            Flight::Follower(earlier) => drop(earlier.await),
-        }
-        self.refreshes.run((), || self.read_nodes()).await
-    }
-
-    async fn read_nodes(&self) -> std::result::Result<u64, String> {
-        let snapshot = self
-            .store
-            .nodes_snapshot()
-            .await
-            .map_err(|e| e.to_string())?;
-        let admissions: Arc<NodeAdmissions> = self.client.admissions();
-        self.nodes.install(&snapshot, &admissions);
-        Ok(self.nodes.view().generation())
+        self.registry.table()
     }
 
     /// Publishes the run a node holds to the local view and the directory writer.
@@ -275,7 +297,7 @@ impl OwnerResolution {
         if sandbox.tenant() != caller {
             return Err(Unresolved::NotFound);
         }
-        let view = self.nodes.view();
+        let view = self.nodes().view();
         if !view.is_loaded() {
             return Err(Unresolved::OwnerUnavailable(
                 "the node table is not loaded".to_owned(),
@@ -318,8 +340,12 @@ impl OwnerResolution {
         &self,
         sandbox: SandboxId,
     ) -> std::result::Result<Resolved, Unresolved> {
-        let said = match self.tag_node(sandbox.tag()).await {
-            Ok(Some(node)) => match ask(&self.client, &node, &sandbox, self.tag_timeout).await {
+        if self.absent.holds(&sandbox, self.clock.monotonic_ns()) {
+            return Err(Unresolved::NotFound);
+        }
+        let said = match self.registry.tag_node(&sandbox).await {
+            TagNode::Node(node) => match ask(&self.client, &node, &sandbox, self.tag_timeout).await
+            {
                 Asked::Holds(record) => {
                     self.publish(&node, &record);
                     API_METRICS
@@ -332,8 +358,16 @@ impl OwnerResolution {
                 Asked::NotHeld => TagSaid::NotHeld,
                 Asked::Unavailable(why) => TagSaid::Unavailable(why),
             },
-            Ok(None) => TagSaid::NotHeld,
-            Err(why) => TagSaid::Unavailable(why),
+            TagNode::NotCallable(node) => TagSaid::Unavailable(format!(
+                "node {node} is registered, and this replica's configuration does not admit its \
+                 incarnation"
+            )),
+            TagNode::Unknown => TagSaid::NoNode,
+            TagNode::Behind => {
+                return Err(Unresolved::OwnerUnavailable(
+                    "the node table may be older than the sandbox's node".to_owned(),
+                ));
+            }
         };
         let anchor = self
             .store
@@ -343,6 +377,10 @@ impl OwnerResolution {
         let resolved = match anchor {
             None => match said {
                 TagSaid::NotHeld => Err(Unresolved::NotFound),
+                TagSaid::NoNode => {
+                    self.absent.insert(sandbox, self.clock.monotonic_ns());
+                    Err(Unresolved::NotFound)
+                }
                 TagSaid::Unavailable(why) => Err(Unresolved::OwnerUnavailable(why)),
             },
             Some(SandboxAnchor::DeletedAnchor(_)) => Err(Unresolved::Gone),
@@ -353,7 +391,7 @@ impl OwnerResolution {
                 if active.pending.is_some() {
                     return Err(Unresolved::Restoring);
                 }
-                let view = self.nodes.view();
+                let view = self.nodes().view();
                 let Some(node) = view
                     .incarnation(&active.owner.node_id, &active.owner.instance_uid)
                     .cloned()
@@ -381,16 +419,6 @@ impl OwnerResolution {
                 .inc();
         }
         resolved
-    }
-
-    /// The node a tag names: from the table, else from a registry read made after this call
-    /// began. `Ok(None)` when the registry proves no node carries the tag.
-    async fn tag_node(&self, tag: NodeTag) -> std::result::Result<Option<Arc<NodeEntry>>, String> {
-        if let Some(node) = self.nodes.view().by_tag(&tag) {
-            return Ok(Some(Arc::clone(node)));
-        }
-        self.refresh_nodes().await?;
-        Ok(self.nodes.view().by_tag(&tag).cloned())
     }
 }
 

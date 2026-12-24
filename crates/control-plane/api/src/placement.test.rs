@@ -24,7 +24,10 @@ fn each_node_s_channel_carries_its_own_admitted_token() {
         agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(2)),
         Arc::from("control-token-b-0123456789"),
     );
-    let client = Arc::new(NodeClient::new(Arc::new(Scripted::default()), admissions));
+    let client = Arc::new(NodeClient::new(
+        Arc::new(Scripted::default()),
+        Arc::new(admissions),
+    ));
     let tokens = AdmittedTokens::new(Arc::clone(&client));
     assert_eq!(
         tokens.control_token(&key("nodea", 1)).as_deref(),
@@ -38,7 +41,7 @@ fn each_node_s_channel_carries_its_own_admitted_token() {
     assert_eq!(tokens.control_token(&key("nodea", 2)), None);
     assert_eq!(tokens.control_token(&key("nodec", 1)), None);
     // A reload's admissions are read at the next dial.
-    client.set_admissions(NodeAdmissions::new());
+    client.set_admissions(Arc::default());
     assert_eq!(tokens.control_token(&key("nodea", 1)), None);
 }
 
@@ -78,8 +81,10 @@ fn reaped(transport: &Arc<Scripted>) -> (Arc<NodeTable>, Arc<NodeClient>) {
         Arc::from("control-token-a-0123456789"),
     );
     let table = Arc::new(NodeTable::new());
+    let admissions = std::sync::Arc::new(admissions);
+    table.set_admissions(std::sync::Arc::clone(&admissions));
     table.install(
-        &agentrun_internal_api::models::NodeRegistrySnapshot {
+        agentrun_internal_api::models::NodeRegistrySnapshot {
             revision: 1,
             nodes: vec![crate::testkit::node_record(
                 "nodea",
@@ -88,7 +93,7 @@ fn reaped(transport: &Arc<Scripted>) -> (Arc<NodeTable>, Arc<NodeClient>) {
                 "node-a.test:8443",
             )],
         },
-        &admissions,
+        crate::testkit::read_at(1),
     );
     let client = Arc::new(NodeClient::new(
         Arc::clone(transport) as Arc<dyn crate::transport::PeerTransport>,

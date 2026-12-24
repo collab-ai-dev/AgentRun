@@ -17,6 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::error::{ApiError, Result};
+use crate::registry::ReadStart;
 
 /// The format this build writes and reads.
 const FORMAT: u32 = 1;
@@ -33,9 +34,9 @@ pub struct BootSnapshot {
     pub policies: internal::TenantPolicySnapshot,
     /// The node registry.
     pub nodes: internal::NodeRegistrySnapshot,
-    /// When the read of the node registry began, in Unix milliseconds: a sandbox ID older than
-    /// this was made by a node the registry names, or by one that left.
-    pub nodes_read_at_ms: u64,
+    /// When the read of the node registry began: a sandbox ID older than this was made by a node
+    /// the registry names, or by one that left.
+    pub nodes_read: ReadStart,
     /// The tools releases, where the store has answered them.
     pub tools: Option<internal::ToolsReleases>,
 }
@@ -133,7 +134,7 @@ impl BootSnapshot {
             tenants: &self.tenants,
             policies: &self.policies,
             nodes: &self.nodes,
-            nodes_read_at_ms: self.nodes_read_at_ms,
+            nodes_read_at_ms: self.nodes_read.unix_ms,
             tools: &self.tools,
         })
         .map_err(encode)?;
@@ -236,7 +237,10 @@ impl BootSnapshot {
                     .map_err(|e| wrong(e.to_string()))?,
                 policies: from_value(body.policies).map_err(|e| wrong(e.to_string()))?,
                 nodes: from_value(body.nodes).map_err(|e| wrong(e.to_string()))?,
-                nodes_read_at_ms: body.nodes_read_at_ms,
+                nodes_read: ReadStart {
+                    monotonic_ns: None,
+                    unix_ms: body.nodes_read_at_ms,
+                },
                 tools: body
                     .tools
                     .map(from_value)

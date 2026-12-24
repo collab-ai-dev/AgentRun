@@ -1,16 +1,14 @@
-//! The node table a replica routes by, and the node control client.
+//! A node as a replica knows it, and the node control client.
 //!
-//! The table holds the admitted incarnations the store registered and the configuration admits: a
-//! node's tag, its control and data-plane addresses. It is an immutable snapshot behind an atomic
-//! pointer; one writer builds the next. The client calls a node's control routes with the cell's
-//! control token for that node, each verb within its deadline class, and reads a replay from the
-//! node's `Idempotency-Replayed` header.
+//! The client calls a node's control routes with the cell's control token for that node, each verb
+//! within its deadline class, and reads a replay from the node's `Idempotency-Replayed` header.
+//! The table of the nodes is [`crate::registry`]'s.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_identity::{NodeId, NodeTag};
-use agentrun_internal_api::models::{NodeRecord, NodeRegistrySnapshot};
+use agentrun_internal_api::models::NodeRecord;
 use agentrun_internal_api::path::InternalPath;
 use agentrun_internal_api::validate::Validated;
 use agentrun_scheduling::NodeKind;
@@ -21,6 +19,7 @@ use serde::de::DeserializeOwned;
 
 use crate::answer::IDEMPOTENCY_REPLAYED;
 use crate::error::{ApiError, Peer, Result};
+pub use crate::registry::{NodeTable, NodeView};
 use crate::store::{decode_reply, refusal_of};
 use crate::transport::{PeerReply, PeerRequest, PeerTransport};
 
@@ -151,70 +150,6 @@ pub fn origin_of(address: &str) -> String {
     }
 }
 
-/// One snapshot of the node table.
-#[derive(Debug, Default)]
-pub struct NodeView {
-    loaded: bool,
-    revision: u64,
-    generation: u64,
-    by_id: AHashMap<NodeId, Arc<NodeEntry>>,
-    by_tag: AHashMap<NodeTag, NodeId>,
-}
-
-impl NodeView {
-    /// Whether a registry snapshot has been installed.
-    pub fn is_loaded(&self) -> bool {
-        self.loaded
-    }
-
-    /// The registry revision installed.
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    /// How many snapshots the table installed before this one.
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    /// A node by ID.
-    pub fn get(&self, node: &NodeId) -> Option<&Arc<NodeEntry>> {
-        self.by_id.get(node)
-    }
-
-    /// The node incarnation `(node, instance)`, if it is the admitted one.
-    pub fn incarnation(
-        &self,
-        node: &str,
-        instance: &agentrun_identity::Uuid,
-    ) -> Option<&Arc<NodeEntry>> {
-        let id = NodeId::parse(node).ok()?;
-        self.by_id
-            .get(&id)
-            .filter(|entry| entry.instance == *instance)
-    }
-
-    /// The node a tag names.
-    pub fn by_tag(&self, tag: &NodeTag) -> Option<&Arc<NodeEntry>> {
-        self.by_tag.get(tag).and_then(|id| self.by_id.get(id))
-    }
-
-    /// Every node, by ID.
-    pub fn nodes(&self) -> impl Iterator<Item = &Arc<NodeEntry>> {
-        self.by_id.values()
-    }
-
-    /// The number of nodes.
-    pub fn len(&self) -> usize {
-        self.by_id.len()
-    }
-
-    /// Whether the table holds no node.
-    pub fn is_empty(&self) -> bool {
-        self.by_id.is_empty()
-    }
-}
-
 /// The incarnations the configuration admits, with the tokens of each.
 #[derive(Clone, Debug, Default)]
 pub struct NodeAdmissions {
@@ -276,57 +211,6 @@ impl NodeAdmissions {
     }
 }
 
-/// The node table: one writer installs the next snapshot whole.
-#[derive(Debug, Default)]
-pub struct NodeTable {
-    view: ArcSwap<NodeView>,
-}
-
-impl NodeTable {
-    /// A table that is not loaded.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The current snapshot.
-    pub fn view(&self) -> Arc<NodeView> {
-        self.view.load_full()
-    }
-
-    /// Installs a registry snapshot: the registered, admitted incarnations the configuration
-    /// admits, each tag naming one node.
-    pub fn install(&self, snapshot: &NodeRegistrySnapshot, admissions: &NodeAdmissions) {
-        let generation = self.view.load().generation + 1;
-        let mut view = NodeView {
-            loaded: true,
-            revision: snapshot.revision,
-            generation,
-            ..NodeView::default()
-        };
-        for record in &snapshot.nodes {
-            if !record.admitted {
-                continue;
-            }
-            let Some(entry) = NodeEntry::of_record(record) else {
-                tracing::warn!(node = %record.instance.node_id, "a registry record does not parse");
-                continue;
-            };
-            if admissions.instance(&entry.node_id) != Some(entry.instance) {
-                continue;
-            }
-            if let Some(holder) = view.by_tag.get(&entry.tag)
-                && *holder != entry.node_id
-            {
-                tracing::warn!(tag = %entry.tag, "two nodes carry one tag; the first is kept");
-                continue;
-            }
-            view.by_tag.insert(entry.tag, entry.node_id.clone());
-            view.by_id.insert(entry.node_id.clone(), Arc::new(entry));
-        }
-        self.view.store(Arc::new(view));
-    }
-}
-
 /// A node's answer to a verb.
 #[derive(Clone, Debug)]
 pub struct NodeAnswer<T> {
@@ -347,16 +231,16 @@ pub struct NodeClient {
 
 impl NodeClient {
     /// A client presenting the control tokens of `admissions`.
-    pub fn new(transport: Arc<dyn PeerTransport>, admissions: NodeAdmissions) -> Self {
+    pub fn new(transport: Arc<dyn PeerTransport>, admissions: Arc<NodeAdmissions>) -> Self {
         NodeClient {
             transport,
-            admissions: ArcSwap::from_pointee(admissions),
+            admissions: ArcSwap::new(admissions),
         }
     }
 
-    /// Installs the admissions a reload read.
-    pub fn set_admissions(&self, admissions: NodeAdmissions) {
-        self.admissions.store(Arc::new(admissions));
+    /// Takes the admissions of a configuration.
+    pub fn set_admissions(&self, admissions: Arc<NodeAdmissions>) {
+        self.admissions.store(admissions);
     }
 
     /// The admitted incarnations.

@@ -7,6 +7,14 @@ use agentrun_internal_api::models as internal;
 /// The tenant of the unit tests.
 pub(crate) const TENANT: &str = "tenant01";
 
+/// A read of the node registry sent `ms` milliseconds into the test, at that time of the epoch.
+pub(crate) fn read_at(ms: u64) -> crate::registry::ReadStart {
+    crate::registry::ReadStart {
+        monotonic_ns: Some(ms * 1_000_000),
+        unix_ms: ms,
+    }
+}
+
 /// A tenant policy.
 pub(crate) fn policy(tenant: &str, epoch: u64, revoked: bool) -> internal::TenantPolicy {
     internal::TenantPolicy {

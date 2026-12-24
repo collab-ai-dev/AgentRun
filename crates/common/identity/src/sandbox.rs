@@ -77,6 +77,12 @@ impl SandboxId {
         self.id.to_be_bytes()
     }
 
+    /// The time hint of the `{id}`, where it is laid out as a UUIDv7. Its writer chose it: it
+    /// answers when the ID may have been minted, and decides nothing else.
+    pub fn time_hint_ms(&self) -> Option<u64> {
+        Uuid::from_bytes(self.id_bytes()).time_hint_ms()
+    }
+
     /// The birth node's tag.
     pub const fn tag(&self) -> NodeTag {
         self.tag

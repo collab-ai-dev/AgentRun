@@ -8,12 +8,17 @@ use agentrun_internal_api::models::NodeRegistrySnapshot;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::clock::ManualClock;
 use crate::derived::AnyBackend;
 use crate::nodes::NodeAdmissions;
 use crate::store::StoreClient;
-use crate::testkit::{Scripted, error_body, node_record, record};
+use crate::testkit::{Scripted, error_body, node_record, read_at, record};
 
+/// The time of the tests, in Unix milliseconds.
+const NOW_MS: u64 = 1_800_000_000_000;
 const STORE: &str = "http://store";
+const SNAPSHOT: &str = "/internal/v1/nodes/snapshot";
+const WATCH: &str = "/internal/v1/nodes/watch?after=1&limit=256";
 const A: &str = "http://nodea";
 const B: &str = "http://nodeb";
 const ID: &str = "ar1-tenant01-0000000000000000000000001-node0001";
@@ -23,6 +28,7 @@ struct Fixture {
     scripted: Arc<Scripted>,
     owner: OwnerResolution,
     derived: Arc<Derived>,
+    clock: ManualClock,
 }
 
 fn sandbox() -> SandboxId {
@@ -66,9 +72,12 @@ fn fixture(loaded: bool) -> Fixture {
         agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(2)),
         Arc::from("control-b-0123456789abc"),
     );
+    let admissions = Arc::new(admissions);
+    let clock = ManualClock::new(NOW_MS);
     let nodes = Arc::new(NodeTable::new());
+    nodes.set_admissions(Arc::clone(&admissions));
     if loaded {
-        nodes.install(&registry(), &admissions);
+        nodes.install(registry(), read_at(NOW_MS));
     }
     let client = Arc::new(NodeClient::new(scripted.clone(), admissions));
     let store = Arc::new(StoreClient::new(
@@ -83,17 +92,25 @@ fn fixture(loaded: bool) -> Fixture {
         )
         .unwrap(),
     );
-    let owner = OwnerResolution::new(
+    let registry = NodeRegistry::new(
         nodes,
+        Arc::clone(&store),
+        Arc::new(clock.clone()),
+        Duration::from_millis(500),
+    );
+    let owner = OwnerResolution::new(
+        Arc::new(registry),
         client,
         store,
         derived.clone(),
+        Arc::new(clock.clone()),
         Duration::from_millis(200),
     );
     Fixture {
         scripted,
         owner,
         derived,
+        clock,
     }
 }
 
@@ -365,53 +382,82 @@ async fn concurrent_questions_of_one_sandbox_make_one_call() {
     assert_eq!(f.scripted.count(STORE, "GET", &anchor_path()), 1);
 }
 
+/// No anchor of `id` in the store.
+fn no_anchor(f: &Fixture, id: &SandboxId) -> String {
+    let path = format!("/internal/v1/anchors/{id}");
+    f.scripted
+        .answer(STORE, "GET", &path, 404, error_body("not_found"));
+    path
+}
+
 #[tokio::test]
-async fn an_unknown_tag_reads_the_registry_before_it_answers_absent() {
+async fn a_tag_no_node_bears_is_absent_and_the_store_is_asked_once_a_second() {
     let f = fixture(true);
-    let unknown = "ar1-tenant01-0000000000000000000000001-node0009";
-    let id = SandboxId::parse(unknown).unwrap();
-    f.scripted.answer(
-        STORE,
-        "GET",
-        "/internal/v1/nodes/snapshot",
-        200,
-        serde_json::to_value(registry()).unwrap(),
-    );
-    f.scripted.answer(
-        STORE,
-        "GET",
-        &format!("/internal/v1/anchors/{unknown}"),
-        404,
-        error_body("not_found"),
-    );
-    assert_eq!(
-        code(f.owner.resolve(tenant(), id).await.unwrap_err()),
-        PublicCode::NotFound
-    );
-    assert_eq!(
-        f.scripted
-            .count(STORE, "GET", "/internal/v1/nodes/snapshot"),
-        1
-    );
-    // Without the registry the tag proves nothing.
+    let id = SandboxId::parse("ar1-tenant01-0000000000000000000000001-node0009").unwrap();
+    let anchor = no_anchor(&f, &id);
+    for _ in 0..100 {
+        assert_eq!(
+            code(f.owner.resolve(tenant(), id).await.unwrap_err()),
+            PublicCode::NotFound
+        );
+    }
+    assert_eq!(f.scripted.count(STORE, "GET", &anchor), 1);
+    assert_eq!(f.scripted.count(STORE, "GET", SNAPSHOT), 0);
+    f.clock.advance_ms(1_000);
+    f.owner.resolve(tenant(), id).await.unwrap_err();
+    assert_eq!(f.scripted.count(STORE, "GET", &anchor), 2);
+}
+
+#[tokio::test]
+async fn an_id_younger_than_the_table_is_never_answered_absent() {
     let f = fixture(true);
-    f.scripted.answer(
-        STORE,
-        "GET",
-        &format!("/internal/v1/anchors/{unknown}"),
-        404,
-        error_body("not_found"),
-    );
+    // An hour from now by its own word.
+    let mut bytes = *agentrun_identity::Uuid::now_v7().as_bytes();
+    bytes[..6].copy_from_slice(&(NOW_MS + 3_600_000).to_be_bytes()[2..]);
+    let uuid = agentrun_identity::Uuid::from_bytes(bytes);
+    let id = SandboxId::from_uuid(tenant(), uuid, "node0009".parse().unwrap());
+    let anchor = no_anchor(&f, &id);
     assert_eq!(
         code(f.owner.resolve(tenant(), id).await.unwrap_err()),
         PublicCode::OwnerUnavailable
     );
+    assert_eq!(f.scripted.count(STORE, "GET", &anchor), 0);
 }
 
-/// A fixture whose store is being asked for a registry that holds no `nodeb` yet: the read in
-/// flight, and the store's registry holding `nodeb` since.
+#[tokio::test]
+async fn a_registered_node_this_replica_does_not_admit_is_unavailable_and_never_absent() {
+    let f = fixture(true);
+    // The host of node B started again: this replica was not told its new incarnation yet.
+    let mut restarted = registry();
+    restarted.nodes[1].instance.instance_uid =
+        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(9));
+    f.owner.nodes().install(restarted, read_at(NOW_MS + 1));
+    let id = SandboxId::parse("ar1-tenant01-0000000000000000000000001-node0002").unwrap();
+    let anchor = no_anchor(&f, &id);
+    assert_eq!(
+        code(f.owner.resolve(tenant(), id).await.unwrap_err()),
+        PublicCode::OwnerUnavailable
+    );
+    let read = format!("/internal/v1/sandboxes/{id}?tenant_id=tenant01");
+    assert_eq!(f.scripted.count(B, "GET", &read), 0, "no token for it");
+    // What moved away from it is answered as ever.
+    let archived = json!({
+        "state": "archived", "sandbox_id": id, "tenant_id": "tenant01", "tenancy": "1",
+        "artifact_id": ARTIFACT, "manifest_digest": format!("sha256:{}", "a".repeat(64)),
+        "source": {"node_id": "nodea", "instance_uid": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1))},
+        "reverted_owner": null, "resume_mode": "memory_restore", "restore_spec": restore_spec(),
+        "expires_at": 0, "updated_at": 5,
+    });
+    f.scripted.answer(STORE, "GET", &anchor, 200, archived);
+    assert!(matches!(
+        f.owner.resolve(tenant(), id).await.unwrap(),
+        Resolved::Archived(_)
+    ));
+}
+
+/// A registry read in flight that left the store before `nodeb` registered, and the store's
+/// registry with `nodeb` since.
 async fn a_registration_behind_a_read() -> (Arc<Fixture>, tokio::task::JoinHandle<()>) {
-    const SNAPSHOT: &str = "/internal/v1/nodes/snapshot";
     let f = Arc::new(fixture(false));
     let answer = |registry: &NodeRegistrySnapshot| {
         let body = serde_json::to_value(registry).unwrap();
@@ -423,12 +469,15 @@ async fn a_registration_behind_a_read() -> (Arc<Fixture>, tokio::task::JoinHandl
     f.scripted.delay(Duration::from_millis(50));
     let reader = Arc::clone(&f);
     let earlier = tokio::spawn(async move {
-        reader.owner.refresh_nodes().await.unwrap();
+        reader.owner.registry().refresh().await.unwrap();
     });
     while f.scripted.count(STORE, "GET", SNAPSHOT) == 0 {
         tokio::task::yield_now().await;
     }
-    answer(&registry());
+    let mut feed = registry();
+    let event = json!({"revision": 2, "node": feed.nodes.remove(1)});
+    let page = json!({"requested_after": 1, "current_revision": 2, "events": [event]});
+    f.scripted.answer(STORE, "GET", WATCH, 200, page);
     (f, earlier)
 }
 
@@ -439,7 +488,7 @@ async fn a_refresh_sees_what_registered_after_the_read_in_flight_began() {
     for _ in 0..8 {
         let f = Arc::clone(&f);
         callers.push(tokio::spawn(async move {
-            f.owner.refresh_nodes().await.unwrap();
+            f.owner.registry().refresh().await.unwrap();
             f.owner.nodes().view().len()
         }));
     }
@@ -448,78 +497,6 @@ async fn a_refresh_sees_what_registered_after_the_read_in_flight_began() {
     }
     earlier.await.unwrap();
     // The callers share the one read that follows.
-    assert_eq!(
-        f.scripted
-            .count(STORE, "GET", "/internal/v1/nodes/snapshot"),
-        2
-    );
-}
-
-#[tokio::test]
-async fn a_sandbox_of_a_node_that_registered_behind_a_read_is_not_answered_absent() {
-    let (f, _earlier) = a_registration_behind_a_read().await;
-    // The table is loaded, without the node: the tag is unknown to it.
-    let mut before = registry();
-    before.nodes.retain(|node| node.instance.node_id == "nodea");
-    f.owner
-        .nodes()
-        .install(&before, &f.owner.client.admissions());
-    let id = SandboxId::parse("ar1-tenant01-0000000000000000000000001-node0002").unwrap();
-    f.scripted.answer(
-        STORE,
-        "GET",
-        &format!("/internal/v1/anchors/{id}"),
-        404,
-        error_body("not_found"),
-    );
-    let held = record(
-        &id.to_string(),
-        "nodeb",
-        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(2)),
-    );
-    f.scripted.answer(
-        B,
-        "GET",
-        &format!("/internal/v1/sandboxes/{id}?tenant_id=tenant01"),
-        200,
-        serde_json::to_value(held).unwrap(),
-    );
-    match f.owner.resolve(tenant(), id).await.unwrap() {
-        Resolved::Node { node, .. } => assert_eq!(node.node_id.as_str(), "nodeb"),
-        other => panic!("{other:?}"),
-    }
-}
-
-#[test]
-fn a_directory_entry_names_its_owner_and_version() {
-    let node = NodeEntry::of_record(&node_record(
-        "nodea",
-        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
-        "node0001",
-        A,
-    ))
-    .unwrap();
-    let entry = entry_of(
-        &node,
-        &record(
-            ID,
-            "nodea",
-            agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
-        ),
-    )
-    .unwrap();
-    assert_eq!(entry.state, HintState::Running);
-    assert_eq!(entry.version.tenancy, 0);
-    assert_eq!(entry.version.seq, 1);
-    assert_eq!(
-        entry.version.owner.instance,
-        instance_text(&agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)))
-    );
-    let mut warm = record(
-        ID,
-        "nodea",
-        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
-    );
-    warm.state = agentrun_internal_api::models::NodeSandboxLifecycle::Warm;
-    assert!(entry_of(&node, &warm).is_none());
+    assert_eq!(f.scripted.count(STORE, "GET", SNAPSHOT), 1);
+    assert_eq!(f.scripted.count(STORE, "GET", WATCH), 1);
 }

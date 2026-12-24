@@ -257,8 +257,10 @@ mod lost {
             Arc::from("control-token-a-0123456789"),
         );
         let table = Arc::new(NodeTable::new());
+        let admissions = std::sync::Arc::new(admissions);
+        table.set_admissions(std::sync::Arc::clone(&admissions));
         table.install(
-            &agentrun_internal_api::models::NodeRegistrySnapshot {
+            agentrun_internal_api::models::NodeRegistrySnapshot {
                 revision: 1,
                 nodes: vec![crate::testkit::node_record(
                     "nodea",
@@ -267,7 +269,7 @@ mod lost {
                     "node-a.test:8443",
                 )],
             },
-            &admissions,
+            crate::testkit::read_at(1),
         );
         let client = Arc::new(NodeClient::new(
             Arc::clone(transport) as Arc<dyn crate::transport::PeerTransport>,
@@ -811,12 +813,14 @@ mod restore {
             })
             .collect();
         let nodes = Arc::new(NodeTable::new());
+        let admissions = std::sync::Arc::new(admissions);
+        nodes.set_admissions(std::sync::Arc::clone(&admissions));
         nodes.install(
-            &internal::NodeRegistrySnapshot {
+            internal::NodeRegistrySnapshot {
                 revision: 1,
                 nodes: records,
             },
-            &admissions,
+            crate::testkit::read_at(1),
         );
         let client = Arc::new(NodeClient::new(
             transport.clone() as Arc<dyn crate::transport::PeerTransport>,
@@ -826,10 +830,16 @@ mod restore {
         let derived =
             Arc::new(Derived::new(backend.clone(), DerivedConfig::api_server("test")).unwrap());
         let owner = Arc::new(OwnerResolution::new(
-            Arc::clone(&nodes),
+            Arc::new(crate::registry::NodeRegistry::new(
+                Arc::clone(&nodes),
+                Arc::clone(&store),
+                Arc::new(clock.clone()),
+                Duration::from_millis(500),
+            )),
             Arc::clone(&client),
             Arc::clone(&store),
             derived,
+            Arc::new(clock.clone()),
             Duration::from_millis(200),
         ));
         let quota = Arc::new(QuotaGate::new(

@@ -141,8 +141,14 @@ enters the local view. A Redis error falls through.
 
 4. Ask the node that the tag names: `GET /internal/v1/sandboxes/{id}`, bounded by
 `tag_question_timeout_ms` (200). A run that the node holds is the candidate and is published.
-A tag the node table does not hold reads the node registry first, with a read that begins after the
-question: one already in flight may have left the store before the node registered.
+A tag of a registered node that this replica's configuration does not admit counts as a node that is
+unavailable. For a tag that no registered node bears, the ID's time hint is compared with the start
+of the newest read of [the node table](api-servers.md#the-node-table), less
+`placement.clock_skew_allowance_ms`. An older ID reads no registry: a node registers before it mints
+an ID, so the node of that ID has left. A younger ID asks for a registry read, at most one a second
+for the whole replica, and is answered `503` where the table is still older than the ID. An ID with
+no time hint is older than a table that was read in the last 10 s, and younger than any other. A
+sandbox found absent this way is remembered for 1 s (4,096 of them).
 
 5. Read the anchor.
 
@@ -153,7 +159,8 @@ Steps 4 and 5 run once per sandbox per replica at a time (singleflight).
 | The tag node holds the run | The owner |
 | The tag node's ended row says the sandbox ended there | `410 gone`; no anchor is read |
 | No anchor; the tag node said "not held", or the tag names no node and the ID is older than the node table | `404 not_found` |
-| No anchor; the tag node is unavailable, or the ID is younger than the node table | `503 owner_unavailable` |
+| No anchor; the tag node is unavailable or not admitted by this replica | `503 owner_unavailable` |
+| The tag names no node and the ID is younger than the node table; no anchor is read | `503 owner_unavailable` |
 | The node table is not loaded | `503 owner_unavailable` |
 | `Active`, owner not in the view | `503 owner_unavailable` |
 | `Active` with a pending restore | `503 restoring`; the reader changes nothing |

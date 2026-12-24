@@ -505,6 +505,9 @@ def gate_peer_paths():
 
 
 TIME_HINT_ALLOWED = {"agentrun-identity"}
+# Whether a node table is new enough to prove that a sandbox has no node: it chooses between "absent"
+# and "ask again".
+TIME_HINT_READER = os.path.join("crates", "control-plane", "api", "src", "registry.rs")
 
 
 def time_hint_violations(files):
@@ -517,7 +520,11 @@ def gate_launch_and_time_hints():
     for crate in workspace().values():
         if crate.name in TIME_HINT_ALLOWED:
             continue
-        files += [(p, read(p)) for p in rust_files(crate.dir, include_tests=False)]
+        files += [
+            (p, read(p))
+            for p in rust_files(crate.dir, include_tests=False)
+            if not p.endswith(TIME_HINT_READER)
+        ]
     bad = time_hint_violations(files)
     # The launch crate performs no I/O, reads no clock and spawns nothing.
     launch = workspace().get("agentrun-launch")

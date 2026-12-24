@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use agentrun_identity::SandboxId;
 use agentrun_internal_api::models::{
-    InternalError, InternalOperationView, NodeRecord, NodeRegistrySnapshot, OperationCreateRequest,
-    SandboxAnchor, TenantPolicy, TenantPolicySnapshot, TenantRecord, TenantRegistration,
+    InternalError, InternalOperationView, NodeRecord, NodeRegistrySnapshot, NodeWatchBatch,
+    OperationCreateRequest, SandboxAnchor, TenantPolicy, TenantPolicySnapshot, TenantRecord,
+    TenantRegistration,
 };
 use agentrun_internal_api::path::InternalPath;
 use agentrun_internal_api::validate::Validated;
@@ -232,6 +233,16 @@ impl StoreClient {
             )
             .await?;
         Ok(snapshot)
+    }
+
+    /// What changed in the node registry after revision `after`: at most `limit` rows, and more
+    /// only to finish a revision.
+    pub async fn nodes_watch(&self, after: u64, limit: usize) -> Result<NodeWatchBatch> {
+        let path = InternalPath::new("/internal/v1/nodes/watch")
+            .query("after", after)
+            .query("limit", limit);
+        let (_, batch) = self.call(Method::GET, &path, None).await?;
+        Ok(batch)
     }
 
     /// Persists a node incarnation the server verified.

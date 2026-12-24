@@ -46,6 +46,7 @@ pub mod policy;
 pub mod push;
 pub mod quota;
 pub mod rate;
+pub mod registry;
 pub mod resources;
 pub mod routes;
 pub mod server;
