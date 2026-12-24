@@ -1111,11 +1111,33 @@ fn host_loss() -> Outcome {
     );
     let id = id_of(&created)?;
     let source = busy_node(&cell).ok_or("no node runs the sandbox")?;
+    // What its tenant reads of the sandbox.
+    let api = cell.replicas[0].address;
+    let path = format!("/v1/sandboxes/{id}");
+    let read = || crate::raw::call(api, "GET", &path, crate::cell::ACME_TOKEN, &[], None);
+    let before = read()?;
+    ensure!(
+        before.status == 200 && before.body["replicated_at_ms"].is_null(),
+        "the record before the first replica: {} {}",
+        before.status,
+        before.body
+    );
     // A round commits the sandbox's replica before the host is lost.
     let replicated = Duration::from_secs(75);
     crate::node::until("a replica round commits", replicated, || {
         cell.block_on(replica_of(&cell, &id)).is_some()
     })?;
+    let at = cell.block_on(committed_at(&cell, &id))?;
+    // The node takes the time as the store's answer comes, a moment after the commit.
+    let shown = || {
+        let record = read().ok()?;
+        record.body["replicated_at_ms"].as_i64()
+    };
+    crate::node::until(
+        "the record says when the replica was committed",
+        Duration::from_secs(5),
+        || shown().is_some_and(|shown| (at..at + 5_000).contains(&shown)),
+    )?;
     cell.nodes[source].stop();
     for backend in cell.nodes[source].host.live() {
         cell.nodes[source].host.crash(backend);
@@ -1125,6 +1147,17 @@ fn host_loss() -> Outcome {
     ensure!(
         cell.live_vmms() == 0,
         "a replica restored for a node that is only silent"
+    );
+    // Its tenant hears from what time the sandbox can be had again.
+    let at = cell.block_on(committed_at(&cell, &id))?;
+    let silent = crate::raw::call(api, "GET", &path, crate::cell::ACME_TOKEN, &[], None)?;
+    ensure!(
+        silent.status == 503
+            && silent.code() == "owner_unavailable"
+            && silent.body["replicated_at_ms"] == at,
+        "the record of a silent node, whose replica is of {at}: {} {}",
+        silent.status,
+        silent.body
     );
     // The operator retires the incarnation: the replica restores elsewhere.
     cell.retire(source)?;
@@ -1138,6 +1171,13 @@ fn host_loss() -> Outcome {
         cell.live_vmms()
     );
     Ok(())
+}
+
+/// When the replica that the anchor of `id` holds was committed.
+async fn committed_at(cell: &Cell, id: &agentrun_sdk::SandboxId) -> Result<i64, String> {
+    let replica = replica_of(cell, id).await.ok_or("the replica is gone")?;
+    let at = replica["committed_at"].as_i64();
+    at.ok_or_else(|| format!("a replica without its time: {replica}"))
 }
 
 /// The replica the anchor of `id` holds, as the store answers it.
