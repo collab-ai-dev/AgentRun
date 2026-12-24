@@ -181,7 +181,6 @@ pub fn run(
         .map(HopIdentity::load)
         .transpose()
         .map_err(boxed("load the network process's TLS identity"))?;
-    let kept: Vec<HopIdentity> = identity.iter().cloned().collect();
     let transport = ListenerTransport {
         transport: settings.transport,
         identity,
@@ -249,11 +248,9 @@ pub fn run(
             mode.signals,
         ));
 
-        if mode.signals && !kept.is_empty() {
+        if mode.signals {
             let stop = serving.clone();
-            tokio::spawn(agentrun_tls::keep_identities(kept, async move {
-                stop.cancelled().await;
-            }));
+            tokio::spawn(agentrun_tls::keep_identities(stop.cancelled_owned()));
         }
 
         progress.enter("send READY=1");

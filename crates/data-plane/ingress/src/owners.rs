@@ -271,7 +271,7 @@ pub struct LookupSettings {
 /// The owner lookup of one replica.
 pub struct OwnerLookup<C> {
     control: Arc<C>,
-    settings: LookupSettings,
+    settings: Mutex<LookupSettings>,
     table: ArcSwapOption<NodeTable>,
     /// The newest table, for the task that keeps it.
     newest: watch::Sender<Option<Arc<NodeTable>>>,
@@ -292,10 +292,10 @@ pub struct OwnerLookup<C> {
     refresh_wanted: Notify,
 }
 
-impl<C> std::fmt::Debug for OwnerLookup<C> {
+impl<C: ControlPlane> std::fmt::Debug for OwnerLookup<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OwnerLookup")
-            .field("settings", &self.settings)
+            .field("settings", &self.settings())
             .field("nodes", &self.table.load().as_ref().map(|t| t.len()))
             .finish_non_exhaustive()
     }
@@ -311,7 +311,7 @@ impl<C: ControlPlane> OwnerLookup<C> {
         }
         OwnerLookup {
             control,
-            settings,
+            settings: Mutex::new(settings),
             table: ArcSwapOption::new(kept.map(Arc::new)),
             newest: watch::Sender::new(None),
             refreshes: AtomicU64::new(0),
@@ -356,8 +356,20 @@ impl<C: ControlPlane> OwnerLookup<C> {
         &self.control
     }
 
-    pub(crate) fn settings(&self) -> &LookupSettings {
-        &self.settings
+    /// The bounds in force.
+    pub(crate) fn settings(&self) -> LookupSettings {
+        *self.settings.lock()
+    }
+
+    /// Takes the periods of `settings`, and reads the node table soon: a reload may have changed
+    /// who answers too. The route cache keeps its size.
+    pub fn set_periods(&self, settings: &LookupSettings) {
+        {
+            let mut held = self.settings.lock();
+            held.refresh_period = settings.refresh_period;
+            held.unknown_tag_refresh = settings.unknown_tag_refresh;
+        }
+        self.refresh_wanted.notify_one();
     }
 
     pub(crate) fn refreshes(&self) -> &AtomicU64 {

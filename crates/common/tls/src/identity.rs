@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use agentrun_secret_file::{FileMarks, read_public_file};
 use arc_swap::ArcSwap;
@@ -17,6 +17,7 @@ use crate::error::{
     CaCertificateSnafu, ConfigSnafu, Error, FileSnafu, NoCertificateSnafu, NotInDateSnafu,
     NotReloadableSnafu, PemSnafu, VerifierSnafu,
 };
+use crate::renew;
 use crate::validity::Validity;
 
 /// The ALPN protocols a listener offers, in order.
@@ -58,9 +59,28 @@ struct Configs {
     /// The keys of the session tickets. A resumed session shows no certificate again, so tickets
     /// live as long as the CA that their holders' certificates chained to, and no longer.
     ticketer: Arc<dyn ProducesTickets>,
+    /// Which installation of this identity this is, from 0.
+    installs: u64,
     /// The bytes of the certificate and the CA file, to tell a new one.
     certificate: Vec<u8>,
     ca: Vec<u8>,
+}
+
+/// An identity that the process may have dropped.
+#[derive(Clone, Debug)]
+pub(crate) struct WeakIdentity {
+    configs: Weak<ArcSwap<Configs>>,
+    files: Option<IdentityFiles>,
+}
+
+impl WeakIdentity {
+    /// The identity, if a listener or a connector still holds it.
+    pub(crate) fn upgrade(&self) -> Option<HopIdentity> {
+        Some(HopIdentity {
+            configs: self.configs.upgrade()?,
+            files: self.files.clone(),
+        })
+    }
 }
 
 /// What a reload found.
@@ -90,10 +110,19 @@ impl HopIdentity {
     /// Loads the identity from its files. The key is read under the secret-file rules.
     pub fn load(files: &IdentityFiles) -> Result<Self, Error> {
         let configs = load_configs(files, None)?;
-        Ok(Self {
+        let identity = Self {
             configs: Arc::new(ArcSwap::from_pointee(configs)),
             files: Some(files.clone()),
-        })
+        };
+        renew::enroll(identity.downgrade());
+        Ok(identity)
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakIdentity {
+        WeakIdentity {
+            configs: Arc::downgrade(&self.configs),
+            files: self.files.clone(),
+        }
     }
 
     /// The identity of PEM text: a certificate chain, its key and the CA certificates. It has no
@@ -118,7 +147,8 @@ impl HopIdentity {
     pub fn reload(&self) -> Result<Reloaded, Error> {
         let files = self.files.as_ref().context(NotReloadableSnafu)?;
         let held = self.configs.load();
-        let next = load_configs(files, Some(&held))?;
+        let mut next = load_configs(files, Some(&held))?;
+        next.installs = held.installs + 1;
         if next.certificate == held.certificate && next.ca == held.ca {
             return Ok(Reloaded::Same);
         }
@@ -136,6 +166,12 @@ impl HopIdentity {
         }
         self.configs.store(Arc::new(next));
         Ok(Reloaded::New)
+    }
+
+    /// How often another certificate or CA was installed. An open connection keeps the one it began
+    /// with; a holder of a pool learns here that it is an old one.
+    pub fn installs(&self) -> u64 {
+        self.configs.load().installs
     }
 
     /// The marks of the identity's files now; none for one of PEM text.
@@ -332,6 +368,7 @@ fn build(
         leaf,
         roots: root_count,
         ticketer: Arc::clone(&ticketer),
+        installs: 0,
         certificate: material.certificate.to_vec(),
         ca: material.ca.to_vec(),
     })

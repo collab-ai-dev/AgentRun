@@ -221,7 +221,7 @@ async fn the_table_is_kept_when_it_changes_only() {
     lookup.refresh().await.unwrap();
     until("the second write", || file.load().unwrap().len() == 1).await;
     // A process that starts while no API server answers routes by it.
-    let restarted = OwnerLookup::new(Servers::new(vec![None]), *lookup.settings(), file.load());
+    let restarted = OwnerLookup::new(Servers::new(vec![None]), lookup.settings(), file.load());
     assert!(restarted.ready());
     assert_eq!(
         restarted

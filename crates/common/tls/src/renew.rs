@@ -1,15 +1,17 @@
 //! Renewed certificates, taken without a restart: at `SIGHUP`, and within a minute where nobody
 //! sends one, for a certificate manager writes files and knows no process.
 
+use std::pin::pin;
 use std::time::Duration;
 
 use agentrun_metrics::{Collection, Counter, Gauge, LabelSet, Registry};
 use agentrun_secret_file::FileMarks;
+use parking_lot::Mutex;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::Instant;
 
 use crate::error::Error;
-use crate::identity::{HopIdentity, Reloaded, now_secs};
+use crate::identity::{HopIdentity, Reloaded, WeakIdentity, now_secs};
 
 /// How often the files are looked at.
 pub const LOOK_EVERY: Duration = Duration::from_secs(60);
@@ -50,19 +52,26 @@ pub fn register_metrics(registry: &Registry) {
     registry.register_collection(&METRICS);
 }
 
+/// The identities loaded from files that no keeper has taken yet.
+static ENROLLED: Mutex<Vec<WeakIdentity>> = Mutex::new(Vec::new());
+
+/// Gives an identity to the keeper of this process.
+pub(crate) fn enroll(identity: WeakIdentity) {
+    ENROLLED.lock().push(identity);
+}
+
 /// One identity and what is known of its files.
 #[derive(Debug)]
-pub struct Renewal {
-    identity: HopIdentity,
-    /// The files as they were at the last try; empty before the first.
+struct Renewal {
+    identity: WeakIdentity,
+    /// The files as they were at the last try; empty before the first, which therefore always takes
+    /// place: a file may have changed since the start read it.
     tried: FileMarks,
     reported: Option<Instant>,
 }
 
 impl Renewal {
-    /// Looks after `identity`. The first turn always takes the files: one may have changed since the
-    /// start read it.
-    pub fn new(identity: HopIdentity) -> Self {
+    fn new(identity: WeakIdentity) -> Self {
         Renewal {
             identity,
             tried: FileMarks::default(),
@@ -72,19 +81,16 @@ impl Renewal {
 
     /// Takes the files again if one changed since the last try, or if `asked`. A refusal is
     /// reported once for each change and leaves the identity as it is.
-    pub fn turn(&mut self, asked: bool) -> Option<Result<Reloaded, Error>> {
-        if !self.identity.reloads() {
-            return None;
-        }
-        let marks = self.identity.marks();
+    fn turn(&mut self, identity: &HopIdentity, asked: bool) -> Option<Result<Reloaded, Error>> {
+        let marks = identity.marks();
         if !asked && marks == self.tried {
             return None;
         }
         self.tried = marks;
-        let taken = self.identity.reload();
+        let taken = identity.reload();
         let result = match &taken {
             Ok(Reloaded::New) => {
-                tracing::info!(not_after = ?self.not_after(), "the renewed certificate is in use");
+                tracing::info!(not_after = ?not_after(identity), "the renewed certificate is in use");
                 RenewalResult::Renewed
             }
             Ok(Reloaded::Same) => RenewalResult::Unchanged,
@@ -97,14 +103,9 @@ impl Renewal {
         Some(taken)
     }
 
-    /// The end of the certificate in use.
-    fn not_after(&self) -> Option<i64> {
-        self.identity.validity().map(|validity| validity.not_after)
-    }
-
     /// Warns, once an hour, of a certificate with less than a fifth of its life left.
-    fn report_late(&mut self) {
-        let Some(validity) = self.identity.validity() else {
+    fn report_late(&mut self, identity: &HopIdentity) {
+        let Some(validity) = identity.validity() else {
             return;
         };
         let now = now_secs();
@@ -119,21 +120,36 @@ impl Renewal {
     }
 }
 
-/// Looks after the identities of a process until `stop`: takes their files again at `SIGHUP` and
-/// when one of them changed.
-pub async fn keep_identities(identities: Vec<HopIdentity>, stop: impl Future<Output = ()> + Send) {
-    let mut kept: Vec<Renewal> = identities.into_iter().map(Renewal::new).collect();
+/// The end of the certificate an identity presents.
+fn not_after(identity: &HopIdentity) -> Option<i64> {
+    identity.validity().map(|validity| validity.not_after)
+}
+
+/// Looks after every identity this process loaded from files, or loads later, until `stop`: takes
+/// their files again at `SIGHUP` and when one of them changed. A process runs one of these.
+pub async fn keep_identities(stop: impl Future<Output = ()>) {
+    keep(&ENROLLED, stop).await;
+}
+
+async fn keep(enrolled: &Mutex<Vec<WeakIdentity>>, stop: impl Future<Output = ()>) {
+    let mut kept: Vec<Renewal> = Vec::new();
     let mut hangup = signal(SignalKind::hangup())
         .inspect_err(|error| tracing::warn!(%error, "no signal renews the certificates; a changed file does"))
         .ok();
-    tokio::pin!(stop);
+    let mut stop = pin!(stop);
     let mut asked = false;
     loop {
-        for renewal in &mut kept {
-            renewal.turn(asked);
-            renewal.report_late();
-        }
-        let soonest = kept.iter().filter_map(Renewal::not_after).min();
+        kept.extend(enrolled.lock().drain(..).map(Renewal::new));
+        let mut soonest: Option<i64> = None;
+        kept.retain_mut(|renewal| {
+            let Some(identity) = renewal.identity.upgrade() else {
+                return false;
+            };
+            renewal.turn(&identity, asked);
+            renewal.report_late(&identity);
+            soonest = soonest.into_iter().chain(not_after(&identity)).min();
+            true
+        });
         METRICS
             .certificate_not_after_timestamp_seconds
             .set(soonest.unwrap_or(0));

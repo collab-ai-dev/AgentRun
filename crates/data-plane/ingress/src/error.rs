@@ -356,6 +356,13 @@ pub enum IngressError {
         location: Location,
     },
 
+    #[snafu(display("{key} changes with a restart only"))]
+    NeedsRestart {
+        key: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display(
         "the process may open {hard} descriptors and needs {need}: raise its limit (LimitNOFILE), or lower max_client_connections or max_connections"
     ))]
@@ -398,6 +405,7 @@ impl ErrorExt for IngressError {
             IngressError::ReadConfig { .. }
             | IngressError::ParseConfig { .. }
             | IngressError::InvalidConfig { .. }
+            | IngressError::NeedsRestart { .. }
             | IngressError::Descriptors { .. } => {
                 StatusCode::Internal(InternalCode::InvalidRequest)
             }

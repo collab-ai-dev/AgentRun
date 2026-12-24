@@ -1,6 +1,7 @@
 //! `agentrun-ingress`: the public ingress. It reads its file, loads its keys, serves the public
-//! listener and the metrics listener, and on a stop drains: it says that it is not ready and serves
-//! on for a moment, admission closes, relays finish, then what is left ends. `--check` checks the file and reads no secret.
+//! listener and the metrics listener, reads the file and its secrets again at `SIGHUP`, and on a stop
+//! drains: it says that it is not ready and serves on for a moment, admission closes, relays finish,
+//! then what is left ends. `--check` checks the file and reads no secret.
 
 #![forbid(unsafe_code)]
 
@@ -13,15 +14,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_dp_ingress::{
-    ApiClient, Drain, IngressConfig, IngressSettings, LookupSettings, NodeTableFile, OwnerClients,
-    OwnerLookup, PublicIngress, TrustedProxies, check_descriptors, count_descriptors,
+    Drain, IngressConfig, NodeTableFile, Reloader, check_descriptors, count_descriptors,
     descriptors_needed, raise_descriptors, register_metrics, serve,
 };
 use agentrun_metrics::{Exporter, Registry};
-use agentrun_secret_file::{install_secrets, read_secret_file};
+use agentrun_secret_file::install_secrets;
 use agentrun_telemetry::{LogStyle, LogWriter, MetricsAddress, MetricsListener};
-use agentrun_ticket::{ForwardingKey, OfflineVerifier};
-use agentrun_tls::HopIdentity;
 use clap::Parser;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
@@ -147,71 +145,19 @@ impl Signals {
     }
 }
 
-fn secret_text(path: &std::path::Path) -> Result<String, String> {
-    let bytes = read_secret_file(path).map_err(|e| format!("{e}"))?;
-    let text = String::from_utf8(bytes).map_err(|_| format!("{} is not text", path.display()))?;
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(format!("{} is empty", path.display()));
-    }
-    Ok(text.to_owned())
-}
-
 async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
-    let keys = config.key_set().map_err(|e| e.to_string())?;
-    let verifier = OfflineVerifier::new(keys, config.clock_skew_secs);
-    let forwarding = ForwardingKey::from_key_text(&secret_text(&config.metadata_key_file)?)
-        .map_err(|e| format!("the forwarding key is refused: {e}"))?;
-    let token = secret_text(&config.control_plane.service_token_file)?;
-    config
-        .check_service_token(&token)
-        .map_err(|e| e.to_string())?;
-    let identity = match &config.tls {
-        Some(tls) => Some(
-            HopIdentity::load(&tls.files())
-                .map_err(|e| format!("the transport identity does not load: {e}"))?,
-        ),
-        None => None,
-    };
-    let cp = &config.control_plane;
-    let api = Arc::new(ApiClient::new(
-        cp.endpoints.clone(),
-        token,
-        Duration::from_millis(cp.lookup_timeout_ms),
-        identity.clone(),
-    ));
-    let table_file = NodeTableFile::new(cp.node_table_file.clone());
-    let owners = Arc::new(OwnerLookup::new(
-        api,
-        LookupSettings {
-            route_cache_entries: cp.route_cache_entries,
-            refresh_period: Duration::from_secs(cp.node_table_refresh_secs),
-            unknown_tag_refresh: Duration::from_millis(cp.unknown_tag_refresh_ms),
-        },
-        table_file.load(),
-    ));
+    // Caught before anything is read, so that a reload asked for early is not lost and ends nothing.
+    let hangup = signal(SignalKind::hangup()).map_err(|e| format!("cannot catch signals: {e}"))?;
+    let table_file = NodeTableFile::new(config.control_plane.node_table_file.clone());
+    let (listen, metrics) = (config.listen, config.metrics.settings());
     let drain = Drain::new();
-    let ingress = Arc::new(PublicIngress::new(
-        IngressSettings {
-            scheme: config.scheme().map_err(|e| e.to_string())?,
-            domains: config.domains(),
-            head_bounds: config.head_bounds(),
-            admission: config.admission_bounds(),
-            clients: config.client_bounds(),
-            connection: config.connection_bounds(),
-        },
-        verifier,
-        forwarding,
-        TrustedProxies::new(config.trusted_proxies().map_err(|e| e.to_string())?),
-        Arc::clone(&owners),
-        OwnerClients::new(identity, config.owner_connect_timeout()),
-        Arc::clone(&drain),
-    ));
+    let reloader = Reloader::start(flags.config, config, table_file.load(), Arc::clone(&drain))
+        .map_err(|e| format!("{e}\n{e:?}"))?;
+    let ingress = Arc::clone(reloader.ingress());
+    let owners = Arc::clone(ingress.owners());
 
     register_metrics(&REGISTRY);
-    let exporter = config
-        .metrics
-        .settings()
+    let exporter = metrics
         .map_err(|e| format!("[metrics]: {e:?}"))?
         .map(|settings| Exporter::start(&REGISTRY, settings))
         .transpose()
@@ -232,21 +178,36 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
     let counted = tokio::spawn(count_descriptors(drain.streams().clone()));
     let refresh = tokio::spawn(Arc::clone(&owners).run_refresh(stop_rx.clone()));
     let kept = tokio::spawn(table_file.keep(owners.tables(), stop_rx.clone()));
-    let listener = tokio::net::TcpListener::bind(config.listen)
+    let mut keeper_stop = stop_rx.clone();
+    let renewing = tokio::spawn(agentrun_tls::keep_identities(async move {
+        let _ = keeper_stop.wait_for(|stop| *stop).await;
+    }));
+    let reloading = tokio::spawn(reloader.run(hangup, stop_rx.clone()));
+    let listener = tokio::net::TcpListener::bind(listen)
         .await
-        .map_err(|e| format!("cannot listen on {}: {e}", config.listen))?;
+        .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     let mut signals = Signals::catch().map_err(|e| format!("cannot catch signals: {e}"))?;
-    tracing::info!(listen = %config.listen, ready = owners.ready(), "serving the public ingress");
+    tracing::info!(%listen, ready = owners.ready(), "serving the public ingress");
     let serving = tokio::spawn(serve(listener, Arc::clone(&ingress)));
 
     signals.next().await;
-    let bounds = config.stop_bounds();
+    let bounds = ingress.live().stop;
     tracing::info!(?bounds, "stopping");
     let stopped = drain.stop(bounds, signals.next()).await;
     tracing::info!(ended = stopped.ended, left = stopped.left, "stopped");
     let _ = stop_tx.send(true);
     // A collector that keeps its connection must not keep the process.
-    let tail = async { tokio::join!(serving, refresh, kept, counted, metrics_task) };
+    let tail = async {
+        tokio::join!(
+            serving,
+            refresh,
+            kept,
+            counted,
+            renewing,
+            reloading,
+            metrics_task
+        )
+    };
     if tokio::time::timeout(TAIL, tail).await.is_err() {
         tracing::warn!("a task did not end with the process");
     }

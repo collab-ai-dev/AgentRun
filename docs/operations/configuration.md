@@ -11,12 +11,14 @@
 
 | File | Process | Check | Reload |
 |---|---|---|---|
-| `/etc/agentrun/config.toml` | The node's control, remote and network processes (one file) | `agentrund --check` | Restart; ticket keys on `SIGHUP` to the network unit |
+| `/etc/agentrun/config.toml` | The node's control, remote and network processes (one file) | `agentrund --check` | Restart; ticket keys and forwarded metadata keys on `SIGHUP` to the network unit |
 | `/etc/agentrun-cp/api-server.toml` | API servers | `agentrun-api-server --check` | `SIGHUP` for tenants, credentials, nodes and rate limits; anything else refuses the reload |
 | Flags and environment | The admin worker ([control-plane/workers.md](../control-plane/workers.md#settings)) | none | Restart |
 | `/etc/agentrun-cp/collector.toml` | The collector | `--check` | Restart |
 | Flags and environment | The control store | `--check` | Restart |
-| `/etc/agentrun-ingress/ingress.toml` | The public ingress | `--check` (reads no secret) | Restart |
+| `/etc/agentrun-ingress/ingress.toml` | The public ingress | `--check` (reads no secret) | `SIGHUP` for all but its sockets, its counted bounds and its names ([control-plane/ingress.md](../control-plane/ingress.md#reload)); another key refuses the reload |
+
+A renewed certificate, key or CA of any process needs none of these: each looks at its files every minute ([security/keys-and-credentials.md](../security/keys-and-credentials.md#transport)).
 
 Every process refuses an unknown key, a value out of range and an incompatible combination at start: **nothing degrades silently**.
 The node's combination rules: overcommit factors in [1, 32] for CPU and [1, 16] for memory and disk; a memory factor above 1

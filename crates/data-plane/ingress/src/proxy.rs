@@ -26,15 +26,15 @@ use std::time::Duration;
 
 use agentrun_identity::RequestId;
 use agentrun_relay::{
-    CopyEnd, Direction, HeadBounds, NOT_HERE_HEADER, NOT_SWITCHED_HEADER, ORIGIN_CLAIMS, Silence,
-    StallBody, StallBounds, StallTable, StallWatch, Unanswered, await_head, copy_both,
+    CopyEnd, Direction, NOT_HERE_HEADER, NOT_SWITCHED_HEADER, ORIGIN_CLAIMS, Silence, StallBody,
+    StallBounds, StallTable, StallWatch, Unanswered, await_head, copy_both,
 };
 use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
 use agentrun_ticket::{
     Access, FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER, FORWARDED_PROTO_HEADER,
-    FORWARDED_SIGNATURE_HEADER, ForwardedMetadata, ForwardedScheme, ForwardingKey, OfflineVerifier,
-    now_secs,
+    FORWARDED_SIGNATURE_HEADER, ForwardedMetadata, ForwardedScheme, ForwardingKey, now_secs,
 };
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::header::{
     CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, COOKIE, HOST, LOCATION, REFERRER_POLICY,
@@ -51,8 +51,7 @@ use snafu::ResultExt;
 use crate::admission::{Admission, AdmissionBounds, RelayPermit};
 use crate::body::{BodySlot, client_body};
 use crate::checks::{self, connection_tokens};
-use crate::client::TrustedProxies;
-use crate::connection::{ClientConnection, ConnectionBounds, Open, OpenBody};
+use crate::connection::{ClientConnection, Open, OpenBody};
 use crate::crowd::{ClientBounds, Clients};
 use crate::drain::{Drain, Phase};
 use crate::error::{ConnectionLimitSnafu, RequestError, SdkPortSnafu, TicketSnafu};
@@ -61,6 +60,7 @@ use crate::metrics::{
 };
 use crate::owner_client::{OwnerClients, Sent};
 use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLookup};
+use crate::reload::Live;
 use crate::route::{
     self, ACCESS_TOKEN_HEADER, Domains, IngressOrigin, Redirect, Route, SDK_DAEMON_PORT, host_name,
 };
@@ -110,26 +110,19 @@ pub struct IngressSettings {
     pub scheme: ForwardedScheme,
     /// The domains with a host for each port of a sandbox.
     pub domains: Domains,
-    /// The bounds of an owner's response head, restarted by body progress.
-    pub head_bounds: HeadBounds,
     /// Relays at once.
     pub admission: AdmissionBounds,
     /// The bounds of client connections.
     pub clients: ClientBounds,
-    /// The bounds of a client's connection.
-    pub connection: ConnectionBounds,
 }
 
 /// The public ingress of one replica.
 pub struct PublicIngress<C> {
     settings: IngressSettings,
-    verifier: OfflineVerifier,
-    forwarding: ForwardingKey,
-    trusted: TrustedProxies,
+    live: ArcSwap<Live>,
     admission: Arc<Admission>,
     connections: Clients,
     owners: Arc<OwnerLookup<C>>,
-    clients: OwnerClients,
     drain: Arc<Drain>,
     stalls: Arc<StallTable>,
 }
@@ -239,6 +232,7 @@ impl Bridge {
 
 /// One request on its way to an owner.
 struct Forward {
+    live: Arc<Live>,
     request_id: RequestId,
     method: Method,
     headers: HeaderMap,
@@ -310,22 +304,16 @@ impl<C: ControlPlane> PublicIngress<C> {
     /// The ingress of one replica.
     pub fn new(
         settings: IngressSettings,
-        verifier: OfflineVerifier,
-        forwarding: ForwardingKey,
-        trusted: TrustedProxies,
+        live: Live,
         owners: Arc<OwnerLookup<C>>,
-        clients: OwnerClients,
         drain: Arc<Drain>,
     ) -> Self {
         PublicIngress {
             admission: Admission::new(settings.admission),
             connections: Clients::new(settings.clients),
             settings,
-            verifier,
-            forwarding,
-            trusted,
+            live: ArcSwap::from_pointee(live),
             owners,
-            clients,
             drain,
             stalls: StallTable::new(StallBounds::default()),
         }
@@ -338,7 +326,17 @@ impl<C: ControlPlane> PublicIngress<C> {
 
     /// Whether `peer` is a trusted proxy, whose connections are those of many clients.
     pub(crate) fn is_proxy(&self, peer: std::net::IpAddr) -> bool {
-        self.trusted.trusts(peer)
+        self.live.load().trusted.trusts(peer)
+    }
+
+    /// What a request that begins now works with.
+    pub fn live(&self) -> Arc<Live> {
+        self.live.load_full()
+    }
+
+    /// Gives the next requests another [`Live`]. One in hand keeps the one it has.
+    pub fn install(&self, live: Live) {
+        self.live.store(Arc::new(live));
     }
 
     /// The settings.
@@ -467,7 +465,8 @@ impl<C: ControlPlane> PublicIngress<C> {
         }
         let token = route::ticket(&route, &parts.headers)?;
         let now = now_secs();
-        let ticket = self
+        let live = self.live();
+        let ticket = live
             .verifier
             .authorize(
                 token.as_bytes(),
@@ -497,10 +496,10 @@ impl<C: ControlPlane> PublicIngress<C> {
             .admit(route.sandbox)
             .map_err(|bound| ConnectionLimitSnafu { bound }.build())?;
         let peer = connection.peer().ip();
-        if self.trusted.is_ambiguous(peer, &parts.headers) {
+        if live.trusted.is_ambiguous(peer, &parts.headers) {
             EVENTS.record(IngressEvent::AmbiguousForwardedFor);
         }
-        let client = self.trusted.client(peer, &parts.headers).to_string();
+        let client = live.trusted.client(peer, &parts.headers).to_string();
         let upgrade = shape.upgrade.is_some();
         let on_upgrade = if upgrade {
             parts.extensions.remove::<OnUpgrade>()
@@ -508,6 +507,7 @@ impl<C: ControlPlane> PublicIngress<C> {
             None
         };
         let headers = self.forward_headers(
+            &live.forwarding,
             &parts,
             &route,
             &shape.host,
@@ -522,6 +522,7 @@ impl<C: ControlPlane> PublicIngress<C> {
             .as_ref()
             .map(|_| route::set_cookie(&route, &token, ticket.remaining_secs(now)));
         let forward = Forward {
+            live,
             request_id,
             method: parts.method,
             headers,
@@ -544,6 +545,7 @@ impl<C: ControlPlane> PublicIngress<C> {
     #[allow(clippy::too_many_arguments)]
     fn forward_headers(
         &self,
+        forwarding: &ForwardingKey,
         parts: &http::request::Parts,
         route: &Route,
         host: &str,
@@ -581,7 +583,7 @@ impl<C: ControlPlane> PublicIngress<C> {
             host,
             ticket: token,
         };
-        let signature = metadata.sign(&self.forwarding);
+        let signature = metadata.sign(forwarding);
         let value = |text: &str| {
             HeaderValue::from_str(text)
                 .map_err(|_| RequestError::malformed("a forwarded value is not a header value"))
@@ -639,8 +641,9 @@ impl<C: ControlPlane> PublicIngress<C> {
         forward: &Forward,
         request: Request<crate::body::LentBody>,
     ) -> Result<Sent, Unanswered> {
-        let sent = self.clients.send(origin, &forward.route.sandbox, request);
-        await_head(sent, forward.slot.progress(), self.settings.head_bounds).await
+        let live = &forward.live;
+        let sent = live.clients.send(origin, &forward.route.sandbox, request);
+        await_head(sent, forward.slot.progress(), live.head_bounds).await
     }
 
     async fn forward(&self, mut forward: Forward) -> Result<Response<ProxyBody>, RequestError> {
@@ -797,8 +800,8 @@ impl<C: ControlPlane> PublicIngress<C> {
                 parts.headers.append(SET_COOKIE, value);
             }
             let tunnel = Bridge {
-                silence: self.settings.connection.silence.unwrap_or(NO_SILENCE),
-                open_within: self.settings.head_bounds.head,
+                silence: forward.live.connection.silence.unwrap_or(NO_SILENCE),
+                open_within: forward.live.head_bounds.head,
                 stall: shared.then(|| {
                     let end = forward.client.stop().clone();
                     self.stalls.watch(forward.route.sandbox, end)

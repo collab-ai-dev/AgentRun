@@ -419,6 +419,86 @@ impl IngressConfig {
         Ok(())
     }
 
+    /// The first key, if any, that differs from `held` and that only a restart can change: a socket, a
+    /// bound that is counted against, or a name that URLs in use carry.
+    pub fn needs_restart(&self, held: &Self) -> Option<&'static str> {
+        // Every key is named here, so that a new one does not compile until it is on a side.
+        let IngressConfig {
+            listen,
+            public_scheme,
+            trusted_proxy_cidrs: _,
+            ticket_keys: _,
+            metadata_key_file: _,
+            max_connections,
+            tenant_share_percent,
+            tenant_share_from_percent,
+            max_connections_per_sandbox,
+            max_client_connections,
+            max_client_connections_per_address,
+            owner_connect_timeout_ms: _,
+            request_idle_timeout_ms: _,
+            response_header_timeout_ms: _,
+            client_idle_timeout_secs: _,
+            relay_idle_timeout_secs: _,
+            lame_duck_secs: _,
+            drain_secs: _,
+            clock_skew_secs: _,
+            sdk_domain,
+            browser_domain,
+            control_plane:
+                ControlPlaneConfig {
+                    endpoints: _,
+                    service_token_file: _,
+                    node_table_file,
+                    node_table_refresh_secs: _,
+                    unknown_tag_refresh_ms: _,
+                    route_cache_entries,
+                    lookup_timeout_ms: _,
+                },
+            tls: _,
+            metrics,
+        } = self;
+        let cp = &held.control_plane;
+        [
+            ("listen", *listen != held.listen),
+            ("public_scheme", *public_scheme != held.public_scheme),
+            ("max_connections", *max_connections != held.max_connections),
+            (
+                "tenant_share_percent",
+                *tenant_share_percent != held.tenant_share_percent,
+            ),
+            (
+                "tenant_share_from_percent",
+                *tenant_share_from_percent != held.tenant_share_from_percent,
+            ),
+            (
+                "max_connections_per_sandbox",
+                *max_connections_per_sandbox != held.max_connections_per_sandbox,
+            ),
+            (
+                "max_client_connections",
+                *max_client_connections != held.max_client_connections,
+            ),
+            (
+                "max_client_connections_per_address",
+                *max_client_connections_per_address != held.max_client_connections_per_address,
+            ),
+            ("sdk_domain", *sdk_domain != held.sdk_domain),
+            ("browser_domain", *browser_domain != held.browser_domain),
+            (
+                "control_plane.node_table_file",
+                *node_table_file != cp.node_table_file,
+            ),
+            (
+                "control_plane.route_cache_entries",
+                *route_cache_entries != cp.route_cache_entries,
+            ),
+            ("[metrics]", *metrics != held.metrics),
+        ]
+        .into_iter()
+        .find_map(|(key, differs)| differs.then_some(key))
+    }
+
     /// The bounds of a client's connection. An exchange is silent too while an owner works on its
     /// answer, so the bound on silence is never below the waits for the head.
     pub fn connection_bounds(&self) -> ConnectionBounds {

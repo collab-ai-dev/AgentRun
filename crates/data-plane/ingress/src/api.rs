@@ -12,6 +12,7 @@
 //! | About this proxy's credential ([`AnswerClass::Credential`]) | The next server: a new token may not have reached this one |
 //! | No answer ([`AnswerClass::Unanswered`]): every other code, a body outside the contract, a connect error, a timeout | The next server |
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ use agentrun_internal_api::path::InternalPath;
 use agentrun_internal_api::validate::Validated;
 use agentrun_telemetry::REQUEST_ID_HEADER;
 use agentrun_tls::{ConnectorSettings, HopIdentity, PooledConnector};
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::header::{ACCEPT, AUTHORIZATION, RETRY_AFTER};
 use http::{Method, Request};
@@ -107,30 +109,34 @@ impl AnswerClass {
 
 /// The API servers, as the ingress reads them.
 pub struct ApiClient {
-    endpoints: Vec<String>,
-    token: String,
-    timeout: Duration,
-    cleartext: Client<HttpConnector, Full<Bytes>>,
-    tls: Option<PooledConnector<Full<Bytes>>>,
+    servers: ArcSwap<Servers>,
     /// The endpoint that answered last.
     preferred: AtomicUsize,
     /// When the refused credential was last reported.
     credential_reported: Mutex<Option<Instant>>,
 }
 
+/// Whom to ask, and with what. A call keeps the one it began with.
+struct Servers {
+    endpoints: Vec<String>,
+    token: String,
+    timeout: Duration,
+    cleartext: Client<HttpConnector, Full<Bytes>>,
+    tls: Option<PooledConnector<Full<Bytes>>>,
+}
+
 impl std::fmt::Debug for ApiClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let servers = self.servers.load();
         f.debug_struct("ApiClient")
-            .field("endpoints", &self.endpoints)
-            .field("timeout", &self.timeout)
+            .field("endpoints", &servers.endpoints)
+            .field("timeout", &servers.timeout)
             .finish_non_exhaustive()
     }
 }
 
-impl ApiClient {
-    /// A client of `endpoints` with the service `token`, whose calls each end within `timeout`; an
-    /// `https` endpoint needs `identity`.
-    pub fn new(
+impl Servers {
+    fn new(
         endpoints: Vec<String>,
         token: String,
         timeout: Duration,
@@ -139,7 +145,7 @@ impl ApiClient {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(timeout));
-        ApiClient {
+        Servers {
             endpoints: endpoints
                 .into_iter()
                 .map(|e| e.trim_end_matches('/').to_owned())
@@ -156,8 +162,6 @@ impl ApiClient {
                     },
                 )
             }),
-            preferred: AtomicUsize::new(0),
-            credential_reported: Mutex::new(None),
         }
     }
 
@@ -218,6 +222,39 @@ impl ApiClient {
             ))),
         }
     }
+}
+
+impl ApiClient {
+    /// A client of `endpoints` with the service `token`, whose calls each end within `timeout`; an
+    /// `https` endpoint needs `identity`.
+    pub fn new(
+        endpoints: Vec<String>,
+        token: String,
+        timeout: Duration,
+        identity: Option<HopIdentity>,
+    ) -> Self {
+        let servers = Servers::new(endpoints, token, timeout, identity);
+        ApiClient {
+            servers: ArcSwap::from_pointee(servers),
+            preferred: AtomicUsize::new(0),
+            credential_reported: Mutex::new(None),
+        }
+    }
+
+    /// Asks these from the next call on, over new connections.
+    pub fn install(
+        &self,
+        endpoints: Vec<String>,
+        token: String,
+        timeout: Duration,
+        identity: Option<HopIdentity>,
+    ) {
+        let servers = Servers::new(endpoints, token, timeout, identity);
+        self.servers.store(Arc::new(servers));
+        self.preferred.store(0, Ordering::Relaxed);
+        // The next refusal is about another token.
+        *self.credential_reported.lock() = None;
+    }
 
     /// Asks the endpoints outside `passed` until one answers; answers which one did.
     async fn get<T: Validated + DeserializeOwned>(
@@ -227,13 +264,14 @@ impl ApiClient {
         request_id: Option<RequestId>,
         refusal_answers: bool,
     ) -> Result<(T, usize), ApiError> {
-        let count = self.endpoints.len();
+        let servers = self.servers.load_full();
+        let count = servers.endpoints.len();
         let start = self.preferred.load(Ordering::Relaxed);
         let asked: Vec<usize> = (0..count)
             .map(|i| (start + i) % count)
             .filter(|endpoint| !passed.contains(endpoint))
             .collect();
-        let deadline = Instant::now() + self.timeout;
+        let deadline = Instant::now() + servers.timeout;
         let mut credential = None;
         let mut last = None;
         for (i, &index) in asked.iter().enumerate() {
@@ -242,8 +280,8 @@ impl ApiClient {
             if share.is_zero() {
                 break;
             }
-            let endpoint = &self.endpoints[index];
-            let error = match self.get_one(endpoint, path, request_id, share).await {
+            let endpoint = &servers.endpoints[index];
+            let error = match servers.get_one(endpoint, path, request_id, share).await {
                 Ok(answer) => {
                     self.preferred.store(index, Ordering::Relaxed);
                     METRICS.api_calls_total.with(ApiOutcome::Ok).inc();
@@ -288,7 +326,7 @@ impl ApiClient {
 
 impl ControlPlane for ApiClient {
     fn endpoints(&self) -> usize {
-        self.endpoints.len()
+        self.servers.load().endpoints.len()
     }
 
     async fn node_table(&self, passed: &[usize]) -> Result<TableAnswer, ApiError> {

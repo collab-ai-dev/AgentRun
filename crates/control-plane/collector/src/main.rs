@@ -168,6 +168,8 @@ async fn run(flags: Flags, config: CollectorConfig) -> Result<ExitCode, String> 
 
     REGISTRY.register_collection(&METRICS);
     REGISTRY.register_collection(&agentrun_origin::METRICS);
+    agentrun_tls::register_metrics(&REGISTRY);
+    tokio::spawn(agentrun_tls::keep_identities(std::future::pending()));
     let (stop_tx, mut stop_rx) = watch::channel(false);
     tokio::spawn(async move {
         stop_signal().await;

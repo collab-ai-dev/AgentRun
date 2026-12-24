@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use agentrun_dp_ingress::{
     AdmissionBounds, ApiError, ClientBounds, ConnectionBounds, ControlPlane, Domains, Drain,
-    IngressSettings, LookupSettings, OwnerClients, OwnerLookup, PublicIngress, StopBounds,
+    IngressSettings, Live, LookupSettings, OwnerClients, OwnerLookup, PublicIngress, StopBounds,
     TableAnswer, TrustedProxies, serve,
 };
 use agentrun_identity::{NodeTag, RequestId, SandboxId};
@@ -538,16 +538,19 @@ pub async fn start(control: FakeControl, options: Options) -> Harness {
                 sdk: Some(SDK_DOMAIN.to_owned()),
                 browser: options.browser_domain,
             },
-            head_bounds: options.head_bounds,
             admission: options.admission,
             clients: options.clients,
-            connection: options.connection,
         },
-        OfflineVerifier::new(keys, 30),
-        ForwardingKey::new(&FORWARDING_KEY),
-        TrustedProxies::new(options.trusted),
+        Live {
+            verifier: OfflineVerifier::new(keys, 30),
+            forwarding: ForwardingKey::new(&FORWARDING_KEY),
+            trusted: TrustedProxies::new(options.trusted),
+            head_bounds: options.head_bounds,
+            connection: options.connection,
+            stop: stop(0, 1_000),
+            clients: Arc::new(OwnerClients::new(options.identity, options.connect_timeout)),
+        },
         owners,
-        OwnerClients::new(options.identity, options.connect_timeout),
         Arc::clone(&drain),
     ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

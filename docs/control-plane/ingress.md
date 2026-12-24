@@ -289,6 +289,20 @@ The two health routes answer before every rule for requests, so a probe may be H
 
 Metrics are served on a second listener (`--metrics-listen`, `127.0.0.1:2681`) that only the operator's collector reaches.
 
+## Reload
+
+At `SIGHUP` a replica reads its file and every secret again, checks all of it, and then installs it whole. **No connection ends for a reload**: a request keeps what it began with, and an open tunnel is
+not touched. What is refused changes nothing: a file that does not parse, a secret that does not read, or a changed key that only a restart can change, which the log line names.
+
+| Changes with a reload | Needs a restart |
+|---|---|
+| `ticket_keys` (a removed key's tickets are refused from the next request, remembered ones too), `clock_skew_secs`, `metadata_key_file`, `trusted_proxy_cidrs`, `[tls]`, every timeout, `lame_duck_secs`, `drain_secs`, and in `[control_plane]` `endpoints`, `service_token_file`, `lookup_timeout_ms`, `node_table_refresh_secs`, `unknown_tag_refresh_ms` | `listen`, `public_scheme`, `sdk_domain`, `browser_domain`, every `max_` and `tenant_share_` key, `route_cache_entries`, `node_table_file`, `[metrics]` |
+
+A replica also looks at its secret files and its certificate each 60 s and takes a changed one with no signal, under the configuration in force; the file itself is read only when asked for. A
+timeout of a client's connection holds from the next connection. New connections to owners present a renewed certificate, and the pools that began with the old one close when their last request
+ends. `agentrun_ingress_reloads_total{result}` (`ok`, `refused`) counts the reloads. A pod's secrets are a copy made at its start, so there a new secret is a rollout
+([security/keys-and-credentials.md](../security/keys-and-credentials.md#secret-files-in-pods)).
+
 ## What it never does
 
 - Wake, resume or restore a sandbox.

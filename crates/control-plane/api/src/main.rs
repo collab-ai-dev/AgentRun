@@ -154,6 +154,7 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     REGISTRY.register_collection(&API_REQUESTS);
     REGISTRY.register_collection(&agentrun_cp_placement::metrics::PLACEMENT_METRICS);
     REGISTRY.register(&agentrun_telemetry::LOG_EVENTS_DROPPED);
+    agentrun_tls::register_metrics(&REGISTRY);
     let exporter = config
         .metrics
         .settings()
@@ -273,6 +274,7 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
             return Ok(());
         }
     };
+    tokio::spawn(agentrun_tls::keep_identities(std::future::pending()));
     let mut tasks = server.spawn_tasks();
     let reloader = Arc::clone(&server);
     // A `SIGHUP` that came during the boot is waiting here.

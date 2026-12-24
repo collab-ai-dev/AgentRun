@@ -331,6 +331,7 @@ async fn serve_metrics(
     for collection in agentrun_remote::metrics::collections() {
         REGISTRY.register_collection(*collection);
     }
+    agentrun_tls::register_metrics(&REGISTRY);
     let listener = agentrun_telemetry::MetricsListener::bind(
         agentrun_telemetry::MetricsAddress::Tcp(listen),
         &REGISTRY,
@@ -466,6 +467,9 @@ pub fn run(
         progress.enter("serve");
         manager.status("serving");
         let watchdog = CancellationToken::new();
+        tokio::spawn(agentrun_tls::keep_identities(
+            watchdog.clone().cancelled_owned(),
+        ));
         let fed = {
             let manager = Arc::clone(manager);
             let service = Arc::clone(process.service());

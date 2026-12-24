@@ -796,6 +796,7 @@ fn control_metrics<B: Backend>() -> &'static Registry {
     REGISTRY.register_collection(&agentrun_node_store::METRICS);
     REGISTRY.register_collection(&agentrun_net::NET_METRICS);
     REGISTRY.register_collection(&agentrun_mounts::METRICS);
+    agentrun_tls::register_metrics(&REGISTRY);
     &REGISTRY
 }
 
@@ -1594,6 +1595,7 @@ impl<B: Backend> ControlProcess<B> {
                 "fact",
             ));
         }
+        tokio::spawn(agentrun_tls::keep_identities(draining.clone().cancelled_owned()));
         manager.ready(&format!("serves on {control}; taking inventory"));
 
         progress.enter("take inventory");

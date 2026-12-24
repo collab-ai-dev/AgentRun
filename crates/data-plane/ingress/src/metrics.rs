@@ -86,6 +86,16 @@ pub enum ApiOutcome {
     Unanswered,
 }
 
+/// How a reload of the configuration and its secrets ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "result")]
+pub enum ReloadResult {
+    /// What was read is in use.
+    Ok,
+    /// Something was refused, and everything stayed as it was.
+    Refused,
+}
+
 /// The open descriptors of the process, or how many it may have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "kind")]
@@ -118,6 +128,8 @@ const SHARDS: usize = 8;
 pub struct IngressMetrics {
     /// Requests the ingress answered itself, by data-plane code.
     pub refusals_total: Counter<AnswerCode, { AnswerCode::CARDINALITY }>,
+    /// Reloads, asked for or of a changed secret or certificate, by how they ended.
+    pub reloads_total: Counter<ReloadResult, { ReloadResult::CARDINALITY }>,
     /// Sends to owners, by how they ended.
     pub forwards_total: Counter<ForwardOutcome, { ForwardOutcome::CARDINALITY }>,
     /// Owner candidates, by where they were found.
@@ -200,12 +212,14 @@ pub static EVENTS: EventSeries<IngressEvent, { IngressEvent::CARDINALITY }> =
 pub static REQUESTS: RequestSeries = RequestSeries::new();
 
 /// Registers every family of the process in `registry`: the ingress's own, the event and
-/// request series of its listener, and the count of dropped log events every process exports.
+/// request series of its listener, the count of dropped log events every process exports, and the
+/// certificate's.
 pub fn register_metrics(registry: &Registry) {
     registry.register_collection(&METRICS);
     registry.register(&EVENTS);
     registry.register_collection(&REQUESTS);
     registry.register(&LOG_EVENTS_DROPPED);
+    agentrun_tls::register_metrics(registry);
 }
 
 /// Counts a stream to a TLS owner that ended with `error`, if the end of its connection cut it.

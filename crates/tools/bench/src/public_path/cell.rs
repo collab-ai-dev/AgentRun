@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_dp_ingress::{
-    ApiError, ControlPlane, Domains, Drain, IngressSettings, LookupSettings, OwnerClients,
+    ApiError, ControlPlane, Domains, Drain, IngressSettings, Live, LookupSettings, OwnerClients,
     OwnerLookup, PublicIngress, TableAnswer, TrustedProxies,
 };
 use agentrun_identity::{ExecutionId, NodeTag, RequestId, SandboxId, Uuid};
@@ -305,16 +305,19 @@ async fn ingress(origin: String, identity: Option<HopIdentity>) -> Result<Socket
         IngressSettings {
             scheme: ForwardedScheme::Https,
             domains: Domains::default(),
-            head_bounds: example.head_bounds(),
             admission: example.admission_bounds(),
             clients: example.client_bounds(),
-            connection: example.connection_bounds(),
         },
-        OfflineVerifier::new(keys()?, 30),
-        ForwardingKey::new(&FORWARDING_KEY),
-        TrustedProxies::default(),
+        Live {
+            verifier: OfflineVerifier::new(keys()?, 30),
+            forwarding: ForwardingKey::new(&FORWARDING_KEY),
+            trusted: TrustedProxies::default(),
+            head_bounds: example.head_bounds(),
+            connection: example.connection_bounds(),
+            stop: example.stop_bounds(),
+            clients: Arc::new(OwnerClients::new(identity, example.owner_connect_timeout())),
+        },
         owners,
-        OwnerClients::new(identity, example.owner_connect_timeout()),
         Drain::new(),
     ));
     let listener = TcpListener::bind("127.0.0.1:0").await?;

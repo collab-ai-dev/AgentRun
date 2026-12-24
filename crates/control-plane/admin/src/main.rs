@@ -101,6 +101,8 @@ async fn serve(flags: Flags, tokens: Tokens) -> Result<(), String> {
     let ctx = production::build(&flags, tokens, epoch).map_err(|e| format!("{e:?}"))?;
     REGISTRY.register_collection(&METRICS);
     REGISTRY.register_collection(&agentrun_cp_derived::metrics::DERIVED_METRICS);
+    agentrun_tls::register_metrics(&REGISTRY);
+    tokio::spawn(agentrun_tls::keep_identities(std::future::pending()));
     let exporter = match export_settings(&flags) {
         Some(settings) => Some(Exporter::start(&REGISTRY, settings).map_err(|e| e.to_string())?),
         None => None,

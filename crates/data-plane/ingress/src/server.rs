@@ -114,7 +114,7 @@ async fn connection<C: ControlPlane>(
         !ingress.is_proxy(peer.ip()),
     );
     let closing = drain.idle().child_token();
-    let bounds = ingress.settings().connection;
+    let bounds = ingress.live().connection;
     let service = service_fn({
         let (ingress, client) = (Arc::clone(&ingress), Arc::clone(&client));
         move |request| {

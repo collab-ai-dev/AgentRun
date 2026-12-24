@@ -58,8 +58,10 @@ fn an_identity_loads_from_its_files_and_reloads_whole() {
     let shared = identity.clone();
 
     install(&pki, "second", &files);
+    assert_eq!(identity.installs(), 0);
     assert_eq!(identity.reload().unwrap(), Reloaded::New);
     assert_eq!(identity.reload().unwrap(), Reloaded::Same);
+    assert_eq!(shared.installs(), 1);
     let second = shared.certificate();
     assert_ne!(first, second, "a clone sees the reload");
 

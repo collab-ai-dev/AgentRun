@@ -34,19 +34,20 @@ fn files_are_taken_when_one_changed_and_a_refusal_is_told_once() {
     let (files, pki) = (files(dir.path()), Pki::new("test ca"));
     install(&pki, "first", &files);
     let identity = HopIdentity::load(&files).unwrap();
-    let mut renewal = Renewal::new(identity.clone());
-    assert!(matches!(renewal.turn(false), Some(Ok(Reloaded::Same))));
-    assert!(renewal.turn(false).is_none(), "no file changed");
+    let mut renewal = Renewal::new(identity.downgrade());
+    let mut turn = |asked| renewal.turn(&identity, asked);
+    assert!(matches!(turn(false), Some(Ok(Reloaded::Same))));
+    assert!(turn(false).is_none(), "no file changed");
 
     let first = identity.certificate();
     write(&files.key, "half");
-    assert!(matches!(renewal.turn(false), Some(Err(_))));
-    assert!(renewal.turn(false).is_none(), "told once for a change");
-    assert!(matches!(renewal.turn(true), Some(Err(_))), "asked for");
+    assert!(matches!(turn(false), Some(Err(_))));
+    assert!(turn(false).is_none(), "told once for a change");
+    assert!(matches!(turn(true), Some(Err(_))), "asked for");
     assert_eq!(identity.certificate(), first);
 
     install(&pki, "second", &files);
-    assert!(matches!(renewal.turn(false), Some(Ok(Reloaded::New))));
+    assert!(matches!(turn(false), Some(Ok(Reloaded::New))));
     assert_ne!(identity.certificate(), first);
 }
 
@@ -57,8 +58,11 @@ async fn a_renewed_certificate_is_in_use_within_a_minute_and_with_no_signal() {
     install(&pki, "first", &files);
     let identity = HopIdentity::load(&files).unwrap();
     let first = identity.certificate();
+    // A list of its own: the process's holds those of the other tests too.
+    static LIST: Mutex<Vec<WeakIdentity>> = Mutex::new(Vec::new());
+    LIST.lock().push(identity.downgrade());
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let keeping = tokio::spawn(keep_identities(vec![identity.clone()], async move {
+    let keeping = tokio::spawn(keep(&LIST, async move {
         let _ = stopped.await;
     }));
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -67,6 +71,17 @@ async fn a_renewed_certificate_is_in_use_within_a_minute_and_with_no_signal() {
     assert_eq!(identity.certificate(), first);
     tokio::time::sleep(Duration::from_secs(31)).await;
     assert_ne!(identity.certificate(), first);
+
+    // One that is loaded later is kept too, and one that nobody holds is let go.
+    let later = HopIdentity::load(&files).unwrap();
+    LIST.lock().push(later.downgrade());
+    let (second, held) = (later.certificate(), later.downgrade());
+    install(&pki, "third", &files);
+    tokio::time::sleep(LOOK_EVERY).await;
+    assert_ne!(later.certificate(), second);
+    drop(later);
+    tokio::time::sleep(LOOK_EVERY).await;
+    assert!(held.upgrade().is_none());
     stop.send(()).unwrap();
     keeping.await.unwrap();
 }
