@@ -60,6 +60,7 @@ use crate::push::{AT_ONCE, PolicyPush, Wanted, each, goes_back};
 use crate::quota::QuotaGate;
 use crate::rate::TenantRate;
 use crate::registry::{NodeRegistry, ReadStart};
+use crate::releases::SnapshotReleases;
 use crate::replicas::ReplicaCount;
 use crate::resources::Resources;
 use crate::routes::{Served, Shared, State};
@@ -753,6 +754,10 @@ impl ApiServer {
                     Arc::clone(&nodes),
                     Arc::clone(&client),
                     Arc::clone(&parts.clock),
+                ))
+                .with_releases(SnapshotReleases::new(
+                    Arc::clone(&nodes),
+                    Arc::clone(&client),
                 )),
             ),
             service,

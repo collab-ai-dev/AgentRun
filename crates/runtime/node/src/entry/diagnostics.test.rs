@@ -50,11 +50,17 @@ fn a_create_that_asks_is_drained_and_its_samples_read_back() {
             .samples
             .is_empty()
     );
-    let unknown = sandbox();
-    assert!(matches!(
-        engine.read_diagnostics(unknown, 0, i64::MAX, 10),
-        Err(crate::EngineError::NotFound { .. })
-    ));
+    // Stock is nobody's until a take hands it over.
+    let stock = sandbox();
+    let key = "boot:t0a1b2c3:none:2x2048:none.1:latency_sensitive:unlimited";
+    let build = crate::entry::warm::warm_request(node.boot_request(stock), key);
+    engine.build_warm(build).unwrap();
+    for unread in [sandbox(), stock] {
+        assert!(matches!(
+            engine.read_diagnostics(unread, 0, i64::MAX, 10),
+            Err(crate::EngineError::NotFound { .. })
+        ));
+    }
 }
 
 #[test]

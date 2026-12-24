@@ -378,7 +378,7 @@ async fn node_get(
 }
 
 /// The samples the node stored of a sandbox: it keeps them after the run ended, so a record in
-/// any state answers; a sandbox it never held is not found.
+/// any state answers; a sandbox it never held is not found, nor is stock nobody took.
 async fn node_diagnostics(
     State(node): State<Arc<FakeNode>>,
     headers: HeaderMap,
@@ -388,8 +388,13 @@ async fn node_diagnostics(
     if !node.authorized(&headers) {
         return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
     }
-    match node.records.lock().get(&id) {
-        Some(record) if q.get("tenant_id") == Some(&record.tenant_id) => {
+    let row = node.records.lock().get(&id).cloned();
+    let holder = match row {
+        Some(row) => row.warm_key.is_none().then_some(row.tenant_id),
+        None => node.restores.samples.lock().get(&id).cloned(),
+    };
+    match holder {
+        Some(tenant) if q.get("tenant_id") == Some(&tenant) => {
             axum::Json(json!({"sandbox_id": id, "samples": [], "truncated": false})).into_response()
         }
         _ => refusal(StatusCode::NOT_FOUND, "not_found"),
@@ -836,6 +841,10 @@ async fn node_verb(
                 }),
             )
         }
+        "rollback" => {
+            let request: internal::NodeRollbackRequest = serde_json::from_slice(&body).unwrap();
+            (request.mutation, Box::new(|_| ()))
+        }
         "resize" => {
             let request: internal::NodeResizeRequest = serde_json::from_slice(&body).unwrap();
             (
@@ -865,7 +874,7 @@ async fn node_verb(
         change(record);
         let answer = record.clone();
         drop(records);
-        if verb == "resume" {
+        if verb == "resume" || verb == "rollback" {
             let ready = node.ready(&answer);
             node.remember(&mutation, &ready);
             return axum::Json(ready).into_response();

@@ -145,6 +145,7 @@ caches (`cache_*{cache}`, `sparse` or `hydration`) and the replica rounds.
 | `agentrun_roster_claims_total{answer}` (`vouched`, `refused`, `obsolete`, `conflict`) | Restored sandboxes a roster claimed, by whether the anchor names the node at that tenancy, says nothing of the run, says that the sandbox left it, or names another node at that tenancy (a defect: alert on any) |
 | `agentrun_obsolete_runs_total{outcome}` (`discarded`, `already_ended`, `stale`, `failed`) | Runs that their sandboxes have left and a node was told to end ([lifecycle/archive.md](../lifecycle/archive.md#obsolete-runs)) |
 | `agentrun_obsolete_runs` | Such runs that still wait for their nodes; one that does not fall names a node that cannot end them |
+| `agentrun_snapshot_releases_total{result}` (`released`, `refused`, `unreached`, `unknown_node`, `dropped`) | Deleted snapshots whose node was told to drop their files ([artifacts/collection.md](../artifacts/collection.md#node-side-collection)); all but `released` leave them to the node's disk guard |
 | `agentrun_create_defaults_fingerprint` | One number for the shape, TTL and network of a create that names none, and for the classes. The replicas of a cell must agree on it; replicas of two releases may differ while a roll-out lasts |
 | `agentrun_policies_unpushed` | Configured tenants whose policy the store has neither taken nor refused yet |
 | `agentrun_policies_stale` | Configured tenants whose file states an older credential epoch than the store holds; their tokens are refused on this replica |

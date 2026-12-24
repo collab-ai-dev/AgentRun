@@ -6,6 +6,7 @@
 //! repeat with the same digest replays the first answer and another digest is
 //! `idempotency_conflict`. Lifecycle verbs are routed to the owner the resolver finds.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,7 +36,7 @@ pub use crate::list::ListQuery;
 use crate::list::Lister;
 use crate::metrics::API_METRICS;
 use crate::nodes::{self, NodeAnswer, NodeClient, NodeEntry, NodeTable};
-use crate::owner::{OwnerResolution, Resolved, Tried, restoring};
+use crate::owner::{Found, OwnerResolution, Resolved, Tried, restoring};
 use crate::policy::{PolicyHolder, TenantCaller};
 use crate::quota::{Charge, QuotaGate};
 use crate::resume::{Driven, Resume};
@@ -1016,7 +1017,11 @@ impl ApiService {
         let policy = &caller.policy;
         let (operation, mutation) =
             mutation(caller.tenant, &sandbox, request.route, &request.body, key)?;
-        let (parent, record) = self.owner_node(caller, sandbox).await?;
+        let found = self.repeat_or(&mutation, self.owner_node(caller, sandbox));
+        let (parent, record) = match found.await? {
+            ControlFlow::Break(repeat) => return Ok(repeat),
+            ControlFlow::Continue(owner) => owner,
+        };
         if record.execution_id.is_none() {
             return Err(ApiError::refused(
                 PublicCode::LifecycleConflict,
@@ -1090,11 +1095,7 @@ impl ApiService {
             }
             laid
         };
-        // A retry of a fork that was accepted replays it, whatever room there is now.
-        if request.count > 0
-            && laid.iter().all(Vec::is_empty)
-            && self.store.operation(uuid_of(operation)).await?.is_none()
-        {
+        if request.count > 0 && laid.iter().all(Vec::is_empty) {
             return Err(targets::no_target(
                 &self.create.placer().node_facts(),
                 crate::policy::virt_of(policy),
@@ -1217,6 +1218,36 @@ impl ApiService {
         })
     }
 
+    /// What a request for a cluster operation finds: the operation that its first delivery began,
+    /// whatever became of the sandbox since, or else what `first` answers. The two are asked at
+    /// once, and a repeat does not wait for the second.
+    async fn repeat_or<T>(
+        &self,
+        mutation: &internal::NodeMutationRequest,
+        first: impl Future<Output = Result<T>>,
+    ) -> Result<ControlFlow<Reply<public::Operation>, T>> {
+        let earlier = self
+            .store
+            .replayed(mutation.operation_id, &mutation.operation_digest);
+        let (mut earlier, mut first) = (std::pin::pin!(earlier), std::pin::pin!(first));
+        let (earlier, early) = tokio::select! {
+            biased;
+            earlier = &mut earlier => (earlier?, None),
+            first = &mut first => (earlier.await?, Some(first)),
+        };
+        if let Some(view) = earlier {
+            return Ok(ControlFlow::Break(Reply {
+                status: StatusCode::ACCEPTED,
+                body: convert::operation(&view)?,
+                replayed: true,
+            }));
+        }
+        Ok(ControlFlow::Continue(match early {
+            Some(first) => first?,
+            None => first.await?,
+        }))
+    }
+
     /// Has the parent's node capture a fork's source now, and not when the worker comes to the
     /// operation. The worker asks for the same capture under the same operation, so one that
     /// fails here, or that this replica dies before, costs the time saved and nothing else.
@@ -1280,15 +1311,10 @@ impl ApiService {
             &request,
             key,
         )?;
-        let record: internal::InternalArtifactRecord = self
-            .store
-            .find(
-                &InternalPath::new("/internal/v1/artifacts")
-                    .segment(&request.snapshot_id)
-                    .query("reader", caller.tenant),
-            )
-            .await?
-            .ok_or_else(|| ApiError::refused(PublicCode::NotFound, "no such snapshot"))?;
+        let snapshots = self.create.catalog();
+        let record = snapshots
+            .snapshot(caller.tenant, &request.snapshot_id)
+            .await?;
         if record.kind != internal::ArtifactKind::Snapshot || record.recovery.is_some() {
             return Err(ApiError::refused(PublicCode::NotFound, "no such snapshot"));
         }
@@ -1501,19 +1527,27 @@ impl ApiService {
         let owned = self
             .read_document::<internal::SandboxDiagnostics, P>(caller, sandbox, "diagnostics", query)
             .await;
-        let ended = match owned {
-            // The resolver proved the sandbox this tenant's before it answered either.
-            Err(error)
-                if matches!(
-                    error.public_code(agentrun_error::OperationKind::Other),
-                    PublicCode::Gone | PublicCode::ExplicitResumeRequired
-                ) =>
-            {
-                error
-            }
+        let (ended, node) = match owned {
+            Err(error) => match error.public_code(agentrun_error::OperationKind::Other) {
+                // The resolver proved the sandbox this tenant's before it answered either.
+                PublicCode::Gone | PublicCode::ExplicitResumeRequired => {
+                    (error, self.last_node(sandbox).await?)
+                }
+                // A node keeps the samples of a sandbox for longer than its row. One without an
+                // anchor ran on the node that made its ID and nowhere else.
+                PublicCode::NotFound
+                    if error.peer_code().is_none() && sandbox.tenant() == caller.tenant =>
+                {
+                    match self.owner().place(sandbox, None).await {
+                        Ok(Found::Absent(made_it)) => (error, made_it),
+                        _ => return Err(error),
+                    }
+                }
+                _ => return Err(error),
+            },
             answered => return answered,
         };
-        let Some(node) = self.last_node(sandbox).await? else {
+        let Some(node) = node else {
             return Err(ended);
         };
         let path = document_path(caller, sandbox, "diagnostics", query);
@@ -1975,7 +2009,11 @@ impl ApiService {
             &request,
             key,
         )?;
-        let (node, record) = self.owner_node(caller, sandbox).await?;
+        let found = self.repeat_or(&mutation, self.owner_node(caller, sandbox));
+        let (node, record) = match found.await? {
+            ControlFlow::Break(repeat) => return Ok(repeat),
+            ControlFlow::Continue(owner) => owner,
+        };
         if record.execution_id.is_none() {
             return Err(ApiError::refused(
                 PublicCode::LifecycleConflict,
@@ -2139,15 +2177,8 @@ impl ApiService {
             tenant_id: caller.tenant.to_string(),
         };
         // Looked up before a node is chosen: a repeat needs no node, and a full cell refuses none.
-        let replayed = self
-            .store
-            .replayed(mutation.operation_id, &mutation.operation_digest);
-        if let Some(view) = replayed.await? {
-            return Ok(Reply {
-                status: StatusCode::ACCEPTED,
-                body: convert::operation(&view)?,
-                replayed: true,
-            });
+        if let ControlFlow::Break(repeat) = self.repeat_or(&mutation, async { Ok(()) }).await? {
+            return Ok(repeat);
         }
         let artifact = agentrun_identity::ArtifactId::of_operation(
             false,

@@ -53,6 +53,8 @@ pub struct Restores {
     pub sent: Mutex<Vec<internal::NodeRestoreRequest>>,
     /// The closures it holds for others, by their artifact.
     pub closures: Mutex<HashSet<String>>,
+    /// The sandboxes whose rows are gone and whose samples it still keeps, with their tenants.
+    pub samples: Mutex<HashMap<String, String>>,
     /// How it refuses the next closures it is told to hold: the code, and whether to ask again.
     pub no_closure: Mutex<VecDeque<(&'static str, bool)>>,
 }

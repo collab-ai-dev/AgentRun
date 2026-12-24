@@ -9,6 +9,7 @@ use agentrun_cp_placement::engine::PlaceRequest;
 use agentrun_scheduling::{MEMORY, VCPU};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
+use support::life::Faulty;
 use support::*;
 
 async fn create(cell: &Cell, token: &str, body: Value) -> Reply {
@@ -229,4 +230,46 @@ async fn a_restore_of_a_snapshot_has_the_size_it_was_captured_with() {
     let small = ready_checkpoint(&cell.store, globex, small).await;
     let reply = create(&cell, OTHER_TOKEN, snapshot(&small, "base")).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+}
+
+/// A caller that tries many ends from one snapshot asks the store for it once in a while.
+#[tokio::test]
+async fn rollbacks_to_one_snapshot_read_it_once() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let of = Checkpoint {
+        n: 1,
+        vcpus: 1,
+        mem_mib: 512,
+        revision: 1,
+    };
+    let snapshot = ready_checkpoint(&cell.store, cell.tenant(), of).await;
+    let transport = Faulty::new(&cell);
+    let replica = cell.replica(&transport, "").await;
+    transport.take();
+    let back = async |token: &str, name: &str| {
+        let path = format!("/v1/sandboxes/{id}:rollback");
+        let body = json!({"snapshot_id": snapshot});
+        let headers = key(name);
+        call_at(
+            &replica.router(),
+            Method::POST,
+            &path,
+            Some(token),
+            Some(body),
+            &headers,
+        )
+        .await
+    };
+    for name in ["r-1", "r-2", "r-3"] {
+        let done = back(TENANT_TOKEN, name).await;
+        assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+        assert_eq!(done.body["sandbox_id"], id.to_string());
+    }
+    let calls = transport.take();
+    let reads = calls.iter().filter(|call| call.contains("artifacts"));
+    assert_eq!(reads.count(), 1, "{calls:?}");
+    // What is kept is the reader's own.
+    let foreign = back(OTHER_TOKEN, "r-4").await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
 }

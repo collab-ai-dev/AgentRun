@@ -28,6 +28,7 @@ use crate::error::{ApiError, Peer, Result};
 use crate::policy::{PolicyHolder, TenantCaller};
 use crate::profiles::ResolvedProfile;
 use crate::proofs::ObjectProofs;
+use crate::releases::SnapshotReleases;
 use crate::store::{
     StoreClient, TEMPLATE_MARK, TOOLKIT_REVISION, decode_reply, encode, number_in, refusal_of,
 };
@@ -446,6 +447,8 @@ pub struct Resources {
     catalog: Arc<Catalog>,
     /// What shows that a registration's own copies hold their bytes; none shows nothing.
     proofs: Option<ObjectProofs>,
+    /// What tells a node that a snapshot it sealed is deleted; none tells no node.
+    releases: Option<SnapshotReleases>,
 }
 
 impl Resources {
@@ -460,7 +463,14 @@ impl Resources {
             policies,
             catalog,
             proofs: None,
+            releases: None,
         }
+    }
+
+    /// The resources, whose snapshot deletes have `releases` tell the node.
+    pub fn with_releases(mut self, releases: SnapshotReleases) -> Self {
+        self.releases = Some(releases);
+        self
     }
 
     /// The resources, whose template registrations have `proofs` read a copy of an object that
@@ -520,6 +530,9 @@ impl Resources {
         self.catalog.forget_snapshot(&id);
         if let Some(mark) = mark {
             self.catalog.names().wrote_artifact(&id, mark);
+        }
+        if let Some(releases) = &self.releases {
+            releases.deleted(&record);
         }
         Answer::ok(&snapshot(&record)?)
     }

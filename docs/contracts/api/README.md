@@ -102,7 +102,8 @@ One rule for the public API, the standalone node and the guest agent:
 
 - A repeat with the same key and the same **semantic digest** of the request (the canonical request digest of
 [contracts/identity.md](../identity.md#canonical-request-digest)) replays the first answer with `Idempotency-Replayed: true`; another
-digest is `409 idempotency_conflict`.
+digest is `409 idempotency_conflict`. A repeat that comes after the sandbox was paused, moved or ended still finds what the first
+request began.
 
 - The answer is kept by whoever owns the operation: the owner node's journal for a node mutation, for
 `lifecycle.terminal_retention_secs` (86,400) after it ends; the control store for a cluster operation, for

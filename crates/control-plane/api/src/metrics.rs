@@ -379,6 +379,22 @@ pub enum ObsoleteEnd {
     Failed,
 }
 
+/// What became of the word to a node that a snapshot it sealed is deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "result")]
+pub enum SnapshotRelease {
+    /// The node let go of it.
+    Released,
+    /// The node refused.
+    Refused,
+    /// The node did not answer: it keeps the files until its disk guard evicts them.
+    Unreached,
+    /// This replica knows no node of the name.
+    UnknownNode,
+    /// Too many were under way: it was not sent.
+    Dropped,
+}
+
 const LIST_EDGES: [f64; 7] = [1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0];
 
 /// What a replica serves from: its copies of the store's records.
@@ -412,6 +428,8 @@ pub struct ReplicaMetrics {
     pub obsolete_runs_total: Counter<ObsoleteEnd, { ObsoleteEnd::CARDINALITY }>,
     /// Such runs that wait for their nodes, and those under way.
     pub obsolete_runs: Gauge,
+    /// Deleted snapshots whose node was to drop their files, by what became of it.
+    pub snapshot_releases_total: Counter<SnapshotRelease, { SnapshotRelease::CARDINALITY }>,
     /// Nodes a page of a list asked.
     #[metric(buckets = LIST_EDGES)]
     pub list_nodes_asked: Histogram<7>,

@@ -61,6 +61,7 @@ pub mod push;
 pub mod quota;
 pub mod rate;
 pub mod registry;
+pub mod releases;
 pub mod replicas;
 pub mod requests;
 pub mod resources;
