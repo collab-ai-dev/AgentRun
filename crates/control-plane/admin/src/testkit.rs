@@ -1452,6 +1452,8 @@ pub struct ApiState {
     /// Every warm call that was sent, with when.
     pub warm_calls: Vec<(&'static str, String, tokio::time::Instant)>,
     pub advanced: Vec<agentrun_identity::Uuid>,
+    /// The migrations whose advance gets no answer.
+    pub advance_fails: BTreeSet<agentrun_identity::Uuid>,
     /// The sandboxes whose restore was asked for.
     pub recovered: Vec<String>,
     /// What each API server says of when it heard a node, by the node: none answers for a server
@@ -1606,6 +1608,9 @@ impl MigratorApi for FakeApi {
     async fn advance(&self, migration_id: agentrun_identity::Uuid) -> CallResult<MigrationView> {
         self.state.lock().advanced.push(migration_id);
         self.takes().await;
+        if self.state.lock().advance_fails.contains(&migration_id) {
+            return Err(unanswered());
+        }
         Ok(MigrationView::default())
     }
 

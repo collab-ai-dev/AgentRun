@@ -70,6 +70,36 @@ async fn due_handoffs_are_advanced_through_an_api_server() {
     assert_eq!(run(&rig.ctx, &rig.api, &mut memory, held).await.unwrap(), 0);
 }
 
+#[tokio::test]
+async fn every_page_is_read_and_one_failure_stops_no_other() {
+    let rig = Rig::new();
+    let now = rig.clock.now_ms();
+    let id = |n: u32| agentrun_identity::Uuid::from_bytes(u128::from(n).to_be_bytes());
+    // One of the first page and one of the second waited 30 s; a second ago all others were
+    // assigned, and the server that did it drives them.
+    let (failing, last) = (7, PAGE + 1);
+    let handoff = |n: u32| HandoffRecovery {
+        migration_id: id(n),
+        ..recovery(
+            &format!("s{n:04}"),
+            1,
+            now - if n == failing || n == last {
+                30_000
+            } else {
+                1_000
+            },
+        )
+    };
+    rig.store.state.lock().handoffs = (0..=last).map(handoff).collect();
+    rig.api.state.lock().advance_fails.insert(id(failing));
+    // The first round of a new holder.
+    let mut memory = HandoffMemory::default();
+    let held = rig.hold().await;
+    assert_eq!(run(&rig.ctx, &rig.api, &mut memory, held).await.unwrap(), 1);
+    assert_eq!(rig.api.state.lock().advanced, [id(failing), id(last)]);
+    assert_eq!(rig.ctx.metrics.advances_total.get(()), 1);
+}
+
 /// The API server that accepted it died before the guest stopped.
 #[tokio::test]
 async fn a_migration_nobody_goes_on_with_is_started_again() {

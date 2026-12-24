@@ -105,3 +105,52 @@ async fn a_lease_held_elsewhere_says_how_long_to_wait() {
         assert_eq!(elsewhere(&*clock, &answer, TTL), Duration::from_secs(wait));
     }
 }
+
+/// The store counts from when it wrote, which is before its answer is here: the worker counts from
+/// when it asked, and not from the answer.
+#[tokio::test(start_paused = true)]
+async fn a_lease_and_its_renewal_count_from_the_moment_they_were_asked_for() {
+    let rig = Rig::live(Settings::default());
+    let view = build(&rig);
+    let start = tokio::time::Instant::now();
+    let at = async |ms| tokio::time::sleep_until(start + Duration::from_millis(ms)).await;
+    let takes = |secs: &[u64]| {
+        let takes = secs.iter().map(|secs| Duration::from_secs(*secs));
+        rig.store.state.lock().lease_answers_take = takes.collect();
+    };
+    // Asked for at 0 and answered at 4 s. The first renewal is sent at 9 s and hangs.
+    takes(&[4, 3_600]);
+    let lease = hold(&rig, &view, "a").await;
+    assert_eq!(start.elapsed(), Duration::from_secs(4));
+    at(14_999).await;
+    assert!(lease.valid());
+    at(15_000).await;
+    assert!(!lease.valid(), "not until 19 s");
+    drop(lease);
+
+    // The next one is asked for at 40 s and renewed at 45 s; that answer comes at 49 s, and the
+    // renewal after it hangs.
+    at(40_000).await;
+    takes(&[0, 4, 3_600]);
+    let lease = hold(&rig, &view, "a").await;
+    at(59_999).await;
+    assert!(lease.valid(), "the renewal's own fifteen seconds");
+    at(60_000).await;
+    assert!(!lease.valid(), "not until 64 s");
+}
+
+/// A renewal that was granted may be answered after another worker was seen to hold the operation:
+/// it does not give the lease back.
+#[tokio::test(start_paused = true)]
+async fn a_late_yes_does_not_bring_a_lost_lease_back() {
+    let rig = Rig::live(Settings::default());
+    let view = build(&rig);
+    rig.store.state.lock().lease_answers_take = [Duration::ZERO, Duration::from_secs(3)].into();
+    let lease = hold(&rig, &view, "a").await;
+    // The renewal of 5 s is under way when a write of the pass is refused.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    lease.lose();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(!lease.valid() && !lease.writable());
+    assert!(lease.check().is_err() && lease.check_write().is_err());
+}

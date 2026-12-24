@@ -1,10 +1,12 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use agentrun_internal_api::models::{
-    ArtifactManifest, ArtifactState, CoordinatorPlan, NetworkPolicyDocument, NetworkPolicyPin,
-    NetworkPolicyReference, NodeCancelCreateOutcome, NodeForkSourceRequest, NodeForkSourceSealed,
-    NodeNetworkRequirement, NodePublicationPhase, NodePublicationStatus, NodeSandboxRecord,
-    OperationKind, OperationUpdateRequest, RestoreFormat, TenantVirt,
+    ArtifactManifest, ArtifactStageRequest, ArtifactState, CoordinatorPlan, NetworkPolicyDocument,
+    NetworkPolicyPin, NetworkPolicyReference, NodeCancelCreateOutcome, NodeForkSourceRequest,
+    NodeForkSourceSealed, NodeNetworkRequirement, NodePublicationPhase, NodePublicationStatus,
+    NodeSandboxRecord, NodeToolkitBuild, NodeToolkitBuildState, OperationKind,
+    OperationUpdateRequest, RestoreFormat, TenantVirt,
 };
 
 use super::*;
@@ -121,16 +123,17 @@ fn answers_classify() {
     );
     assert_eq!(
         classify(&result(NodeMaterializeOutcome::Indeterminate, false)),
-        ChildOutcome::Unknown
+        ChildOutcome::Unknown("it cannot tell".to_owned())
     );
-    assert_eq!(classify(&Err(unanswered())), ChildOutcome::Unknown);
+    let unknown = |result| matches!(classify(&result), ChildOutcome::Unknown(_));
+    assert!(unknown(Err(unanswered())));
     // A proxy that answers for the node says nothing about the child.
     let proxy: CallResult<NodeMaterializeResult> = Err(CallError::Decode {
         what: "m",
         reason: "a page that is not JSON".to_owned(),
         location: snafu::location!(),
     });
-    assert_eq!(classify(&proxy), ChildOutcome::Unknown);
+    assert!(unknown(proxy));
 }
 
 #[test]
@@ -181,7 +184,7 @@ fn the_code_of_a_refusal_says_what_follows_whatever_its_retryable_flag() {
         for outcome in [answered, failed] {
             let found = match outcome {
                 ChildOutcome::Refused(_) => NextCandidate,
-                ChildOutcome::Unknown => SameNodeLater,
+                ChildOutcome::Unknown(_) => SameNodeLater,
                 ChildOutcome::Rejected(_) => EndChild,
                 ChildOutcome::Ready => panic!("a refusal reads as ready"),
             };
@@ -792,19 +795,331 @@ async fn a_worker_may_die_at_any_call_of_a_fork() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_child_in_flight_at_its_node_is_asked_for_again_there() {
+async fn a_child_that_may_run_at_its_node_is_asked_for_again_there() {
     let in_flight = || refusal(InternalErrorCode::LifecycleConflict);
+    // Its machine started and its guest did not become ready: the node cannot tell what is left.
+    let ambiguous = || {
+        let code = InternalErrorCode::OperationOutcomeAmbiguous;
+        Err(CallError::refused("m", 503, code, "the guest is not ready"))
+    };
+    for script in [[(); 3].map(|()| in_flight()), [(); 3].map(|()| ambiguous())] {
+        let (rig, _) = cell(vec![child(0, vec![key("n1", 1), key("n2", 2)])], 2);
+        publish_ready(&rig);
+        let slot = ("n1".to_owned(), 0);
+        let script = script.into_iter().collect();
+        rig.nodes.state.lock().materialize.insert(slot, script);
+        let _worker = Passes::start(&rig, "w/1");
+        let (view, _) = ended(&rig).await;
+        assert_eq!(ready(&view), 1);
+        let nodes = rig.nodes.state.lock();
+        assert_eq!(nodes.materialized.len(), 4);
+        assert!(nodes.materialized.iter().all(|(node, _)| node == "n1"));
+        assert!(nodes.cancels.is_empty());
+    }
+}
+
+/// Three children, the second of which `n1` never answers for; `n2` is free and could take it.
+fn one_child_unanswered() -> Rig {
+    let both = vec![key("n1", 1), key("n2", 2)];
+    let (rig, _) = cell(vec![child(0, on(1)), child(1, both), child(2, on(1))], 2);
+    publish_ready(&rig);
+    rig.nodes.state.lock().answers_lost.insert(1, usize::MAX);
+    rig
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_child_waits_at_its_node_and_holds_up_no_sibling() {
+    let rig = one_child_unanswered();
+    let _worker = Passes::start(&rig, "w/1");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let view = rig.store.operation_view(id11());
+    let states: Vec<_> = view.children.iter().map(|child| child.state).collect();
+    use OperationChildState::{Indeterminate, Ready};
+    assert_eq!(states, [Ready, Indeterminate, Ready]);
+    assert_eq!(view.status, OperationStatus::Running);
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    let nodes = rig.nodes.state.lock();
+    let asked = nodes.materialized.iter().filter(|(_, r)| r.slot == 1);
+    let asked: BTreeSet<_> = asked.map(|(node, r)| (node, &r.sandbox_id)).collect();
+    assert_eq!(asked.len(), 1, "one ID at one node: {asked:?}");
+    assert_eq!(asked.first().unwrap().0, "n1");
+    assert!(nodes.materialized.len() > 10, "it is asked for again");
+}
+
+/// Who watches the operation tells work that goes on from a node that says nothing.
+#[tokio::test(start_paused = true)]
+async fn asking_again_without_an_answer_writes_nothing() {
+    let rig = one_child_unanswered();
+    let _worker = Passes::start(&rig, "w/1");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let before = rig.store.operation_view(id11());
+    let writes = rig.store.state.lock().updates.len();
+    let asked = rig.nodes.state.lock().materialized.len();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(rig.nodes.state.lock().materialized.len() >= asked + 5);
+    assert_eq!(rig.store.operation_view(id11()), before);
+    assert_eq!(rig.store.state.lock().updates.len(), writes);
+}
+
+#[test]
+fn a_child_of_unknown_outcome_names_its_node_and_why_until_it_is_known() {
+    let said = |answer: &CallResult<NodeMaterializeResult>| {
+        let mut asked = child(0, vec![key("n1", 1), key("n2", 2)]);
+        assert!(apply(&mut asked, classify(answer)));
+        let first = asked.clone();
+        assert!(!apply(&mut asked, classify(answer)), "nothing new");
+        assert_eq!(asked, first);
+        let error = first.error.clone().unwrap();
+        assert_eq!(error.code, InternalErrorCode::OperationOutcomeAmbiguous);
+        assert_eq!(error.public_detail, None, "no node is named to the tenant");
+        assert!(!cancel_owed(&first), "its cancel is still to be asked for");
+        assert!(apply(&mut asked, ChildOutcome::Ready));
+        assert_eq!(asked.error, None);
+        error.message
+    };
+    let instance = key("n1", 1).instance_uid.to_string();
+    let lost = said(&Err(unanswered()));
+    let cannot_tell = said(&result(NodeMaterializeOutcome::Indeterminate, false));
+    let restoring = said(&refusal(InternalErrorCode::Restoring));
+    for (words, cause) in [
+        (&lost, unanswered().to_string()),
+        (&cannot_tell, "it cannot tell".to_owned()),
+        (&restoring, "restoring: no".to_owned()),
+    ] {
+        assert!(words.contains("n1") && words.contains(&instance), "{words}");
+        assert!(words.ends_with(&cause), "{words}");
+    }
+}
+
+/// Its tenant deleted it: under another ID it would be a second sandbox.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_child_is_made_at_no_other_node() {
     let (rig, _) = cell(vec![child(0, vec![key("n1", 1), key("n2", 2)])], 2);
-    let script = vec![in_flight(), in_flight(), in_flight()];
+    publish_ready(&rig);
+    let cancelled = vec![refusal(InternalErrorCode::AttemptCancelled)];
     let slot = ("n1".to_owned(), 0);
-    rig.nodes.state.lock().materialize.insert(slot, script);
+    rig.nodes.state.lock().materialize.insert(slot, cancelled);
     let _worker = Passes::start(&rig, "w/1");
     let (view, _) = ended(&rig).await;
-    assert_eq!(ready(&view), 1);
+    assert_eq!(view.children[0].state, OperationChildState::Rejected);
+    let error = view.children[0].error.as_ref().unwrap();
+    assert_eq!(error.code, InternalErrorCode::AttemptCancelled);
+    assert_eq!(rig.nodes.state.lock().materialized.len(), 1);
+}
+
+#[tokio::test]
+async fn past_the_child_deadline_one_pass_ends_every_child_as_its_node_says() {
+    let sent = |slot: u32| {
+        let mut sent = child(slot, on(1));
+        sent.sandbox_id = Some(format!("child-{slot}"));
+        sent.state = OperationChildState::Indeterminate;
+        sent
+    };
+    let (rig, mut view, registry) = fork_rig(vec![child(0, on(1)), sent(1), sent(2)]);
+    sealed_source(&rig);
+    view.coordinator_plan.as_mut().unwrap().accepted_at = (T0 - 601_000) as u64;
+    for (child, outcome) in [
+        ("child-1", NodeCancelCreateOutcome::Ended),
+        ("child-2", NodeCancelCreateOutcome::Ready),
+    ] {
+        let mut nodes = rig.nodes.state.lock();
+        nodes.cancel_answer.insert(child.to_owned(), Some(outcome));
+    }
+    let l = lease(&rig, &view).await;
+    let end = pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    assert_eq!(end, Outcome::Done);
+    let done = rig.store.operation_view(view.operation_id);
+    assert_eq!(done.status, OperationStatus::Completed);
+    let said = |c: &InternalOperationChild| (c.state, c.error.as_ref().map(|e| e.code));
+    use OperationChildState::{Ready, Rejected};
+    assert_eq!(
+        done.children.iter().map(said).collect::<Vec<_>>(),
+        [
+            (Rejected, Some(InternalErrorCode::AttemptExpired)),
+            (Rejected, Some(InternalErrorCode::AttemptCancelled)),
+            (Ready, None),
+        ]
+    );
+    assert!(rig.nodes.state.lock().materialized.is_empty());
+    assert!(
+        rig.store
+            .state
+            .lock()
+            .owed
+            .iter()
+            .all(|n| n.subject == "fork-ck")
+    );
+}
+
+/// A fork of `children` at `n1` that sends one child at a time.
+fn one_by_one(children: u32) -> Rig {
+    let rig = Rig::live(Settings {
+        fork_child_concurrency: 1,
+        ..Settings::default()
+    });
+    let mut view = fork_view((0..children).map(|slot| child(slot, on(1))).collect());
+    view.deadline = Some(T0 + 2_400_000);
+    rig.store.add_operation(view);
+    rig.store.state.lock().registry = vec![node_record("n1", 1, true)];
+    sealed_source(&rig);
+    rig
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_concurrency_of_one_sends_one_child_after_the_other() {
+    let rig = one_by_one(4);
+    for slot in 0..4 {
+        let takes = Duration::from_secs(10);
+        rig.nodes.state.lock().materialize_takes.insert(slot, takes);
+    }
+    let _worker = Passes::start(&rig, "w/1");
+    let (view, after) = ended(&rig).await;
+    assert_eq!((ready(&view), after), (4, 40));
+    assert_eq!(rig.nodes.state.lock().starting["n1"].1, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lease_that_is_lost_or_in_doubt_sends_no_further_child() {
+    for is_taken in [true, false] {
+        let rig = one_by_one(10);
+        // The renewal of 5 s falls into the third child's start.
+        let takes = Duration::from_secs(8);
+        rig.nodes.state.lock().materialize_takes.insert(2, takes);
+        let _worker = Passes::start(&rig, "w/1");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if is_taken {
+            let mut s = rig.store.state.lock();
+            let fence = s.leases[&id11()].1 + 1;
+            let elsewhere = ("w/2".to_owned(), fence, T0 + 3_600_000);
+            s.leases.insert(id11(), elsewhere);
+        } else {
+            rig.store.state.lock().unavailable.insert("lease_operation");
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(rig.nodes.state.lock().materialized.len(), 3);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_child_deadline_passes_between_two_children_of_one_pass() {
+    let rig = one_by_one(5);
+    for slot in 0..5 {
+        let takes = Duration::from_secs(250);
+        rig.nodes.state.lock().materialize_takes.insert(slot, takes);
+    }
+    let _worker = Passes::start(&rig, "w/1");
+    let (view, after) = ended(&rig).await;
+    // The third one was under way at 600 s, and is not given up.
+    assert!((750..=756).contains(&after), "{after} s");
+    assert_eq!(ready(&view), 3);
+    for child in &view.children[3..] {
+        let code = child.error.as_ref().unwrap().code;
+        assert_eq!(code, InternalErrorCode::AttemptExpired);
+    }
+    assert_eq!(rig.nodes.state.lock().materialized.len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_child_elsewhere_reads_from_the_parent_s_node_and_one_there_from_its_checkpoint() {
+    let (rig, _) = cell(vec![child(0, on(1)), child(1, on(2))], 2);
+    publish_ready(&rig);
+    let holder = PeerHolder {
+        instance: key("n1", 1),
+        endpoint_id: "ep-n1".to_owned(),
+        direct_addresses: vec!["10.0.0.1:7443".to_owned()],
+    };
+    rig.nodes.state.lock().publication = Some(NodePublicationStatus {
+        holder: Some(holder.clone()),
+        ..published()
+    });
+    let _worker = Passes::start(&rig, "w/1");
+    assert_eq!(ready(&ended(&rig).await.0), 2);
     let nodes = rig.nodes.state.lock();
-    assert_eq!(nodes.materialized.len(), 4);
-    assert!(nodes.materialized.iter().all(|(node, _)| node == "n1"));
-    assert!(nodes.cancels.is_empty());
+    let source = |slot: u32| {
+        let of = nodes.materialized.iter().find(|(_, r)| r.slot == slot);
+        &of.unwrap().1.source
+    };
+    let (here, elsewhere) = (source(0), source(1));
+    assert_eq!(here.kind, AuthorizedArtifactKind::Sealed);
+    assert!(
+        here.sealed.is_some() && here.ready.is_none(),
+        "it names no holder"
+    );
+    assert_eq!(elsewhere.kind, AuthorizedArtifactKind::Ready);
+    assert!(elsewhere.sealed.is_none());
+    let read = elsewhere.ready.as_ref().unwrap();
+    assert_eq!(read.object_url, "origin://o/roots/x");
+    assert_eq!(read.holders, Some(vec![holder]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_failed_publication_a_child_starts_at_the_parent_s_node_where_it_may() {
+    let there = vec![key("n2", 2), key("n1", 1)];
+    let (rig, view) = cell(vec![child(0, there), child(1, on(2)), child(2, on(1))], 2);
+    publish_ready(&rig);
+    rig.nodes.state.lock().publication = Some(NodePublicationStatus {
+        phase: NodePublicationPhase::Failed,
+        ..published()
+    });
+    let _worker = Passes::start(&rig, "w/1");
+    let (done, _) = ended(&rig).await;
+    assert_eq!(done.status, OperationStatus::Completed);
+    let error = done.children[1].error.as_ref().unwrap();
+    assert_eq!(error.code, InternalErrorCode::PublicationFailed);
+    let nodes = rig.nodes.state.lock();
+    assert_eq!(nodes.materialized.len(), 2);
+    for (node, request) in &nodes.materialized {
+        assert_eq!(node, "n1");
+        assert_eq!(request.source.kind, AuthorizedArtifactKind::Sealed);
+        let made_for_n1 = child_id(&view, T0 as u64, request.slot, &node_record("n1", 1, true));
+        assert_eq!(Some(&request.sandbox_id), made_for_n1.as_ref());
+        let slot = &done.children[request.slot as usize];
+        assert_eq!(slot.state, OperationChildState::Ready);
+    }
+}
+
+/// Two children of two forks that take a minute each, and a toolkit build that comes meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_slow_operation_holds_up_no_other() {
+    let (rig, first) = cell(vec![child(0, on(1))], 1);
+    let mut second = fork_view(vec![child(1, on(1))]);
+    second.operation_id = agentrun_identity::Uuid::from_bytes(12_u128.to_be_bytes());
+    rig.store.add_operation(second.clone());
+    for slot in [0, 1] {
+        let takes = Duration::from_secs(60);
+        rig.nodes.state.lock().materialize_takes.insert(slot, takes);
+    }
+    let _worker = Passes::start(&rig, "w/1");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(rig.nodes.state.lock().starting["n1"].1, 2, "side by side");
+
+    let mut build = operation(OperationKind::ToolkitBuild, 13);
+    build.artifact_stage = Some(ArtifactStageRequest {
+        artifact_id: "tk1".to_owned(),
+        ..ArtifactStageRequest::default()
+    });
+    build.coordinator_plan = Some(CoordinatorPlan {
+        target_node: Some(key("n1", 1)),
+        ..CoordinatorPlan::default()
+    });
+    rig.nodes.state.lock().toolkit_build = Some(Ok(NodeToolkitBuild {
+        state: NodeToolkitBuildState::Ready,
+        digest: Some("sha256:aa".to_owned()),
+        size_bytes: Some(10),
+        origin_id: Some("o".to_owned()),
+        origin: Some("k".to_owned()),
+        ..NodeToolkitBuild::default()
+    }));
+    rig.store.add_operation(build.clone());
+    let (built, after) = crate::testkit::ended(&rig, build.operation_id).await;
+    assert_eq!(built.status, OperationStatus::Completed);
+    assert!(after <= 16, "{after} s, with both forks under way");
+    for id in [first.operation_id, second.operation_id] {
+        let (view, after) = crate::testkit::ended(&rig, id).await;
+        assert_eq!((ready(&view), after), (1, 60));
+    }
+    let sent = rig.nodes.state.lock().materialized.len();
+    assert_eq!(sent, 2, "a fork under way gets no second pass");
 }
 
 #[tokio::test(start_paused = true)]

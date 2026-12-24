@@ -105,7 +105,7 @@ node is last on every list that lacks it, for the checkpoint lies there and the 
 | The refusal | The child |
 |---|---|
 | No room, a class or format the node does not serve, a copy or a token it does not have | Spends the head of its list and takes another child ID ([contracts/identity.md](../contracts/identity.md#operations)) on the next node, or is rejected with none left |
-| `lifecycle_conflict`, `owner_unavailable`, `restoring`, an ambiguous outcome, `internal`, or no structured answer | Stays bound to its node and is asked for again there, under the same ID, after 1, 2, then 5 s: the node answers the first result |
+| `lifecycle_conflict`, `owner_unavailable`, `restoring`, an ambiguous outcome, `internal`, or no structured answer | Stays bound to its node and is asked for again there, under the same ID, after 1, 2, then 5 s: the node answers the first result. Its record says `operation_outcome_ambiguous` and, for the operator, which node and incarnation it waits for and the first cause; asking again without an answer writes nothing |
 | The request, the tenant or the attempt is refused | Is rejected |
 
 A child that was sent before, or that failed instead of being refused, is cancelled at its node before it moves, so no slot gets two sandboxes. A child with an unknown outcome ends `owner_unavailable` once its node's

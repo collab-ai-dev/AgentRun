@@ -175,8 +175,8 @@ pub enum ChildOutcome {
     Refused(InternalError),
     /// Refused for good.
     Rejected(InternalError),
-    /// No answer, or one that does not say what happened: ask the same node again.
-    Unknown,
+    /// No answer, or one that does not say what happened, by these words: ask the same node again.
+    Unknown(String),
 }
 
 /// What follows a refusal of a child.
@@ -240,7 +240,9 @@ pub fn classify(result: &CallResult<NodeMaterializeResult>) -> ChildOutcome {
     let error = match result {
         Ok(answer) => match answer.outcome {
             NodeMaterializeOutcome::Ready => return ChildOutcome::Ready,
-            NodeMaterializeOutcome::Indeterminate => return ChildOutcome::Unknown,
+            NodeMaterializeOutcome::Indeterminate => {
+                return ChildOutcome::Unknown("it cannot tell".to_owned());
+            }
             NodeMaterializeOutcome::Rejected => answer.error.clone().unwrap_or_else(|| {
                 internal_error(InternalErrorCode::CapacityUnavailable, "refused", true)
             }),
@@ -248,12 +250,14 @@ pub fn classify(result: &CallResult<NodeMaterializeResult>) -> ChildOutcome {
         // An answer that is not a structured refusal says nothing about the child.
         Err(error) => match error.body() {
             Some(body) => body.clone(),
-            None => return ChildOutcome::Unknown,
+            None => return ChildOutcome::Unknown(error.to_string()),
         },
     };
     match after_refusal(error.code) {
         AfterRefusal::NextCandidate => ChildOutcome::Refused(error),
-        AfterRefusal::SameNodeLater => ChildOutcome::Unknown,
+        AfterRefusal::SameNodeLater => {
+            ChildOutcome::Unknown(format!("{}: {}", error.code, error.message))
+        }
         AfterRefusal::EndChild => ChildOutcome::Rejected(error),
     }
 }
@@ -284,7 +288,7 @@ async fn ask<N: NodeApi>(
             NodeCancelCreateOutcome::Ready => ChildOutcome::Ready,
             NodeCancelCreateOutcome::Ended => outcome,
         },
-        Err(_) => ChildOutcome::Unknown,
+        Err(error) => ChildOutcome::Unknown(error.to_string()),
     }
 }
 
@@ -300,6 +304,7 @@ pub fn apply(child: &mut InternalOperationChild, outcome: ChildOutcome) -> bool 
                 child.nodes.remove(0);
             }
             child.state = OperationChildState::Pending;
+            child.error = None;
             child.sandbox_id = None;
             child.node_operation_id = None;
             if child.nodes.is_empty() {
@@ -307,10 +312,18 @@ pub fn apply(child: &mut InternalOperationChild, outcome: ChildOutcome) -> bool 
             }
         }
         ChildOutcome::Rejected(error) => reject(child, error),
-        ChildOutcome::Unknown => {
-            let known = child.state == OperationChildState::Indeterminate;
+        ChildOutcome::Unknown(cause) => {
+            if child.state == OperationChildState::Indeterminate {
+                return false;
+            }
             child.state = OperationChildState::Indeterminate;
-            return !known;
+            child.error = child.nodes.first().map(|node| {
+                let (id, instance) = (&node.node_id, node.instance_uid);
+                let words = format!(
+                    "node {id} (instance {instance}) did not say what became of it: {cause}"
+                );
+                untold_error(InternalErrorCode::OperationOutcomeAmbiguous, words, true)
+            });
         }
     }
     true
@@ -1162,7 +1175,7 @@ where
                             attempt = *attempts;
                             *attempts += 1;
                         }
-                        if outcome == ChildOutcome::Unknown {
+                        if matches!(outcome, ChildOutcome::Unknown(_)) {
                             let wait = ASK_AGAIN[attempt.min(ASK_AGAIN.len() - 1)];
                             held.insert(slot, Some(Instant::now() + wait));
                         } else {
