@@ -2647,6 +2647,12 @@ async fn prepare_startup_inner<D: Driver + 'static>(
         .build_images(request.hydrate.unwrap_or(true))?;
     let identity = shared.engine.identity();
     let order = crate::prepare::order_of(&request, identity.instance(), identity.node_tag())?;
+    let (current, _) = crate::facts::inventory::cpu_templates(&shared.engine, &shared.settings);
+    crate::prepare::check_class(
+        request.class.as_ref(),
+        &crate::facts::inventory::restore_format(&shared.engine),
+        &current,
+    )?;
     let tenant = order.sandbox.tenant();
     let budget = Duration::from_millis(request.workload.budget_ms);
     crate::start::ensure_policies(

@@ -20,6 +20,8 @@ use std::sync::{PoisonError, RwLock};
 
 use tokio::sync::watch;
 
+use agentrun_error::PublicCode;
+
 use crate::error::{ApiError, Peer, Result};
 use crate::template_catalog;
 use crate::transport::{PeerReply, PeerRequest, PeerTransport};
@@ -325,6 +327,23 @@ impl StoreClient {
     ) -> Result<Option<InternalOperationView>> {
         self.find(&InternalPath::new("/internal/v1/operations").segment(operation))
             .await
+    }
+
+    /// The operation that an earlier request of the same key created, where there is one: a repeat
+    /// is answered by it, whatever the cell could do now. One of another request is refused.
+    pub async fn replayed(
+        &self,
+        operation: agentrun_identity::Uuid,
+        digest: &str,
+    ) -> Result<Option<InternalOperationView>> {
+        let found = self.operation(operation).await?;
+        match &found {
+            Some(view) if view.request_digest != digest => Err(ApiError::refused(
+                PublicCode::IdempotencyConflict,
+                "the idempotency key was used with another request",
+            )),
+            _ => Ok(found),
+        }
     }
 
     /// Creates a cluster operation, or replays the one its ID names; whether it was created.

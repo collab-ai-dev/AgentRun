@@ -1,11 +1,9 @@
 use agentrun_cp_placement::engine::Reason;
 use agentrun_error::{HttpStatus, OperationKind, PublicCode};
-use agentrun_scheduling::{
-    FailureClass, NodeErrorCode, NodeKey, NodeKind, RejectionCode, Unplaced,
-};
+use agentrun_scheduling::{FailureClass, NodeErrorCode, NodeKind, RejectionCode, Unplaced};
 
 use super::*;
-use crate::testkit::{Seen, cell};
+use crate::testkit::{Seen, cell, class, facts, list, node, shape, version};
 
 fn code(why: Reason) -> (PublicCode, HttpStatus, bool) {
     let answer = refusal(&why).public_answer(OperationKind::Create);
@@ -91,90 +89,75 @@ fn the_default_network_is_native_with_an_empty_selection() {
     agentrun_api::models::NetworkInput::validate(&value).unwrap();
 }
 
-use agentrun_api::validate::Validated;
-
-fn node(
-    name: &str,
-    format: Option<(&str, u64)>,
-    templates: &[&str],
-    memory_mib: u64,
-) -> crate::nodes::NodeEntry {
-    crate::nodes::NodeEntry {
-        node_id: agentrun_identity::NodeId::parse(name).unwrap(),
-        instance: agentrun_identity::Uuid::now_v7(),
-        tag: agentrun_identity::NodeTag::parse("node0001").unwrap(),
-        control_origin: format!("https://{name}.test"),
-        data_plane_address: format!("https://{name}.data.test:443"),
-        fact_address: None,
-        peer: None,
-        restore_format: format.map(|(f, r)| (f.to_owned(), r)),
-        cpu_templates: templates.iter().map(|t| (*t).to_owned()).collect(),
-        kind: None,
-        memory_bytes: memory_mib * MIB,
-    }
-}
-
-fn class(family: &str, revision: u64, template: &str) -> internal::NodeClass {
-    internal::NodeClass {
-        restore_format: internal::RestoreFormat {
-            family: family.to_owned(),
-            revision,
-            virt: None,
-        },
-        cpu_template: template.to_owned(),
-    }
-}
-
-fn shape(adapter: u32) -> internal::GuestNetworkShape {
-    internal::GuestNetworkShape {
-        egress_mode: internal::EgressMode::Native,
-        adapter_profile_version: adapter,
-    }
-}
-
-/// A version with one startup checkpoint per `(class, network, built_at, ready)`.
-fn version(startups: &[(internal::NodeClass, u32, i64, bool)]) -> internal::StoreTemplateRecord {
-    let mut record = internal::StoreTemplateRecord {
-        owner: "t0a1b2c3".to_owned(),
-        name: "python".to_owned(),
-        version: 3,
-        ..internal::StoreTemplateRecord::default()
+#[test]
+fn a_template_of_one_shape_boots_at_it_and_at_no_other() {
+    let settings = crate::testkit::create_settings();
+    let mut record = version(&[]);
+    let shape = |record: &internal::StoreTemplateRecord, vcpus, mem_mib| {
+        settings.boot_shape(Some(record), vcpus, mem_mib)
     };
-    for (i, (class, adapter, built_at, ready)) in startups.iter().enumerate() {
-        let artifact_id = format!("art1-t0a1b2c3-0190000{i}-0000-8000-8000-000000000000");
-        record.startups.push(internal::TemplateStartup {
-            artifact_id: artifact_id.clone(),
-            vcpus: 2,
-            mem_mib: 1024,
-            network: shape(*adapter),
-            class: class.clone(),
-            built_at: *built_at,
-            ..internal::TemplateStartup::default()
-        });
-        record
-            .startup_artifacts
-            .push(internal::InternalArtifactRecord {
-                artifact_id,
-                tenant_id: "t0a1b2c3".to_owned(),
-                kind: internal::ArtifactKind::Snapshot,
-                state: if *ready {
-                    internal::ArtifactState::Ready
-                } else {
-                    internal::ArtifactState::Staging
-                },
-                manifest_digest: Some(format!("sha256:{}", "a".repeat(64))),
-                compatibility_fingerprint: Some("fp".to_owned()),
-                cpu_template: Some(class.cpu_template.clone()),
-                restore_format: Some(class.restore_format.clone()),
-                agent_wire: Some("1.0".to_owned()),
-                boot_fingerprint: Some("boot".to_owned()),
-                ready_revision: Some(1),
-                durable_locations: vec!["s3://bucket/x".to_owned()],
-                ..internal::InternalArtifactRecord::default()
-            });
+    let defaults = (settings.default_vcpus, settings.default_mem_mib);
+    assert_eq!(settings.boot_shape(None, None, None).unwrap(), defaults);
+    assert_eq!(
+        shape(&record, None, Some(2_048)).unwrap(),
+        (defaults.0, 2_048)
+    );
+    assert!(shape(&record, Some(0), None).is_err());
+
+    let mut firmware = internal::TemplateFirmwareBoot {
+        vm_shape: Some(internal::TemplateVmShape::new(4, 8_192)),
+        ..internal::TemplateFirmwareBoot::default()
+    };
+    let runtime = |boot: &internal::TemplateFirmwareBoot| {
+        Some(internal::TemplateRuntime {
+            boot: internal::TemplateRuntimeBoot::TemplateFirmwareBoot(boot.clone()),
+            ..internal::TemplateRuntime::default()
+        })
+    };
+    record.runtime = runtime(&firmware);
+    // A create that names none gets it, not the defaults of the cell.
+    assert_eq!(shape(&record, None, None).unwrap(), (4, 8_192));
+    assert_eq!(shape(&record, Some(4), Some(8_192)).unwrap(), (4, 8_192));
+    for (vcpus, mem_mib) in [(Some(2), None), (None, Some(4_096)), (Some(4), Some(1))] {
+        let refused = shape(&record, vcpus, mem_mib).unwrap_err();
+        assert_eq!(
+            refused.public_code(OperationKind::Create),
+            PublicCode::UnsupportedCombination
+        );
+        assert!(refused.to_string().contains("4 vCPUs and 8192 MiB"));
     }
-    record
+    firmware.vm_shape = None;
+    record.runtime = runtime(&firmware);
+    assert_eq!(shape(&record, None, None).unwrap(), defaults);
 }
+
+#[test]
+fn replicas_that_mean_the_same_by_a_bare_create_have_one_fingerprint() {
+    let own = crate::testkit::create_settings();
+    assert_eq!(own.fingerprint(), own.clone().fingerprint());
+    assert!((0..1 << 48).contains(&own.fingerprint()));
+    // How long a replica waits is its own affair.
+    let mut patient = own.clone();
+    patient.wait_ceiling_secs = 600;
+    assert_eq!(patient.fingerprint(), own.fingerprint());
+    let changes: [fn(&mut CreateSettings); 4] = [
+        |settings| settings.default_mem_mib = 1_024,
+        |settings| settings.default_ttl_secs = 600,
+        |settings| settings.default_network.adapter_profile_version = 2,
+        |settings| {
+            if let Some(class) = settings.classes.values_mut().next() {
+                class.disk_mib_per_sec = Some(20);
+            }
+        },
+    ];
+    for change in changes {
+        let mut other = own.clone();
+        change(&mut other);
+        assert_ne!(other.fingerprint(), own.fingerprint());
+    }
+}
+
+use agentrun_api::validate::Validated;
 
 /// `count` nodes alike.
 fn alike<T: Clone>(count: usize, node: T) -> Vec<T> {
@@ -328,29 +311,57 @@ fn a_version_whose_checkpoint_is_its_source_s_carries_its_memory() {
     assert!(carries_source_memory(&record));
 }
 
+/// A build of 1 vCPU and `mem_mib` of `record`, on a node of `class` where one is named.
+fn build(record: &internal::StoreTemplateRecord, mem_mib: u64, class: Option<Class>) -> BuildAsk {
+    let room = Room {
+        vcpus: 1,
+        mem_mib,
+        disk_mib: 1,
+    };
+    let allowed = Allowed {
+        virt: VirtRequirement::Any,
+        remote_memory: &[],
+        rootfs: &[],
+    };
+    BuildAsk {
+        room: room.request().unwrap(),
+        constraints: boot_needs(record).unwrap().constraints(allowed).unwrap(),
+        class,
+    }
+}
+
+type Picked = std::result::Result<String, PublicCode>;
+
+/// The node that builds, else the code of the refusal.
+fn picked(
+    record: &internal::StoreTemplateRecord,
+    nodes: &[&crate::nodes::NodeEntry],
+    facts: &NodeList,
+    asked: &BuildAsk,
+) -> Picked {
+    match pick_build_node(record, nodes, facts, asked) {
+        Ok((node, class)) => {
+            assert_eq!(Some(class), Class::of(node));
+            Ok(node.node_id.to_string())
+        }
+        Err(refused) => Err(refused.public_answer(OperationKind::Other).code),
+    }
+}
+
 #[test]
-fn a_startup_build_runs_on_the_node_with_the_most_memory_of_a_class_the_version_may_take() {
+fn with_no_facts_a_startup_build_runs_on_the_node_with_the_most_memory_of_a_class_it_may_take() {
+    let none = NodeList::default();
     let record = version(&[(class("fc", 1, "t1"), 1, 1, true)]);
     let small = node("nodea", Some(("fc", 1)), &["t1"], 2048);
     let large = node("nodeb", Some(("fc", 1)), &["t2"], 8192);
     let classless = node("nodec", None, &["t1"], 65536);
-    let picked = pick_build_node(
-        &record,
-        &[&small, &large, &classless],
-        &NodeList::default(),
-        1024 * MIB,
-    )
-    .unwrap();
-    assert_eq!(picked.node_id, large.node_id);
-    let picked =
-        pick_build_node(&record, &[&small, &large], &NodeList::default(), 4096 * MIB).unwrap();
-    assert_eq!(picked.node_id, large.node_id);
-    let refused =
-        pick_build_node(&record, &[&small], &NodeList::default(), 4096 * MIB).unwrap_err();
-    assert_eq!(
-        refused.public_answer(OperationKind::Other).code,
-        PublicCode::CapacityUnavailable
-    );
+    let of = |nodes: &[&crate::nodes::NodeEntry], mem_mib| {
+        picked(&record, nodes, &none, &build(&record, mem_mib, None))
+    };
+    assert_eq!(of(&[&small, &large, &classless], 1024), Ok("nodeb".into()));
+    assert_eq!(of(&[&small, &large], 4096), Ok("nodeb".into()));
+    assert_eq!(of(&[&small], 4096), Err(PublicCode::CapacityUnavailable));
+    assert_eq!(of(&[&classless], 1), Err(PublicCode::CapacityUnavailable));
 
     // A version of eight classes builds only on a node of one of them.
     let full: Vec<_> = (0..STARTUP_CLASSES_MAX)
@@ -358,59 +369,17 @@ fn a_startup_build_runs_on_the_node_with_the_most_memory_of_a_class_the_version_
         .collect();
     let record = version(&full);
     let ninth = node("noded", Some(("fc", 1)), &["t9"], 8192);
-    let picked = pick_build_node(&record, &[&small, &ninth], &NodeList::default(), MIB).unwrap();
-    assert_eq!(
-        picked.node_id, small.node_id,
-        "t1 is held, t9 would be a ninth"
-    );
-    let refused = pick_build_node(&record, &[&ninth], &NodeList::default(), MIB).unwrap_err();
-    assert_eq!(
-        refused.public_answer(OperationKind::Other).code,
-        PublicCode::InvalidRequest
-    );
-}
-
-/// The list the placement step keeps of these.
-fn list<const N: usize>(facts: [Arc<agentrun_scheduling::NodeSnapshot>; N]) -> NodeList {
-    facts.into_iter().collect()
-}
-
-/// The placement step's facts of `node`: placeable, reading `origins`, with `free_mib` free,
-/// holding the template of `held` with `flags`.
-fn facts(
-    node: &crate::nodes::NodeEntry,
-    origins: &[&str],
-    free_mib: u64,
-    held: Option<(&str, agentrun_scheduling::HoldingFlags)>,
-) -> Arc<agentrun_scheduling::NodeSnapshot> {
-    use agentrun_scheduling::{Holding, NodeSnapshot, NodeTraits};
-    let traits = NodeTraits {
-        cpu_templates: node.cpu_templates.clone(),
-        origins: origins.iter().map(|o| (*o).to_owned()).collect(),
-        ..NodeTraits::default()
-    };
-    let held = held.map(|(key, flags)| (Arc::from(key), Holding { flags, hash: 0 }));
-    Arc::new(NodeSnapshot {
-        holdings: Some(held.into_iter().collect()),
-        ..NodeSnapshot::open(
-            NodeKey::new(
-                node.node_id.clone(),
-                agentrun_identity::InstanceId::from_uuid(node.instance),
-            ),
-            agentrun_identity::NodeTag::from_value(1).unwrap(),
-            Arc::new(traits),
-            ResourceVector::of(&[(MEMORY, free_mib * MIB)]).unwrap(),
-        )
-    })
+    let asked = build(&record, 1, None);
+    let pick = |nodes: &[&crate::nodes::NodeEntry]| picked(&record, nodes, &none, &asked);
+    assert_eq!(pick(&[&small, &ninth]), Ok("nodea".into()), "t1 is held");
+    assert_eq!(pick(&[&ninth]), Err(PublicCode::InvalidRequest));
 }
 
 #[test]
 fn a_startup_build_runs_nearest_the_template_s_bytes_then_on_the_most_free_memory() {
     use agentrun_scheduling::HoldingFlags;
 
-    let mut record = version(&[(class("fc", 1, "t1"), 1, 1, true)]);
-    record.artifact_id = "art1-t0a1b2c3-01900000-0000-8000-8000-0000000000aa".to_owned();
-    record.origin = "s3-main".to_owned();
+    let record = version(&[(class("fc", 1, "t1"), 1, 1, true)]);
     let key = record.artifact_id.clone();
     let realized = HoldingFlags {
         realized: true,
@@ -420,7 +389,8 @@ fn a_startup_build_runs_nearest_the_template_s_bytes_then_on_the_most_free_memor
     let a = node("nodea", Some(("fc", 1)), &["t1"], 65536);
     let b = node("nodeb", Some(("fc", 1)), &["t1"], 4096);
     let c = node("nodec", Some(("fc", 1)), &["t1"], 4096);
-    let nodes = [&a, &b, &c];
+    let asked = build(&record, 1024, None);
+    let pick = |view: &NodeList| picked(&record, &[&a, &b, &c], view, &asked);
 
     // The node that holds the template realized, though another has more free memory.
     let view = list([
@@ -428,8 +398,7 @@ fn a_startup_build_runs_nearest_the_template_s_bytes_then_on_the_most_free_memor
         facts(&b, &["s3-main"], 2048, Some((&key, realized))),
         facts(&c, &["s3-main"], 4096, Some((&key, registered))),
     ]);
-    let picked = pick_build_node(&record, &nodes, &view, 1024 * MIB).unwrap();
-    assert_eq!(picked.node_id, b.node_id);
+    assert_eq!(pick(&view), Ok("nodeb".into()));
 
     // At one distance, the most free memory; the table's sold memory counts for nothing.
     let view = list([
@@ -437,8 +406,7 @@ fn a_startup_build_runs_nearest_the_template_s_bytes_then_on_the_most_free_memor
         facts(&b, &["s3-main"], 3072, Some((&key, registered))),
         facts(&c, &["s3-main"], 1024, None),
     ]);
-    let picked = pick_build_node(&record, &nodes, &view, 1024 * MIB).unwrap();
-    assert_eq!(picked.node_id, b.node_id);
+    assert_eq!(pick(&view), Ok("nodeb".into()));
 
     // A node with too little free memory, one that does not read the origin, one that is not
     // placeable, and one the view does not show are not taken.
@@ -449,23 +417,69 @@ fn a_startup_build_runs_nearest_the_template_s_bytes_then_on_the_most_free_memor
         facts(&b, &["s3-other"], 8192, Some((&key, realized))),
         facts(&c, &["s3-main"], 512, Some((&key, realized))),
     ]);
-    let refused = pick_build_node(&record, &nodes, &view, 1024 * MIB).unwrap_err();
-    assert_eq!(
-        refused.public_answer(OperationKind::Other).code,
-        PublicCode::CapacityUnavailable
-    );
+    assert_eq!(pick(&view), Err(PublicCode::CapacityUnavailable));
     let view = list([facts(&c, &["s3-main"], 2048, None)]);
-    let picked = pick_build_node(&record, &[&a, &c], &view, 1024 * MIB).unwrap();
-    assert_eq!(
-        picked.node_id, c.node_id,
-        "a node the view lacks is not taken"
-    );
+    assert_eq!(pick(&view), Ok("nodec".into()));
 
     // Another incarnation of a node is not the node of the table.
     let mut old = a.clone();
     old.instance = agentrun_identity::Uuid::now_v7();
     let view = list([facts(&old, &["s3-main"], 8192, Some((&key, realized)))]);
-    assert!(pick_build_node(&record, &[&a], &view, 1024 * MIB).is_err());
+    assert_eq!(pick(&view), Err(PublicCode::CapacityUnavailable));
+}
+
+#[test]
+fn a_build_goes_to_the_class_it_names_and_to_no_node_that_cannot_boot_the_version() {
+    let record = version(&[]);
+    let a = node("nodea", Some(("fc", 1)), &["t1"], 1);
+    let b = node("nodeb", Some(("fc", 1)), &["t2", "t1"], 1);
+    let entries = [&a, &b];
+    let view = list([
+        facts(&a, &["s3-main"], 200 << 10, None),
+        facts(&b, &["s3-main"], 20 << 10, None),
+    ]);
+    let named = |revision, template: &str| {
+        let class = Class::built_for(&class("fc", revision, template));
+        picked(&record, &entries, &view, &build(&record, 1024, Some(class)))
+    };
+    // The class goes before free memory, and is the one a node saves as now: `nodeb` could run a
+    // guest of t1 and builds for t2.
+    assert_eq!(named(1, "t2"), Ok("nodeb".into()));
+    assert_eq!(named(1, "t1"), Ok("nodea".into()));
+    assert_eq!(named(2, "t2"), Err(PublicCode::LifecycleConflict));
+
+    // A node of another VMM has more room, and does not boot the version.
+    let another = |facts: &agentrun_scheduling::NodeSnapshot| {
+        let mut traits = (*facts.traits).clone();
+        traits.capabilities = vec!["backend.cloud-hypervisor".to_owned()];
+        Arc::new(agentrun_scheduling::NodeSnapshot {
+            traits: Arc::new(traits),
+            ..facts.clone()
+        })
+    };
+    let asked = build(&record, 1024, None);
+    let large = another(&facts(&a, &["s3-main"], 200 << 10, None));
+    let mixed = list([Arc::clone(&large), facts(&b, &["s3-main"], 20 << 10, None)]);
+    assert_eq!(
+        picked(&record, &entries, &mixed, &asked),
+        Ok("nodeb".into())
+    );
+    let refused = pick_build_node(&record, &[&a], &list([large]), &asked).unwrap_err();
+    assert_eq!(
+        refused.public_answer(OperationKind::Other).code,
+        PublicCode::LifecycleConflict,
+        "it does not pass by waiting"
+    );
+    assert!(
+        refused.to_string().contains("backend.firecracker"),
+        "{refused}"
+    );
+
+    // Room is every resource the build takes.
+    let mut busy = (*facts(&b, &["s3-main"], 20 << 10, None)).clone();
+    busy.free = ResourceVector::of(&[(MEMORY, 20 << 30), (VCPU, 500)]).unwrap();
+    let refused = picked(&record, &[&b], &list([Arc::new(busy)]), &asked);
+    assert_eq!(refused, Err(PublicCode::CapacityUnavailable));
 }
 
 fn catalog(states: &[(&str, &str, internal::StoreToolkitState)]) -> Toolkits {

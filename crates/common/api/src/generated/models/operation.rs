@@ -19,6 +19,8 @@ pub struct Operation {
     /// The operation's result once it succeeded.
     #[serde(rename = "result", deserialize_with = "Option::deserialize")]
     pub result: Option<serde_json::Value>,
+    #[serde(rename = "fork", skip_serializing_if = "Option::is_none")]
+    pub fork: Option<models::ForkProgress>,
     #[serde(rename = "error", deserialize_with = "Option::deserialize")]
     pub error: Option<models::ErrorBody>,
     #[serde(rename = "created_at_ms")]
@@ -47,6 +49,7 @@ impl Operation {
             revision,
             resource,
             result,
+            fork: None,
             error,
             created_at_ms,
             updated_at_ms,

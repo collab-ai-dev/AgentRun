@@ -14,8 +14,14 @@ pub mod validate;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::error::{Result, invalid};
+use crate::error::{Result, UnknownFieldSnafu, invalid};
 use validate::Validated;
+
+/// The rule a field breaks that its model does not have.
+const UNKNOWN_FIELD: &str = "unknown field";
+
+/// The most characters of a field's path a refusal repeats.
+const FIELD_ECHO_MAX: usize = 64;
 
 /// Decodes a request body: the JSON parses, the value satisfies the model's schema (every bound, count,
 /// closed value and unknown field), and the model decodes. Every refusal names what broke.
@@ -31,6 +37,11 @@ pub fn decode<T: Validated + DeserializeOwned>(bytes: &[u8]) -> Result<T> {
         }
     };
     if let Err(violation) = T::validate(&value) {
+        if violation.rule == UNKNOWN_FIELD {
+            let path = violation.at.strip_prefix("$.").unwrap_or(&violation.at);
+            let field: String = path.chars().take(FIELD_ECHO_MAX).collect();
+            return UnknownFieldSnafu { field }.fail();
+        }
         return invalid(format!(
             "the body breaks the {} schema: {violation}",
             T::NAME

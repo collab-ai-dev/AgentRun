@@ -90,6 +90,10 @@ async fn refusals_keep_their_code_and_wait() {
     );
     scripted.answer(STORE, "GET", path, 500, json!("not an error body"));
     assert!(store.anchor(&id).await.unwrap_err().is_unreachable());
+    // Another's 404, as of a proxy in front of the store, is no word of the sandbox: one that lives
+    // must not be called absent.
+    scripted.answer(STORE, "GET", path, 404, json!("404 page not found"));
+    assert!(store.anchor(&id).await.unwrap_err().is_unreachable());
     scripted.answer(STORE, "GET", path, 200, json!({"state": "nonsense"}));
     assert!(store.anchor(&id).await.unwrap_err().is_unreachable());
 }

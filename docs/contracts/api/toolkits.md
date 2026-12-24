@@ -21,8 +21,8 @@ to send the build again, until the operation ends. The source is read over TLS f
 
 | Source | Host | Refused with `400` |
 |---|---|---|
-| `https://host[:port]/path?query` | `host` | A user in the address; an `endpoint` beside it |
-| `s3://bucket/key` or, for the format `directory`, `s3://bucket/prefix/` | The host of `endpoint`, an `https://` URL | No endpoint; an endpoint with a user, a path or a query |
+| `https://host[:port]/path?query` | `host` | A user in the address; an `endpoint` beside it; half a key |
+| `s3://bucket/key` or, for the format `directory`, `s3://bucket/prefix/` | The host of `endpoint`, an `https://` URL | No endpoint; an endpoint with a user, a path or a query; half a key |
 | Anything else, `http://` too | | Always |
 
 The name of a bucket is no host, so it is never put on the list. A tenant holds at most 5 toolkits; an image is at most 20 MiB.

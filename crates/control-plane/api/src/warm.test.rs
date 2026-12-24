@@ -476,7 +476,6 @@ mod lost {
 mod restore {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -489,7 +488,7 @@ mod restore {
     use agentrun_cp_placement::takes::{Reservation, StockCount, TakeAnswer, TakeBoard};
     use agentrun_cp_placement::view::Pulse;
     use agentrun_domain::{
-        GuestNetworkShape, ReturnMargin, SandboxClass, SandboxLimits, TokenRate, WarmKey, WarmScope,
+        GuestNetworkShape, SandboxClass, SandboxLimits, TokenRate, WarmKey, WarmScope,
     };
     use agentrun_error::{OperationKind, PublicCode};
     use agentrun_identity::{
@@ -508,8 +507,7 @@ mod restore {
     use crate::auth::{Auth, Tables};
     use crate::catalog::Catalog;
     use crate::clock::ManualClock;
-    use crate::config::ClassLimits;
-    use crate::create::{CreateBoundary, CreateSettings, default_network};
+    use crate::create::{CreateBoundary, default_network};
     use crate::derived::{AnyBackend, Derived};
     use crate::nodes::{NodeAdmissions, NodeClient, NodeTable};
     use crate::owner::OwnerResolution;
@@ -791,25 +789,7 @@ mod restore {
         );
         let catalog = Arc::new(Catalog::new(store, Arc::new(clock.clone())));
         let placer = Arc::new(Recorder::default());
-        let settings = CreateSettings {
-            wait_ceiling_secs: 30,
-            margin: ReturnMargin::new(1_000, 3_000).unwrap(),
-            default_vcpus: 1,
-            default_mem_mib: 512,
-            default_disk_mib: 1_024,
-            default_ttl_secs: 300,
-            resizable_vcpus_max: 8,
-            classes: BTreeMap::from([(
-                "latency_sensitive".to_owned(),
-                ClassLimits {
-                    disk_mib_per_sec: Some(10),
-                    burst_secs: 30,
-                    ..ClassLimits::default()
-                },
-            )]),
-            clock_skew_allowance: Duration::from_secs(1),
-            default_network: default_network(),
-        };
+        let settings = crate::testkit::create_settings();
         let policies = Arc::new(PolicyHolder::new());
         let mut held = snapshot(1, vec![policy(TENANT, 1, false)]);
         held.warm_profiles = profiles;
@@ -1358,7 +1338,9 @@ mod restore {
                 .create(&fixture.caller, create(request))
                 .await;
             let placed = fixture.placer.placed.lock().pop().unwrap();
-            assert_eq!(placed.constraints.required_capabilities, needs);
+            let asked = &placed.constraints.required_capabilities;
+            assert_eq!(asked[0], "backend.firecracker", "the version's own backend");
+            assert_eq!(asked[1..], needs);
             // The node keeps them with the sandbox: its restores ask the same.
             let workload: internal::NodeWorkload =
                 serde_json::from_slice(&placed.workload).unwrap();

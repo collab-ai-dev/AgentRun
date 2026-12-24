@@ -13,7 +13,7 @@
 //!
 //! An ordinary create writes nothing to the control store.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,14 +27,16 @@ use agentrun_error::{Condition, PublicCode};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_scheduling::{
-    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, ResourceMeaning, ResourceVector, SANDBOX,
-    TemplateDistance, UnixMs, Unplaced, VCPU, VirtRequirement, standard_catalog,
+    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, PlacementConstraints, ResourceMeaning,
+    ResourceVector, SANDBOX, TemplateDistance, UnixMs, Unmet, Unplaced, VCPU, VirtRequirement,
+    standard_catalog, unmet_trait,
 };
 use agentrun_telemetry::current_request_id;
 
 use crate::answer::same_shape;
 use crate::auth::Auth;
 use crate::catalog::Catalog;
+use crate::census::{Census, Class};
 use crate::clock::Clock;
 use crate::config::{ClassLimits, ClassRate, class_rank};
 use crate::convert;
@@ -48,7 +50,7 @@ use crate::policy::TenantCaller;
 use crate::profiles::SourceText;
 use crate::quota::{Charged, QuotaGate};
 use crate::slots;
-use crate::targets::{self, Allowed, Memory, Needs};
+use crate::targets::{self, Allowed, Memory, Needs, Room};
 use crate::tickets::TicketIssue;
 use crate::times::{CreateStep, CreateTimes, WarmTake};
 use crate::toolkits::Toolkits;
@@ -321,6 +323,69 @@ pub struct CreateSettings {
     /// How far a node's clock may be from this replica's: how long past its budget a create may
     /// still start at a node.
     pub clock_skew_allowance: Duration,
+}
+
+/// The one shape a guest of the version `record` boots at, where its firmware fits no other.
+fn only_shape(record: &internal::StoreTemplateRecord) -> Option<&internal::TemplateVmShape> {
+    match &record.runtime.as_ref()?.boot {
+        internal::TemplateRuntimeBoot::TemplateFirmwareBoot(boot) => boot.vm_shape.as_ref(),
+        internal::TemplateRuntimeBoot::TemplateKernelBoot(_) => None,
+    }
+}
+
+impl CreateSettings {
+    /// The vCPUs and the memory of a boot that names `vcpus` and `mem_mib`: the defaults where it
+    /// names none, and for a version that boots at one shape that shape, with a refusal of any
+    /// other. The node refuses it too, after the create was charged and placed.
+    pub fn boot_shape(
+        &self,
+        record: Option<&internal::StoreTemplateRecord>,
+        vcpus: Option<u32>,
+        mem_mib: Option<u64>,
+    ) -> Result<(u32, u64)> {
+        let shape = match record.and_then(only_shape) {
+            None => (
+                vcpus.unwrap_or(self.default_vcpus),
+                mem_mib.unwrap_or(self.default_mem_mib),
+            ),
+            Some(only) => {
+                if vcpus.is_some_and(|vcpus| vcpus != only.vcpus)
+                    || mem_mib.is_some_and(|mem_mib| mem_mib != only.memory_mib)
+                {
+                    return Err(unsupported(format!(
+                        "the template boots at one shape, {} vCPUs and {} MiB",
+                        only.vcpus, only.memory_mib
+                    )));
+                }
+                (only.vcpus, only.memory_mib)
+            }
+        };
+        match shape {
+            (0, _) | (_, 0) => Err(invalid("a sandbox has at least one vCPU and 1 MiB")),
+            shape => Ok(shape),
+        }
+    }
+
+    /// A number that is the same exactly where a create that names nothing means the same: 48 bits
+    /// of a digest over the defaults and the classes, so that a gauge holds it exactly. The
+    /// replicas of a cell are compared by it.
+    pub fn fingerprint(&self) -> i64 {
+        use sha2::Digest;
+        let said = serde_json::json!({
+            "vcpus": self.default_vcpus,
+            "mem_mib": self.default_mem_mib,
+            "disk_mib": self.default_disk_mib,
+            "ttl_secs": self.default_ttl_secs,
+            "resizable_vcpus_max": self.resizable_vcpus_max,
+            "network": self.default_network,
+            "classes": self.classes,
+        });
+        let digest = sha2::Sha256::digest(said.to_string().as_bytes());
+        digest
+            .iter()
+            .take(6)
+            .fold(0, |number, byte| number << 8 | i64::from(*byte))
+    }
 }
 
 /// The rate of a resized sandbox, part by part, from what it has `now` and what its class gives
@@ -692,6 +757,28 @@ impl CreateBoundary {
     /// The placement step.
     pub fn placer(&self) -> &Arc<dyn Placer> {
         &self.placer
+    }
+
+    /// The nodes that take creates of a tenant of `policy` now, by what they can run; none where
+    /// this replica hears no node.
+    pub fn census(&self, policy: &internal::TenantPolicy) -> Option<Census> {
+        let virt = crate::policy::virt_of(policy);
+        Census::of(
+            self.nodes.view().nodes().map(|node| &**node),
+            &self.placer.node_facts(),
+            virt,
+        )
+    }
+
+    /// Counts the prepared templates that some node class of the cell restores no checkpoint of:
+    /// what new hardware or a new VMM left behind. None where this replica hears no node.
+    pub fn uncovered_templates(&self) -> Option<usize> {
+        let census = Census::of(
+            self.nodes.view().nodes().map(|node| &**node),
+            &self.placer.node_facts(),
+            VirtRequirement::Any,
+        )?;
+        Some(census.uncovered(&self.catalog.names().prepared()))
     }
 
     /// Creates a sandbox for `caller` and answers its record once the guest is ready.
@@ -1320,10 +1407,24 @@ impl CreateBoundary {
         let policy = &caller.policy;
         let pin =
             TemplatePin::parse(&boot.template).map_err(|e| invalid(format!("template: {e}")))?;
-        let vcpus = boot.vcpus.unwrap_or(self.settings.default_vcpus);
-        let mem_mib = boot.mem_mib.unwrap_or(self.settings.default_mem_mib);
-        if vcpus == 0 || mem_mib == 0 {
-            return Err(invalid("a sandbox has at least one vCPU and 1 MiB"));
+        let record = match &pin {
+            TemplatePin::Local(_) => None,
+            registered => {
+                let pin = registered
+                    .clone()
+                    .registered()
+                    .map_err(|e| invalid(format!("template: {e}")))?;
+                Some(self.catalog.template(caller.tenant, &pin).await?)
+            }
+        };
+        let (vcpus, mem_mib) =
+            (self.settings).boot_shape(record.as_deref(), boot.vcpus, boot.mem_mib)?;
+        if record.as_deref().and_then(only_shape).is_some()
+            && (boot.vcpus_resize.is_some() || boot.mem_resize.is_some())
+        {
+            return Err(unsupported(
+                "the template boots at one shape: no sandbox of it is resized",
+            ));
         }
         let vcpus_max = match &boot.vcpus_resize {
             Some(resize) => {
@@ -1386,24 +1487,15 @@ impl CreateBoundary {
                 template: None,
             }),
             registered => {
-                let pin = registered
-                    .registered()
-                    .map_err(|e| invalid(format!("template: {e}")))?;
-                let record = self.catalog.template(caller.tenant, &pin).await?;
+                let Some(record) = record else {
+                    return Err(invalid(format!("template: {registered} is no version")));
+                };
                 if carries_source_memory(&record) {
                     return Err(unsupported(
                         "a version whose checkpoint carries its source's memory does not boot",
                     ));
                 }
-                let needs = Needs {
-                    template: Some(artifact_of(&record)?),
-                    origin: targets::one_origin(None, Some(&record))?,
-                    agent_wire_major: record
-                        .tools
-                        .as_ref()
-                        .and_then(|tools| targets::wire_major(&tools.image.agent_wire)),
-                    ..Needs::default()
-                };
+                let needs = boot_needs(&record)?;
                 Ok(Start {
                     start: internal::NodeStart::NodeBootRegistered(internal::NodeBootRegistered {
                         kind: internal::node_boot_registered::Kind::BootRegistered,
@@ -1459,11 +1551,8 @@ impl CreateBoundary {
                 "a version whose checkpoint carries its source's memory takes no other",
             ));
         }
-        let vcpus = request.vcpus.unwrap_or(self.settings.default_vcpus);
-        let mem_mib = request.mem_mib.unwrap_or(self.settings.default_mem_mib);
-        if vcpus == 0 || mem_mib == 0 {
-            return Err(invalid("a build has at least one vCPU and 1 MiB"));
-        }
+        let (vcpus, mem_mib) =
+            (self.settings).boot_shape(Some(&record), request.vcpus, request.mem_mib)?;
         check_plan(policy, vcpus, mem_mib)?;
         let class = self.class(policy, request.class)?;
         let limits = self.limits(&class, vcpus, None)?;
@@ -1474,11 +1563,31 @@ impl CreateBoundary {
             Duration::from_secs(self.settings.wait_ceiling_secs),
             record.start.as_ref(),
         );
+        let resources = internal::ResourceRequest {
+            vcpus,
+            mem_mib,
+            disk_mib: record.virtual_size.div_ceil(MIB).max(1),
+        };
+        let virt = crate::policy::virt_of(policy);
+        let allowed = Allowed {
+            virt,
+            remote_memory: &[],
+            rootfs: &policy.rootfs,
+        };
+        let mut needs = boot_needs(&record)?;
+        needs.network = targets::named(&network.input.required_capabilities);
+        let asked = BuildAsk {
+            room: Room::of(&resources)
+                .request()
+                .map_err(|error| invalid(format!("the build: {error}")))?,
+            constraints: needs.constraints(allowed)?,
+            class: request.node_class.as_ref().map(Class::asked),
+        };
         let view = self.nodes.view();
         let facts = self.placer.node_facts();
-        let virt = crate::policy::virt_of(policy);
-        let nodes = crate::targets::of_kind(view.nodes().map(|node| &**node), &facts, virt)?;
-        let node = pick_build_node(&record, &nodes, &facts, mem_mib.saturating_mul(MIB))?.clone();
+        let nodes = targets::of_kind(view.nodes().map(|node| &**node), &facts, virt)?;
+        let (node, node_class) = pick_build_node(&record, &nodes, &facts, &asked)?;
+        let node = node.clone();
         let tenant = caller.tenant;
         let operation = OperationId::from_uuid(mutation.operation_id);
         let sandbox = SandboxId::create_attempt(
@@ -1525,13 +1634,11 @@ impl CreateBoundary {
                 mutation,
                 sandbox_id: sandbox.to_string(),
                 workload,
-                resources: internal::ResourceRequest {
-                    vcpus,
-                    mem_mib,
-                    disk_mib: record.virtual_size.div_ceil(MIB).max(1),
-                },
+                resources,
                 artifact_id: artifact.to_string(),
-                class: None,
+                // The node builds only where it is still of this class: one that started again
+                // under another VMM or CPU template since then refuses.
+                class: Some(node_class.internal()),
                 memory_compression: request
                     .memory_compression
                     .map(|c| same_shape("memory compression", &c))
@@ -1976,120 +2083,167 @@ pub struct StartupBuild {
     pub request: internal::NodeTemplatePrepareRequest,
 }
 
-/// The node class a node's checkpoints are of: its restore format and its current CPU template.
-fn class_of(node: &crate::nodes::NodeEntry) -> Option<(&str, u64, &str)> {
-    let (family, revision) = node.restore_format.as_ref()?;
-    Some((family, *revision, node.cpu_templates.first()?))
+/// What a boot of `record` asks of its node beside room.
+fn boot_needs(record: &internal::StoreTemplateRecord) -> Result<Needs> {
+    Ok(Needs {
+        template: Some(artifact_of(record)?),
+        origin: targets::one_origin(None, Some(record))?,
+        agent_wire_major: record
+            .tools
+            .as_ref()
+            .and_then(|tools| targets::wire_major(&tools.image.agent_wire)),
+        backend: Some(record.backend),
+        ..Needs::default()
+    })
 }
 
-/// The node of `nodes` a startup build of `record` runs on: one of a class the version may take
-/// (one it holds, where it already holds [`STARTUP_CLASSES_MAX`]). Where the placement step
-/// reads facts, one live placeable node that reads the version's origin and has `memory_bytes`
-/// free: nearest the template's bytes (its holding of the registered template), then the most
-/// free memory. Where it reads none, the node that sells the most memory among those that sell
-/// `memory_bytes`.
+/// What a startup build asks of its node.
+#[derive(Clone, Debug)]
+pub struct BuildAsk {
+    /// The room its sandbox takes.
+    pub room: ResourceVector,
+    /// What a create that boots the version asks.
+    pub constraints: PlacementConstraints,
+    /// The class of node the request names; any where it names none.
+    pub class: Option<Class>,
+}
+
+/// The node of `nodes` that a startup build of `record` runs on, with its class: the class asked
+/// for, else any the version may take (one it holds, where it already holds
+/// [`STARTUP_CLASSES_MAX`]). Where the placement step reads facts, one that takes creates, would
+/// take a create that boots the version, and has the room now: nearest the template's bytes (its
+/// holding of the registered template), then the most free memory. Where it reads none, the node
+/// that sells the most memory among those that sell what the build takes.
 pub fn pick_build_node<'a>(
     record: &internal::StoreTemplateRecord,
     nodes: &[&'a crate::nodes::NodeEntry],
     facts: &NodeList,
-    memory_bytes: u64,
-) -> Result<&'a crate::nodes::NodeEntry> {
-    let mut distinct: Vec<(&str, u64, &str)> = record
+    asked: &BuildAsk,
+) -> Result<(&'a crate::nodes::NodeEntry, Class)> {
+    let held: Vec<Class> = record
         .startups
         .iter()
-        .map(|s| {
-            (
-                s.class.restore_format.family.as_str(),
-                s.class.restore_format.revision,
-                s.class.cpu_template.as_str(),
-            )
-        })
+        .map(|startup| Class::built_for(&startup.class))
         .collect();
-    distinct.sort_unstable();
-    distinct.dedup();
-    let full = distinct.len() >= STARTUP_CLASSES_MAX;
-    let classed: Vec<&'a crate::nodes::NodeEntry> = nodes
+    let distinct: BTreeSet<_> = held
         .iter()
-        .copied()
-        .filter(|node| class_of(node).is_some_and(|c| !full || distinct.contains(&c)))
+        .map(|class| (&class.family, class.revision, &class.cpu_template))
         .collect();
-    if classed.is_empty() {
-        return Err(if full {
-            invalid(format!(
-                "a version holds startup checkpoints of at most {STARTUP_CLASSES_MAX} node classes, and no node of this cell is of one of them"
-            ))
-        } else {
-            ApiError::refused(
-                PublicCode::CapacityUnavailable,
-                "no node of this cell states a node class",
-            )
-        });
+    let full = distinct.len() >= STARTUP_CLASSES_MAX;
+    let is_live = |node: &crate::nodes::NodeEntry| {
+        facts.is_empty() || targets::fact_of(facts, node).is_some_and(|fact| fact.placeable)
+    };
+    let live: Vec<_> = nodes
+        .iter()
+        .filter(|node| is_live(node))
+        .filter_map(|node| Some((*node, Class::of(node)?)))
+        .collect();
+    if live.is_empty() {
+        return Err(no_build_node(
+            "no node of this cell that states a node class takes work",
+        ));
     }
-    if !facts.is_empty() {
-        return nearest_build_node(record, classed, facts, memory_bytes);
+    let mut classed = live;
+    if let Some(class) = &asked.class {
+        classed.retain(|(_, of)| class.names(of));
+        if classed.is_empty() {
+            return Err(ApiError::refused(
+                PublicCode::LifecycleConflict,
+                format!("no node of this cell that takes work is of the class asked for: {class}"),
+            ));
+        }
     }
+    if full {
+        classed.retain(|(_, of)| held.iter().any(|held| held.names(of)));
+        if classed.is_empty() {
+            return Err(invalid(format!(
+                "a version holds startup checkpoints of at most {STARTUP_CLASSES_MAX} node classes, and no node this build may take is of one of them"
+            )));
+        }
+    }
+    if facts.is_empty() {
+        return largest_build_node(classed, &asked.room);
+    }
+    nearest_build_node(record, classed, facts, asked)
+}
+
+fn no_build_node(why: impl Into<String>) -> ApiError {
+    ApiError::refused(PublicCode::CapacityUnavailable, why)
+}
+
+fn largest_build_node<'a>(
+    classed: Vec<(&'a crate::nodes::NodeEntry, Class)>,
+    room: &ResourceVector,
+) -> Result<(&'a crate::nodes::NodeEntry, Class)> {
     classed
         .into_iter()
-        .filter(|node| node.memory_bytes >= memory_bytes)
-        .max_by_key(|node| {
+        .filter(|(node, _)| node.memory_bytes >= room.get(MEMORY))
+        .max_by_key(|(node, _)| {
             (
                 node.memory_bytes,
                 std::cmp::Reverse(node.node_id.to_string()),
             )
         })
-        .ok_or_else(|| {
-            ApiError::refused(
-                PublicCode::CapacityUnavailable,
-                "no node of this cell has room for the build",
-            )
-        })
+        .ok_or_else(|| no_build_node("no node of this cell has room for the build"))
 }
 
 /// The node of `classed` nearest the bytes of `record`, then with the most free memory, among
-/// those `facts` show live, placeable, reading the version's origin and with `memory_bytes` free.
+/// those that `facts` show meeting what `asked` names. Where none does, the refusal names what the
+/// nodes lack, and only where they lack nothing but room can the same request pass later.
 fn nearest_build_node<'a>(
     record: &internal::StoreTemplateRecord,
-    classed: Vec<&'a crate::nodes::NodeEntry>,
+    classed: Vec<(&'a crate::nodes::NodeEntry, Class)>,
     facts: &NodeList,
-    memory_bytes: u64,
-) -> Result<&'a crate::nodes::NodeEntry> {
+    asked: &BuildAsk,
+) -> Result<(&'a crate::nodes::NodeEntry, Class)> {
     // A node holds a registered template under its artifact ID's text.
     let key = ArtifactId::parse(&record.artifact_id)
         .map(|artifact| artifact.to_string())
         .unwrap_or_else(|_| record.artifact_id.clone());
-    classed
-        .into_iter()
-        .filter_map(|node| {
-            let fact = crate::targets::fact_of(facts, node)?;
-            let free = fact.free.get(MEMORY);
-            let usable = fact.placeable
-                && free >= memory_bytes
-                && fact.traits.origins.contains(&record.origin);
+    let mut lacks: Option<Unmet<'_>> = None;
+    let mut able = Vec::new();
+    for (node, class) in classed {
+        let Some(fact) = targets::fact_of(facts, node) else {
+            continue;
+        };
+        match unmet_trait(&fact.traits, &asked.constraints) {
+            Some(unmet) => lacks = Some(unmet),
+            None => able.push((node, class, fact)),
+        }
+    }
+    if let (true, Some(lacks)) = (able.is_empty(), lacks) {
+        return Err(ApiError::refused(
+            PublicCode::LifecycleConflict,
+            format!(
+                "no node of this cell that takes work can boot the version: {}",
+                targets::lacking(lacks)
+            ),
+        ));
+    }
+    able.into_iter()
+        .filter(|(_, _, fact)| asked.room.fits_in(&fact.free))
+        .min_by_key(|(node, _, fact)| {
             let distance = fact
                 .holdings
                 .as_ref()
                 .and_then(|holdings| holdings.get(key.as_str()))
                 .map_or(TemplateDistance::NotHeld, |held| held.flags.distance());
-            usable.then_some((node, distance, free))
-        })
-        .min_by_key(|(node, distance, free)| {
             (
-                *distance,
-                std::cmp::Reverse(*free),
+                distance,
+                std::cmp::Reverse(fact.free.get(MEMORY)),
                 node.node_id.to_string(),
             )
         })
-        .map(|(node, ..)| node)
+        .map(|(node, class, _)| (node, class))
         .ok_or_else(|| {
-            ApiError::refused(
-                PublicCode::CapacityUnavailable,
-                "no live node of this cell that reads the template's origin has room for the build",
+            no_build_node(
+                "no node of this cell that can boot the version has room for the build now",
             )
         })
 }
 
 /// The ready descriptor of a startup checkpoint of `record`, where its artifact is ready.
-fn ready_startup(
+pub(crate) fn ready_startup(
     record: &internal::StoreTemplateRecord,
     startup: &internal::TemplateStartup,
 ) -> Option<internal::ReadyArtifactDescriptor> {

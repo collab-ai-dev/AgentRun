@@ -130,6 +130,37 @@ pub(crate) fn order_of(
     })
 }
 
+/// Refuses a build asked of the class `asked` on a node whose class is not that: the checkpoint
+/// would be of another class than its operation records. The node can have started again under
+/// another VMM or CPU template since it was chosen.
+pub(crate) fn check_class(
+    asked: Option<&internal::NodeClass>,
+    format: &internal::RestoreFormat,
+    cpu_template: &str,
+) -> Result<()> {
+    let Some(asked) = asked else { return Ok(()) };
+    let wanted = &asked.restore_format;
+    let is_ours = wanted.family == format.family
+        && wanted.revision == format.revision
+        && (wanted.virt.is_none() || wanted.virt == format.virt)
+        && cpu_template == asked.cpu_template;
+    if is_ours {
+        return Ok(());
+    }
+    Err(NodeApiError::refused(
+        agentrun_error::InternalCode::NodeInfeasible,
+        format!(
+            "the build is for restore format {} revision {} under CPU template {}, and this node saves {} revision {} under {}",
+            wanted.family,
+            wanted.revision,
+            asked.cpu_template,
+            format.family,
+            format.revision,
+            cpu_template,
+        ),
+    ))
+}
+
 impl StartupBuilds {
     /// No build yet.
     pub fn new() -> Arc<StartupBuilds> {

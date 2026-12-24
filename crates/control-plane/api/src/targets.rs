@@ -15,7 +15,7 @@ use agentrun_identity::{ArtifactId, InstanceId, OperationId};
 use agentrun_internal_api::models as internal;
 use agentrun_scheduling::{
     DISK, MEMORY, MountDemand, NATIVE_NETWORK_SLOTS, NodeKey, NodeKind, NodeSnapshot,
-    PlacementConstraints, ResourceVector, RestoreFormat, SANDBOX, VCPU, VirtRequirement,
+    PlacementConstraints, ResourceVector, RestoreFormat, SANDBOX, Unmet, VCPU, VirtRequirement,
 };
 
 use crate::error::{ApiError, Result};
@@ -45,7 +45,8 @@ impl Room {
         }
     }
 
-    fn request(self) -> agentrun_scheduling::Result<ResourceVector> {
+    /// What it takes of a node.
+    pub fn request(self) -> agentrun_scheduling::Result<ResourceVector> {
         ResourceVector::of(&[
             (SANDBOX, 1),
             (NATIVE_NETWORK_SLOTS, 1),
@@ -185,6 +186,9 @@ pub struct Needs {
     /// The major of the wire that the agent it boots speaks, where it is known; a restored
     /// agent's is its memory's.
     pub agent_wire_major: Option<u32>,
+    /// The VMM a boot's template was made for, whose kernel it carries; a restore's is its
+    /// memory's.
+    pub backend: Option<internal::NodeBackend>,
     /// What its mounts ask of each live-mount provider.
     pub mounts: Vec<MountDemand>,
     /// What its network needs of a node.
@@ -221,8 +225,10 @@ impl Needs {
             None => allowed.virt,
         };
         Ok(PlacementConstraints {
-            // What else a node may lack has a constraint of its own below.
-            required_capabilities: self.network,
+            // All else that a node may lack has a constraint of its own below.
+            required_capabilities: (self.backend.map(backend_capability).into_iter())
+                .chain(self.network)
+                .collect(),
             pinned_node: None,
             cpu_template: Some(memory.cpu_template).filter(|template| !template.is_empty()),
             restore_format: memory.restore_format,
@@ -276,6 +282,7 @@ impl Restore<'_> {
             template: ArtifactId::parse(self.template_ref).ok(),
             origin: None,
             agent_wire_major: None,
+            backend: None,
             mounts: mount_demands(self.mounts),
             network: named(self.network),
             memory: self.memory,
@@ -292,6 +299,41 @@ impl Restore<'_> {
                 ApiError::refused(PublicCode::InvalidRequest, format!("the restore: {error}"))
             })
     }
+}
+
+/// What a node lacks for a start, in words.
+pub(crate) fn lacking(unmet: Unmet<'_>) -> String {
+    match unmet {
+        Unmet::Pinned => "it is not the node the start names".to_owned(),
+        Unmet::Kind(virt) => format!("it is not a {} node", virt.as_str()),
+        Unmet::Capability(name) => format!("it does not have {name}"),
+        Unmet::CpuTemplate(name) => format!("it does not run the CPU template {name}"),
+        Unmet::RestoreFormat(format) => format!(
+            "it does not read the restore format {} of revision {}",
+            format.family, format.revision
+        ),
+        Unmet::Template(name) => format!("it does not hold the template {name}"),
+        Unmet::Origin(name) => format!("it does not read the origin {name}"),
+        Unmet::MemoryBackends(names, _) => {
+            format!("it serves none of the memory backends {}", names.join(", "))
+        }
+        Unmet::RootRealizations(names, _) => {
+            format!("it serves none of the roots {}", names.join(", "))
+        }
+        Unmet::AgentWire(major) => format!("it runs no agent of wire {major}"),
+        Unmet::MountProvider(name, false) => format!("it has no room for mounts of {name}"),
+        Unmet::MountProvider(name, true) => format!("its server of {name} is away"),
+    }
+}
+
+/// The capability by which a node states that it runs `backend`.
+fn backend_capability(backend: internal::NodeBackend) -> String {
+    let vmm = match backend {
+        internal::NodeBackend::Firecracker => "firecracker",
+        internal::NodeBackend::CloudHv => "cloud-hypervisor",
+        internal::NodeBackend::Simulated => "simulated",
+    };
+    format!("backend.{vmm}")
 }
 
 fn other_kind(virt: VirtRequirement, kind: NodeKind) -> ApiError {

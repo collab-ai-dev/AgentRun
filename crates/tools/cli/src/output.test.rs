@@ -40,7 +40,14 @@ fn version() -> TemplateVersion {
         version: 3,
         manifest_digest: format!("sha256:{}", "a".repeat(64)),
         origin: "local".to_string(),
-        startups: vec![StartupCheckpoint::new("artifact-s".to_string(), 2, 1024, 5)],
+        startups: vec![StartupCheckpoint {
+            artifact_id: "artifact-s".to_string(),
+            vcpus: 2,
+            mem_mib: 1024,
+            built_at_ms: 5,
+            ready: true,
+            ..StartupCheckpoint::default()
+        }],
         ..TemplateVersion::default()
     }
 }

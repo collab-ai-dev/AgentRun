@@ -344,7 +344,14 @@ impl<P: Ports> WarmController<P> {
         state.pending.retain(|_, l| !l.is_empty());
 
         // Resolutions.
-        let profiles: Vec<&StoreWarmProfile> = snapshot.warm_profiles.iter().collect();
+        // A revoked tenant keeps no stock: its profiles name nothing, so what it has is retired.
+        let revoked: BTreeSet<&str> = (snapshot.policies.iter())
+            .filter(|policy| policy.revoked)
+            .map(|policy| policy.tenant_id.as_str())
+            .collect();
+        let profiles: Vec<&StoreWarmProfile> = (snapshot.warm_profiles.iter())
+            .filter(|profile| !revoked.contains(profile.tenant_id.as_str()))
+            .collect();
         tracing::debug!(
             profiles = profiles.len(),
             revision = snapshot.revision,

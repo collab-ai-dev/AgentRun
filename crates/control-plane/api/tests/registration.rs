@@ -5,15 +5,14 @@
 
 mod support;
 
-use agentrun_artifact_format::{ArtifactKind, Blob, Manifest};
-use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, TenantId, Uuid};
+use agentrun_artifact_format::{Os, RootRole, test_support};
+use agentrun_identity::{ContentDigest, ObjectDigest, TenantId, Uuid};
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
 use support::*;
 
-/// The files every conversion of one public image makes.
-const LAYER: &[u8] = b"the layer of a public image";
-const CHAIN: &[u8] = b"the disk chain document over it";
+/// The layer that every conversion of one public image makes.
+const LAYER: &[u8] = &[7; 8192];
 
 /// One tenant's conversion: its objects at the origin, each under a copy of its own.
 struct Conversion {
@@ -21,27 +20,20 @@ struct Conversion {
     objects: Vec<(String, Vec<u8>)>,
 }
 
-fn conversion(tenant: TenantId, n: u128, layer: &[u8]) -> Conversion {
-    let blob = |name: &str, bytes: &[u8]| Blob {
-        name: name.to_owned(),
-        digest: ObjectDigest::of_bytes(bytes),
-        size: bytes.len() as u64,
-        media_type: "application/octet-stream".to_owned(),
-    };
-    let manifest = Manifest {
-        artifact_id: ArtifactId::new_v7(false, tenant),
-        kind: ArtifactKind::Rootfs,
-        parent: None,
-        blobs: vec![blob("chain", CHAIN), blob("layer", LAYER)],
-    }
-    .freeze()
-    .unwrap();
+/// The conversion `n`, whose copy of the layer at the origin holds `layer`.
+fn conversion(n: u128, layer: &[u8]) -> Conversion {
+    let mut runtime = test_support::windows();
+    runtime.platform.os = Os::Linux;
+    let root = RootRole::WholeDisk { runtime };
+    let size = LAYER.len() as u64;
+    let (manifest, chain) = test_support::image_of(ObjectDigest::of_bytes(LAYER), size, root);
+    let document = chain.bytes();
     let copy = |k: u128| {
         Uuid::from_bytes(u128::to_be_bytes(
             0x0190_f000_aaaa_7bbb_8ccc_0000_0000_0000 + n * 16 + k,
         ))
     };
-    let [chain, own] = [(CHAIN, copy(1)), (LAYER, copy(2))].map(|(bytes, copy)| {
+    let [root, own] = [(document, copy(1)), (LAYER, copy(2))].map(|(bytes, copy)| {
         let name = ContentDigest::of_bytes(bytes).to_string();
         json!({"name": name, "copy": copy.to_string().replace('-', "")})
     });
@@ -49,14 +41,15 @@ fn conversion(tenant: TenantId, n: u128, layer: &[u8]) -> Conversion {
         let text = |field: &str| object[field].as_str().unwrap().to_owned();
         format!("{}.{}", text("name"), text("copy"))
     };
-    let objects = vec![(key(&chain), CHAIN.to_vec()), (key(&own), layer.to_vec())];
+    let objects = vec![(key(&root), document.to_vec()), (key(&own), layer.to_vec())];
     let body = json!({
         "backend": "simulated",
         "manifest_digest": manifest.digest().to_string(),
         "manifest": serde_json::from_slice::<Value>(manifest.bytes()).unwrap(),
         "origin": "origin-a",
-        "root": chain.clone(),
-        "copies": [chain, own],
+        "chain": std::str::from_utf8(document).unwrap(),
+        "root": root.clone(),
+        "copies": [root, own],
         "tools_release": "r2"
     });
     Conversion { body, objects }
@@ -91,7 +84,7 @@ fn read(cell: &Cell) -> Vec<String> {
 async fn two_tenants_register_private_templates_of_one_public_image() {
     let (cell, _) = cell().await;
     let (acme, globex) = (cell.tenant(), cell.server.tenants()["globex"]);
-    let (first, second) = (conversion(acme, 1, LAYER), conversion(globex, 2, LAYER));
+    let (first, second) = (conversion(1, LAYER), conversion(2, LAYER));
     stored(&cell, &[&first, &second]);
     let made = register(&cell, acme, TENANT_TOKEN, &first).await;
     assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
@@ -100,8 +93,9 @@ async fn two_tenants_register_private_templates_of_one_public_image() {
     assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
     let mut asked = read(&cell);
     asked.sort();
-    let mut shared = [CHAIN, LAYER].map(|b| ContentDigest::of_bytes(b).to_string());
-    shared.sort();
+    let mut shared: Vec<_> = first.body["copies"].as_array().unwrap().iter().collect();
+    shared.sort_by_key(|copy| copy["name"].as_str());
+    let shared: Vec<_> = shared.iter().map(|c| c["name"].as_str().unwrap()).collect();
     assert_eq!(asked, shared, "one read of each object both name");
     // The same registration again answers the version, and reads nothing.
     let again = register(&cell, globex, OTHER_TOKEN, &second).await;
@@ -113,10 +107,10 @@ async fn two_tenants_register_private_templates_of_one_public_image() {
 async fn an_object_of_another_tenant_is_not_named_without_its_bytes() {
     let (cell, _) = cell().await;
     let (acme, globex) = (cell.tenant(), cell.server.tenants()["globex"]);
-    let held = conversion(acme, 1, LAYER);
+    let held = conversion(1, LAYER);
     let mut other = LAYER.to_vec();
     other[0] ^= 1;
-    let false_bytes = conversion(globex, 2, &other);
+    let false_bytes = conversion(2, &other);
     stored(&cell, &[&held, &false_bytes]);
     let made = register(&cell, acme, TENANT_TOKEN, &held).await;
     assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
@@ -130,13 +124,13 @@ async fn an_object_of_another_tenant_is_not_named_without_its_bytes() {
         assert!(!message.contains(word), "{message}");
     }
     // The copy that the other tenant's version binds is no copy the registration brings.
-    let mut borrowed = conversion(globex, 3, LAYER);
+    let mut borrowed = conversion(3, LAYER);
     borrowed.body["copies"] = held.body["copies"].clone();
     borrowed.body["root"] = held.body["root"].clone();
     let refused = register(&cell, globex, OTHER_TOKEN, &borrowed).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
     // No node answers: nothing is written, and the repeat works.
-    let own = conversion(globex, 4, LAYER);
+    let own = conversion(4, LAYER);
     for node in &cell.nodes {
         *node.origin_objects.lock() = None;
     }

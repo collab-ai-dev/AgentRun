@@ -60,6 +60,10 @@ impl<B: FacadeBackend> Facade<B> {
         Facade { backend, config }
     }
 
+    pub(crate) fn backend(&self) -> &B {
+        &self.backend
+    }
+
     /// Authenticates a request by its key: the key's form, then whose it is and whether that tenant's
     /// credentials stand, which the backend answers.
     pub(crate) fn authenticate(&self, headers: &HeaderMap) -> Result<Caller> {

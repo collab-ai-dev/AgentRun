@@ -119,7 +119,9 @@ digest is `409 idempotency_conflict`.
 | Archived pause, fork, template publication, template startup, toolkit build, migration | `202` with an operation resource; `Location` names `/v1/operations/{id}`. On a standalone node a fork answers `201` with `{operation_id, sandboxes}` once every child settled, and the node serves no operations route ([lifecycle/snapshot-fork.md](../../lifecycle/snapshot-fork.md#fork-on-a-standalone-node)) |
 
 `GET /v1/operations/{id}` answers the operation's snapshot: `operation_id`, `kind`, `state` (`accepted`, `running`, `succeeded`,
-`failed`, `cancelled`), `revision`, the resource it acts on, its result or its error, and `created_at_ms`, `updated_at_ms`.
+`failed`, `cancelled`), `revision`, the resource it acts on, its result or its error, and `created_at_ms`, `updated_at_ms`. A fork that asked for children also has `fork`, in
+every state: `requested`, `ready`, `failed` and `pending` children, `ready_nodes` and `max_ready_per_node` (how the ready ones are spread over
+nodes, two incarnations of a node being one; no node is named), and `failures`, the failed children counted by public code and `retryable`.
 `GET /v1/operations/{id}/events` is a server-sent event stream of **the operation's latest snapshot**: the store keeps one row per operation and no
 history, so the stream polls it every second and sends `event: operation` with `id` the revision whenever the revision moved by one, a keep-alive
 comment otherwise (and every 15 s), and `event: revision_gap` followed by the stream's end when more than one revision passed between two polls. An

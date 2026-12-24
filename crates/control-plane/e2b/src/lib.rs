@@ -36,6 +36,10 @@ pub mod wire;
 // The generated code names its models `crate::models`.
 use wire::models;
 
+/// The release of the E2B Python SDK the facade is qualified with. A later release may send a field the
+/// facade does not know, and a refusal of one names this release, so its reader knows what to install.
+pub const QUALIFIED_SDK: &str = "2.26.0";
+
 pub use auth::{E2bKey, KEYS_PER_TENANT_MAX};
 pub use backend::{
     Caller, FacadeBackend, NativeListQuery, PauseOutcome, RateDecision, RateGroup, RateHeaders,

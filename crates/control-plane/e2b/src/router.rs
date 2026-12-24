@@ -230,16 +230,31 @@ fn body_bytes(body: std::result::Result<Bytes, BytesRejection>) -> Result<Bytes>
     }
 }
 
-/// A body a route requires.
-fn required<T>(body: std::result::Result<Bytes, BytesRejection>) -> Result<T>
+/// The request `bytes` hold. A field the qualified SDK release does not send is counted: the first sign of
+/// a client with a later one.
+fn decode<B, T>(facade: &Facade<B>, bytes: &[u8]) -> Result<T>
 where
+    B: FacadeBackend,
+    T: wire::validate::Validated + serde::de::DeserializeOwned,
+{
+    wire::decode(bytes).inspect_err(|error| {
+        if let FacadeError::UnknownField { field, .. } = error {
+            facade.backend().refuses_field(field);
+        }
+    })
+}
+
+/// A body a route requires.
+fn required<B, T>(facade: &Facade<B>, body: std::result::Result<Bytes, BytesRejection>) -> Result<T>
+where
+    B: FacadeBackend,
     T: wire::validate::Validated + serde::de::DeserializeOwned,
 {
     let bytes = body_bytes(body)?;
     if bytes.is_empty() {
         return invalid("a JSON body is required");
     }
-    wire::decode(&bytes)
+    decode(facade, &bytes)
 }
 
 fn respond(result: Result<Response>) -> Response {
@@ -253,7 +268,7 @@ async fn create<B: FacadeBackend>(
 ) -> Response {
     respond(
         async {
-            let body: models::NewSandbox = required(body)?;
+            let body: models::NewSandbox = required(&facade, body)?;
             let sandbox = facade.create(&caller, body).await?;
             Ok((StatusCode::CREATED, Json(sandbox)).into_response())
         }
@@ -326,7 +341,7 @@ async fn pause<B: FacadeBackend>(
             let body: Option<models::PauseSandbox> = if bytes.is_empty() {
                 None
             } else {
-                Some(wire::decode(&bytes)?)
+                Some(decode(&facade, &bytes)?)
             };
             facade.pause(&caller, &raw, body).await?;
             Ok(StatusCode::NO_CONTENT.into_response())
@@ -344,7 +359,7 @@ async fn connect<B: FacadeBackend>(
     respond(
         async {
             let raw = sandbox_path(path)?;
-            let body: models::ConnectSandbox = required(body)?;
+            let body: models::ConnectSandbox = required(&facade, body)?;
             let (connected, sandbox) = facade.connect(&caller, &raw, body).await?;
             let status = match connected {
                 Connected::Running => StatusCode::OK,
@@ -365,7 +380,7 @@ async fn set_timeout<B: FacadeBackend>(
     respond(
         async {
             let raw = sandbox_path(path)?;
-            let body: models::SandboxTimeout = required(body)?;
+            let body: models::SandboxTimeout = required(&facade, body)?;
             facade.set_timeout(&caller, &raw, body).await?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }

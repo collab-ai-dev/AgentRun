@@ -1,0 +1,170 @@
+//! The E2B facade over the server's own service: what its calls ask of the store and the nodes, and
+//! that they say of a sandbox what the native routes say.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::sync::Arc;
+
+use agentrun_identity::SandboxId;
+use axum::http::{Method, StatusCode};
+use serde_json::{Value, json};
+use support::life::Calls;
+use support::*;
+
+/// A call through the facade with tenant acme's key.
+async fn e2b(cell: &Cell, method: Method, path: &str, body: Option<Value>) -> Reply {
+    let path = format!("/e2b{path}");
+    cell.call_with(method, &path, None, body, &[("x-api-key", E2B_KEY)])
+        .await
+}
+
+/// A cell with a template of acme's that runs the SDK's daemon.
+async fn cell() -> Cell {
+    let cell = Cell::new().await;
+    let probe = json!({"kind": "exec", "argv": ["true"]});
+    let envd = json!({"start": {
+        "argv": ["/bin/serve"], "env": {}, "envd": true,
+        "readiness": {"probe": probe, "period_ms": 100, "timeout_secs": 30}
+    }});
+    register_template_of(&cell.store, cell.tenant(), "python", 1, envd).await;
+    cell
+}
+
+async fn create(cell: &Cell, more: Value) -> SandboxId {
+    let mut body = json!({"templateID": "python", "timeout": 300});
+    for (name, value) in more.as_object().unwrap() {
+        body[name] = value.clone();
+    }
+    let made = e2b(cell, Method::POST, "/sandboxes", Some(body)).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    made.body["sandboxID"].as_str().unwrap().parse().unwrap()
+}
+
+/// The facade reads the template to learn that it runs the daemon, and the create to start it. The
+/// second create of a name asks the store for nothing at all.
+#[tokio::test]
+async fn a_create_reads_its_template_once() {
+    let cell = cell().await;
+    let calls = Calls::default();
+    calls.watch(&cell, STORE, cell.store.clone(), |_| None);
+    create(&cell, json!({})).await;
+    let reads = calls.take();
+    let templates = reads.iter().filter(|call| call.contains("python"));
+    assert!(templates.count() <= 1, "{reads:?}");
+    create(&cell, json!({})).await;
+    assert_eq!(calls.take(), [""; 0]);
+}
+
+#[tokio::test]
+async fn the_facade_says_of_a_sandbox_what_the_native_read_says() {
+    let cell = cell().await;
+    let id = create(&cell, json!({"metadata": {"team": "a b"}})).await;
+    let other = create(&cell, json!({"metadata": {"team": "c"}})).await;
+    for (sandbox, team) in [(id, "a b"), (other, "c")] {
+        let holds = |node: &Arc<FakeNode>| {
+            let mut records = node.records.lock();
+            let record = records.get_mut(&sandbox.to_string());
+            record.is_some_and(|r| r.labels.insert("team".into(), team.into()).is_none())
+        };
+        assert!(cell.nodes.iter().any(holds));
+    }
+    let native = cell
+        .call(
+            Method::GET,
+            &format!("/v1/sandboxes/{id}"),
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(native.status, StatusCode::OK, "{}", native.body);
+    let read = e2b(&cell, Method::GET, &format!("/sandboxes/{id}"), None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["sandboxID"], native.body["sandbox_id"]);
+    assert_eq!(read.body["state"], native.body["state"]);
+
+    // Its filters are the native ones: the nodes see them, and the other sandbox stays out.
+    let path = "/v2/sandboxes?metadata=team%3Da%2520b&state=running";
+    let list = e2b(&cell, Method::GET, path, None).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    assert_eq!(list.body.as_array().unwrap().len(), 1, "{}", list.body);
+    assert_eq!(list.body[0]["sandboxID"], id.to_string());
+}
+
+/// No node holds an archived sandbox: the store's row alone answers, as a paused one that waits
+/// for its resume.
+#[tokio::test]
+async fn an_archived_sandbox_is_read_as_paused() {
+    let cell = cell().await;
+    let id = create(&cell, json!({})).await;
+    cell.archive(&cell.nodes[0], &id, None).await;
+    let read = e2b(&cell, Method::GET, &format!("/sandboxes/{id}"), None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["state"], "paused", "{}", read.body);
+}
+
+/// The SDK names no operation, so two pauses are two, and each is kept as the tenant keeps its own.
+#[tokio::test]
+async fn each_pause_is_one_of_its_own() {
+    let cell = cell().await;
+    let id = create(&cell, json!({})).await;
+    let path = format!("/sandboxes/{id}/pause");
+    let pauses = || {
+        let verbs = cell.nodes.iter().flat_map(|node| node.verbs.lock().clone());
+        let pauses = verbs.filter(|(verb, _)| verb == "pause");
+        pauses.map(|(_, body)| body).collect::<Vec<_>>()
+    };
+    for asked in 1..=2 {
+        // The call waits for the archive, which nobody makes here.
+        let reaches_its_node = async {
+            while pauses().len() < asked {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            reply = e2b(&cell, Method::POST, &path, Some(json!({}))) => {
+                panic!("the pause ended: {} {}", reply.status, reply.body);
+            }
+            () = reaches_its_node => {}
+        }
+    }
+    let [first, second] = &pauses()[..] else {
+        panic!("another number of pauses");
+    };
+    // The tenant states nothing: it archives at once.
+    assert_eq!(first["retention"], "archived");
+    assert_eq!(second["retention"], "archived");
+    let operation = |pause: &Value| {
+        pause["mutation"]["operation_id"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    assert!(operation(first).is_some());
+    assert_ne!(operation(first), operation(second));
+}
+
+/// Whatever is no sandbox ID names no sandbox, on every route alike, and no peer is asked.
+#[tokio::test]
+async fn a_text_that_is_no_sandbox_id_is_not_found_on_every_call() {
+    let cell = cell().await;
+    let calls = Calls::default();
+    calls.watch(&cell, STORE, cell.store.clone(), |_| None);
+    for (method, path, body) in [
+        (Method::GET, "", None),
+        (Method::DELETE, "", None),
+        (Method::POST, "/pause", Some(json!({}))),
+        (Method::POST, "/connect", Some(json!({"timeout": 60}))),
+        (Method::POST, "/timeout", Some(json!({"timeout": 60}))),
+        (Method::GET, "/metrics", None),
+    ] {
+        let reply = e2b(&cell, method, &format!("/sandboxes/nope{path}"), body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::NOT_FOUND,
+            "{path}: {}",
+            reply.body
+        );
+    }
+    assert_eq!(calls.take(), [""; 0]);
+}

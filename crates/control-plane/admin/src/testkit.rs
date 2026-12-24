@@ -777,6 +777,8 @@ pub struct NodesState {
     pub dispositions: BTreeMap<agentrun_identity::Uuid, NodeOperationDisposition>,
     pub fork_sources: Vec<String>,
     pub prepares: Vec<NodeTemplatePrepareRequest>,
+    /// What a startup build is refused with, where it is.
+    pub prepare_refused: Option<(InternalErrorCode, u16)>,
     pub publishes: Vec<(String, NodeTemplatePublishRequest)>,
     pub materialize: BTreeMap<(String, u32), Vec<CallResult<NodeMaterializeResult>>>,
     pub materialized: Vec<(String, NodeMaterializeRequest)>,
@@ -902,8 +904,12 @@ impl NodeApi for FakeNodes {
         _node: &NodeTarget,
         request: &NodeTemplatePrepareRequest,
     ) -> CallResult<NodeOperationAccepted> {
-        self.state.lock().prepares.push(request.clone());
-        Ok(NodeOperationAccepted::default())
+        let mut state = self.state.lock();
+        state.prepares.push(request.clone());
+        match state.prepare_refused {
+            Some((code, status)) => Err(refused(code, status)),
+            None => Ok(NodeOperationAccepted::default()),
+        }
     }
 
     async fn publish_template(

@@ -1,6 +1,8 @@
 //! What a public record says of a node's record or an anchor: the state a client sees, the
 //! effective network as a selection, and the data plane of a single read.
 
+use std::collections::BTreeMap;
+
 use agentrun_api::models as public;
 use agentrun_error::PublicCode;
 use agentrun_internal_api::models as internal;
@@ -374,6 +376,74 @@ pub fn ready_descriptor(
     })
 }
 
+/// The public code and retryability of a stored error.
+fn public_answer(error: &internal::InternalError) -> agentrun_error::PublicAnswer {
+    crate::error::peer_status(error.code, error.retryable)
+        .public_answer(agentrun_error::OperationKind::Other)
+        .unwrap_or_else(|| PublicCode::Internal.answer())
+}
+
+fn public_code(code: PublicCode) -> public::ErrorCode {
+    same_shape("error code", &code.as_str()).unwrap_or(public::ErrorCode::Internal)
+}
+
+/// How far the children of a fork are. No node is named: how the ready ones are spread is told in
+/// numbers, over nodes and not over their incarnations, because the children on one machine fail
+/// together however often its node started again.
+fn fork_progress(view: &internal::InternalOperationView) -> Option<public::ForkProgress> {
+    use internal::OperationChildState as State;
+    if view.kind != internal::OperationKind::Fork || view.children.is_empty() {
+        return None;
+    }
+    let ended = matches!(
+        operation_state(view.status),
+        public::OperationState::Succeeded
+            | public::OperationState::Failed
+            | public::OperationState::Cancelled
+    );
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let mut ready: BTreeMap<Option<&str>, u64> = BTreeMap::new();
+    let mut failures: BTreeMap<(&'static str, bool), (PublicCode, u64)> = BTreeMap::new();
+    for child in &view.children {
+        match child.state {
+            State::Ready => {
+                let node = child.nodes.first().map(|node| node.node_id.as_str());
+                *ready.entry(node).or_default() += 1;
+            }
+            State::Pending | State::Indeterminate if !ended => {}
+            State::Pending | State::Indeterminate | State::Rejected => {
+                let answer = child
+                    .error
+                    .as_ref()
+                    .map_or_else(|| PublicCode::CapacityUnavailable.answer(), public_answer);
+                failures
+                    .entry((answer.code.as_str(), answer.retryable))
+                    .or_insert((answer.code, 0))
+                    .1 += 1;
+            }
+        }
+    }
+    let requested = count(view.children.len());
+    let started = ready.values().sum();
+    let failed = failures.values().map(|(_, count)| count).sum();
+    Some(public::ForkProgress {
+        requested,
+        ready: started,
+        failed,
+        pending: requested.saturating_sub(started).saturating_sub(failed),
+        ready_nodes: count(ready.len()),
+        max_ready_per_node: ready.values().copied().max().unwrap_or(0),
+        failures: failures
+            .into_iter()
+            .map(|((_, retryable), (code, count))| public::ForkFailure {
+                code: public_code(code),
+                retryable,
+                count,
+            })
+            .collect(),
+    })
+}
+
 /// The result a fork operation answers when the store recorded none: its checkpoint and the
 /// children that started.
 fn fork_result(
@@ -426,13 +496,9 @@ pub fn operation(view: &internal::InternalOperationView) -> Result<public::Opera
         },
     };
     let error = view.error.as_ref().map(|error| {
-        let status = crate::error::peer_status(error.code, error.retryable);
-        let answer = status
-            .public_answer(agentrun_error::OperationKind::Other)
-            .unwrap_or_else(|| PublicCode::Internal.answer());
+        let answer = public_answer(error);
         public::ErrorBody {
-            code: same_shape::<_, public::ErrorCode>("error code", &answer.code.as_str())
-                .unwrap_or(public::ErrorCode::Internal),
+            code: public_code(answer.code),
             message: if crate::error::tells_its_cause(error.code, answer) {
                 error.message.clone()
             } else if answer.code == PublicCode::Internal {
@@ -457,6 +523,7 @@ pub fn operation(view: &internal::InternalOperationView) -> Result<public::Opera
             .clone()
             .or_else(|| fork_result(view))
             .map(|r| serde_json::Value::Object(r.into_iter().collect())),
+        fork: fork_progress(view),
         error,
         created_at_ms: millis(view.created_at),
         updated_at_ms: millis(view.updated_at),

@@ -2,6 +2,7 @@
 //! caller authorized by the replica's own tables and its rate checked by the replica's own
 //! limiter. The facade holds no state, no limiter and no credential store of its own.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use agentrun_api::models as public;
@@ -12,6 +13,7 @@ use agentrun_cp_e2b::{
 use agentrun_domain::{IdempotencyKey, TemplatePin};
 use agentrun_error::{OperationKind, PublicCode};
 use agentrun_identity::{SandboxId, TemplateVersion};
+use parking_lot::Mutex;
 
 use crate::answer::same_shape;
 use crate::auth::Auth;
@@ -24,14 +26,19 @@ use crate::service::{ApiService, ListQuery, Paused};
 use crate::tools::ToolsCatalog;
 
 /// The API server's side of the E2B facade.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FacadeService {
     service: Arc<ApiService>,
     auth: Arc<Auth>,
     catalog: Arc<Catalog>,
     tools: Arc<ToolsCatalog>,
     clock: Arc<dyn Clock>,
+    unknown_fields: Mutex<BTreeSet<String>>,
 }
+
+/// The fields no qualified SDK release sends whose names the replica keeps. A client names them, so past
+/// this many it counts them and logs no more.
+const UNKNOWN_FIELDS_KEPT: usize = 32;
 
 const OTHER: OperationKind = OperationKind::Other;
 
@@ -50,6 +57,7 @@ impl FacadeService {
             catalog,
             tools,
             clock,
+            unknown_fields: Mutex::default(),
         }
     }
 
@@ -129,6 +137,18 @@ impl FacadeBackend for FacadeService {
                 .map_err(other)?
                 .unwrap_or_default(),
         })
+    }
+
+    fn refuses_field(&self, field: &str) {
+        REPLICA_METRICS.e2b_unknown_fields_total.inc();
+        let mut seen = self.unknown_fields.lock();
+        if seen.len() < UNKNOWN_FIELDS_KEPT && seen.insert(field.to_owned()) {
+            tracing::info!(
+                field,
+                qualified = agentrun_cp_e2b::QUALIFIED_SDK,
+                "a request through the E2B facade has a field its qualified SDK release does not send"
+            );
+        }
     }
 
     fn starts_from(&self, startup: Startup) {

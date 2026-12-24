@@ -5,10 +5,11 @@
 //! Content-idempotent writes (a policy version, a template) answer the version that holds the
 //! content; every other mutation takes an idempotency key and is a replay of its state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use agentrun_api::models as public;
+use agentrun_artifact_format::{Boot, Manifest, VersionImages};
 use agentrun_cp_placement::nodes::NodeList;
 use agentrun_domain::{IdempotencyKey, PageLimit, WarmProfileId};
 use agentrun_error::PublicCode;
@@ -21,7 +22,8 @@ use http::{Method, StatusCode};
 
 use crate::answer::{Answer, same_shape};
 use crate::catalog::Catalog;
-use crate::create::CreateBoundary;
+use crate::census::{Census, Class};
+use crate::create::{CreateBoundary, ready_startup};
 use crate::error::{ApiError, Peer, Result};
 use crate::policy::{PolicyHolder, TenantCaller};
 use crate::profiles::ResolvedProfile;
@@ -34,6 +36,10 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL
 
 fn not_found(what: &str) -> ApiError {
     ApiError::refused(PublicCode::NotFound, format!("no such {what}"))
+}
+
+fn invalid(message: String) -> ApiError {
+    ApiError::refused(PublicCode::InvalidRequest, message)
 }
 
 fn millis(at: i64) -> u64 {
@@ -64,35 +70,59 @@ fn check_key<T: serde::Serialize>(
         .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))
 }
 
-/// The most images a root names besides its upper: 4 layers and an image of metadata.
-const MAX_LOWER_MANIFESTS: usize = 5;
+/// The images of a registration, checked together: a version never changes, so one whose root no
+/// node boots would stay a version whose every create fails.
+fn version_images(request: &public::TemplateRegistration) -> Result<VersionImages> {
+    let manifest = |value: &serde_json::Value, which: &str| {
+        Manifest::from_json(value)
+            .map_err(|error| invalid(format!("{which} is no image manifest: {error}")))
+    };
+    let root = manifest(&request.manifest, "manifest")?;
+    let digest = root.digest().to_string();
+    if digest != request.manifest_digest {
+        return Err(invalid(format!(
+            "the manifest's digest is {digest}, not {}",
+            request.manifest_digest
+        )));
+    }
+    let lowers = request.lower_manifests.as_deref().unwrap_or_default();
+    let lowers = (lowers.iter().zip(0..))
+        .map(|(lower, n)| manifest(lower, &format!("lower_manifests[{n}]")))
+        .collect::<Result<Vec<_>>>()?;
+    let images = VersionImages::check(root, request.chain.as_bytes(), lowers)
+        .map_err(|error| invalid(error.to_string()))?;
+    let firmware =
+        (images.runtime()).is_some_and(|runtime| matches!(runtime.boot, Boot::Uefi { .. }));
+    if firmware && request.backend == public::Backend::Firecracker {
+        return Err(invalid(
+            "a guest that boots by its firmware runs on no node of the backend firecracker"
+                .to_owned(),
+        ));
+    }
+    Ok(images)
+}
 
-/// Checks an inline manifest against its digest: SHA-256 over an artifact manifest's one
-/// encoding, or, for a value that is no artifact manifest, over its canonical JSON.
-fn check_manifest(manifest: &serde_json::Value, digest: &str) -> Result<()> {
-    if !manifest.is_object() {
-        return Err(ApiError::refused(
-            PublicCode::InvalidRequest,
-            "the manifest is not an object",
-        ));
+/// The copies of exactly the objects that `images` read, the first of them the root's own document.
+/// A copy that is missing could never be read, and one that no image names would be kept for
+/// nobody.
+fn check_copies(images: &VersionImages, copies: &[internal::ObjectCopyRef]) -> Result<()> {
+    let chain = images.chain().to_string();
+    if copies.first().is_none_or(|root| root.name != chain) {
+        return Err(invalid(format!(
+            "root is no copy of the disk chain document {chain}"
+        )));
     }
-    let computed = match agentrun_artifact_format::Manifest::from_json(manifest) {
-        Ok(frozen) => frozen.digest(),
-        Err(_) => {
-            let bytes = agentrun_identity::canon(manifest).map_err(|e| {
-                ApiError::refused(PublicCode::InvalidRequest, format!("the manifest: {e}"))
-            })?;
-            agentrun_identity::ContentDigest::of_bytes(&bytes)
-        }
+    let named: BTreeSet<String> = (images.objects().iter()).map(ToString::to_string).collect();
+    let given: BTreeSet<&str> = copies.iter().map(|copy| copy.name.as_str()).collect();
+    if let Some(missing) = named.iter().find(|name| !given.contains(name.as_str())) {
+        return Err(invalid(format!("copies names no copy of {missing}")));
     }
-    .to_string();
-    if computed != digest {
-        return Err(ApiError::refused(
-            PublicCode::InvalidRequest,
-            format!("the manifest's digest is {computed}, not {digest}"),
-        ));
+    match given.iter().find(|name| !named.contains(**name)) {
+        Some(stray) => Err(invalid(format!(
+            "copies names {stray}, which no manifest of the version names"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// The store's answer to a registration.
@@ -103,18 +133,26 @@ enum Registered {
     Unproven(Vec<String>),
 }
 
-/// The size of each object a registration's manifests name.
-fn object_sizes(request: &public::TemplateRegistration) -> BTreeMap<String, u64> {
-    let lowers = request.lower_manifests.iter().flatten();
-    std::iter::once(&request.manifest)
-        .chain(lowers)
-        .filter_map(|manifest| agentrun_artifact_format::Manifest::from_json(manifest).ok())
-        .flat_map(|manifest| {
-            let blobs = manifest.blobs.iter();
-            blobs
-                .map(|blob| (blob.digest.to_string(), blob.size))
-                .collect::<Vec<_>>()
-        })
+fn document_json<T: serde::de::DeserializeOwned>(document: &[u8]) -> Result<T> {
+    serde_json::from_slice(document).map_err(|error| invalid(format!("a document: {error}")))
+}
+
+/// The runtime a disk chain document names, in the document's own form; none for a Linux guest that
+/// boots its node's kernel.
+fn runtime_of(chain: &str) -> Result<Option<internal::TemplateRuntime>> {
+    let document: serde_json::Value = document_json(chain.as_bytes())?;
+    document
+        .pointer("/root/runtime")
+        .filter(|runtime| !runtime.is_null())
+        .map(|runtime| same_shape("runtime", runtime))
+        .transpose()
+}
+
+/// The size of each object the images of a registration name.
+fn object_sizes(images: &VersionImages) -> BTreeMap<String, u64> {
+    images
+        .blobs()
+        .map(|blob| (blob.digest.to_string(), blob.size))
         .collect()
 }
 
@@ -123,11 +161,10 @@ fn object_sizes(request: &public::TemplateRegistration) -> BTreeMap<String, u64>
 fn registration_copies(
     request: &public::TemplateRegistration,
 ) -> Result<Vec<internal::ObjectCopyRef>> {
-    let invalid = |message: String| ApiError::refused(PublicCode::InvalidRequest, message);
     if request.copies.is_empty() {
         return Err(invalid("copies names no object".to_owned()));
     }
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut copies = Vec::with_capacity(request.copies.len() + 1);
     for copy in std::iter::once(&request.root).chain(request.copies.iter()) {
         if !matches!(
@@ -243,8 +280,18 @@ pub fn toolkit(stored: &internal::StoreToolkit) -> Option<public::Toolkit> {
     })
 }
 
-/// The public template version of a stored one.
-pub fn template_version(record: &internal::StoreTemplateRecord) -> Result<public::TemplateVersion> {
+/// The public template version of a stored one, with what `nodes` restore of it.
+pub fn template_version(
+    record: &internal::StoreTemplateRecord,
+    nodes: Option<&Census>,
+) -> Result<public::TemplateVersion> {
+    let ready: Vec<_> = record
+        .startups
+        .iter()
+        .map(|startup| ready_startup(record, startup))
+        .collect();
+    let (restoring, coverage) = nodes.map(|nodes| nodes.count(record, &ready)).unzip();
+    let restoring = |at: usize| restoring.as_ref().and_then(|nodes| nodes.get(at).copied());
     Ok(public::TemplateVersion {
         owner: record.owner.clone(),
         name: record.name.clone(),
@@ -264,17 +311,30 @@ pub fn template_version(record: &internal::StoreTemplateRecord) -> Result<public
             .transpose()?
             .unwrap_or_default(),
         tools_release: record.tools.as_ref().map(|t| t.release.clone()),
-        published: false,
+        // A published version's artifact is published, and says so in its ID.
+        published: ArtifactId::parse(&record.artifact_id).is_ok_and(|id| id.is_published()),
         startups: record
             .startups
             .iter()
-            .map(|s| public::StartupCheckpoint {
-                artifact_id: s.artifact_id.clone(),
-                vcpus: s.vcpus,
-                mem_mib: s.mem_mib,
-                built_at_ms: millis(s.built_at),
+            .zip(&ready)
+            .enumerate()
+            .map(|(at, (startup, ready))| public::StartupCheckpoint {
+                artifact_id: startup.artifact_id.clone(),
+                vcpus: startup.vcpus,
+                mem_mib: startup.mem_mib,
+                built_at_ms: millis(startup.built_at),
+                class: Class::built_for(&startup.class).public(),
+                ready: ready.is_some(),
+                nodes: restoring(at),
             })
             .collect(),
+        coverage,
+        virtual_size: record.virtual_size,
+        runtime: record
+            .runtime
+            .as_ref()
+            .map(|runtime| same_shape("runtime", runtime))
+            .transpose()?,
         created_at_ms: millis(record.created_at),
     })
 }
@@ -875,9 +935,10 @@ impl Resources {
         owner: &str,
         name: &str,
         version: Option<u64>,
+        nodes: Option<&Census>,
     ) -> Result<Answer> {
         let record = self.template(caller, owner, name, version).await?;
-        Answer::ok(&template_version(&record)?)
+        Answer::ok(&template_version(&record, nodes)?)
     }
 
     async fn template(
@@ -909,6 +970,7 @@ impl Resources {
         name: &str,
         cursor: Option<&str>,
         limit: Option<u64>,
+        nodes: Option<&Census>,
     ) -> Result<Answer> {
         let limit = page_limit(limit)?;
         let template = Self::template_name(owner, name)?;
@@ -933,7 +995,7 @@ impl Resources {
             versions: page
                 .templates
                 .iter()
-                .map(template_version)
+                .map(|record| template_version(record, nodes))
                 .collect::<Result<_>>()?,
             next_cursor: page.next,
         })
@@ -945,6 +1007,7 @@ impl Resources {
         caller: &TenantCaller,
         cursor: Option<&str>,
         limit: Option<u64>,
+        nodes: Option<&Census>,
     ) -> Result<Answer> {
         let limit = page_limit(limit)?;
         let mut path = InternalPath::new("/internal/v1/templates")
@@ -962,7 +1025,7 @@ impl Resources {
                 Ok(public::Template {
                     owner: record.owner.clone(),
                     name: record.name.clone(),
-                    latest: template_version(record)?,
+                    latest: template_version(record, nodes)?,
                 })
             })
             .collect::<Result<_>>()?;
@@ -1005,8 +1068,8 @@ impl Resources {
         owner: &str,
         name: &str,
         request: public::TemplateRegistration,
+        nodes: Option<&Census>,
     ) -> Result<Answer> {
-        let invalid = |message: String| ApiError::refused(PublicCode::InvalidRequest, message);
         let template = TemplateName::parse(&format!("{owner}/{name}"))
             .map_err(|e| invalid(format!("the template name: {e}")))?;
         if template.tenant() != caller.tenant {
@@ -1022,41 +1085,21 @@ impl Resources {
         if let Some(start) = &request.start {
             agentrun_domain::check_template_start(start).map_err(|e| invalid(e.to_string()))?;
         }
-        check_manifest(&request.manifest, &request.manifest_digest)?;
-        // A root names at most 4 layers and an image of metadata: the node takes each image's
-        // manifest from this list by the digest its root's chain names.
-        let lowers = request.lower_manifests.as_deref().unwrap_or_default();
-        if lowers.len() > MAX_LOWER_MANIFESTS {
-            return Err(invalid(format!(
-                "lower_manifests names {} images, more than a root's {MAX_LOWER_MANIFESTS}",
-                lowers.len()
-            )));
-        }
-        let mut lower_manifests = Vec::with_capacity(lowers.len());
-        for (n, lower) in lowers.iter().enumerate() {
-            let Some(object) = lower.as_object() else {
-                return Err(invalid(format!("lower_manifests[{n}] is not a manifest")));
-            };
-            agentrun_artifact_format::Manifest::from_json(lower)
-                .map_err(|e| invalid(format!("lower_manifests[{n}]: {e}")))?;
-            lower_manifests.push(object.clone().into_iter().collect());
-        }
+        let images = version_images(&request)?;
         crate::slots::checked(request.mount_slots.as_deref())?;
         let copies = registration_copies(&request)?;
+        check_copies(&images, &copies)?;
         let location = format!(
             "origin://{}/objects/{}.{}",
             request.origin, request.root.name, request.root.copy
         );
-        let mut object_digests: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
-        object_digests.sort();
-        object_digests.dedup();
-        let sizes = object_sizes(&request);
+        let sizes = object_sizes(&images);
+        // In the order in which a node attaches them.
+        let lower_manifests = (images.lowers().iter())
+            .map(|lower| document_json(lower.bytes()))
+            .collect::<Result<Vec<_>>>()?;
         let mut body = internal::StoreTemplateRegistration {
-            runtime: request
-                .runtime
-                .as_ref()
-                .map(|r| same_shape("runtime", r))
-                .transpose()?,
+            runtime: runtime_of(&request.chain)?,
             artifact_id: agentrun_identity::ArtifactId::new_v7(published, caller.tenant)
                 .to_string(),
             owner: caller.tenant.to_string(),
@@ -1066,16 +1109,10 @@ impl Resources {
             manifest_digest: request.manifest_digest.clone(),
             origin: request.origin.clone(),
             durable_location: location,
-            object_digests,
+            object_digests: sizes.keys().cloned().collect(),
             copies,
             lower_manifests: (!lower_manifests.is_empty()).then_some(lower_manifests),
-            virtual_size: request.virtual_size.unwrap_or_else(|| {
-                request
-                    .manifest
-                    .get("virtual_size")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0)
-            }),
+            virtual_size: images.virtual_size(),
             grants: request.grants.clone(),
             start: request
                 .start
@@ -1114,7 +1151,7 @@ impl Resources {
         } else {
             status
         };
-        Answer::json(status, &template_version(&record)?)
+        Answer::json(status, &template_version(&record, nodes)?)
     }
 
     async fn send_registration(
@@ -1187,6 +1224,7 @@ impl Resources {
         name: &str,
         version: Option<u64>,
         key: &IdempotencyKey,
+        nodes: Option<&Census>,
     ) -> Result<Answer> {
         let version = version
             .ok_or_else(|| ApiError::refused(PublicCode::InvalidRequest, "version is required"))?;
@@ -1213,7 +1251,7 @@ impl Resources {
             .await?;
         self.wrote_template(&template, mark);
         self.read_back().await;
-        Answer::ok(&template_version(&record)?)
+        Answer::ok(&template_version(&record, nodes)?)
     }
 
     /// `GET /v1/templates/{owner}/{name}/distribution`.

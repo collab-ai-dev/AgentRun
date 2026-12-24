@@ -181,6 +181,17 @@ pub enum FacadeError {
         location: Location,
     },
 
+    /// A field no request of the qualified SDK release has.
+    #[snafu(display(
+        "the field {field} is not served by this deployment, which is qualified with e2b=={}",
+        crate::QUALIFIED_SDK
+    ))]
+    UnknownField {
+        field: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// The template version does not run the SDK daemon.
     #[snafu(display(
         "the template version {template} does not run the SDK daemon (envd): its start does not set envd"
@@ -343,6 +354,7 @@ impl FacadeError {
             | FacadeError::InvalidIdentity { .. }
             | FacadeError::InvalidEgress { .. }
             | FacadeError::FieldNotServed { .. }
+            | FacadeError::UnknownField { .. }
             | FacadeError::NoEnvd { .. }
             | FacadeError::MalformedKey { .. }
             | FacadeError::Config { .. } => (400, self.to_string(), None),
@@ -415,6 +427,7 @@ impl ErrorExt for FacadeError {
         match self {
             FacadeError::Invalid { .. }
             | FacadeError::FieldNotServed { .. }
+            | FacadeError::UnknownField { .. }
             | FacadeError::NoEnvd { .. }
             | FacadeError::TooLarge { .. }
             | FacadeError::InvalidEgress { .. }

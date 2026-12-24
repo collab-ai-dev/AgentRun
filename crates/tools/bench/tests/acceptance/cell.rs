@@ -651,11 +651,11 @@ impl Cell {
                 "backend": crate::real::backend().node_file_name(),
                 "manifest_digest": root.manifest_digest,
                 "manifest": root.manifest,
+                "chain": root.chain,
                 "lower_manifests": root.lower_manifests,
                 "origin": "origin-a",
                 "root": root.root,
                 "copies": root.copies,
-                "virtual_size": root.virtual_size,
                 "tools_release": release,
                 "start": start
             }))?;
@@ -740,15 +740,14 @@ impl Cell {
                 ro_compat_features: 0,
             },
         )?;
-        // Every object under a copy of its own, as an operator's tool uploads it.
-        let mut copies = Vec::new();
-        for entry in std::fs::read_dir(&out)
-            .ctx("the encoded objects")?
-            .flatten()
-        {
-            let object = entry.file_name().to_string_lossy().into_owned();
-            copies.push(upload_object(&entry.path(), &object, objects)?);
-        }
+        // Every object the manifests name under a copy of its own, as an operator's tool uploads it.
+        let named: std::collections::BTreeSet<String> = [&layer, &upper]
+            .into_iter()
+            .flat_map(|image| image.blobs.iter().map(|blob| blob.digest.to_string()))
+            .collect();
+        let copies = (named.iter())
+            .map(|object| upload_object(&out.join(object), object, objects))
+            .collect::<Result<Vec<_>, _>>()?;
         let chain = upper
             .blobs
             .iter()
@@ -761,13 +760,14 @@ impl Cell {
             .find(|copy| copy["name"] == chain.as_str())
             .cloned()
             .ok_or("the chain has no copy")?;
+        let document = std::fs::read_to_string(out.join(&chain));
         Ok(PublishedRoot {
             manifest_digest: upper.digest().to_string(),
             manifest: manifest_json(&upper)?,
+            chain: document.ctx("read the root's disk chain document")?,
             lower_manifests: vec![manifest_json(&layer)?],
             root,
             copies,
-            virtual_size: 8 * MIB,
         })
     }
 }
@@ -795,10 +795,10 @@ fn upload_root(manifest: &Path, objects: &Path) -> Result<PublishedRoot, String>
         };
         let upper = read_manifest(manifest)?;
         let chain = chain_of(&upper)?;
-        let document = DiskChainDocument::decode(
-            &std::fs::read(dir.join(&chain)).ctx("read the root's disk chain document")?,
-        )
-        .map_err(|e| format!("the root's disk chain document: {e}"))?;
+        let text =
+            std::fs::read_to_string(dir.join(&chain)).ctx("read the root's disk chain document")?;
+        let document = DiskChainDocument::decode(text.as_bytes())
+            .map_err(|e| format!("the root's disk chain document: {e}"))?;
         let mut images = Vec::new();
         if let RootRole::OverlayUpper {
             layers, metadata, ..
@@ -832,10 +832,10 @@ fn upload_root(manifest: &Path, objects: &Path) -> Result<PublishedRoot, String>
         Ok(PublishedRoot {
             manifest_digest: top.digest().to_string(),
             manifest: manifest_json(top)?,
+            chain: text,
             lower_manifests,
             root,
             copies,
-            virtual_size: document.virtual_size,
         })
     }
 }
@@ -1306,11 +1306,12 @@ impl Drop for Cell {
 struct PublishedRoot {
     manifest_digest: String,
     manifest: serde_json::Value,
+    /// The root's disk chain document.
+    chain: String,
     lower_manifests: Vec<serde_json::Value>,
     /// The copy of the root's disk chain document.
     root: serde_json::Value,
     copies: Vec<serde_json::Value>,
-    virtual_size: u64,
 }
 
 /// A tools image on the cell's origin: what a tools release's image names.

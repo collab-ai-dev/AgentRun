@@ -336,6 +336,16 @@ impl TemplateCatalog {
         names.names.get(name)?.version(wanted)?.for_reader(reader)
     }
 
+    /// The version a startup restore takes of each name that has one.
+    pub fn prepared(&self) -> Vec<Arc<StoreTemplateRecord>> {
+        let names = self.read();
+        let prepared = names
+            .names
+            .values()
+            .filter_map(|entry| entry.version(Wanted::Ready));
+        prepared.map(|held| Arc::clone(&held.record)).collect()
+    }
+
     /// Installs a whole read that began at `generation`, unless what is held is newer: a slow read
     /// must not take back what a later read of the changes brought.
     fn install(&self, generation: u64, entries: Vec<TemplateCatalogEntry>) {

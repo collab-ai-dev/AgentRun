@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Images for the tests of the crates that check or keep them.
+test-support = []
+
 [dependencies]
 agentrun-identity.workspace = true
 agentrun-error.workspace = true

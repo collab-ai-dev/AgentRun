@@ -13,14 +13,40 @@ fn refused<T: super::validate::Validated + serde::de::DeserializeOwned>(text: &s
 #[test]
 fn a_request_refuses_unknown_fields_at_every_depth() {
     let message = refused::<NewSandbox>(r#"{"templateID": "base", "cpuCount": 2}"#);
-    assert!(message.contains("$.cpuCount"), "{message}");
+    assert_eq!(
+        message,
+        "the field cpuCount is not served by this deployment, which is qualified with e2b==2.26.0"
+    );
     let message =
         refused::<NewSandbox>(r#"{"templateID": "base", "autoResume": {"enabled": true, "x": 1}}"#);
-    assert!(message.contains("$.autoResume.x"), "{message}");
+    assert!(message.contains("the field autoResume.x is"), "{message}");
     let message = refused::<NewSandbox>(r#"{"templateID": "base", "network": {"allow": []}}"#);
-    assert!(message.contains("$.network.allow"), "{message}");
+    assert!(message.contains("the field network.allow is"), "{message}");
     let message = refused::<PauseSandbox>(r#"{"memory": false, "kind": "memory"}"#);
-    assert!(message.contains("$.kind"), "{message}");
+    assert!(message.contains("the field kind is"), "{message}");
+    let long = format!(r#"{{"templateID": "base", "{}": 1}}"#, "é".repeat(5_000));
+    assert!(refused::<NewSandbox>(&long).len() < 300);
+}
+
+/// The release is named by the gate that installs it and by each suite that runs against it.
+#[test]
+fn one_release_of_the_sdk_is_qualified_everywhere() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for (file, prefix) in [
+        ("tests/e2b/conformance.py", "QUALIFIED = "),
+        (
+            "crates/control-plane/e2b/conformance/run.py",
+            "QUALIFIED = ",
+        ),
+        ("scripts/verify.py", "E2B_SDK_VERSION = "),
+    ] {
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        let named: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix(prefix))
+            .collect();
+        assert_eq!(named, [format!("{:?}", crate::QUALIFIED_SDK)], "{file}");
+    }
 }
 
 #[test]

@@ -175,6 +175,10 @@ pub trait FacadeBackend: Send + Sync + 'static {
         source: &CreateSource,
     ) -> Result<NetworkInput, NativeError>;
 
+    /// Counts a request refused for `field`, which the qualified SDK release does not send, and names a
+    /// field seen for the first time in the log. The name is the client's own text.
+    fn refuses_field(&self, field: &str);
+
     /// Counts a create by what it starts from.
     fn starts_from(&self, startup: Startup);
 

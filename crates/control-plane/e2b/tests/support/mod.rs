@@ -88,6 +88,7 @@ struct State {
     default_network: Option<NetworkInput>,
     network_sources: Vec<CreateSource>,
     starts: Vec<Startup>,
+    refused_fields: Vec<String>,
     epochs: HashMap<TenantId, u64>,
     revoked: Vec<TenantId>,
     rate: Option<RateDecision>,
@@ -264,6 +265,11 @@ impl Memory {
     }
 
     /// What each create was counted as starting from, in order.
+    /// The fields requests were refused for, which the qualified SDK release does not send.
+    pub fn refused_fields(&self) -> Vec<String> {
+        self.state.lock().refused_fields.clone()
+    }
+
     pub fn starts(&self) -> Vec<Startup> {
         self.state.lock().starts.clone()
     }
@@ -496,6 +502,10 @@ impl FacadeBackend for Memory {
             .filter(|_| readable)
             .map(|(_, resolved)| resolved.clone())
             .ok_or_else(|| refuse(PublicCode::NotFound, &format!("no template {text}")))
+    }
+
+    fn refuses_field(&self, field: &str) {
+        self.state.lock().refused_fields.push(field.to_owned());
     }
 
     fn starts_from(&self, startup: Startup) {

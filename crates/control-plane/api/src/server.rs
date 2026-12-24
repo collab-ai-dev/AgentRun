@@ -72,6 +72,9 @@ pub const POLICY_REFRESH: Duration = Duration::from_secs(5);
 pub const NODES_REFRESH: Duration = Duration::from_secs(1);
 const NODES_REFRESH_MAX: Duration = Duration::from_secs(10);
 
+/// How often a replica counts the templates that a node class of the cell cannot start fast.
+const COVERAGE_REFRESH: Duration = Duration::from_secs(60);
+
 /// How often a registry nobody can read is logged.
 const NODES_WARN_EVERY: Duration = Duration::from_secs(60);
 
@@ -626,9 +629,21 @@ impl ApiServer {
                 catalog.policies().restore(&view, &snapshot.ceilings);
             }
         }
+        let settings = create_settings(&config)?;
+        crate::metrics::REPLICA_METRICS
+            .create_defaults_fingerprint
+            .set(settings.fingerprint());
+        tracing::info!(
+            fingerprint = settings.fingerprint(),
+            network = %serde_json::json!(settings.default_network),
+            vcpus = settings.default_vcpus,
+            mem_mib = settings.default_mem_mib,
+            ttl_secs = settings.default_ttl_secs,
+            "what a create gets where it names nothing"
+        );
         let create = Arc::new(
             CreateBoundary::new(
-                create_settings(&config)?,
+                settings,
                 Arc::clone(&placer),
                 Arc::clone(&quota),
                 Arc::clone(&catalog),
@@ -1270,6 +1285,20 @@ impl ApiServer {
         tasks.restarted("template catalog", move || {
             let catalog = Arc::clone(&catalog);
             async move { catalog.names().follow(catalog.store()).await }
+        });
+        let creator = Arc::clone(self.state.service.creator());
+        tasks.vital("template coverage", async move {
+            loop {
+                tokio::time::sleep(COVERAGE_REFRESH).await;
+                let creator = Arc::clone(&creator);
+                // A pass over every name of the cell is no work for a thread that serves requests.
+                let counted = tokio::task::spawn_blocking(move || creator.uncovered_templates());
+                if let Ok(Some(count)) = counted.await {
+                    crate::metrics::REPLICA_METRICS
+                        .templates_uncovered
+                        .set(i64::try_from(count).unwrap_or(i64::MAX));
+                }
+            }
         });
         let versions = Arc::clone(self.catalog.policies());
         let policies = Arc::clone(self.auth.policies());

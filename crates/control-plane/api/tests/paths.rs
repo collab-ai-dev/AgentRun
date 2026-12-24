@@ -48,10 +48,6 @@ async fn recorded_cell() -> (Cell, Calls) {
     (cell, calls)
 }
 
-fn key(k: &str) -> [(&str, &str); 1] {
-    [("idempotency-key", k)]
-}
-
 /// Makes a ready snapshot of `tenant` in the store, as the admin worker does.
 async fn ready_snapshot(store: &Router, tenant: &str, n: u128) -> String {
     let id = format!(
@@ -288,7 +284,7 @@ fn sample_body(operation: &str, tenant: &str) -> Option<Value> {
         "issueIngressTicket" => json!({"port": 80}),
         "registerTemplate" => json!({
             "backend": "firecracker", "manifest_digest": format!("sha256:{}", "1".repeat(64)),
-            "manifest": {}, "origin": "o1", "root": {"name": "a", "copy": "b"}, "copies": []
+            "manifest": {}, "chain": "{}", "origin": "o1", "root": {"name": "a", "copy": "b"}, "copies": []
         }),
         "setTemplateDistribution" => json!({"level": "disk"}),
         "setWarmProfile" => json!({

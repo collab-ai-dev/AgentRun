@@ -22,9 +22,12 @@ A bare name has no version, no access rule and no warm stock.
 
 1. Refuse an `owner` that is not the caller (`403`); check the name (1 to 128 of `[a-z0-9._-]`, starting with a letter or digit).
 
-2. Refuse a backend the guest runtime's profile does not run, and `published` together with `grants`.
+2. Refuse a backend that does not boot the guest's runtime (Firecracker boots no firmware), and `published` together with `grants`.
 
-3. Check the inline manifest against `manifest_digest`, and for an overlay root the manifest of every layer and metadata image it names.
+3. Check the images together: the inline manifest against `manifest_digest`, the disk chain document against the blob the manifest names,
+the root's role (an overlay's upper or a whole disk), the manifest of every layer and metadata image the document names and no other, and
+one copy of every object those manifests name and of no other. The guest runtime and the size of the root disk are read from the
+document, never taken from the caller: a version never changes, so what is wrong here would fail every create of it.
 
 4. Check the `start`: argv; readiness period 100 to 60,000 ms, timeout 1 to 1,800 s, probe target; `dev_shm_mib` 1 to 1,048,576;
 a liveness needs a restart of `on_failure` or `always`, a period of 1,000 to 600,000 ms, a timeout of 100 ms to the period, 1 to
@@ -110,7 +113,8 @@ restore format and a CPU template); a version holds at most 8 classes. `POST /v1
 
 1. 
 
-   Only the owner asks; the request names the version (else the latest), a shape, a class, a memory compression and whether the build
+   Only the owner asks. A repeat of the key is answered by the operation it made, before anything else is looked at: a full cell refuses
+no repeat. The request names the version (else the latest), a shape, a service class, a node class, a memory compression and whether the build
 node fills what the build reads into its hydration store (`hydrate`, else `true`), all optional. Each is part of the request's identity;
 `hydrate` counts only where the request names it.
 
@@ -120,12 +124,16 @@ node fills what the build reads into its hydration store (`hydrate`, else `true`
 
 3. 
 
-   A class no live node is of, and a ninth class, are refused.
+   A node class that no node which takes work is of, and a ninth class, are refused, and leave no operation. A node's class is the restore
+format it saves in and its current CPU template: a node that qualified a second template restores checkpoints of it, and builds none.
 
 4. 
 
-   The API server picks one live placeable node of the class and runtime that reads the template's origin and has room: nearest the
-template's bytes, then most free memory.
+   The API server picks one live placeable node of the class that meets every constraint of a create that boots the version (its VMM
+backend, the origin, the agent's wire, the tenant's kind of node and roots) and has the room now, by every resource a create takes:
+nearest the template's bytes, then most free memory. Where no node meets the constraints the request is refused with what they lack
+(`409`); where those that do have no room, `503`. The node is told the class and refuses the build where its own is another by then
+(it started again under another VMM or CPU template); the operation then fails with that answer.
 
 5. 
 
@@ -217,8 +225,10 @@ A prepare supersedes only its own class's checkpoint. Nothing prepares a checkpo
 an upgrade or a new tools release: **a new release reaches a template only through a new version.** A node restores a startup checkpoint
 when it presents its CPU template and reads its restore format by the placement rule (same family, same or newer revision): a VMM minor
 upgrade keeps checkpoints restorable; a new family fails `snapshot_not_restorable` until the owner prepares the new class. A template read
-states, for each checkpoint, whether it is ready and how many live placeable nodes restore it (nodes of its class that speak its agent's
-wire major); coverage is computed on each read, never stored.
+states, for each checkpoint, its class, whether it is ready and how many live placeable nodes restore it, and for each node class of the
+cell whether some ready checkpoint restores on a node of it. Both are asked of the constraints a restore of the checkpoint is placed by,
+so the read and the placement cannot disagree. They count the nodes the caller's creates may run on, are computed on each read and never
+stored, and are absent while the replica hears no node.
 
 A publication registers its version with a startup checkpoint for the publishing node's class: `memory: none` boots the version on the
 publishing node with its start and cuts it once the application is ready (600 s for the boot, and the readiness timeout the start declares); `memory: source` captures the source with its disk in one pause. A version whose

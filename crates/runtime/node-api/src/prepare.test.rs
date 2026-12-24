@@ -6,7 +6,7 @@ use agentrun_identity::{
 use agentrun_internal_api::models as internal;
 use serde_json::json;
 
-use super::{BUILDS_AT_ONCE, StartupBuilds, order_of};
+use super::{BUILDS_AT_ONCE, StartupBuilds, check_class, order_of};
 use crate::error::NodeApiError;
 
 fn tenant() -> TenantId {
@@ -180,5 +180,42 @@ fn builds_past_the_bound_are_refused_retryable() {
     assert!(
         agentrun_error::ErrorExt::is_retryable(&refused),
         "{refused}"
+    );
+}
+
+#[test]
+fn a_build_of_another_class_than_the_node_s_is_refused() {
+    let format = |revision, virt| internal::RestoreFormat {
+        family: "fc".to_owned(),
+        revision,
+        virt,
+    };
+    let asked = |restore_format, cpu_template: &str| internal::NodeClass {
+        restore_format,
+        cpu_template: cpu_template.to_owned(),
+    };
+    let ours = format(2, Some(internal::Virt::Hardware));
+    let check = |asked: Option<&internal::NodeClass>| check_class(asked, &ours, "t2").is_ok();
+    assert!(check(None));
+    assert!(check(Some(&asked(ours.clone(), "t2"))));
+    assert!(check(Some(&asked(format(2, None), "t2"))), "of any kind");
+    for other in [
+        asked(ours.clone(), "t3"),
+        asked(format(1, None), "t2"),
+        asked(format(2, Some(internal::Virt::Pvm)), "t2"),
+        internal::NodeClass {
+            restore_format: internal::RestoreFormat {
+                family: "ch".to_owned(),
+                ..ours.clone()
+            },
+            cpu_template: "t2".to_owned(),
+        },
+    ] {
+        assert!(!check(Some(&other)), "{other:?}");
+    }
+    let refused = check_class(Some(&asked(ours.clone(), "t2")), &ours, "t3").unwrap_err();
+    assert_eq!(
+        agentrun_error::ErrorExt::status_code(&refused),
+        agentrun_error::StatusCode::Internal(agentrun_error::InternalCode::NodeInfeasible)
     );
 }

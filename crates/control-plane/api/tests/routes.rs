@@ -19,10 +19,6 @@ use support::*;
 
 const NO_KEY: &[(&str, &str)] = &[];
 
-fn key(k: &str) -> [(&str, &str); 1] {
-    [("idempotency-key", k)]
-}
-
 #[tokio::test]
 async fn health_and_readiness() {
     let cell = Cell::new().await;
@@ -1743,7 +1739,8 @@ async fn a_toolkit_build_keeps_no_key_and_its_toolkit_mounts_and_exports() {
     let source = |secret: &str| {
         json!({
             "source": {
-                "url": "https://Tools.Example.com/kit.tar?sig=abc",
+                "url": "s3://kits/kit.tar",
+                "endpoint": "https://Tools.Example.com",
                 "access_key_id": "AKID",
                 "secret_access_key": secret
             },
@@ -1804,6 +1801,16 @@ async fn a_toolkit_build_keeps_no_key_and_its_toolkit_mounts_and_exports() {
         let refused = build(body, ["tk-r0", "tk-r1", "tk-r2", "tk-r3", "tk-r4"][n]).await;
         assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
     }
+    // Half a key is no key, and is refused before any node hears of it.
+    let mut half = source("s3cr3t");
+    half["source"]
+        .as_object_mut()
+        .unwrap()
+        .remove("secret_access_key");
+    let refused = build(half, "tk-half").await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    let said = refused.body.to_string();
+    assert!(!said.contains("AKID"), "{said}");
     let accepted = build(source("s3cr3t"), "tk-1").await;
     assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
     assert_eq!(accepted.body["toolkit"]["state"], "building");
@@ -1827,12 +1834,9 @@ async fn a_toolkit_build_keeps_no_key_and_its_toolkit_mounts_and_exports() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].toolkit, toolkit);
     assert_eq!(sent[0].source.secret_access_key.as_deref(), Some("s3cr3t"));
-    assert_eq!(
-        sent[0].source.url,
-        "https://Tools.Example.com/kit.tar?sig=abc"
-    );
+    assert_eq!(sent[0].source.url, "s3://kits/kit.tar");
     assert_eq!(sent[0].allowed_hosts, ["tools.example.com"]);
-    // The operation keeps the build with no key and no query, and, with no seal key, no source.
+    // The operation keeps the build with no key, and, with no seal key, no source.
     let stored = store_admin(
         &cell.store,
         Method::GET,
@@ -1841,14 +1845,11 @@ async fn a_toolkit_build_keeps_no_key_and_its_toolkit_mounts_and_exports() {
     )
     .await;
     let text = stored.to_string();
-    for secret in ["AKID", "s3cr3t", "sig=abc"] {
+    for secret in ["AKID", "s3cr3t"] {
         assert!(!text.contains(secret), "{secret} in {text}");
     }
     let kept = &stored["coordinator_plan"]["toolkit_build"];
-    assert_eq!(
-        kept["request"]["source"]["url"],
-        "https://Tools.Example.com/kit.tar"
-    );
+    assert_eq!(kept["request"]["source"]["url"], "s3://kits/kit.tar");
     assert!(kept.get("sealed_source").is_none(), "{kept}");
     // The key is not part of the request's identity: another key replays the build, sent again
     // as the operation records it.
@@ -1867,6 +1868,27 @@ async fn a_toolkit_build_keeps_no_key_and_its_toolkit_mounts_and_exports() {
         Some("another")
     );
     assert_eq!(resent[1].deadline_ms, resent[0].deadline_ms);
+
+    // The query of a download may be what signs it: the node is given it, no record keeps it.
+    let presigned = json!({"source": {"url": "https://Tools.Example.com/kit.tar?sig=abc"},
+        "format": "tar"});
+    let presigned = build(presigned, "tk-2").await;
+    assert_eq!(presigned.status, StatusCode::ACCEPTED, "{}", presigned.body);
+    let given = cell
+        .nodes
+        .iter()
+        .flat_map(|node| node.toolkit_builds.lock().clone())
+        .filter(|build| build.source.url == "https://Tools.Example.com/kit.tar?sig=abc")
+        .count();
+    assert_eq!(given, 1);
+    let path = format!(
+        "/internal/v1/operations/{}",
+        presigned.body["operation"]["operation_id"]
+            .as_str()
+            .unwrap()
+    );
+    let stored = store_admin(&cell.store, Method::GET, &path, serde_json::Value::Null).await;
+    assert!(!stored.to_string().contains("sig=abc"), "{stored}");
 
     // A create mounting a toolkit still building is a retryable conflict.
     let create = |body: serde_json::Value| {
@@ -1960,7 +1982,8 @@ async fn a_toolkit_build_keeps_no_key_and_its_toolkit_mounts_and_exports() {
 fn sealed_source_request(secret: &str) -> serde_json::Value {
     json!({
         "source": {
-            "url": "https://tools.example.com/kit.tar?X-Amz-Signature=presigned",
+            "url": "s3://kits/kit.tar",
+            "endpoint": "https://tools.example.com",
             "access_key_id": "AKIDSEALED",
             "secret_access_key": secret,
             "session_token": "session-sealed"
@@ -1969,14 +1992,13 @@ fn sealed_source_request(secret: &str) -> serde_json::Value {
     })
 }
 
+async fn allow_toolkit_hosts(cell: &Cell, hosts: serde_json::Value) {
+    let path = "/internal/v1/toolkits/hosts";
+    store_admin(&cell.store, Method::PUT, path, json!({ "hosts": hosts })).await;
+}
+
 async fn refuse_toolkit_builds(cell: &Cell, refusal: Option<(StatusCode, &'static str, bool)>) {
-    store_admin(
-        &cell.store,
-        Method::PUT,
-        "/internal/v1/toolkits/hosts",
-        json!({"hosts": ["tools.example.com"]}),
-    )
-    .await;
+    allow_toolkit_hosts(cell, json!(["tools.example.com"])).await;
     for node in &cell.nodes {
         *node.toolkit_build_refusal.lock() = refusal;
     }
@@ -2016,14 +2038,14 @@ async fn a_toolkit_build_whose_send_fails_is_the_worker_s_with_its_source_sealed
         serde_json::Value::Null,
     )
     .await;
-    // The record holds no key and no query in the clear.
+    // The record holds no key in the clear.
     let text = stored.to_string();
-    for secret in ["AKIDSEALED", "s3cr3t-sealed", "session-sealed", "presigned"] {
+    for secret in ["AKIDSEALED", "s3cr3t-sealed", "session-sealed"] {
         assert!(!text.contains(secret), "{secret} in {text}");
     }
     let plan: agentrun_internal_api::models::ToolkitBuildPlan =
         serde_json::from_value(stored["coordinator_plan"]["toolkit_build"].clone()).unwrap();
-    assert_eq!(plan.request.source.url, "https://tools.example.com/kit.tar");
+    assert_eq!(plan.request.source.url, "s3://kits/kit.tar");
     assert_eq!(plan.request.source.secret_access_key, None);
     let accepted_at = stored["coordinator_plan"]["accepted_at"].as_u64().unwrap();
     assert_eq!(plan.request.deadline_ms, accepted_at + 300_000);
@@ -2031,10 +2053,7 @@ async fn a_toolkit_build_whose_send_fails_is_the_worker_s_with_its_source_sealed
     let sealed = plan.sealed_source.clone().unwrap();
     let keys = agentrun_internal_api::seal::SealKeys::parse(SEAL_KEY).unwrap();
     let source = keys.open(&plan.request, &sealed).unwrap();
-    assert_eq!(
-        source.url,
-        "https://tools.example.com/kit.tar?X-Amz-Signature=presigned"
-    );
+    assert_eq!(source.url, "s3://kits/kit.tar");
     assert_eq!(source.access_key_id.as_deref(), Some("AKIDSEALED"));
     assert_eq!(source.secret_access_key.as_deref(), Some("s3cr3t-sealed"));
     assert_eq!(source.session_token.as_deref(), Some("session-sealed"));

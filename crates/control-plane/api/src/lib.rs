@@ -27,6 +27,7 @@ pub mod body;
 pub mod boot;
 pub mod builds;
 pub mod catalog;
+pub mod census;
 pub mod clock;
 pub mod config;
 pub mod convert;

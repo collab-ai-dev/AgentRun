@@ -167,7 +167,7 @@ source means), plans every tenant from memory, and acts on the difference:
 
 - **A surplus** is trimmed at once: it only ever means a duplicate.
 
-- **Stock under a key no resolution names** (a removed profile, the tenant's last included, or a moved source) is retired after
+- **Stock under a key no resolution names** (a removed profile, the tenant's last included, a moved source, or any profile of a revoked tenant) is retired after
 two consecutive rounds.
 
 - **A key at its full count whose oldest idle sandbox passed `warm_max_idle_age_secs`** is renewed make-before-break: a

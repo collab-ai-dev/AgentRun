@@ -11,7 +11,7 @@ use agentrun_identity::{ContentDigest, ObjectDigest};
 use crate::disk_chain::DiskChainDocument;
 use crate::error::{Result, invalid};
 use crate::frozen::Frozen;
-use crate::manifest::{ArtifactKind, Manifest};
+use crate::manifest::{ArtifactKind, Blob, Manifest};
 use crate::roles::{RootRole, Runtime};
 
 const WHAT: &str = "a template version";
@@ -128,18 +128,27 @@ impl VersionImages {
         self.chain.document().virtual_size
     }
 
+    /// The digest of its root's disk chain document.
+    pub fn chain(&self) -> ObjectDigest {
+        ObjectDigest::of_bytes(self.chain.bytes())
+    }
+
     /// The images its root is over, in the order in which a node attaches them: the image of
     /// metadata, where it has one, then the layers.
     pub fn lowers(&self) -> &[Frozen<Manifest>] {
         &self.lowers
     }
 
+    /// The blobs of its images. Two images may name one object.
+    pub fn blobs(&self) -> impl Iterator<Item = &Blob> {
+        std::iter::once(&self.root)
+            .chain(&self.lowers)
+            .flat_map(|manifest| manifest.document().blobs.iter())
+    }
+
     /// Every object a node reads of the version, each once, in the order of their digests.
     pub fn objects(&self) -> Vec<ObjectDigest> {
-        let mut objects: Vec<ObjectDigest> = std::iter::once(&self.root)
-            .chain(&self.lowers)
-            .flat_map(|manifest| manifest.document().blobs.iter().map(|blob| blob.digest))
-            .collect();
+        let mut objects: Vec<ObjectDigest> = self.blobs().map(|blob| blob.digest).collect();
         objects.sort_unstable();
         objects.dedup();
         objects

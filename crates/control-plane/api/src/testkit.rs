@@ -1,8 +1,19 @@
 //! Builders of the models the unit tests exchange.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
 
+use agentrun_cp_placement::nodes::NodeList;
+use agentrun_domain::ReturnMargin;
 use agentrun_internal_api::models as internal;
+use agentrun_scheduling::{
+    DISK, Holding, HoldingFlags, MEMORY, MIB, NATIVE_NETWORK_SLOTS, NodeKey, NodeSnapshot,
+    NodeTraits, ResourceVector, RestoreFormat, SANDBOX, VCPU,
+};
+
+use crate::config::ClassLimits;
+use crate::create::{CreateSettings, default_network};
 
 /// The tenant of the unit tests.
 pub(crate) const TENANT: &str = "tenant01";
@@ -487,9 +498,8 @@ pub(crate) type Seen = (
 );
 
 /// The node list of `nodes`, whose agents all speak wire 1.
-pub(crate) fn cell(nodes: &[Seen]) -> agentrun_cp_placement::nodes::NodeList {
+pub(crate) fn cell(nodes: &[Seen]) -> NodeList {
     use agentrun_identity::{InstanceId, NodeId, NodeTag, Uuid};
-    use agentrun_scheduling::{NodeKey, NodeSnapshot, NodeTraits, ResourceVector, RestoreFormat};
     let node = |(i, (kind, (family, revision), templates, placeable)): (usize, &Seen)| {
         let traits = NodeTraits {
             kind: Some(*kind),
@@ -515,4 +525,167 @@ pub(crate) fn cell(nodes: &[Seen]) -> agentrun_cp_placement::nodes::NodeList {
         })
     };
     nodes.iter().enumerate().map(node).collect()
+}
+
+/// The table's entry of a node: its format, its CPU templates, the current one first, and the
+/// memory it sells.
+pub(crate) fn node(
+    name: &str,
+    format: Option<(&str, u64)>,
+    templates: &[&str],
+    memory_mib: u64,
+) -> crate::nodes::NodeEntry {
+    crate::nodes::NodeEntry {
+        node_id: agentrun_identity::NodeId::parse(name).unwrap(),
+        instance: agentrun_identity::Uuid::now_v7(),
+        tag: agentrun_identity::NodeTag::parse("node0001").unwrap(),
+        control_origin: format!("https://{name}.test"),
+        data_plane_address: format!("https://{name}.data.test:443"),
+        fact_address: None,
+        peer: None,
+        restore_format: format.map(|(f, r)| (f.to_owned(), r)),
+        cpu_templates: templates.iter().map(|t| (*t).to_owned()).collect(),
+        kind: None,
+        memory_bytes: memory_mib * MIB,
+    }
+}
+
+pub(crate) fn class(family: &str, revision: u64, template: &str) -> internal::NodeClass {
+    internal::NodeClass {
+        restore_format: internal::RestoreFormat {
+            family: family.to_owned(),
+            revision,
+            virt: None,
+        },
+        cpu_template: template.to_owned(),
+    }
+}
+
+pub(crate) fn shape(adapter: u32) -> internal::GuestNetworkShape {
+    internal::GuestNetworkShape {
+        egress_mode: internal::EgressMode::Native,
+        adapter_profile_version: adapter,
+    }
+}
+
+/// A version with one startup checkpoint per `(class, network, built_at, ready)`.
+pub(crate) fn version(
+    startups: &[(internal::NodeClass, u32, i64, bool)],
+) -> internal::StoreTemplateRecord {
+    let mut record = internal::StoreTemplateRecord {
+        owner: "t0a1b2c3".to_owned(),
+        name: "python".to_owned(),
+        version: 3,
+        artifact_id: "art1-t0a1b2c3-019000000000800080000000000000aa".to_owned(),
+        origin: "s3-main".to_owned(),
+        ..internal::StoreTemplateRecord::default()
+    };
+    for (i, (class, adapter, built_at, ready)) in startups.iter().enumerate() {
+        let artifact_id = format!("art1-t0a1b2c3-0190000{i}000080008000000000000000");
+        record.startups.push(internal::TemplateStartup {
+            artifact_id: artifact_id.clone(),
+            vcpus: 2,
+            mem_mib: 1024,
+            network: shape(*adapter),
+            class: class.clone(),
+            built_at: *built_at,
+            ..internal::TemplateStartup::default()
+        });
+        record
+            .startup_artifacts
+            .push(internal::InternalArtifactRecord {
+                artifact_id,
+                tenant_id: "t0a1b2c3".to_owned(),
+                kind: internal::ArtifactKind::Snapshot,
+                state: if *ready {
+                    internal::ArtifactState::Ready
+                } else {
+                    internal::ArtifactState::Staging
+                },
+                manifest_digest: Some(format!("sha256:{}", "a".repeat(64))),
+                compatibility_fingerprint: Some("fp".to_owned()),
+                cpu_template: Some(class.cpu_template.clone()),
+                restore_format: Some(class.restore_format.clone()),
+                agent_wire: Some("1.0".to_owned()),
+                boot_fingerprint: Some("boot".to_owned()),
+                ready_revision: Some(1),
+                durable_locations: vec!["origin://s3-main/x".to_owned()],
+                ..internal::InternalArtifactRecord::default()
+            });
+    }
+    record
+}
+
+/// The list the placement step keeps of these.
+pub(crate) fn list<const N: usize>(facts: [Arc<NodeSnapshot>; N]) -> NodeList {
+    facts.into_iter().collect()
+}
+
+/// The placement step's facts of `node`: placeable, reading `origins`, with `free_mib` free,
+/// holding the template of `held` with `flags`.
+pub(crate) fn facts(
+    node: &crate::nodes::NodeEntry,
+    origins: &[&str],
+    free_mib: u64,
+    held: Option<(&str, HoldingFlags)>,
+) -> Arc<NodeSnapshot> {
+    let traits = NodeTraits {
+        kind: node.kind,
+        capabilities: vec!["backend.firecracker".to_owned()],
+        cpu_templates: node.cpu_templates.clone(),
+        restore_formats: node
+            .restore_format
+            .iter()
+            .map(|(family, revision)| RestoreFormat {
+                family: family.clone(),
+                revision: *revision,
+            })
+            .collect(),
+        agent_wire_majors: vec![1],
+        origins: origins.iter().map(|o| (*o).to_owned()).collect(),
+        ..NodeTraits::default()
+    };
+    let held = held.map(|(key, flags)| (Arc::from(key), Holding { flags, hash: 0 }));
+    Arc::new(NodeSnapshot {
+        holdings: Some(held.into_iter().collect()),
+        ..NodeSnapshot::open(
+            NodeKey::new(
+                node.node_id.clone(),
+                agentrun_identity::InstanceId::from_uuid(node.instance),
+            ),
+            agentrun_identity::NodeTag::from_value(1).unwrap(),
+            Arc::new(traits),
+            ResourceVector::of(&[
+                (SANDBOX, 100),
+                (NATIVE_NETWORK_SLOTS, 100),
+                (VCPU, 64_000),
+                (MEMORY, free_mib * MIB),
+                (DISK, 1 << 40),
+            ])
+            .unwrap(),
+        )
+    })
+}
+
+/// What creates get where they name nothing, in the tests of this crate.
+pub(crate) fn create_settings() -> CreateSettings {
+    CreateSettings {
+        wait_ceiling_secs: 30,
+        margin: ReturnMargin::new(1_000, 3_000).unwrap(),
+        default_vcpus: 1,
+        default_mem_mib: 512,
+        default_disk_mib: 1_024,
+        default_ttl_secs: 300,
+        resizable_vcpus_max: 8,
+        classes: BTreeMap::from([(
+            "latency_sensitive".to_owned(),
+            ClassLimits {
+                disk_mib_per_sec: Some(10),
+                burst_secs: 30,
+                ..ClassLimits::default()
+            },
+        )]),
+        clock_skew_allowance: Duration::from_secs(1),
+        default_network: default_network(),
+    }
 }

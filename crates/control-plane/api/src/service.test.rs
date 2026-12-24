@@ -118,7 +118,7 @@ fn a_lifecycle_patch_merges_over_the_lifecycle_in_force() {
 fn a_toolkit_request_s_identity_holds_no_key_and_no_query() {
     let request: public::ToolkitRequest = serde_json::from_value(serde_json::json!({
         "source": {
-            "url": "s3://bucket/kits/a.tar?versionId=7#x",
+            "url": "https://a.example.com/kits/a.tar?versionId=7#x",
             "endpoint": "https://minio.example.com:9000/?token=t",
             "region": "eu-1",
             "access_key_id": "AKID",
@@ -129,7 +129,7 @@ fn a_toolkit_request_s_identity_holds_no_key_and_no_query() {
     }))
     .unwrap();
     let kept = keyless(&request);
-    assert_eq!(kept.source.url, "s3://bucket/kits/a.tar");
+    assert_eq!(kept.source.url, "https://a.example.com/kits/a.tar");
     assert_eq!(
         kept.source.endpoint.as_deref(),
         Some("https://minio.example.com:9000/")

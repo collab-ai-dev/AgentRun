@@ -23,6 +23,8 @@ pub mod profile;
 mod recovery;
 mod roles;
 mod root;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 mod version;
 
 pub use bitmap::GenerationBitmap;

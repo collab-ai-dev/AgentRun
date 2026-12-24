@@ -55,7 +55,7 @@ state accepts.
 
 | Field | Rule |
 |---|---|
-| `source` | **A tagged union; a source never falls back**: `{kind: boot, template, vcpus?, mem_mib?, vcpus_resize?, mem_resize?}`, `{kind: restore, from: {kind: startup}, template}`, or `{kind: restore, from: {kind: snapshot, snapshot}, template, remote_memory?, root?}` |
+| `source` | **A tagged union; a source never falls back**: `{kind: boot, template, vcpus?, mem_mib?, vcpus_resize?, mem_resize?}`, `{kind: restore, from: {kind: startup}, template}`, or `{kind: restore, from: {kind: snapshot, snapshot}, template, remote_memory?, root?}`. A boot that names no size takes the cell's default; a template whose firmware fits one shape boots at that shape, and a create of it that names another, or a resize, is `400` |
 | `vcpus_resize`, `mem_resize` | A resizable boot: `vcpus_resize{max_vcpus}` (the size up to 32) and `mem_resize{mode: grow \| grow_and_shrink, max_mib}`; `grow` grows while running and shrinks only by a filesystem-only pause and a resume that names a size; `grow_and_shrink` also shrinks by `:resize` to the size it was created with ([lifecycle/resize.md](../../lifecycle/resize.md)) |
 | `delivery.warm` | `prefer` (default) or `never`: the only control over warm stock |
 | `restart_application` | The application runs with this create's environment: a restore or a take stops it and starts it again ([guest/linux-agent.md](../../guest/linux-agent.md#the-application-and-its-replacement)). A boot starts it once with that environment, so the flag changes nothing there and the answer does not depend on whether stock was idle. A template that declares no application: `400` |

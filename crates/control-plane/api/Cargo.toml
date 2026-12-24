@@ -57,6 +57,7 @@ tower = { workspace = true, features = ["util"] }
 tracing.workspace = true
 
 [dev-dependencies]
+agentrun-artifact-format = { workspace = true, features = ["test-support"] }
 agentrun-cp-store.workspace = true
 agentrun-fact-wire = { workspace = true, features = ["test-support"] }
 proptest.workspace = true

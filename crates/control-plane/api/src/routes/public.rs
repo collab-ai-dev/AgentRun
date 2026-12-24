@@ -750,8 +750,9 @@ async fn list_templates(
 ) -> Response {
     tenant_route(caller, OTHER, async |caller| {
         let (_, cursor, limit) = page(&uri, &[])?;
+        let nodes = s.service.creator().census(&caller.policy);
         s.resources
-            .list_templates(&caller, cursor.as_deref(), limit)
+            .list_templates(&caller, cursor.as_deref(), limit, nodes.as_ref())
             .await
     })
     .await
@@ -765,8 +766,9 @@ async fn register_template(
 ) -> Response {
     tenant_route(caller, OTHER, async |caller| {
         let request: public::TemplateRegistration = decode_public(body)?;
+        let nodes = s.service.creator().census(&caller.policy);
         s.resources
-            .register_template(&caller, &owner, &name, request)
+            .register_template(&caller, &owner, &name, request, nodes.as_ref())
             .await
     })
     .await
@@ -782,8 +784,9 @@ async fn get_template(
         let pairs = pairs(uri.query())?;
         only(&pairs, &["version"])?;
         let version = number(&pairs, "version")?;
+        let nodes = s.service.creator().census(&caller.policy);
         s.resources
-            .get_template(&caller, &owner, &name, version)
+            .get_template(&caller, &owner, &name, version, nodes.as_ref())
             .await
     })
     .await
@@ -801,8 +804,9 @@ async fn delete_template(
         let pairs = pairs(uri.query())?;
         only(&pairs, &["version"])?;
         let version = number(&pairs, "version")?;
+        let nodes = s.service.creator().census(&caller.policy);
         s.resources
-            .delete_template(&caller, &owner, &name, version, &key)
+            .delete_template(&caller, &owner, &name, version, &key, nodes.as_ref())
             .await
     })
     .await
@@ -816,8 +820,16 @@ async fn template_versions(
 ) -> Response {
     tenant_route(caller, OTHER, async |caller| {
         let (_, cursor, limit) = page(&uri, &[])?;
+        let nodes = s.service.creator().census(&caller.policy);
         s.resources
-            .template_versions(&caller, &owner, &name, cursor.as_deref(), limit)
+            .template_versions(
+                &caller,
+                &owner,
+                &name,
+                cursor.as_deref(),
+                limit,
+                nodes.as_ref(),
+            )
             .await
     })
     .await

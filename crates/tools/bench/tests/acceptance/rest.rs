@@ -4569,18 +4569,24 @@ fn tracing_note(line: &str) {
 fn template_registration() -> Outcome {
     let cell = cell(2, 1)?;
     let client = cell.client(0)?;
-    // The manifest's digest is SHA-256 over its canonical JSON, `{"kind":"acceptance"}`; the
-    // root is the copy of an object the tool uploaded, each copy a UUIDv7.
-    let manifest_digest = "sha256:f18908d9247d01a71c0f42aee6c7fddbfbdac607ccb23c219169a1bd9f11e011";
-    let root = format!("sha256:{}", "ab".repeat(32));
-    let copy = "0190f000aaaa7bbb8ccc000000000001";
+    // Documents that decode, over objects that nobody stored: the control plane reads no origin.
+    let version = agentrun_artifact_format::test_support::overlay("python");
+    let mut copies = std::collections::BTreeMap::new();
+    for blob in version.root.blobs.iter().chain(&version.layer.blobs) {
+        let copy = format!("0190f000aaaa7bbb8ccc0000000000{:02x}", copies.len() + 1);
+        copies.entry(blob.digest.to_string()).or_insert(copy);
+    }
+    let chain = agentrun_identity::ObjectDigest::of_bytes(version.chain.bytes()).to_string();
+    let copy = |name: &str| json!({"name": name, "copy": copies.get(name)});
     let registration: agentrun_sdk::models::TemplateRegistration = model(json!({
         "backend": "simulated",
-        "manifest_digest": manifest_digest,
-        "manifest": {"kind": "acceptance"},
+        "manifest_digest": version.root.digest().to_string(),
+        "manifest": agentrun_artifact_format::test_support::json(&version.root),
+        "chain": String::from_utf8_lossy(version.chain.bytes()),
+        "lower_manifests": [agentrun_artifact_format::test_support::json(&version.layer)],
         "origin": "origin-a",
-        "root": {"name": root, "copy": copy},
-        "copies": [{"name": root, "copy": copy}]
+        "root": copy(&chain),
+        "copies": copies.keys().map(|name| copy(name)).collect::<Vec<_>>()
     }))?;
     let tenant = cell.tenant.ok_or("the cell names no tenant `acme`")?;
     let name = agentrun_sdk::TemplateName::new(tenant, "python").ctx("template name")?;

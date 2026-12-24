@@ -2263,6 +2263,17 @@ impl ApiService {
             operation_digest: digest_of(DigestRoute::TemplatesStartup, &request)?,
             tenant_id: caller.tenant.to_string(),
         };
+        // Looked up before a node is chosen: a repeat needs no node, and a full cell refuses none.
+        let replayed = self
+            .store
+            .replayed(mutation.operation_id, &mutation.operation_digest);
+        if let Some(view) = replayed.await? {
+            return Ok(Reply {
+                status: StatusCode::ACCEPTED,
+                body: convert::operation(&view)?,
+                replayed: true,
+            });
+        }
         let artifact = agentrun_identity::ArtifactId::of_operation(
             false,
             caller.tenant,
@@ -2352,8 +2363,8 @@ pub fn worker_resends(error: &ApiError) -> bool {
 }
 
 impl ApiService {
-    /// `POST /v1/toolkits`: takes the source's key out of the request first, checks the
-    /// source's hosts against the cell's allow list, records the build operation with the
+    /// `POST /v1/toolkits`: takes the source's key out of the request first, checks that
+    /// the source can be fetched and that its host is on the cell's allow list, records the build operation with the
     /// toolkit staged under it on the roomiest node of the table and the build in its plan, sends
     /// the node the build with the key, and answers `202` with the toolkit and its operation. A
     /// replay sends the build again (the node answers the one its operation started).
@@ -2389,6 +2400,15 @@ impl ApiService {
                 "the source's host {} is not on the cell's allow list",
                 server.host
             )));
+        }
+        // Half a key signs nothing, and the node would find it out after the build was recorded.
+        if secret.access_key_id.is_some() != secret.secret_access_key.is_some()
+            || (secret.session_token.is_some() && secret.access_key_id.is_none())
+        {
+            return Err(invalid(
+                "access_key_id and secret_access_key come together, a session_token with them"
+                    .to_owned(),
+            ));
         }
         if request.format == public::ToolkitFormat::Directory && secret.endpoint.is_none() {
             return Err(invalid(

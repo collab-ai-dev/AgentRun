@@ -102,11 +102,11 @@ now fills; a pin without one is booted only from the pool.
 [artifacts/README.md](../artifacts/README.md#the-manifest-and-content-identity) makes a manifest's digest the SHA-256 of its frozen
 encoding (keys in table order, `parent` kept as `null`), while the API server checked a registration's manifest against its sorted
 canonical JSON, which no real manifest passes, and took the version's disk size from a `virtual_size` member no manifest has. **Reading
-taken**: a registration's value that is an artifact manifest is rebuilt into its one encoding (`Manifest::from_json`: members in any order,
-an absent `parent` read as its `null`, as canonical JSON drops it); a value that is no artifact manifest keeps the canonical-JSON check.
-Each of `lower_manifests` must be an artifact manifest. **Resolved in `specs/`**: `TemplateRegistration.virtual_size` (the root disk's
-bytes, which `publish` reports from the chain document) is what each start of the version is charged at least; a registration without it
-falls back to the manifest's member, else 0, and a node refuses a start below its template's disk.
+taken**: a registration's manifest is rebuilt into its one encoding (`Manifest::from_json`: members in any order, an absent `parent` read as
+its `null`, as canonical JSON drops it), and a value that is no artifact manifest is refused. **Resolved in `specs/`**: the registration
+carries the root's disk chain document as text (`TemplateRegistration.chain`), since a document's bytes are its one spelling and its digest
+is of them; the size that each start of the version is charged at least, its runtime and its layers are read from it. A node refuses a
+start below its template's disk.
 
 ### The VM of a registered template, and the tools pool
 

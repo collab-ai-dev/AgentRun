@@ -142,7 +142,7 @@ harness = false
 [dev-dependencies]
 http-body-util = { workspace = true, features = ["channel"] }
 agentrun-agent-core.workspace = true
-agentrun-artifact-format.workspace = true
+agentrun-artifact-format = { workspace = true, features = ["test-support"] }
 agentrun-image-builder.workspace = true
 agentrun-agent-state.workspace = true
 agentrun-cp-admin.workspace = true

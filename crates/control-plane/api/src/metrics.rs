@@ -311,6 +311,8 @@ pub struct ReplicaMetrics {
     pub list_anchors_unread_total: Counter,
     /// Records a list left out because they do not read.
     pub list_records_dropped_total: Counter,
+    /// What a create that names nothing means here: the same number on every replica of a cell.
+    pub create_defaults_fingerprint: Gauge,
     /// Configured tenants whose policy the store has neither taken nor refused yet.
     pub policies_unpushed: Gauge,
     /// Configured tenants whose file states an older credential epoch than the store holds: their
@@ -322,8 +324,12 @@ pub struct ReplicaMetrics {
     pub template_catalog_names: Gauge,
     /// The bytes of those names as the store encodes them.
     pub template_catalog_bytes: Gauge,
+    /// The names with a startup checkpoint that some node class of the cell restores none of.
+    pub templates_uncovered: Gauge,
     /// Creates through the E2B facade, by what they start from.
     pub e2b_starts_total: Counter<FacadeStart, { FacadeStart::CARDINALITY }>,
+    /// Requests through the E2B facade refused for a field the qualified SDK release does not send.
+    pub e2b_unknown_fields_total: Counter,
 }
 
 /// The process's families of what it serves from.

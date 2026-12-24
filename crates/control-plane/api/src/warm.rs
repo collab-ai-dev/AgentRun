@@ -694,12 +694,12 @@ impl CreateBoundary {
         let mut covers = view.warm().of_tenant(tenant).iter().filter(|profile| {
             let (template, same_size) = match (&profile.profile.source, &request.source) {
                 (internal::WarmSource::BootStart(kept), public::CreateSource::BootSource(boot)) => {
-                    let vcpus = kept.vcpus.unwrap_or(self.settings.default_vcpus);
-                    let mem_mib = kept.mem_mib.unwrap_or(self.settings.default_mem_mib);
+                    let record = profile.record.as_deref().or(start.template.as_deref());
+                    let shape = (self.settings).boot_shape(record, kept.vcpus, kept.mem_mib);
                     let fixed = kept.vcpus_resize.is_none() && kept.mem_resize.is_none();
                     (
                         kept.template == boot.template,
-                        fixed && vcpus == start.vcpus && mem_mib == start.mem_mib,
+                        fixed && shape.is_ok_and(|shape| shape == (start.vcpus, start.mem_mib)),
                     )
                 }
                 // A restore runs at the size of its checkpoint.
@@ -773,20 +773,18 @@ impl CreateBoundary {
         }
         let source: internal::WarmSource = same_shape("warm source", &request.source)?;
         let pin = profile_pin(&source)?;
+        let record = self.catalog.template(caller.tenant, &pin).await?;
         if let internal::WarmSource::BootStart(boot) = &source {
             if boot.vcpus_resize.is_some() || boot.mem_resize.is_some() {
                 return Err(invalid(
                     "source: a resizable sandbox is built for its own create, and stock serves none",
                 ));
             }
-            let size = Size::new(
-                boot.vcpus.unwrap_or(self.settings.default_vcpus),
-                boot.mem_mib.unwrap_or(self.settings.default_mem_mib),
-            )
-            .map_err(|e| invalid(format!("source: {e}")))?;
+            let (vcpus, mem_mib) =
+                (self.settings).boot_shape(Some(&record), boot.vcpus, boot.mem_mib)?;
+            let size = Size::new(vcpus, mem_mib).map_err(|e| invalid(format!("source: {e}")))?;
             super::check_plan(&caller.policy, size.vcpus(), size.mem_mib())?;
         }
-        self.catalog.template(caller.tenant, &pin).await?;
         Ok(())
     }
 
@@ -806,13 +804,11 @@ impl CreateBoundary {
         let network = own.unwrap_or(self.default_network());
         match &profile.profile.source {
             internal::WarmSource::BootStart(boot) => {
-                let size = Size::new(
-                    boot.vcpus.unwrap_or(self.settings.default_vcpus),
-                    boot.mem_mib.unwrap_or(self.settings.default_mem_mib),
-                )
-                .map_err(|e| invalid(e.to_string()))?;
-                let limits = self.limits(&class, size.vcpus(), None)?;
                 let record = self.catalog.template(caller.tenant, &pin).await?;
+                let (vcpus, mem_mib) =
+                    (self.settings).boot_shape(Some(&record), boot.vcpus, boot.mem_mib)?;
+                let size = Size::new(vcpus, mem_mib).map_err(|e| invalid(e.to_string()))?;
+                let limits = self.limits(&class, size.vcpus(), None)?;
                 boot_keys(&record, size, &class, &limits, own, network)
             }
             internal::WarmSource::WarmRestoreStart(_) => {

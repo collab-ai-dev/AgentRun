@@ -289,7 +289,6 @@ def record(artifact_id, digest, origin, durable, copies, lowers, tools):
         "level": "head",
         "flat_disk": False,
         "flat_memory": False,
-        "runtime": {},
         "tools": tools,
     }
 

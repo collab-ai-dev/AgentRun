@@ -246,6 +246,15 @@ impl Catalog {
                 if self.names.known() == asked
                     && let Some(reads) = self.templates.lock().at(asked)
                 {
+                    // Who asks for a name pins the version it stands for next.
+                    if let Ok(version) = u32::try_from(record.version) {
+                        let wanted = Wanted::Version(version);
+                        let pinned = TemplateRead {
+                            wanted,
+                            ..read.clone()
+                        };
+                        reads.put(pinned, now, Arc::clone(&record));
+                    }
                     reads.put(read.clone(), now, Arc::clone(&record));
                 }
                 Ok(record)

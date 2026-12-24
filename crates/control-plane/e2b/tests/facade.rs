@@ -434,7 +434,7 @@ async fn create_refusals_answer_before_any_native_create() {
         (
             json!({"templateID": "base", "cpuCount": 2}),
             400,
-            "$.cpuCount",
+            "cpuCount",
         ),
         (json!({"templateID": "base", "mcp": {"x": {}}}), 400, "mcp"),
         (
@@ -492,6 +492,8 @@ async fn create_refusals_answer_before_any_native_create() {
         assert!(message.contains(needle), "{body}: {message}");
     }
     assert!(h.backend.creates().is_empty());
+    // A field of a later SDK release is counted by its name; one the contract names is not.
+    assert_eq!(h.backend.refused_fields(), ["cpuCount"]);
 
     for raw in ["", "{", "[]", "null"] {
         let reply = h.call_raw("POST", "/sandboxes", raw).await;

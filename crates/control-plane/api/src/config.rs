@@ -15,7 +15,7 @@ use agentrun_internal_api::models::{
 use agentrun_scheduling::PlacementSettings;
 use agentrun_telemetry::ExportSection;
 use agentrun_tls::{ConnectorSettings, DialMode, ListenerMode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, Result};
 
@@ -128,7 +128,7 @@ pub struct ClassSection {
 }
 
 /// A class's limits, each per vCPU.
-#[derive(Clone, Debug, PartialEq, Eq, Default, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClassLimits {
     /// Disk bandwidth.

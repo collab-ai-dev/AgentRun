@@ -1351,6 +1351,7 @@ paths:
         "401": {$ref: "#/components/responses/Unauthenticated"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
         "429": {$ref: "#/components/responses/TooManyRequests"}
         "500": {$ref: "#/components/responses/ServerError"}
         "503": {$ref: "#/components/responses/Unavailable"}
@@ -2095,6 +2096,28 @@ components:
         root: {$ref: "#/components/schemas/RootfsRealizations"}
         hook_timeout_ms: {type: integer, format: int64, minimum: 1}
         drop_page_cache: {type: boolean, default: false}
+    ForkFailure:
+      type: object
+      required: [code, retryable, count]
+      properties:
+        code: {$ref: "#/components/schemas/ErrorCode"}
+        retryable: {type: boolean, description: Whether asking for these children again may start them.}
+        count: {type: integer, format: int64, minimum: 1}
+    ForkProgress:
+      type: object
+      description: The children of a cell's fork by what became of them.
+      required: [requested, ready, failed, pending, ready_nodes, max_ready_per_node, failures]
+      properties:
+        requested: {type: integer, format: int64, minimum: 1}
+        ready: {type: integer, format: int64, minimum: 0}
+        failed: {type: integer, format: int64, minimum: 0, description: The children that will not start.}
+        pending: {type: integer, format: int64, minimum: 0, description: The children whose outcome is not known yet.}
+        ready_nodes: {type: integer, format: int64, minimum: 0, description: The nodes that run the ready children.}
+        max_ready_per_node: {type: integer, format: int64, minimum: 0, description: The most ready children that one node runs.}
+        failures:
+          type: array
+          description: The failed children by why they failed, in the order of the codes.
+          items: {$ref: "#/components/schemas/ForkFailure"}
     ForkResult:
       type: object
       description: A standalone node's fork, once every child settled.
@@ -2601,6 +2624,14 @@ components:
         next_cursor: {$ref: "#/components/schemas/NextCursor"}
     NetworkPolicyVersionName: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}
     NetworkPolicyVersionState: {type: string, enum: [active, retired, revoked]}
+    NodeClass:
+      type: object
+      additionalProperties: false
+      description: What the nodes that restore a checkpoint have in common. A node of the class reads the format at this revision, and one of a newer revision reads it too.
+      required: [restore_format, cpu_template]
+      properties:
+        restore_format: {$ref: "#/components/schemas/RestoreFormat"}
+        cpu_template: {type: string, minLength: 1, maxLength: 512, description: The processor a guest sees.}
     NextCursor: {type: [string, "null"], description: The cursor of the next page; null at the end.}
     ObjectCompression:
       type: string
@@ -2624,6 +2655,7 @@ components:
         revision: {type: integer, format: int64, minimum: 1}
         resource: {$ref: "#/components/schemas/OperationResource"}
         result: {type: [object, "null"], description: The operation's result once it succeeded.}
+        fork: {$ref: "#/components/schemas/ForkProgress", description: "Of a fork that asked for children: how far they are, and what they came to."}
         error:
           oneOf:
             - {$ref: "#/components/schemas/ErrorBody"}
@@ -2742,6 +2774,14 @@ components:
         expected_revision: {type: integer, format: int64, minimum: 0}
         expected_generation: {type: integer, format: int64, minimum: 0}
         timeout_ms: {type: integer, format: int64, minimum: 100, maximum: 1860000}
+    RestoreFormat:
+      type: object
+      additionalProperties: false
+      required: [family, revision]
+      properties:
+        family: {type: string, minLength: 1, maxLength: 512}
+        revision: {type: integer, format: int64, minimum: 0}
+        virt: {$ref: "#/components/schemas/Virtualization"}
     RestoreFrom:
       oneOf:
         - {$ref: "#/components/schemas/StartupRestore"}
@@ -3183,12 +3223,15 @@ components:
         mapping: {local_only: "#/components/schemas/LocalOnlySourcePolicy", remote: "#/components/schemas/RemoteSourcePolicy"}
     StartupCheckpoint:
       type: object
-      required: [artifact_id, vcpus, mem_mib, built_at_ms]
+      required: [artifact_id, vcpus, mem_mib, built_at_ms, class, ready]
       properties:
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         vcpus: {type: integer, format: int32, minimum: 1}
         mem_mib: {type: integer, format: int64, minimum: 1}
         built_at_ms: {type: integer, format: int64, minimum: 0}
+        class: {$ref: "#/components/schemas/NodeClass", description: The class of the node that built it.}
+        ready: {type: boolean, description: "Whether a create can start from it: its artifact exists and is ready."}
+        nodes: {type: integer, format: int64, minimum: 0, description: "The nodes that take creates now and restore it, by the rule that places a create. Absent where this replica hears no node."}
     StartupRestore:
       type: object
       additionalProperties: false
@@ -3211,6 +3254,13 @@ components:
         owner: {$ref: "#/components/schemas/TenantId"}
         name: {$ref: "#/components/schemas/TemplateName"}
         latest: {$ref: "#/components/schemas/TemplateVersion"}
+    TemplateCoverage:
+      type: object
+      required: [class, nodes, covered]
+      properties:
+        class: {$ref: "#/components/schemas/NodeClass"}
+        nodes: {type: integer, format: int64, minimum: 1, description: The nodes of the class.}
+        covered: {type: boolean, description: "Whether a ready startup checkpoint of the version restores on a node of the class. Where it is false, a startup build that names the class makes the checkpoint its nodes lack."}
     TemplateDiskSectors:
       type: object
       additionalProperties: false
@@ -3358,23 +3408,24 @@ components:
       type: object
       additionalProperties: false
       description: Register a template version. The same content answers the version that holds it.
-      required: [backend, manifest_digest, manifest, origin, root, copies]
+      required: [backend, manifest_digest, manifest, chain, origin, root, copies]
       properties:
         backend: {$ref: "#/components/schemas/Backend"}
         manifest_digest: {$ref: "#/components/schemas/Digest"}
-        manifest: {type: object, description: The image manifest whose digest is `manifest_digest`.}
+        manifest: {type: object, description: The manifest of the root image; its digest is `manifest_digest`.}
+        chain: {type: string, minLength: 2, maxLength: 1048576, description: "The disk chain document that `manifest` names, byte for byte as it is stored. The version's layers, its runtime and the size of its root disk are read from it."}
         lower_manifests:
           type: array
-          maxItems: 64
+          maxItems: 5
+          description: The manifests of the images that `chain` names (its layers and its image of metadata), each once and no other.
           items: {type: object}
         origin: {$ref: "#/components/schemas/OriginId"}
-        root: {$ref: "#/components/schemas/ObjectCopy"}
+        root: {$ref: "#/components/schemas/ObjectCopy", description: The copy of `chain`.}
         copies:
           type: array
           maxItems: 4096
           description: The copy of every object the manifests name.
           items: {$ref: "#/components/schemas/ObjectCopy"}
-        virtual_size: {type: integer, format: int64, minimum: 0, description: "The root disk's size in bytes, as its disk chain document states it: what each start of the version is charged at least. The publishing tool reports it."}
         start: {$ref: "#/components/schemas/TemplateStart"}
         mount_slots:
           type: array
@@ -3386,7 +3437,6 @@ components:
           maxItems: 1024
           uniqueItems: true
           items: {$ref: "#/components/schemas/TenantId"}
-        runtime: {$ref: "#/components/schemas/TemplateRuntime"}
         tools_release: {$ref: "#/components/schemas/ToolsReleaseName"}
     TemplateRestart: {type: string, enum: [never, on_failure, always]}
     TemplateRuntime:
@@ -3462,7 +3512,8 @@ components:
         version: {type: integer, format: int64, minimum: 1, maximum: 4294967295}
         vcpus: {type: integer, format: int32, minimum: 1, maximum: 32}
         mem_mib: {type: integer, format: int64, minimum: 1}
-        class: {$ref: "#/components/schemas/SandboxClass"}
+        class: {$ref: "#/components/schemas/SandboxClass", description: The service class the build's sandbox runs in.}
+        node_class: {$ref: "#/components/schemas/NodeClass", description: "The class of node that builds, and whose checkpoint the build makes: one that `coverage` names. Any class where absent."}
         memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
         hydrate:
           type: boolean
@@ -3471,7 +3522,7 @@ components:
     TemplateVersion:
       type: object
       description: One version of a template.
-      required: [owner, name, version, backend, manifest_digest, origin, start, mount_slots, tools_release, published, startups, created_at_ms]
+      required: [owner, name, version, backend, manifest_digest, origin, start, mount_slots, tools_release, published, startups, virtual_size, created_at_ms]
       properties:
         owner: {$ref: "#/components/schemas/TenantId"}
         name: {$ref: "#/components/schemas/TemplateName"}
@@ -3496,6 +3547,12 @@ components:
           type: array
           maxItems: 8
           items: {$ref: "#/components/schemas/StartupCheckpoint"}
+        coverage:
+          type: array
+          description: The node classes of the cell and whether a startup checkpoint of the version restores on each. Counted at the read from the nodes that take the caller's creates now; absent where this replica hears no node.
+          items: {$ref: "#/components/schemas/TemplateCoverage"}
+        virtual_size: {type: integer, format: int64, minimum: 0, description: "The root disk's size in bytes: what each start of the version is charged at least."}
+        runtime: {$ref: "#/components/schemas/TemplateRuntime"}
         created_at_ms: {type: integer, format: int64, minimum: 0}
     TemplateVersionList:
       type: object
@@ -3626,6 +3683,7 @@ components:
       required: [max_vcpus]
       properties:
         max_vcpus: {type: integer, format: int32, minimum: 1, maximum: 32}
+    Virtualization: {type: string, enum: [hardware, pvm], description: The kind of node a memory was saved on; only that kind reads it.}
     WarmFailure:
       type: object
       additionalProperties: false

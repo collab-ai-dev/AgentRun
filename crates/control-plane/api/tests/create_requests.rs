@@ -251,3 +251,94 @@ async fn a_start_of_a_node_s_own_template_asks_the_store_nothing() {
     assert_eq!(workload["start"]["template_ref"], "base");
     assert!(workload["start"].get("registered").is_none());
 }
+
+/// The cell's default network, with what `more` adds to it.
+fn network(more: &Value) -> Value {
+    let mut network = json!({"egress_mode": "native", "adapter_profile_version": 1,
+        "inspection": "http_tls_sni", "policy": {"restrictions": []}});
+    for (name, value) in more.as_object().unwrap() {
+        network[name] = value.clone();
+    }
+    boot(&json!({ "network": network }))
+}
+
+#[tokio::test]
+async fn a_request_at_its_bounds_is_served_and_one_past_them_is_refused_before_any_node() {
+    let cell = Cell::new().await;
+    let lifecycle = |name: &str, secs: u64| boot(&json!({"lifecycle": {name: secs}}));
+    let dns = |servers: &[&str]| {
+        let servers: Vec<Value> = (servers.iter())
+            .map(|address| json!({ "address": address }))
+            .collect();
+        network(&json!({"dns": {"servers": servers}}))
+    };
+    let week = 7 * 24 * 3_600;
+    for body in [
+        lifecycle("ttl_secs", week),
+        lifecycle("idle_timeout_secs", 0),
+        lifecycle("idle_timeout_secs", 1),
+        lifecycle("idle_timeout_secs", week),
+        dns(&["192.0.2.53"]),
+        dns(&["192.0.2.53", "192.0.2.54", "2001:db8::53"]),
+    ] {
+        let reply = create(&cell, TENANT_TOKEN, body.clone()).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{body}: {}", reply.body);
+    }
+    let served = placed(&cell);
+    for body in [
+        lifecycle("ttl_secs", week + 1),
+        lifecycle("idle_timeout_secs", week + 1),
+        dns(&[]),
+        dns(&["192.0.2.53", "192.0.2.54", "192.0.2.55", "192.0.2.56"]),
+        dns(&["192.0.2.53", "192.0.2.53"]),
+        dns(&["127.0.0.53"]),
+        dns(&["169.254.0.1"]),
+        dns(&["dns.example.test"]),
+        // The digest of a policy is the platform's to say.
+        network(&json!({"policy_digest": format!("sha256:{}", "0".repeat(64))})),
+    ] {
+        let reply = create(&cell, TENANT_TOKEN, body.clone()).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{body}: {}",
+            reply.body
+        );
+    }
+    assert_eq!(placed(&cell), served);
+}
+
+/// A policy version that ended binds no new sandbox, and one of another tenant is none, whether or
+/// not the replica knows it.
+#[tokio::test]
+async fn a_create_binds_its_own_tenant_s_active_policy_versions_alone() {
+    let cell = Cell::new().await;
+    let path = "/v1/network-policies/web/versions/v1";
+    let policy = json!({"allow": {"mode": "none"}, "deny": []});
+    let stored = cell
+        .call(Method::PUT, path, Some(TENANT_TOKEN), Some(policy))
+        .await;
+    assert_eq!(stored.status, StatusCode::CREATED, "{}", stored.body);
+    let named = network(&json!({
+        "policy": {"restrictions": [{"policy_id": "web", "version": "v1"}]}
+    }));
+    let bound = create(&cell, TENANT_TOKEN, named.clone()).await;
+    assert_eq!(bound.status, StatusCode::CREATED, "{}", bound.body);
+    let foreign = create(&cell, OTHER_TOKEN, named.clone()).await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
+
+    let retired = cell
+        .call_with(
+            Method::DELETE,
+            path,
+            Some(TENANT_TOKEN),
+            None,
+            &key("retire"),
+        )
+        .await;
+    assert_eq!(retired.status, StatusCode::OK, "{}", retired.body);
+    let ended = create(&cell, TENANT_TOKEN, named).await;
+    assert!(ended.status.is_client_error(), "{}", ended.body);
+    assert_eq!(ended.body["retryable"], false, "{}", ended.body);
+    assert_eq!(placed(&cell), 1);
+}

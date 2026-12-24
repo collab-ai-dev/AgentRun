@@ -1,4 +1,5 @@
 use agentrun_api::models as public;
+use agentrun_artifact_format::{RootRole, test_support};
 use agentrun_internal_api::models as internal;
 
 use agentrun_scheduling::HoldingFlags;
@@ -39,51 +40,152 @@ fn a_page_limit_is_one_to_a_thousand() {
     assert!(page_limit(Some(1_001)).is_err());
 }
 
-fn registration(copies: Vec<public::ObjectCopy>) -> public::TemplateRegistration {
-    let root = public::ObjectCopy::new(
-        format!("sha256:{}", "ab".repeat(32)),
-        "0190f000aaaa7bbb8ccc000000000001".to_owned(),
-    );
+/// The registration of an overlay whose content `seed` names, every object with a copy.
+fn registration(seed: &str) -> public::TemplateRegistration {
+    let version = test_support::overlay(seed);
+    let images = VersionImages::check(
+        version.root.clone(),
+        version.chain.bytes(),
+        vec![version.layer.clone()],
+    )
+    .unwrap();
+    let copy = |at: usize| format!("0190f000aaaa7bbb8ccc0000000000{at:02x}");
+    let copies: Vec<public::ObjectCopy> = images
+        .objects()
+        .iter()
+        .enumerate()
+        .map(|(at, name)| public::ObjectCopy::new(name.to_string(), copy(at)))
+        .collect();
+    let chain = images.chain().to_string();
+    let root = copies.iter().find(|copy| copy.name == chain).unwrap();
     public::TemplateRegistration {
         backend: public::Backend::Simulated,
-        manifest_digest: String::new(),
-        manifest: serde_json::json!({"kind": "acceptance"}),
-        lower_manifests: None,
+        manifest_digest: images.digest().to_string(),
+        manifest: test_support::json(&version.root),
+        chain: String::from_utf8(version.chain.bytes().to_vec()).unwrap(),
+        lower_manifests: Some(vec![test_support::json(&version.layer)]),
         origin: "origin-a".to_owned(),
-        root,
+        root: root.clone(),
         copies,
         start: None,
         mount_slots: None,
         published: None,
         grants: None,
         tools_release: None,
-        runtime: None,
-        virtual_size: None,
     }
 }
 
-#[test]
-fn a_manifest_is_checked_against_the_digest_of_its_canonical_json() {
-    let manifest = serde_json::json!({"kind": "acceptance"});
-    assert!(
-        check_manifest(
-            &manifest,
-            "sha256:f18908d9247d01a71c0f42aee6c7fddbfbdac607ccb23c219169a1bd9f11e011"
-        )
-        .is_ok()
+/// What the registration `request` is refused for, by its images or its copies.
+fn why(request: &public::TemplateRegistration) -> String {
+    let checked = version_images(request)
+        .and_then(|images| check_copies(&images, &registration_copies(request)?));
+    let refused = checked.unwrap_err();
+    assert_eq!(
+        refused.public_code(agentrun_error::OperationKind::Other),
+        PublicCode::InvalidRequest
     );
-    assert!(check_manifest(&manifest, &format!("sha256:{}", "ab".repeat(32))).is_err());
-    assert!(check_manifest(&serde_json::json!([1]), "sha256:00").is_err());
+    refused.to_string()
+}
+
+#[test]
+fn a_registration_is_of_images_that_belong_together() {
+    let whole = registration("a");
+    let images = version_images(&whole).unwrap();
+    check_copies(&images, &registration_copies(&whole).unwrap()).unwrap();
+    assert_eq!(object_sizes(&images).len(), whole.copies.len());
+
+    let other = registration("b");
+    let changed = |change: fn(&mut public::TemplateRegistration, &public::TemplateRegistration)| {
+        let mut request = whole.clone();
+        change(&mut request, &other);
+        why(&request)
+    };
+    let refused =
+        changed(|request, _| request.manifest = serde_json::json!({"kind": "acceptance"}));
+    assert!(refused.contains("no image manifest"), "{refused}");
+    let refused =
+        changed(|request, other| request.manifest_digest.clone_from(&other.manifest_digest));
+    assert!(refused.contains(&whole.manifest_digest), "{refused}");
+    let refused = changed(|request, other| request.chain.clone_from(&other.chain));
+    assert!(refused.contains("is not the"), "{refused}");
+    let refused = changed(|request, _| request.lower_manifests = None);
+    assert!(refused.contains("no manifest of the layer"), "{refused}");
+    let refused =
+        changed(|request, other| request.lower_manifests.clone_from(&other.lower_manifests));
+    assert!(refused.contains("no manifest of the layer"), "{refused}");
+}
+
+#[test]
+fn a_registration_names_a_copy_of_each_object_and_of_no_other() {
+    let whole = registration("a");
+    for at in 0..whole.copies.len() {
+        let mut request = whole.clone();
+        let gone = request.copies.remove(at);
+        if gone.name == request.root.name {
+            // The root is a copy of its own.
+            continue;
+        }
+        let refused = why(&request);
+        assert!(refused.contains(&gone.name), "{refused}");
+    }
+    let stray = format!("sha256:{}", "cd".repeat(32));
+    let mut request = whole.clone();
+    request.copies.push(public::ObjectCopy::new(
+        stray.clone(),
+        "0190f000aaaa7bbb8ccc0000000000ff".to_owned(),
+    ));
+    let refused = why(&request);
+    assert!(refused.contains(&stray), "{refused}");
+    let mut request = whole.clone();
+    let layer = whole
+        .copies
+        .iter()
+        .find(|copy| copy.name != whole.root.name);
+    request.root = layer.unwrap().clone();
+    let refused = why(&request);
+    assert!(refused.contains("disk chain document"), "{refused}");
+}
+
+/// A system that brings its own firmware boots at one shape, with the tools of its own platform.
+#[test]
+fn a_version_s_runtime_is_the_one_its_document_names() {
+    assert_eq!(runtime_of(&registration("a").chain).unwrap(), None);
+    let runtime = test_support::windows();
+    let (root, chain) = test_support::image("disk", RootRole::WholeDisk { runtime });
+    let chain = String::from_utf8(chain.bytes().to_vec()).unwrap();
+    let whole_disk = public::TemplateRegistration {
+        manifest_digest: root.digest().to_string(),
+        manifest: test_support::json(&root),
+        chain: chain.clone(),
+        lower_manifests: None,
+        ..registration("a")
+    };
+    let read = runtime_of(&chain).unwrap().unwrap();
+    assert_eq!(read.platform.os, internal::template_platform::Os::Windows);
+
+    let mut request = whole_disk;
+    let images = version_images(&request).unwrap();
+    assert!(images.runtime().is_some() && images.lowers().is_empty());
+    request.backend = public::Backend::Firecracker;
+    let refused = why(&request);
+    assert!(refused.contains("firmware"), "{refused}");
 }
 
 #[test]
 fn a_registration_binds_one_new_copy_of_each_object_its_root_first() {
+    let whole = registration("a");
+    let of = |copies: Vec<public::ObjectCopy>| {
+        registration_copies(&public::TemplateRegistration {
+            copies,
+            ..whole.clone()
+        })
+    };
     let other = format!("sha256:{}", "cd".repeat(32));
-    let copy = "0190f000aaaa7bbb8ccc000000000002".to_owned();
-    let copies = registration_copies(&registration(vec![
+    let copy = "0190f000aaaa7bbb8ccc0000000000f2".to_owned();
+    let copies = of(vec![
         public::ObjectCopy::new(other.clone(), copy.clone()),
         public::ObjectCopy::new(other.clone(), copy.clone()),
-    ]))
+    ])
     .unwrap();
     assert_eq!(copies.len(), 2, "the root and each object once");
     assert!(copies.iter().all(|c| c.new == Some(true)));
@@ -92,41 +194,14 @@ fn a_registration_binds_one_new_copy_of_each_object_its_root_first() {
     for bad in [
         vec![
             public::ObjectCopy::new(other.clone(), copy.clone()),
-            public::ObjectCopy::new(other.clone(), "0190f000aaaa7bbb8ccc000000000003".into()),
+            public::ObjectCopy::new(other.clone(), "0190f000aaaa7bbb8ccc0000000000f3".into()),
         ],
         vec![public::ObjectCopy::new(other.clone(), "c1".into())],
         vec![public::ObjectCopy::new("blob".into(), copy.clone())],
         Vec::new(),
     ] {
-        assert!(registration_copies(&registration(bad)).is_err());
+        assert!(of(bad).is_err());
     }
-}
-
-#[test]
-fn an_artifact_manifest_is_checked_against_the_digest_of_its_own_encoding() {
-    let blob = agentrun_artifact_format::Blob {
-        name: "chain".to_owned(),
-        digest: agentrun_identity::ObjectDigest::of_bytes(b"chain"),
-        size: 5,
-        media_type: "application/json".to_owned(),
-    };
-    let frozen = agentrun_artifact_format::Manifest {
-        artifact_id: agentrun_identity::ArtifactId::parse(
-            "art1-t0a1b2c3-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
-        )
-        .unwrap(),
-        kind: agentrun_artifact_format::ArtifactKind::Rootfs,
-        parent: None,
-        blobs: vec![blob],
-    }
-    .freeze()
-    .unwrap();
-    let value: serde_json::Value = serde_json::from_slice(frozen.bytes()).unwrap();
-    assert!(check_manifest(&value, &frozen.digest().to_string()).is_ok());
-    // Its canonical JSON (keys sorted, the null parent dropped) is another digest.
-    let canon = agentrun_identity::canon(&value).unwrap();
-    let other = agentrun_identity::ContentDigest::of_bytes(&canon).to_string();
-    assert!(check_manifest(&value, &other).is_err());
 }
 
 #[test]

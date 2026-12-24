@@ -156,16 +156,16 @@ fn not_here(uri: &Uri) -> Result<Vec<NodeTag>> {
         .collect()
 }
 
-async fn data_plane_owner(
-    Axum(s): Axum<State>,
-    Path(id): Path<String>,
-    uri: Uri,
-) -> Response {
+async fn data_plane_owner(Axum(s): Axum<State>, Path(id): Path<String>, uri: Uri) -> Response {
     internal_respond(
         async {
             let sandbox = SandboxId::parse(&id)
                 .map_err(|_| ApiError::refused(PublicCode::NotFound, "no such sandbox"))?;
-            Answer::ok(&s.service.data_plane_owner(sandbox, &not_here(&uri)?).await?)
+            Answer::ok(
+                &s.service
+                    .data_plane_owner(sandbox, &not_here(&uri)?)
+                    .await?,
+            )
         }
         .await,
     )
@@ -705,8 +705,21 @@ async fn ranges_discover(
     })())
 }
 
-/// The tenant a warm controller's call acts for, under its policy as this replica holds it.
+/// The tenant a warm controller's call acts for, one that may have sandboxes made for it.
 fn warm_tenant(s: &State, tenant: &str) -> Result<crate::policy::TenantCaller> {
+    let caller = stocked_tenant(s, tenant)?;
+    if caller.policy.revoked {
+        return Err(ApiError::refused(
+            PublicCode::Forbidden,
+            "the tenant is revoked",
+        ));
+    }
+    Ok(caller)
+}
+
+/// The tenant whose stock is listed and ended, under its policy as this replica holds it. A revoked
+/// one too: idle stock has no deadline, so it would hold its node's memory until the node drains.
+fn stocked_tenant(s: &State, tenant: &str) -> Result<crate::policy::TenantCaller> {
     let tenant = agentrun_identity::TenantId::parse(tenant)
         .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
     let policy = s.auth.policies().get(tenant).ok_or_else(|| {
@@ -715,12 +728,6 @@ fn warm_tenant(s: &State, tenant: &str) -> Result<crate::policy::TenantCaller> {
             format!("the policy of tenant {tenant} has not arrived"),
         )
     })?;
-    if policy.revoked {
-        return Err(ApiError::refused(
-            PublicCode::Forbidden,
-            "the tenant is revoked",
-        ));
-    }
     Ok(crate::policy::TenantCaller {
         tenant,
         epoch: policy.auth_epoch,
@@ -774,7 +781,7 @@ async fn warm_list(Axum(s): Axum<State>, body: Received) -> Response {
     internal_respond(
         async {
             let request: internal::WarmStockListRequest = decode_internal("warm list", body)?;
-            let caller = warm_tenant(&s, &request.tenant_id)?;
+            let caller = stocked_tenant(&s, &request.tenant_id)?;
             let list = s
                 .service
                 .creator()
@@ -790,7 +797,7 @@ async fn warm_kill(Axum(s): Axum<State>, body: Received) -> Response {
     internal_respond(
         async {
             let request: internal::WarmStockKillRequest = decode_internal("warm kill", body)?;
-            let caller = warm_tenant(&s, &request.tenant_id)?;
+            let caller = stocked_tenant(&s, &request.tenant_id)?;
             let killed = s
                 .service
                 .creator()

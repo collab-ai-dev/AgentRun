@@ -35,7 +35,7 @@ use agentrun_internal_api::models as internal;
 use agentrun_metrics::Registry;
 use agentrun_scheduling::{
     AdmissionGeneration, DISK, DomainId, MEMORY, NATIVE_NETWORK_SLOTS, NodeKey, NodeSnapshot,
-    NodeTraits, ResourceVector, SANDBOX, TenantTerms, UnixMs, VCPU,
+    NodeTraits, ResourceVector, RestoreFormat, SANDBOX, TenantTerms, UnixMs, VCPU,
 };
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
@@ -175,7 +175,7 @@ impl FakeNode {
                 "observed_at": 0, "valid_until": 0
             },
             "cpu": {"vendor": "v", "family": "f", "model": "m", "current_template": "t2", "qualified_templates": []},
-            "restore_format": null,
+            "restore_format": {"family": "simulated", "revision": 1},
             "remote_memory": [],
             "rootfs": [],
             "peer": {
@@ -504,13 +504,148 @@ async fn node_export(
 
 /// A store call with the admin worker's token; answers the body.
 pub async fn store_admin(store: &Router, method: Method, path: &str, body: Value) -> Value {
+    store_as("admin-worker-token-0123456789", store, method, path, body).await
+}
+
+/// A checkpoint that a test puts into the store.
+#[derive(Clone, Copy, Debug)]
+pub struct Checkpoint {
+    /// Its number among those of the test.
+    pub n: u8,
+    /// The size its guest was captured with.
+    pub vcpus: u32,
+    pub mem_mib: u64,
+    /// The revision of its restore format; the nodes of the cell read revision 1.
+    pub revision: u64,
+}
+
+/// Puts a ready checkpoint of `owner`, kept at the origin `o1`, into the store; its artifact ID.
+pub async fn ready_checkpoint(store: &Router, owner: TenantId, of: Checkpoint) -> String {
+    let digest = |text: String| agentrun_identity::ContentDigest::of_bytes(text.as_bytes());
+    let id = format!("art1-{owner}-0190f000aaaa7bbb8ccc2222222222{:02x}", of.n);
+    let operation = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
+        0x0190_f000_aaaa_7bbb_8ccc_0000_0000_0000 + u128::from(of.n),
+    ));
+    let staged = json!({
+        "artifact_id": id, "tenant_id": owner, "created_by": owner, "kind": "snapshot",
+        "parent_id": null, "operation_id": operation,
+    });
+    store_admin(store, Method::POST, "/internal/v1/artifacts", staged).await;
+    let sealed = json!({
+        "operation_id": operation,
+        "compatibility_fingerprint": "fp",
+        "cpu_template": "t2",
+        "restore_format": {"family": "simulated", "revision": of.revision},
+        "agent_wire": "1.0",
+        "memory_base": null,
+        "boot_fingerprint": digest(format!("boot-{}", of.n)),
+        "origin": {"node_id": "nodea", "instance_uid": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1))},
+    });
+    let path = format!("/internal/v1/artifacts/{id}");
+    store_admin(store, Method::POST, &format!("{path}:seal"), sealed).await;
+    let state = digest(format!("state-{}", of.n));
+    let manifest = json!({
+        "version": 1, "artifact_id": id, "kind": "snapshot", "tenant_id": owner, "parent": null,
+        "blobs": [{
+            "name": "state", "digest": state.to_string().trim_start_matches("sha256:"),
+            "size": 4096, "media_type": "application/octet-stream"
+        }],
+    });
+    let model: internal::ArtifactManifest = serde_json::from_value(manifest.clone()).unwrap();
+    let copy = |at: u8| format!("0190f000aaaa7bbb8ccc3333333333{at:02x}");
+    let root = digest(format!("root-{}", of.n));
+    let ready = json!({
+        "operation_id": operation,
+        "manifest": manifest,
+        "manifest_digest": agentrun_cp_store::logic::artifacts::manifest_digest(&model).unwrap(),
+        "durable_locations": [format!("origin://o1/roots/{root}.{}", copy(2 * of.n))],
+        "memory_chain": null,
+        "rootfs_chain": null,
+        "copies": [
+            {"name": root, "copy": copy(2 * of.n), "new": true},
+            {"name": state, "copy": copy(2 * of.n + 1), "new": true},
+        ],
+        "object_digests": [root, state],
+        "object_count": 2,
+        "vcpus": of.vcpus,
+        "mem_mib": of.mem_mib,
+        "disk_mib": 1024,
+    });
+    store_admin(store, Method::POST, &format!("{path}:ready"), ready).await;
+    id
+}
+
+/// Records the checkpoint `of` as the startup checkpoint of `owner`'s version `template`.
+pub async fn prepare(store: &Router, owner: TenantId, template: &str, of: Checkpoint) -> String {
+    let id = ready_checkpoint(store, owner, of).await;
+    let class = json!({
+        "restore_format": {"family": "simulated", "revision": of.revision}, "cpu_template": "t2"
+    });
+    let body = json!({"owner": owner, "template": template, "startup": {
+        "artifact_id": id, "vcpus": of.vcpus, "mem_mib": of.mem_mib,
+        "network": {"egress_mode": "native", "adapter_profile_version": 1},
+        "class": class, "built_at": 1, "producer": "start",
+    }});
+    let path = "/internal/v1/templates:startup";
+    store_admin(store, Method::POST, path, body).await;
+    id
+}
+
+/// The header of the idempotency key `k`.
+pub fn key(k: &str) -> [(&str, &str); 1] {
+    [("idempotency-key", k)]
+}
+
+/// Registers the version of `owner`'s template `name` that `n` names, kept at the origin `o1`; its
+/// artifact ID.
+pub async fn register_template(store: &Router, owner: TenantId, name: &str, n: u8) -> String {
+    register_template_of(store, owner, name, n, json!({})).await
+}
+
+/// [`register_template`] of a version whose registration also states `more`.
+pub async fn register_template_of(
+    store: &Router,
+    owner: TenantId,
+    name: &str,
+    n: u8,
+    more: Value,
+) -> String {
+    let id = format!("art1-{owner}-0190f000aaaa7bbb8ccc1111111111{n:02x}");
+    let digest = |of: &str| agentrun_identity::ContentDigest::of_bytes(of.as_bytes()).to_string();
+    let copy = |at: u8| format!("0190f000aaaa7bbb8ccc0000000000{at:02x}");
+    let objects = [digest(&format!("root-{n}")), digest(&format!("layer-{n}"))];
+    let copies: Vec<Value> = (0..)
+        .zip(&objects)
+        .map(|(at, name)| json!({"name": name, "copy": copy(2 * n + at), "new": true}))
+        .collect();
+    let mut body = json!({
+        "runtime": {"platform": {"os": "linux", "architecture": "x86_64"}, "boot": {"kind": "linux_kernel"}},
+        "artifact_id": id,
+        "owner": owner,
+        "name": name,
+        "created_by": owner,
+        "backend": "simulated",
+        "manifest_digest": digest(&format!("manifest-{n}")),
+        "origin": "o1",
+        "durable_location": format!("origin://o1/objects/{}.{}", objects[0], copy(2 * n)),
+        "copies": copies,
+        "object_digests": objects,
+        "virtual_size": 1 << 30,
+        "tools_release": "r1",
+    });
+    for (field, value) in more.as_object().unwrap() {
+        body[field] = value.clone();
+    }
+    let path = "/internal/v1/templates";
+    store_as(STORE_TOKEN, store, Method::POST, path, body).await;
+    id
+}
+
+async fn store_as(token: &str, store: &Router, method: Method, path: &str, body: Value) -> Value {
     let request = Request::builder()
         .method(method)
         .uri(path)
-        .header(
-            header::AUTHORIZATION,
-            "Bearer admin-worker-token-0123456789",
-        )
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
@@ -846,7 +981,14 @@ pub fn stated(node: &FakeNode, disk_mib: u64) -> Arc<NodeSnapshot> {
             node.key(),
             NodeTag::parse(&node.tag).unwrap(),
             Arc::new(NodeTraits {
+                capabilities: vec!["backend.simulated".to_owned()],
                 cpu_templates: vec!["t2".to_owned()],
+                restore_formats: vec![RestoreFormat {
+                    family: "simulated".to_owned(),
+                    revision: 1,
+                }],
+                origins: vec!["o1".to_owned()],
+                agent_wire_majors: vec![1],
                 memory_backends: vec!["device".to_owned()],
                 root_realizations: vec!["assembled".to_owned(), "served".to_owned()],
                 ..NodeTraits::default()
@@ -1032,11 +1174,16 @@ control_token_file = "/s/nodeb-control"
     )
 }
 
-/// Stages a tools release whose image runs SDK daemon 0.4.0, as the admin worker does.
+/// Stages the tools release `r1`, as the admin worker does: an image that runs SDK daemon 0.4.0,
+/// and a plain one.
 pub async fn stage_tools(store: &Router) {
     let body = json!({"images": [{
         "system": "linux", "architecture": "x86_64", "flavor": "envd", "digest": TOOLS_DIGEST,
         "size_bytes": 1, "format": "tools-erofs", "agent_wire": "1.2", "envd_version": "0.4.0"
+    }, {
+        "system": "linux", "architecture": "x86_64", "flavor": "plain",
+        "digest": format!("sha256:{}", "e".repeat(64)),
+        "size_bytes": 1, "format": "tools-erofs", "agent_wire": "1.2"
     }]});
     let request = Request::builder()
         .method(Method::PUT)

@@ -211,3 +211,26 @@ async fn a_build_node_that_left_fails_retryable() {
     assert_eq!(v.status, OperationStatus::Failed);
     assert!(v.error.unwrap().retryable);
 }
+
+/// A node that started again under another CPU template since it was chosen builds nothing for the
+/// class asked: the operation says so at once. A busy one is asked again.
+#[tokio::test]
+async fn a_build_the_node_refuses_for_good_fails_and_a_busy_node_is_asked_again() {
+    let rig = Rig::new();
+    let view = prepare_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    rig.nodes.state.lock().prepare_refused = Some((InternalErrorCode::CapacityUnavailable, 503));
+    assert!(pass(&rig.ctx, &registry, &l, view.clone()).await.is_err());
+    let waiting = rig.store.operation_view(view.operation_id);
+    assert_ne!(waiting.status, OperationStatus::Failed);
+
+    rig.nodes.state.lock().prepare_refused = Some((InternalErrorCode::UnsupportedCombination, 409));
+    pass(&rig.ctx, &registry, &l, waiting).await.unwrap();
+    let failed = rig.store.operation_view(view.operation_id);
+    assert_eq!(failed.status, OperationStatus::Failed);
+    assert_eq!(
+        failed.error.unwrap().code,
+        InternalErrorCode::UnsupportedCombination
+    );
+}

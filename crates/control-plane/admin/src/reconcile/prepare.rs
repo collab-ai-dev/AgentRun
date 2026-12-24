@@ -150,10 +150,22 @@ pub async fn pass<P: Ports>(
             Ok(d) => d,
             Err(e) if e.is(InternalErrorCode::NotFound) => {
                 lease.check()?;
-                ctx.nodes
-                    .prepare_startup(&target, &request)
-                    .await
-                    .map_err(call("prepare a startup checkpoint"))?;
+                match ctx.nodes.prepare_startup(&target, &request).await {
+                    Ok(_) => {}
+                    // The node is of another class than the one it was chosen for, or cannot boot
+                    // the version: asked again it answers the same, and the caller is to hear it.
+                    Err(e) if e.is_final() => {
+                        let error = e.body().cloned().unwrap_or_else(|| {
+                            internal_error(
+                                InternalErrorCode::Internal,
+                                "the node refused the build",
+                                false,
+                            )
+                        });
+                        return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                    }
+                    Err(e) => return Err(call("prepare a startup checkpoint")(e)),
+                }
                 if view.phase != OperationPhase::Checkpointing {
                     milestone(&ctx.store, lease, &view, |u| {
                         u.status = OperationStatus::Running;
