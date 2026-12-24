@@ -15,6 +15,7 @@ use crate::store::{AdmittedNode, ControlStore};
 fn lease(holder: &str, fence: u64, until: SystemTime) -> ReapLease {
     ReapLease::new(
         "collector:o1".to_owned(),
+        holder == "c1",
         holder.to_owned(),
         fence,
         unix_ms(until),

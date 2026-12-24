@@ -3,7 +3,8 @@
 
 use agentrun_internal_api::models::{
     AnchorCommand, AnchorStateQuery, AnchorStates, AnchorWrite, ArchivedAnchorCounts,
-    NodeAnchorFence, NodeInstanceKey, SandboxAnchor, SandboxAnchorSnapshot, TenantArchivedCount,
+    DeleteAnchorCommand, DeletedReason, NodeAnchorFence, NodeInstanceKey, SandboxAnchor,
+    SandboxAnchorSnapshot, TenantArchivedCount,
 };
 
 use super::{
@@ -13,7 +14,7 @@ use super::{
 use crate::anchor::{self, Command, Context, Decision, Refused};
 
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{Refusal, Result, invariant, refuse};
 use crate::schema::Table;
 
 /// How fresh a probe a lost-node reap carries must be at the transaction's read.
@@ -33,8 +34,63 @@ pub struct Executed {
 /// One anchor, locked as asked.
 pub fn load(tx: &mut dyn Tx, sandbox_id: &str, lock: Lock) -> Result<Option<SandboxAnchor>> {
     tx.get(Table::Anchors, &[Value::text(sandbox_id)], lock)?
-        .map(|row| row.text("body").and_then(|b| from_json("anchor", b)))
+        .map(|row| of_row(&row))
         .transpose()
+}
+
+/// Whether `node` holds the sandbox: the anchor names its instance as the owner, or there is no
+/// anchor and the sandbox's ID bears its tag. An archived sandbox is on no node.
+pub fn holds(tx: &mut dyn Tx, sandbox_id: &str, node: &NodeInstanceKey) -> Result<bool> {
+    let held = match load(tx, sandbox_id, Lock::Share)? {
+        Some(SandboxAnchor::ActiveAnchor(a)) => a.owner == *node,
+        Some(_) => false,
+        None => {
+            let (_, tag) = sandbox_parts(sandbox_id)?;
+            bears_tag(tx, &node.node_id, &tag)?
+        }
+    };
+    Ok(held && admitted(tx, node)?)
+}
+
+/// The anchor a row holds. One that no transition writes is a defect, and is used for nothing: its
+/// owner or its archive could be another sandbox's.
+pub fn of_row(row: &Row) -> Result<SandboxAnchor> {
+    let anchor: SandboxAnchor = from_json("anchor", row.text("body")?)?;
+    let sandbox_id = row.text("sandbox_id")?;
+    let written = row_of(sandbox_id, row.text("tenant_id")?, &anchor, 0)?;
+    for column in [
+        "state",
+        "tenancy",
+        "owner_node",
+        "owner_instance",
+        "pending",
+        "replicated",
+    ] {
+        if written.at(column)? != row.at(column)? {
+            return invariant(
+                "anchor",
+                format!("{sandbox_id}: its {column} is not its document's"),
+            );
+        }
+    }
+    let (sandbox, tenant) = match &anchor {
+        SandboxAnchor::ActiveAnchor(a) => (&a.sandbox_id, &a.tenant_id),
+        SandboxAnchor::ArchivedAnchor(a) => (&a.sandbox_id, &a.tenant_id),
+        SandboxAnchor::DeletedAnchor(a) => (&a.sandbox_id, &a.tenant_id),
+    };
+    if sandbox != sandbox_id || tenant != row.text("tenant_id")? {
+        return invariant("anchor", format!("{sandbox_id}: it is of another sandbox"));
+    }
+    if let SandboxAnchor::ActiveAnchor(a) = &anchor
+        && a.pending.is_some()
+        && a.replica.is_some()
+    {
+        return invariant(
+            "anchor",
+            format!("{sandbox_id}: it restores and holds a replica"),
+        );
+    }
+    Ok(anchor)
 }
 
 fn row_of(sandbox_id: &str, tenant_id: &str, anchor: &SandboxAnchor, now: i64) -> Result<Row> {
@@ -61,6 +117,7 @@ fn row_of(sandbox_id: &str, tenant_id: &str, anchor: &SandboxAnchor, now: i64) -
             Value::from(pending),
             Value::from(replicated),
             Value::opt_int(written_at),
+            Value::opt_text(anchor::inline_policy(anchor)),
             Value::Int(now),
             Value::text(to_json("anchor", anchor)?),
         ],
@@ -177,8 +234,8 @@ pub fn commit(
     })
 }
 
-/// Writes the next anchor and what the change owes: the references the anchor holds move with
-/// it, and every recovery checkpoint it lets go is released, its release owed as a node notice
+/// Writes the next anchor and what the change owes: an anchor comes to hold only a ready
+/// checkpoint of its own sandbox, the references it holds move with it, and every recovery checkpoint it lets go is released, its release owed as a node notice
 /// to every node that keeps a copy of it except the new owner.
 pub fn write(
     tx: &mut dyn Tx,
@@ -207,6 +264,7 @@ pub fn write(
     let holder = artifacts::anchor_holder(sandbox_id);
     for id in &after {
         if !before.contains(id) {
+            require_recovery(tx, id, sandbox_id, tenant_id, next)?;
             artifacts::add_ref(tx, id, &holder, artifacts::refs::ANCHOR)?;
         }
     }
@@ -217,7 +275,11 @@ pub fn write(
         }
         artifacts::drop_ref(tx, id, &holder)?;
         let mut keepers: Vec<String> = Vec::new();
+        // An artifact that is no recovery checkpoint of this sandbox is somebody's, and stays.
+        let mut own = false;
         if let Some(a) = artifacts::load(tx, id, Lock::None, false)? {
+            let recovery = a.record.recovery.as_ref();
+            own = recovery.is_some_and(|r| r.sandbox_id == sandbox_id);
             if let Some(origin) = &a.record.origin {
                 keepers.push(origin.node_id.clone());
             }
@@ -245,18 +307,118 @@ pub fn write(
             }
             notices::owe_release(tx, id, &node, tenant_id)?;
         }
-        artifacts::release_if_unreferenced(tx, id)?;
+        if own {
+            artifacts::release_if_unreferenced(tx, id)?;
+        }
     }
     Ok(())
 }
 
+/// Checks that the artifact an anchor comes to hold is what a resume of this sandbox restores: a
+/// ready checkpoint of its own, of the anchor's run or one before it.
+fn require_recovery(
+    tx: &mut dyn Tx,
+    artifact_id: &str,
+    sandbox_id: &str,
+    tenant_id: &str,
+    next: Option<&SandboxAnchor>,
+) -> Result<()> {
+    let wrong = |what: &str| {
+        tracing::error!(
+            sandbox = sandbox_id,
+            artifact = artifact_id,
+            what,
+            "an anchor would hold an artifact that is not its checkpoint"
+        );
+        refuse(
+            Refusal::LifecycleConflict,
+            format!("the anchor's artifact {artifact_id} {what}"),
+        )
+    };
+    let Some(artifact) = artifacts::load(tx, artifact_id, Lock::Update, false)? else {
+        return wrong("is not registered");
+    };
+    let record = &artifact.record;
+    if !matches!(artifact.state.as_str(), "ready" | artifacts::HELD) {
+        return wrong("is not ready");
+    }
+    if record.tenant_id != tenant_id {
+        return wrong("is another tenant's");
+    }
+    let Some(recovery) = &record.recovery else {
+        return wrong("is no recovery checkpoint");
+    };
+    if recovery.sandbox_id != sandbox_id {
+        return wrong("is another sandbox's");
+    }
+    if next
+        .is_some_and(|next| tenancy(&recovery.tenancy).is_ok_and(|t| t > anchor::tenancy_of(next)))
+    {
+        return wrong("is of a later run");
+    }
+    match next {
+        Some(SandboxAnchor::ArchivedAnchor(a))
+            if a.artifact_id == artifact_id
+                && record.manifest_digest.as_ref() != Some(&a.manifest_digest) =>
+        {
+            wrong("has another manifest")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Checks the evidence a lost-node reap's Delete carries, in the transaction: the tenure is
 /// current, the probe at most 5 s old at the transaction's read, the incarnation still admitted,
-/// and `last_contact_at` the value the decision saw.
-fn check_reap_fence(tx: &mut dyn Tx, fence: &NodeAnchorFence) -> Result<()> {
+/// and `last_contact_at` the value the decision saw. The evidence is about one node and about time,
+/// so the sandbox is that node's and its deadline has passed.
+fn check_reap(
+    tx: &mut dyn Tx,
+    sandbox_id: &str,
+    current: Option<&SandboxAnchor>,
+    command: &DeleteAnchorCommand,
+    fence: &NodeAnchorFence,
+) -> Result<()> {
+    if command.reason != DeletedReason::Expired {
+        return refuse(
+            Refusal::InvalidRequest,
+            "a lost node's evidence deletes an expired sandbox alone",
+        );
+    }
     tenures::check_fence(tx, &fence.cell_id, fence.reap_fence, None)?;
     let row = tx.get(Table::Nodes, &node_key(&fence.instance), Lock::Share)?;
     let now = tx.now_ms()?;
+    let (on_node, expires_at) = match current {
+        Some(SandboxAnchor::ActiveAnchor(a)) => (
+            a.owner == fence.instance,
+            command.expires_at.max(a.expires_at),
+        ),
+        Some(SandboxAnchor::ArchivedAnchor(_)) => {
+            return refuse(
+                Refusal::LifecycleConflict,
+                "an archived sandbox is on no node",
+            );
+        }
+        // What is deleted already the command itself refuses.
+        Some(SandboxAnchor::DeletedAnchor(_)) => return Ok(()),
+        // A sandbox that never moved has no anchor: its ID names its node.
+        None => {
+            let (_, tag) = sandbox_parts(sandbox_id)?;
+            let own = bears_tag(tx, &fence.instance.node_id, &tag)?;
+            (own, command.expires_at)
+        }
+    };
+    if !on_node {
+        return refuse(
+            Refusal::LifecycleConflict,
+            "the evidence is about another node than the sandbox's",
+        );
+    }
+    if expires_at > now {
+        return refuse(
+            Refusal::LifecycleConflict,
+            "the sandbox's deadline has not passed",
+        );
+    }
     if fence.probe.probed_at < now - PROBE_FRESH_MS || fence.probe.probed_at > now + PROBE_FRESH_MS
     {
         return refuse(
@@ -342,7 +504,7 @@ pub fn put(tx: &mut dyn Tx, sandbox_id: &str, command: &AnchorCommand) -> Result
             (Some(SandboxAnchor::DeletedAnchor(d)), Some(op)) if d.operation_id == Some(op)
         );
         if let (Some(fence), false) = (&c.node_fence, replay) {
-            check_reap_fence(tx, fence)?;
+            check_reap(tx, sandbox_id, current.as_ref(), c, fence)?;
         }
     }
     // A Revert while a handoff recovery exists is the recovery's: it keeps the recovery row.
@@ -375,11 +537,16 @@ pub fn get(tx: &mut dyn Tx, sandbox_id: &str) -> Result<SandboxAnchor> {
 fn page_of(rows: &[Row], limit: i64) -> Result<SandboxAnchorSnapshot> {
     let full = rows.len() as i64 >= limit;
     let last = rows.last().filter(|_| full);
+    let mut anchors = Vec::with_capacity(rows.len());
+    for row in rows {
+        anchors.extend(super::readable(
+            "anchor",
+            row.text("sandbox_id")?,
+            of_row(row),
+        )?);
+    }
     Ok(SandboxAnchorSnapshot {
-        anchors: rows
-            .iter()
-            .map(|r| r.text("body").and_then(|b| from_json("anchor", b)))
-            .collect::<Result<_>>()?,
+        anchors,
         next: last
             .map(|r| r.text("sandbox_id").map(str::to_owned))
             .transpose()?,

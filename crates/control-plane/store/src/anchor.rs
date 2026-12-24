@@ -168,6 +168,16 @@ pub fn held_artifacts(anchor: Option<&SandboxAnchor>) -> Vec<String> {
     }
 }
 
+/// The digest of the inline network policy a resume of the anchor binds, if it names one.
+pub fn inline_policy(anchor: &SandboxAnchor) -> Option<&str> {
+    let spec = match anchor {
+        SandboxAnchor::ActiveAnchor(a) => &a.restore_spec,
+        SandboxAnchor::ArchivedAnchor(a) => &a.restore_spec,
+        SandboxAnchor::DeletedAnchor(_) => return None,
+    };
+    spec.effective_network.policy.inline_digest.as_deref()
+}
+
 /// The owner a resulting anchor names, if it is active.
 pub fn owner_of(anchor: Option<&SandboxAnchor>) -> Option<&NodeInstanceKey> {
     match anchor {
@@ -421,8 +431,10 @@ fn expectation_holds(current: Option<&SandboxAnchor>, expect: &AnchorExpectation
             AnchorExpectation::ArchivedAnchorExpectation(e),
             Some(SandboxAnchor::ArchivedAnchor(a)),
         ) => a.artifact_id == e.artifact_id && a.tenancy == e.tenancy,
+        // Whether the resume that gave the tenancy was confirmed meanwhile is not known to who
+        // ends the sandbox, and changes nothing: the confirm of a deleted one answers so.
         (AnchorExpectation::ActiveAnchorExpectation(e), Some(SandboxAnchor::ActiveAnchor(a))) => {
-            a.owner == e.owner && a.tenancy == e.tenancy && a.pending.is_none()
+            a.owner == e.owner && a.tenancy == e.tenancy
         }
         (AnchorExpectation::PendingAnchorExpectation(e), Some(SandboxAnchor::ActiveAnchor(a))) => {
             a.owner == e.owner

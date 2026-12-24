@@ -29,6 +29,7 @@ fn a_holder_is_named_by_the_peer_endpoint_its_incarnation_registered() {
     table.set_admissions(std::sync::Arc::clone(&admissions));
     table.install(
         NodeRegistrySnapshot {
+            epoch: "e".to_owned(),
             revision: 1,
             nodes: vec![stated, silent],
         },
@@ -70,6 +71,7 @@ fn a_node_is_never_its_own_source() {
     table.set_admissions(std::sync::Arc::clone(&admissions));
     table.install(
         internal::NodeRegistrySnapshot {
+            epoch: "e".to_owned(),
             revision: 1,
             nodes: vec![crate::testkit::node_record(
                 "nodeb",

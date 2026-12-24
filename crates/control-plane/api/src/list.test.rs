@@ -211,6 +211,7 @@ fn fixture(nodes: usize) -> Fixture {
     table.set_admissions(Arc::clone(&admissions));
     table.install(
         NodeRegistrySnapshot {
+            epoch: "e".to_owned(),
             revision: 1,
             nodes: (0..nodes)
                 .map(|n| node_record(&name(n), instance(n), tag(n).as_str(), &origin(n)))

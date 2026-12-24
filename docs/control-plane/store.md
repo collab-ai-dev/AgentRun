@@ -45,6 +45,9 @@ the connection that asks whether the database answers; the reserve is what other
 
 5. **Declare**: in the same transaction, create what is absent and stamp the layout number.
 
+6. **History**: refuse a database whose rows hold a stamp that its own counter has not come to: it was copied into a server that counts from
+elsewhere, and every feed would hide those rows ([Feeds after a restore](#feeds-after-a-restore)).
+
 A database that has tables and another layout number is refused with an instruction to rebuild it.
 There is no migration chain. A change of a declared table or index fails a test until the layout
 number moves; a number is never used twice.
@@ -179,7 +182,7 @@ above `max_class`, a quota limit and margin that do not add up to a 64-bit integ
 |---|---|---|---|
 | `nodes` | PK (`node_id`, `instance_uid`), `last_contact_at`, `updated_at`, `stamp`, `body` (addresses, capacity catalog, capabilities, state `admitted` or `withdrawn`, withdrawal reason) | API server (registration), reap owner (contacts), admin (retirement) | Index on `stamp` for the node watch. A contact, and a registration equal to the row, write `last_contact_at` alone and no stamp: the watch tells of no contact. |
 | `node_tags` | `tag` PK, `node_id` UNIQUE | First accepted registration | One tag names one node; one node bears one tag |
-| `tenures` | `name` PK (`cell` for the reap tenure, `collector:<origin>` per origin), `holder`, `fence` (monotonic), `lease_until`, `observer_resumed_at` | Admin worker, collector | A claim answers the holder and the fence. The claim locks the row: the incumbent with an unexpired lease renews, and only `lease_until` moves (the fence and `observer_resumed_at` stay, or nothing would ever be reaped); another holder's unexpired lease gives no lease; a vacant or expired lease starts a new tenure with `fence + 1` (1 when the row is first inserted) and `observer_resumed_at = now`, because silence counts only while somebody listened |
+| `tenures` | `name` PK (`cell` for the reap tenure, `collector:<origin>` per origin), `holder`, `fence` (monotonic), `lease_until`, `observer_resumed_at` | Admin worker, collector | A claim answers whether it was granted, and the holder and the fence of whoever has it. The claim locks the row: the incumbent with an unexpired lease renews, and only `lease_until` moves (the fence and `observer_resumed_at` stay, or nothing would ever be reaped); another holder's unexpired lease gives no lease; a vacant or expired lease starts a new tenure with `fence + 1` (1 when the row is first inserted) and `observer_resumed_at = now`, because silence counts only while somebody listened |
 
 ### Operations
 
@@ -201,26 +204,47 @@ that answers `429 quota_exceeded`, and a replay answers before the count. A migr
 
 A node's commit names the operation it ends. The store holds that name to the commit, under the operation's lock: an archive commit ends
 only a `pause`, a handoff commit carries out only a `migrate`, each of the commit's own sandbox and tenant; anything else answers `400` and writes
-nothing. A handoff's target must be the one its migration accepted, its holders are its source and its target only, and its retry window is longer than
+nothing. An archive commit that is refused for good (its time passed, its attempt was abandoned, its anchor went on) ends the `pause` it names as
+`failed`, in the refusal's own transaction, so nobody waits for its deadline. A handoff commit that finds its sandbox deleted or archived ends its
+`migrate` the same way (`sandbox_ended`, `aborted`), and an evacuation counts it as done. A handoff's target must be the one its migration accepted, its holders are its source and its target only, and its retry window is longer than
 its restore lease. An archive commit whose operation is gone still commits: the sandbox's data comes first.
+
+#### What an operation may become
+
+The store checks each write of an operation itself, whoever asks: a coordinator that is wrong, or that lost its lease and does not know it, changes nothing it may not.
+
+| Rule | A write that breaks it |
+|---|---|
+| A create carries what its kind needs to be carried out: a coordinated kind its plan and source node, a `fork` and a `toolkit_build` the artifact they stage | `400` |
+| The phase goes forward, and the status never leaves an end | `409 lifecycle_conflict` |
+| Children keep their number, their order and what each was asked to be; a child that has ended stays as it ended | `409 lifecycle_conflict` |
+| An operation completes only when its work is there: an artifact that it says is ready is `ready` in the registry, and every child has ended | `409 lifecycle_conflict` |
+| A failure says why | `400` |
+| An operation that fails leaves no staged artifact: the record is released, but for a toolkit's, which stays in its tenant's list with the error | |
 
 ### Anchors and lifecycle records
 
 | Table | Columns | Writer | Notes |
 |---|---|---|---|
-| `anchors` | `sandbox_id` PK, `tenant_id`, `state` (`active`, `archived`, `deleted`), `tenancy`, `owner_node`, `owner_instance`, `pending` (0/1, partial index), `replicated` (0/1, partial index by owner instance), `written_at` (partial index for tombstones), `body` | Anchor transitions only | [control-plane/anchors.md](anchors.md) |
+| `anchors` | `sandbox_id` PK, `tenant_id`, `state` (`active`, `archived`, `deleted`), `tenancy`, `owner_node`, `owner_instance`, `pending` (0/1, partial index), `replicated` (0/1, partial index by owner instance), `written_at` (partial index for tombstones), `inline_policy` (the digest of a policy given with the create that its restore needs; partial index), `body` | Anchor transitions only | [control-plane/anchors.md](anchors.md) |
 | `archive_attempts` | `attempt_id` PK (the archive attempt ID, [contracts/identity.md](../contracts/identity.md#operations)), `sandbox_id`, `artifact_id`, `tenancy`, `commit_not_after`, `node_id`, `outcome` (`committed` or `abandoned`) | Archive commit and abandon, **only when an attempt is settled**: there is no open attempt row | Kept until `commit_not_after` plus the clock allowance (600 s), then dropped in bounded steps (`FOR UPDATE SKIP LOCKED`). A repeat from another node is forbidden; one naming another sandbox, artifact, tenancy or deadline is a conflict. An abandon writes no artifact: where the attempt's artifact row exists with a matching recovery binding it settles the attempt `committed` and answers so; under another binding it is a conflict; otherwise it settles `abandoned`, and a later commit of that attempt fails its operation `operation_superseded`. Each archive commit or abandon also collects at most 256 attempts whose `commit_not_after` passed 600 s ago; it lies at most a day and 600 s ahead |
 | `handoffs` | `sandbox_id` PK, `operation_id`, `body` (commit, attempts given, candidates, plan, stop), `assigned_at` | Handoff commit; assign, confirm, exhaust; revert; delete | Changes only with its anchor |
 | `evacuations` | `node_id` PK, `instance_uid`, `state`, `deadline_at`, `body` (migrations started, failures ≤ 1024 and a dropped count, held counts, `admission_open_since`) | Evacuation start, cancel, progress | No sandbox path reads it |
-| `node_notices` | PK `notice_id`, drawn by the database and never twice; unique (`kind`, `subject`, `node_id`), `instance_uid` (for a cancel), `owed_at` | The transaction that owes it; forgotten when the node answers, by the number and what was delivered | `kind`: `release_kept_copy`, `cancel_fork_child` |
+| `node_notices` | PK `notice_id`, drawn by the database and never twice; unique (`kind`, `subject`, `node_id`), `instance_uid` (for a cancel), `owed_at` | The transaction that owes it; forgotten when the node answers, by the number and what was delivered | `kind`: `release_kept_copy`, `cancel_fork_child`. Index by node: a retirement drops what is owed to the incarnation, and with the node's last admitted one everything owed to the node |
+
+An anchor holds only a `ready` checkpoint of its own sandbox, tenant and tenancy with the manifest digest it names; anything else is refused `409`, whichever
+transition asks. A lost node's evidence deletes one sandbox in one case: the reason is `expired`, the deadline of the anchor and of the command has passed, and the
+sandbox is the node's own (the anchor's owner, or without an anchor the node whose tag the sandbox's name bears).
+
+An archive names the policy it runs under by digest. Where the cell does not hold that content yet, the commit brings it, and a commit that does not is refused `400`: the checkpoint could never be restored.
 
 ### Artifacts
 
 | Table | Columns | Writer | Notes |
 |---|---|---|---|
-| `artifacts` | `artifact_id` PK, `tenant_id`, `kind` (`rootfs`, `snapshot`, `toolkit`; a checkpoint, a replica and a fork source are `snapshot`), `state` ([artifacts/README.md](../artifacts/README.md#registry-states)), `manifest_digest`, `parent_id` FK, `refcount`, `operation_id` FK, `ready_revision`, `releasing_origin` (the origin a released record waits on; none once it ended), `purged_at`, `body` (recovery binding, agent wire, boot fingerprint, held root and holders) | API server, admin worker, archive commit; a condemnation for `purging` and `purged` | Indexes by tenant, state and kind; by parent; released records by origin and age, purged ones by age, both partial. `refcount` moves in place, never from a read record. |
+| `artifacts` | `artifact_id` PK, `tenant_id`, `kind` (`rootfs`, `snapshot`, `toolkit`; a checkpoint, a replica and a fork source are `snapshot`), `state` ([artifacts/README.md](../artifacts/README.md#registry-states)), `manifest_digest`, `parent_id` FK, `refcount`, `operation_id` FK, `ready_revision`, `recovery` (0/1: it is a sandbox's checkpoint), `releasing_origin` (the origin a released record waits on; none once it ended), `purged_at`, `body` (recovery binding, agent wire, boot fingerprint, held root and holders) | API server, admin worker, archive commit; a condemnation for `purging` and `purged` | Indexes by tenant, state and kind; by parent; released records by origin and age, purged ones by age, both partial. `refcount` moves in place, never from a read record. |
 | `artifact_contents` | `artifact_id` PK FK, `manifest` (the canonical manifest), `objects` (the objects its root names) | Seal, ready | A read that omits the manifest reads `objects` alone |
-| `artifact_refs` | PK (`artifact_id`, `holder`), `kind` (`operation`: the staging operation, which a delete ignores; `anchor`: an anchor's archive, pending restore or replica; `parent`: a ready artifact's parent; `template`; `template-startup`) | API server, admin worker | Index by holder. A delete refuses an artifact with any reference but its `operation` one. |
+| `artifact_refs` | PK (`artifact_id`, `holder`), `kind` (`operation`: the staging operation, which counts for no holder; `anchor`: an anchor's archive, pending restore or replica; `parent`: a ready artifact's parent; `template`; `template-startup`) | API server, admin worker | Index by holder. A delete refuses an artifact with any reference but its `operation` one. |
 | `artifact_grants` | PK (`artifact_id`, `grantee`) | Template registration only | Fixed when the artifact is made; index by grantee |
 | `artifact_blobs` | PK (`digest`, `artifact_id`) | Ready, archive and replica commit, registration, a toolkit's ready | Every object a record reaches, by its name: what a collector's question reads. A write asks one statement whether any object it names belongs only to artifacts its tenant may not read |
 | `artifact_copies` | PK (`origin`, `copy_key`), `object`, `artifact_id` (the record that first named it; none for one a condemnation found), `state` (`present`, `condemned`, `deleted`), `decided_at` | Every transition that names copies; an `enforce` condemnation and its decision | One row per physical copy, locked in key order by each writer ([artifacts/collection.md](../artifacts/collection.md#physical-copies)) |
@@ -231,18 +255,18 @@ its restore lease. An archive commit whose operation is gone still commits: the 
 | Table | Columns | Writer |
 |---|---|---|
 | `template_names` | PK (`owner`, `name`), `distribution_level`, `flat_disk`, `flat_memory` (0 or 1; checked: `flat_disk` 1 only at `disk` and `full`, `flat_memory` 1 only at `full`), `last_version`, `latest` and `ready` (the artifacts of the latest version and of the highest one with a startup checkpoint: a read opens one version, however many there are), `stamp` | Every write that changes what a read of the name answers |
-| `templates` | PK (`owner`, `name`, `version`), `artifact_id`, `tools_release`, `content_key`, `deleted_at`, `body` (start, application, envd, mount slots) | API server; the admin worker for a publication's version. A deleted version is read by nobody; `last_version` keeps its number from being used again |
+| `templates` | PK (`owner`, `name`, `version`), `artifact_id` UNIQUE, `tools_release`, `content_key`, `deleted_at`, `body` (start, application, envd, mount slots) | API server; the admin worker for a publication's version. A deleted version is read by nobody; `last_version` keeps its number from being used again |
 | `template_startups` | PK (`owner`, `name`, `version`, `node_class`), `template` (the version's artifact), `artifact_id` (the checkpoint), `made_by` (`boot` or `source_capture`). A row goes with its version, and with its checkpoint | Admin worker; the API server's deletes |
 | `toolkit_hosts` | `host` PK | Operator |
 | `tools_releases` | `release` PK, `state` (`staged`, `active`, `retired`), `body` (images by system and architecture, digests, agent wire, envd version), `active_since` | Operator |
-| `network_policy_contents`, `network_policy_versions`, `network_policy_changes`, `tenant_network_catalogs` | Immutable normalized content (one row per tenant and digest); tenant-owned named versions with a publication or retirement revision; an append-only change log; a per-tenant epoch and revision | API server; at most 10,000 versions, 10,000 contents and 100,000 changes per tenant |
+| `network_policy_contents`, `network_policy_versions`, `network_policy_changes`, `tenant_network_catalogs` | Immutable normalized content (one row per tenant and digest, `used_at` moves with each use); tenant-owned named versions with a publication or retirement revision; an append-only change log; a per-tenant epoch and revision | API server; at most 10,000 versions, 10,000 contents and 100,000 changes per tenant |
 
 ### Bookkeeping
 
 | Table | Columns | Use |
 |---|---|---|
 | `stamps` | `name` PK, `value` | SQLite only: the stamp counter |
-| `store_layout` | `layout` | The layout number |
+| `store_layout` | `layout`, `epoch`, `stamp_offset` | The layout number, the [feed epoch](#feeds-after-a-restore), and what PostgreSQL adds to a transaction ID to make a stamp |
 
 ## Retention
 
@@ -258,12 +282,14 @@ by its own clock, and leaves a row that another transaction holds to the next pa
 | A purged condemnation | 7 days after its purge, at most 100 of an origin a pass. The latest one of an origin stays: the next is numbered after it |
 | The row of a `deleted` copy | 90 days after its decision, and not while its origin has an unfinished condemnation. The row is the only proof against a registration that names the copy late |
 
+| The content of a network policy that came with an archive | 7 days after its last use, once no anchor and no named version holds it. A tenant at its bound drops those unused for an hour |
+
 The row of a `present` copy is never dropped: without it nobody knows the object at the origin.
 
 ## Stamps, the horizon and feeds
 
 A write stamps the rows a feed reads with the stamp of its transaction: on PostgreSQL its
-transaction ID (`pg_current_xact_id()`), on SQLite the next value of the counter. A reader's
+transaction ID (`pg_current_xact_id()`) plus the database's `stamp_offset`, on SQLite the next value of the counter. A reader's
 **horizon** is the highest stamp at or below which every transaction has ended: on PostgreSQL one
 below the `xmin` of its snapshot, on SQLite the counter.
 
@@ -279,7 +305,23 @@ below the `xmin` of its snapshot, on SQLite the counter.
 | An artifact's `ready_revision` | The stamp of its ready transition: an equality check |
 
 **No row commits behind a cursor a reader passed**: every transaction with a stamp at or below the
-horizon has ended. A feed lags the newest commit by the longest write transaction still running.
+horizon has ended. A feed lags the newest commit by the longest write transaction still running **on the whole PostgreSQL server**, whatever database
+it is in: a cell has a server of its own. Each replica takes a stamp every 5 s and sees when the horizon reaches it; the age of the oldest it has not
+reached is `agentrun_control_store_feed_lag_seconds`, and past 10 s the log names the transactions open longest.
+
+### Feeds after a restore
+
+A stamp means something only within one history of the database. A restore puts the counter back, a promoted replica may lack the last commits, and a
+reader whose cursor lies ahead of the new horizon would see no change and believe that nothing changes. Every feed therefore carries its **epoch**:
+
+| Rule | Detail |
+|---|---|
+| The epoch | A random part drawn with the layout, and on PostgreSQL the server's timeline, which a promotion and a point-in-time recovery change by themselves |
+| Each answer of a feed | Names the epoch beside the revision. The ETag of a policy snapshot, the template generation and the toolkit list is `"<epoch>.<revision>"` |
+| A cursor | Names both. The store answers one of another epoch, or one ahead of its horizon, with `reset: true` and no row |
+| A reader told `reset` | Reads the whole state again and goes on from there. It keeps what it had until the new state is complete |
+| `agentrun-store-maintenance restore` and `new-epoch` | Draw a new random part and lift `stamp_offset` above every stored stamp, so the next stamps are above every row |
+
 
 The policy snapshot (`GET /internal/v1/tenants/policies/snapshot`) answers every tenant policy, warm
 profile and warm view under one revision. A poller sends the revision it holds as `If-None-Match`;
@@ -383,9 +425,24 @@ by their reason.
 | One replica down | Others serve; a call in flight on it ends unanswered and its caller retries |
 | Every replica down | Store routes fail `503`; API servers serve their last policy snapshot and template catalog; a replica that starts meanwhile starts from its boot snapshot |
 | Database failover | `unavailable`, retried inside the call, then `503` |
-| Database lost | The database's own recovery; on SQLite, a restore from a backup |
-| A transaction left open | Every feed waits for it to end; the store ends its own sessions' idle transactions |
+| Database lost | The database's own recovery, or `restore` of a [copy](#copies-of-the-database) into an empty one. Readers are told to read again |
+| A stored row that does not read, or that no transition writes | It costs its own sandbox: a read of it answers `500 invariant`, a list leaves it out and goes on behind it, `unreadable_rows_total` counts it and the log and `integrity` name it |
+| A transaction left open | Every feed waits for it to end; the store ends its own sessions' idle transactions, and `feed_lag_seconds` shows another application's |
 | Redis down or lost | The degradation table; directory entries come back from fact streams; quota returns at the next reconcile |
+
+## Copies of the database
+
+`agentrun-store-maintenance` runs beside the replicas, by the same database flags.
+
+| Command | What it does |
+|---|---|
+| `backup --to FILE`, `backup --into DIR [--keep N]` | A logical copy read in one snapshot while the store serves: a header, each row as a JSON line, a trailer with row counts and a digest; one zstd stream. It is written under another name, put on disk and read again before it takes its own name, which no file may hold yet. `--keep` removes the oldest copies of the directory only after that. `--metrics-file` writes the time, rows and bytes for a collector of text files |
+| `drill --from FILE`, `drill --newest-in DIR` | Restores a copy into a scratch SQLite database and checks it. The live database is not touched |
+| `restore --from FILE` | Loads a copy into a database that holds no table, in one transaction, and starts a new epoch. A copy of either backend restores into either |
+| `integrity` | Layout, storage checks, stamps, and that every row reads |
+| `new-epoch` | After the database's own recovery to an earlier time, where the timeline did not change |
+
+A copy loses what was written after it. PostgreSQL's replication and point-in-time recovery lose less and stay the first choice; the copy is what is left when they fail together with the server.
 
 ## Invariants
 

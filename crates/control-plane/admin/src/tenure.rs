@@ -117,7 +117,7 @@ impl Tenure {
             }
         };
         let mut held = self.held.lock();
-        if lease.holder != self.holder {
+        if !lease.granted {
             *held = None;
             return Claim::Elsewhere;
         }

@@ -383,13 +383,13 @@ fn each_write_takes_the_next_stamp_once_and_the_horizon_is_the_counter() {
     let second = write(&db, |tx| tx.stamp()).unwrap();
     assert_eq!(second, first + 1);
     let horizon = read(&db, |tx| tx.horizon()).unwrap();
-    assert_eq!(horizon, second);
+    assert_eq!(horizon.stamp, second);
     // A failed write gives its stamp back.
     let _ = write(&db, |tx| {
         tx.stamp()?;
         crate::error::refuse::<()>(crate::error::Refusal::Gone, "no")
     });
-    assert_eq!(read(&db, |tx| tx.horizon()).unwrap(), second);
+    assert_eq!(read(&db, |tx| tx.horizon()).unwrap(), horizon);
 }
 
 #[test]

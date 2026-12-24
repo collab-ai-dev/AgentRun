@@ -5,9 +5,9 @@
 //! A list is one bound value, whatever its length, so an operation over many rows is one statement
 //! with one text: its cost in round trips does not grow with the list.
 
-use super::{Access, Cond, Lock, Order, Row, Select, Tx, Value};
+use super::{Access, Cond, Horizon, Lock, Order, Row, Select, Tx, Value};
 use crate::error::Result;
-use crate::schema::{Column, ColumnType, Partial, Table, TableDef};
+use crate::schema::{Column, ColumnType, Partial, STAMPED, Table, TableDef};
 
 /// How a backend spells what the two spell differently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +30,8 @@ pub(super) trait Engine {
     fn access(&self) -> Access;
     fn now_ms(&mut self) -> Result<i64>;
     fn stamp(&mut self) -> Result<i64>;
-    fn horizon(&mut self) -> Result<i64>;
+    fn horizon(&mut self) -> Result<Horizon>;
+    fn new_epoch(&mut self) -> Result<String>;
     /// The statements this transaction has sent.
     fn statements(&self) -> u64;
     /// Runs a statement; the rows it changed.
@@ -42,6 +43,16 @@ pub(super) trait Engine {
         params: &[Param],
         types: &[ColumnType],
     ) -> Result<Vec<Vec<Value>>>;
+    /// Hands the rows of a query over the whole of `table` to `visit`, a few at a time.
+    fn stream(
+        &mut self,
+        table: Table,
+        sql: &str,
+        types: &[ColumnType],
+        visit: &mut dyn FnMut(Vec<Value>) -> Result<()>,
+    ) -> Result<()>;
+    /// [`Tx::load`].
+    fn load_rows(&mut self, table: Table, rows: &[Row]) -> Result<()>;
     /// Runs one insert text for each of `rows`; the rows it inserted.
     fn insert_rows(&mut self, table: Table, rows: &[Row]) -> Result<u64>;
     /// [`Tx::raise`] of a list that is not empty.
@@ -52,6 +63,25 @@ pub(super) trait Engine {
         column: &'static str,
         to: &[(Value, i64)],
     ) -> Result<u64>;
+}
+
+/// The highest stamp any row of a feed holds; null where there is none.
+pub(super) fn highest_stamp() -> String {
+    let each = STAMPED.map(|(table, column, rows)| {
+        format!(
+            "SELECT max({column}) AS stamp FROM {}{rows}",
+            table.def().name
+        )
+    });
+    format!(
+        "SELECT max(stamp) FROM ({}) AS held",
+        each.join(" UNION ALL ")
+    )
+}
+
+/// An epoch nothing had before.
+pub(super) fn drawn_epoch() -> String {
+    uuid::Uuid::now_v7().simple().to_string()
 }
 
 fn sql_type(dialect: Dialect, ty: ColumnType) -> &'static str {
@@ -96,7 +126,7 @@ pub(super) fn create_statements(dialect: Dialect, def: &TableDef) -> Vec<String>
     for fk in def.foreign_keys {
         let target = fk.table.def();
         parts.push(format!(
-            "FOREIGN KEY ({}) REFERENCES {} ({})",
+            "FOREIGN KEY ({}) REFERENCES {} ({}) DEFERRABLE INITIALLY IMMEDIATE",
             fk.columns.join(", "),
             target.name,
             target.key.join(", ")
@@ -308,8 +338,26 @@ impl<E: Engine> Tx for E {
         Engine::stamp(self)
     }
 
-    fn horizon(&mut self) -> Result<i64> {
+    fn horizon(&mut self) -> Result<Horizon> {
         Engine::horizon(self)
+    }
+
+    fn new_epoch(&mut self) -> Result<String> {
+        Engine::new_epoch(self)
+    }
+
+    fn each(&mut self, table: Table, visit: &mut dyn FnMut(&Row) -> Result<()>) -> Result<()> {
+        let def = table.def();
+        let whole = def.key.iter().fold(Select::from(table), |s, c| s.asc(c));
+        let mut text = Text::new(self.dialect(), format!("SELECT {}", columns(def)));
+        text.rest(&whole, Engine::access(self));
+        self.stream(table, &text.sql, &types(def), &mut |values| {
+            visit(&Row::new(table, values)?)
+        })
+    }
+
+    fn load(&mut self, table: Table, rows: &[Row]) -> Result<()> {
+        self.load_rows(table, rows)
     }
 
     fn statements(&self) -> u64 {

@@ -64,10 +64,10 @@ fn an_answer_carries_its_mark_and_its_tag() {
     let answer = Reply::json(StatusCode::OK, &[1, 2])
         .unwrap()
         .with_mark(TEMPLATE_MARK_HEADER, Some(7))
-        .tagged(9)
+        .tagged(&FeedMark::new("ab", 9))
         .into_response();
     assert_eq!(answer.headers()[TEMPLATE_MARK_HEADER], "7");
-    assert_eq!(answer.headers()[header::ETAG], "\"9\"");
+    assert_eq!(answer.headers()[header::ETAG], "\"ab.9\"");
     assert_eq!(answer.headers()[header::CONTENT_TYPE], "application/json");
     let answer = Reply::empty(StatusCode::NO_CONTENT).with_mark(TEMPLATE_MARK_HEADER, None);
     let answer = answer.into_response();

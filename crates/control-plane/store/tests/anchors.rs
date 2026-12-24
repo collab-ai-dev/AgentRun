@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use agentrun_cp_store::Refusal;
 use agentrun_cp_store::backend::Lock;
-use agentrun_cp_store::logic::{anchors, archives};
+use agentrun_cp_store::logic::{anchors, archives, artifacts};
 use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::{
     AnchorCommand, AnchorWrite, NodeInstanceKey, ReplicaCommitOutcome, ReplicaReleaseOutcome,
@@ -403,6 +403,15 @@ fn random_command_sequences_keep_the_anchor_invariants() {
                     );
                     assert_eq!(read(&h, &sb), before, "seed {seed}: a refusal wrote");
                 }
+            }
+            if let Some(SandboxAnchor::ArchivedAnchor(a)) = read(&h, &sb) {
+                let held = h
+                    .read(|tx| artifacts::load(tx, &a.artifact_id, Lock::None, false))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(held.state, "ready", "seed {seed}");
+                assert_eq!(held.record.manifest_digest, Some(a.manifest_digest.clone()));
+                assert_eq!(held.record.recovery.unwrap().sandbox_id, sb, "seed {seed}");
             }
             if matches!(read(&h, &sb), Some(SandboxAnchor::DeletedAnchor(_))) {
                 // A tombstone is terminal: nothing but its own replay is applied.

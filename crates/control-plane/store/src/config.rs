@@ -10,7 +10,7 @@ use snafu::ResultExt;
 
 use crate::backend::postgres::{PostgresDatabase, PostgresSettings, Transport};
 use crate::backend::sqlite::SqliteDatabase;
-use crate::backend::{Clock, Database};
+use crate::backend::{Clock, Database, Purpose, Tx};
 use crate::error::{ConfigSnafu, Result, SecretFileSnafu};
 
 /// A database backend, as a flag names it.
@@ -166,15 +166,45 @@ pub enum BackendSettings {
     Postgres(PostgresSettings),
 }
 
-/// Opens the database the settings name.
+impl BackendSettings {
+    /// Whether the database is a SQLite file.
+    pub fn is_sqlite(&self) -> bool {
+        matches!(self, BackendSettings::Sqlite { .. })
+    }
+}
+
+/// Opens the database the settings name, for a store that serves it.
 pub fn open(settings: &BackendSettings, clock: Arc<dyn Clock>) -> Result<Database> {
-    match settings {
+    open_for(settings, clock, Purpose::Serve)
+}
+
+/// Opens the database the settings name for `purpose`.
+pub fn open_for(
+    settings: &BackendSettings,
+    clock: Arc<dyn Clock>,
+    purpose: Purpose,
+) -> Result<Database> {
+    Ok(match settings {
         BackendSettings::Sqlite { path } => {
-            Ok(Database::Sqlite(SqliteDatabase::open(path, clock)?))
+            Database::Sqlite(SqliteDatabase::open_for(path, clock, purpose)?)
         }
-        BackendSettings::Postgres(settings) => Ok(Database::Postgres(Box::new(
-            PostgresDatabase::open(settings.clone())?,
-        ))),
+        BackendSettings::Postgres(settings) => {
+            let db = PostgresDatabase::open_for(settings.clone(), purpose)?;
+            Database::Postgres(Box::new(db))
+        }
+    })
+}
+
+/// Declares the layout in the empty database the settings name, and runs `body` in the same
+/// transaction: it holds what `body` wrote, or nothing. A database that holds a table is refused.
+pub fn fill(
+    settings: &BackendSettings,
+    clock: Arc<dyn Clock>,
+    body: &mut dyn FnMut(&mut dyn Tx) -> Result<()>,
+) -> Result<()> {
+    match settings {
+        BackendSettings::Sqlite { path } => SqliteDatabase::fill(path, clock, body),
+        BackendSettings::Postgres(settings) => PostgresDatabase::fill(settings.clone(), body),
     }
 }
 

@@ -456,14 +456,13 @@ fn a_delete_writes_the_tombstone_its_expectation_names() {
         owner: b.clone(),
         tenancy: "1".to_owned(),
     });
+    // Who ends it does not know whether the resume was confirmed, and need not.
+    let ended = delete_cmd(expect_active.clone(), None);
+    let t = written(apply(Some(&pending), &ended, &ctx()));
+    assert_eq!(tenancy_of(&t), 1);
     assert_eq!(
-        apply(
-            Some(&pending),
-            &delete_cmd(expect_active.clone(), None),
-            &ctx()
-        ),
-        Err(Refused::Superseded),
-        "an active expectation names a confirmed anchor"
+        apply(Some(&t), &Command::Confirm(settle(&b, 1, op(3))), &ctx()),
+        Err(Refused::Deleted)
     );
     let expect_pending = AnchorExpectation::PendingAnchorExpectation(PendingAnchorExpectation {
         kind: pending_anchor_expectation::Kind::Pending,

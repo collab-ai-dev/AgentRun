@@ -62,6 +62,7 @@ pub(crate) fn snapshot(
     policies: Vec<internal::TenantPolicy>,
 ) -> internal::TenantPolicySnapshot {
     internal::TenantPolicySnapshot {
+        epoch: "e".to_owned(),
         revision,
         template_generation: 0,
         policies,

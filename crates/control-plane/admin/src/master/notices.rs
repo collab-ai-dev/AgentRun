@@ -1,8 +1,9 @@
 //! Node notices: what the store holds owed to nodes (the release of a kept copy; the cancel of a
 //! fork child). Read 256 at a time in order; send 16 at a time (a release to the newest admitted
 //! incarnation of its node, a cancel to the exact incarnation it names); forget each one
-//! answered, and each cancel whose incarnation is no longer admitted; keep the rest for the next
-//! round. Both answers are idempotent on the node.
+//! answered, and each cancel whose incarnation is no longer admitted; keep the rest. A round goes
+//! on where the last one stopped and starts over after the last page, so notices that nobody
+//! answers delay the others by a round and never hide them. Both answers are idempotent on the node.
 
 use agentrun_internal_api::models::{
     NodeArtifactReleaseRequest, NodeCancelCreateRequest, NodeInstanceKey, NodeNotice,
@@ -106,9 +107,20 @@ async fn deliver<P: Ports>(ctx: &Context<P>, registry: &Registry, notice: &NodeN
     }
 }
 
+/// Where the next round goes on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoticeMemory {
+    /// The number of the last notice read, zero for a round that reads from the first one.
+    after: u64,
+}
+
 /// One step; answers the notices forgotten.
-pub async fn run<P: Ports>(ctx: &Context<P>, registry: &Registry, held: Held) -> Result<usize> {
-    let mut after = 0;
+pub async fn run<P: Ports>(
+    ctx: &Context<P>,
+    registry: &Registry,
+    memory: &mut NoticeMemory,
+    held: Held,
+) -> Result<usize> {
     let mut forgotten = 0;
     for _ in 0..PAGES {
         if !ctx.tenure.holds_fence(held.fence) {
@@ -116,7 +128,7 @@ pub async fn run<P: Ports>(ctx: &Context<P>, registry: &Registry, held: Held) ->
         }
         let page = ctx
             .store
-            .notices(after, PAGE)
+            .notices(memory.after, PAGE)
             .await
             .map_err(call("read node notices"))?;
         let mut calls = Vec::with_capacity(page.notices.len());
@@ -125,9 +137,9 @@ pub async fn run<P: Ports>(ctx: &Context<P>, registry: &Registry, held: Held) ->
         }
         let results = join_chunked(calls, STEP_CONCURRENCY).await;
         forgotten += results.iter().filter(|r| **r).count();
-        match page.next {
-            Some(next) => after = next,
-            None => break,
+        memory.after = page.next.unwrap_or_default();
+        if page.next.is_none() {
+            break;
         }
     }
     Ok(forgotten)

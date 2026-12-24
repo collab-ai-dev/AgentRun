@@ -3,6 +3,7 @@
 use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
 
 use crate::http::{AccessRole, CallName};
+use crate::watch::Backlog;
 
 /// How a store call ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -98,6 +99,15 @@ pub struct StoreMetrics {
     pub connections_open: Gauge<(), 1>,
     /// Open connections to the database that no transaction uses.
     pub connections_idle: Gauge<(), 1>,
+    /// Stored rows that a list left out: they do not read, or no transition writes them.
+    pub unreadable_rows_total: Counter,
+    /// How long the feeds have answered no newer write: the age of the oldest write transaction
+    /// that is open, on the whole PostgreSQL server.
+    pub feed_lag_seconds: Gauge<(), 1>,
+    /// Work that waits in the store, by what it waits for.
+    pub backlog: Gauge<Backlog, { Backlog::CARDINALITY }>,
+    /// How long the oldest notice no node has answered has been owed.
+    pub oldest_notice_seconds: Gauge<(), 1>,
     /// How long a call waited for its thread.
     #[metric(buckets = CALL_EDGES)]
     pub queue_seconds: Histogram<12, (), 1>,

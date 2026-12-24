@@ -109,7 +109,7 @@ impl Row {
             .collect()
     }
 
-    fn at(&self, column: &str) -> Result<&Value> {
+    pub(crate) fn at(&self, column: &str) -> Result<&Value> {
         let def = self.table.def();
         def.position(column)
             .and_then(|i| self.values.get(i))
@@ -290,6 +290,27 @@ pub enum Access {
     Write,
 }
 
+/// What a database is opened for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// A store serves it: an empty database is given the layout.
+    Serve,
+    /// It is read beside the store that serves it. Nothing is made where nothing is.
+    Read,
+    /// An operator changes what no call changes.
+    Repair,
+}
+
+/// How far a feed may be read, and in which history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Horizon {
+    /// The history the stamps are of. A database loaded from a copy, and one that went on after a
+    /// failover, have another: a stamp of the old history says nothing in the new one.
+    pub epoch: String,
+    /// The highest stamp at or below which every transaction has ended.
+    pub stamp: i64,
+}
+
 /// One transaction of a store call. Every method runs inside it; nothing it does is seen outside
 /// before the commit.
 pub trait Tx {
@@ -306,8 +327,21 @@ pub trait Tx {
     /// The stamp of this (write) transaction.
     fn stamp(&mut self) -> Result<i64>;
 
-    /// The highest stamp at or below which every transaction has ended.
-    fn horizon(&mut self) -> Result<i64>;
+    /// The horizon of this transaction's snapshot.
+    fn horizon(&mut self) -> Result<Horizon>;
+
+    /// Starts a new history: draws an epoch, and lifts the next stamps above every stored one, so
+    /// a feed answers each row that is there and none of them again. It waits for every write in
+    /// flight to end.
+    fn new_epoch(&mut self) -> Result<String>;
+
+    /// Hands every row of a table to `visit`, in the order of its key and a few at a time,
+    /// whatever its size.
+    fn each(&mut self, table: Table, visit: &mut dyn FnMut(&Row) -> Result<()>) -> Result<()>;
+
+    /// Writes the rows of a copy as they are, the columns the database numbers included. One whose
+    /// key the layout made at its declaration replaces it.
+    fn load(&mut self, table: Table, rows: &[Row]) -> Result<()>;
 
     /// One row by its key.
     fn get(&mut self, table: Table, key: &[Value], lock: Lock) -> Result<Option<Row>>;
@@ -517,6 +551,23 @@ impl Database {
         match self {
             Database::Sqlite(db) => db.integrity(),
             Database::Postgres(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// Refuses a database whose rows hold stamps that its own counter has not come to.
+    pub fn check_stamps(&self) -> Result<()> {
+        match self {
+            Database::Sqlite(db) => db.check_stamps(),
+            Database::Postgres(db) => db.check_stamps(),
+        }
+    }
+
+    /// The write transactions open longest on the server, for an operator to end: who has each and
+    /// since when. SQLite has one writer and names none.
+    pub fn oldest_transactions(&self) -> Result<Vec<String>> {
+        match self {
+            Database::Sqlite(_) => Ok(Vec::new()),
+            Database::Postgres(db) => db.oldest_transactions(),
         }
     }
 

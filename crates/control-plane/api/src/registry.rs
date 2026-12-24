@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_identity::{NodeId, NodeTag, SandboxId, Uuid};
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     NodeInstanceKey, NodeRecord, NodeRegistrySnapshot, NodeWatchBatch,
 };
@@ -155,6 +156,19 @@ pub enum Incarnation {
     Unknown,
 }
 
+/// What the registry says of a node's incarnation that calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Registered {
+    /// It is the registered one.
+    Yes,
+    /// It was withdrawn, or a later one took its place: it never registers again.
+    Withdrawn,
+    /// The store holds nothing of it.
+    No,
+    /// The table may be older than its registration.
+    Behind,
+}
+
 /// What became of a page of the feed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Applied {
@@ -171,9 +185,11 @@ pub enum Applied {
 struct Held {
     /// The registered incarnation of each node, by its ID.
     rows: BTreeMap<String, Row>,
+    /// The latest incarnation of each node that was withdrawn.
+    withdrawn: BTreeMap<String, Uuid>,
     admissions: Arc<NodeAdmissions>,
     /// Where the feed is read on from.
-    cursor: u64,
+    cursor: FeedMark,
     /// The newest read that saw the whole registry.
     read: Option<ReadStart>,
     /// How often the rows changed.
@@ -233,8 +249,20 @@ impl Held {
         changed
     }
 
+    /// Notes an incarnation that was withdrawn; a later boot has the higher ID.
+    fn withdraw(&mut self, record: &NodeRecord) {
+        let instance = record.instance.instance_uid;
+        self.withdrawn
+            .entry(record.instance.node_id.clone())
+            .and_modify(|last| *last = (*last).max(instance))
+            .or_insert(instance);
+    }
+
     fn replace(&mut self, record: NodeRecord) -> bool {
         let id = record.instance.node_id.clone();
+        if !record.admitted {
+            self.withdraw(&record);
+        }
         let before = self.rows.remove(&id);
         if !record.admitted {
             // The end of an incarnation a newer one replaced already is no news.
@@ -257,7 +285,7 @@ impl Held {
     fn view(&self) -> NodeView {
         let mut view = NodeView {
             loaded: self.read.is_some(),
-            revision: self.cursor,
+            revision: self.cursor.revision,
             ..NodeView::default()
         };
         let mut tags: AHashSet<NodeTag> = AHashSet::new();
@@ -303,7 +331,8 @@ impl NodeTable {
         let nodes = held.rows.values().map(|row| row.record.clone()).collect();
         Some((
             NodeRegistrySnapshot {
-                revision: held.cursor,
+                epoch: held.cursor.epoch.clone(),
+                revision: held.cursor.revision,
                 nodes,
             },
             read,
@@ -333,11 +362,14 @@ impl NodeTable {
             return;
         }
         let before = std::mem::take(&mut held.rows);
+        held.withdrawn.clear();
         for record in snapshot.nodes {
             if record.admitted {
                 let id = record.instance.node_id.clone();
                 let row = Row::of(record, before.get(&id));
                 held.rows.insert(id, row);
+            } else {
+                held.withdraw(&record);
             }
         }
         let gone = before.keys().filter(|id| !held.rows.contains_key(*id));
@@ -348,14 +380,15 @@ impl NodeTable {
         let changed = gone.count() + new.count();
         held.changes += u64::from(changed > 0);
         // The feed and the whole read answer the same registry at one revision.
-        if changed > 0 && held.read.is_some() && held.cursor == snapshot.revision {
+        let found = FeedMark::new(snapshot.epoch, snapshot.revision);
+        if changed > 0 && held.read.is_some() && held.cursor == found {
             tracing::warn!(
                 nodes = changed,
                 revision = snapshot.revision,
                 "the registry's feed missed changes the whole registry holds"
             );
         }
-        held.cursor = snapshot.revision;
+        held.cursor = found;
         held.read = Some(read);
         self.publish(&held);
     }
@@ -363,11 +396,14 @@ impl NodeTable {
     /// Applies a page of the feed, answered to `read`.
     pub fn apply(&self, batch: NodeWatchBatch, read: ReadStart) -> Applied {
         let mut held = self.held.lock();
-        if held.read.is_none() || batch.requested_after != held.cursor {
+        if batch.reset || batch.epoch != held.cursor.epoch {
+            return Applied::Refused("the store's database is of another history: it was restored");
+        }
+        if held.read.is_none() || batch.requested_after != held.cursor.revision {
             return Applied::Refused("the page does not start where the table ends");
         }
-        if batch.current_revision < held.cursor {
-            return Applied::Refused("the store went back: its database was restored");
+        if batch.current_revision < held.cursor.revision {
+            return Applied::Refused("the page ends before the table does");
         }
         let mut at = batch.requested_after;
         for event in &batch.events {
@@ -376,19 +412,22 @@ impl NodeTable {
             }
             at = event.revision;
         }
-        let more = batch.events.len() >= WATCH_PAGE;
         let mut changed = false;
         for event in batch.events {
             changed |= held.take(event.node);
         }
-        held.cursor = batch.current_revision;
-        if !more {
+        held.cursor.revision = batch.current_revision;
+        if !batch.more {
             held.read = Some(read);
         }
         if changed {
             self.publish(&held);
         }
-        if more { Applied::More } else { Applied::Done }
+        if batch.more {
+            Applied::More
+        } else {
+            Applied::Done
+        }
     }
 
     /// Takes the row the store answered to a registration, ahead of the feed. A later incarnation
@@ -404,9 +443,25 @@ impl NodeTable {
         }
     }
 
+    /// What the table says of the incarnation `instance` of `node`; `None` where it holds neither
+    /// it nor a later one.
+    fn registered(&self, node: &NodeId, instance: Uuid) -> Option<Registered> {
+        let held = self.held.lock();
+        let row = held
+            .rows
+            .get(node.as_str())
+            .map(|row| row.record.instance.instance_uid);
+        if row == Some(instance) {
+            return Some(Registered::Yes);
+        }
+        row.max(held.withdrawn.get(node.as_str()).copied())
+            .is_some_and(|last| last >= instance)
+            .then_some(Registered::Withdrawn)
+    }
+
     /// Where the feed is read on from.
-    fn cursor(&self) -> u64 {
-        self.held.lock().cursor
+    fn cursor(&self) -> FeedMark {
+        self.held.lock().cursor.clone()
     }
 
     /// The start of the newest read that saw the whole registry.
@@ -547,7 +602,7 @@ impl NodeRegistry {
                 let read = ReadStart::now(self.clock.as_ref());
                 let batch = self
                     .store
-                    .nodes_watch(cursor, WATCH_PAGE)
+                    .nodes_watch(&cursor, WATCH_PAGE)
                     .await
                     .map_err(|error| error.to_string())?;
                 API_METRICS
@@ -631,6 +686,22 @@ impl NodeRegistry {
     /// where the table holds no such node. Ask it after [`NodeRegistry::incarnation`] of an earlier one.
     pub fn newest(&self, node: &str) -> Option<Incarnation> {
         self.table.newest(node)
+    }
+
+    /// What the store holds of the incarnation `instance` of `node`, which calls. A store that
+    /// was restored may have lost its registration, and the node cannot know. The table may only
+    /// be behind, so a registration it lacks is looked for in the store first, at most once a
+    /// second for all nodes.
+    pub async fn registered(&self, node: &NodeId, instance: Uuid) -> Registered {
+        if let Some(held) = self.table.registered(node, instance) {
+            return held;
+        }
+        if !self.may_ask() || self.refresh().await.is_err() {
+            return Registered::Behind;
+        }
+        self.table
+            .registered(node, instance)
+            .unwrap_or(Registered::No)
     }
 
     /// Whether a read sent at `read` saw the node that minted `sandbox`, where it is registered

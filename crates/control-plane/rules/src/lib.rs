@@ -8,7 +8,9 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod handoff;
 pub mod kill;
+pub mod operation;
 pub mod pause;
 pub mod runs;
 pub mod settle;

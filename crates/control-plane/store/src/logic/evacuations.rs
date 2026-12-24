@@ -148,17 +148,27 @@ pub fn progress(tx: &mut dyn Tx, node_id: &str, p: &EvacuationProgress) -> Resul
             "the evacuation is of another incarnation",
         );
     }
-    if e.state != EvacuationState::Running {
-        return Ok(e);
-    }
     let mut failures = p.failures.clone();
     let mut dropped = p.failures_dropped;
+    failures.sort_by(|a, b| a.sandbox_id.cmp(&b.sandbox_id));
     if failures.len() > FAILURES_MAX {
         dropped = dropped.saturating_add((failures.len() - FAILURES_MAX) as u64);
         failures.truncate(FAILURES_MAX);
     }
+    if e.state != EvacuationState::Running {
+        let repeat = e.state == p.state && e.observed_at == p.observed_at && e.failures == failures;
+        return if repeat {
+            Ok(e)
+        } else {
+            refuse(Refusal::LifecycleConflict, "the evacuation has ended")
+        };
+    }
+    // A sweep that lost its tenure looked before the one that has it.
+    if p.observed_at < e.observed_at {
+        return Ok(e);
+    }
     e.state = p.state;
-    e.started = p.started;
+    e.started = e.started.max(p.started);
     e.remaining = p.remaining;
     e.observed_at = p.observed_at;
     e.failures = failures;

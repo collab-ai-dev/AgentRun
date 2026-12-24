@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentrun_cp_derived::{DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCounter};
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::*;
 use parking_lot::Mutex;
 
@@ -27,6 +28,9 @@ use crate::nodes::{NodeApi, NodeTarget};
 use crate::registry::RegistryFeed;
 use crate::store::{PolicyRead, StoreApi};
 use crate::tenure::Tenure;
+
+/// The feed epoch of the fake store.
+const EPOCH: &str = "0193f6c0-0000-7000-8000-000000000001-0";
 
 /// Start of every fake clock: 2026-01-01.
 pub const T0: i64 = 1_767_225_600_000;
@@ -257,6 +261,7 @@ impl StoreApi for FakeStore {
         self.clock.advance(s.claim_answer_ms);
         Ok(ReapLease {
             cell_id: name.to_owned(),
+            granted: next.0 == claim.holder,
             holder: next.0,
             fence: next.1,
             lease_until: next.2,
@@ -264,13 +269,13 @@ impl StoreApi for FakeStore {
         })
     }
 
-    async fn node_changes(&self, after: u64, _limit: u32) -> CallResult<NodeWatchBatch> {
+    async fn node_changes(&self, after: &FeedMark, _limit: u32) -> CallResult<NodeWatchBatch> {
         self.gate("node_changes")?;
         let mut s = self.state.lock();
-        // A test writes the registry whole. A changed one is answered as a feed that went back,
+        // A test writes the registry whole. A changed one is answered as that of another history,
         // after which its reader reads all of it.
-        let changed = s.registry_told != s.registry;
-        let whole = after == 0;
+        let whole = after.revision == 0;
+        let reset = !whole && s.registry_told != s.registry;
         if whole {
             s.registry_told = s.registry.clone();
         }
@@ -279,8 +284,11 @@ impl StoreApi for FakeStore {
             node: node.clone(),
         };
         Ok(NodeWatchBatch {
-            requested_after: after,
-            current_revision: u64::from(whole || !changed),
+            epoch: EPOCH.to_owned(),
+            reset,
+            requested_after: after.revision,
+            current_revision: u64::from(!reset),
+            more: reset,
             events: if whole {
                 s.registry.iter().map(event).collect()
             } else {
@@ -454,6 +462,7 @@ impl StoreApi for FakeStore {
         s.leases.insert(id, next.clone());
         Ok(OperationLease {
             operation_id: id,
+            granted: next.0 == request.holder,
             holder: next.0,
             fence: next.1,
             lease_until: next.2,
@@ -742,9 +751,9 @@ impl StoreApi for FakeStore {
         })
     }
 
-    async fn policy_snapshot(&self, held: Option<u64>) -> CallResult<PolicyRead> {
+    async fn policy_snapshot(&self, held: Option<&FeedMark>) -> CallResult<PolicyRead> {
         let s = self.state.lock();
-        if held == Some(s.policy.revision) {
+        if held.is_some_and(|held| held.revision == s.policy.revision) {
             return Ok(PolicyRead::Unchanged {
                 template_generation: s.policy.template_generation,
             });

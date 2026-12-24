@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_identity::SandboxId;
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     InternalError, InternalOperationView, NodeRecord, NodeRegistrySnapshot, NodeWatchBatch,
     OperationChanges, OperationCreateRequest, OperationQuery, SandboxAnchor, TenantPolicy,
@@ -103,7 +104,7 @@ pub(crate) fn number_in(reply: &PeerReply, header: &str) -> Option<u64> {
 #[derive(Debug)]
 pub struct StoreClient {
     /// The highest template generation the store has named to this replica.
-    generation: watch::Sender<u64>,
+    generation: watch::Sender<FeedMark>,
     transport: Arc<dyn PeerTransport>,
     origin: String,
     token: RwLock<Arc<str>>,
@@ -120,12 +121,12 @@ impl StoreClient {
             transport,
             origin: origin.into(),
             token: RwLock::new(token),
-            generation: watch::Sender::new(0),
+            generation: watch::Sender::new(FeedMark::default()),
         }
     }
 
     /// The highest template generation the store has named to this replica, for whoever follows it.
-    pub fn template_generation(&self) -> watch::Sender<u64> {
+    pub fn template_generation(&self) -> watch::Sender<FeedMark> {
         self.generation.clone()
     }
 
@@ -150,15 +151,15 @@ impl StoreClient {
         method: Method,
         path: &InternalPath,
         body: Option<Vec<u8>>,
-        if_none_match: Option<u64>,
+        held: Option<&FeedMark>,
     ) -> Result<PeerReply> {
         let token = Arc::clone(&self.token.read().unwrap_or_else(PoisonError::into_inner));
         let mut request = PeerRequest::new(method, path, STORE_DEADLINE).bearer(token);
         if let Some(body) = body {
             request = request.json(body);
         }
-        if let Some(revision) = if_none_match
-            && let Ok(value) = HeaderValue::from_str(&format!("\"{revision}\""))
+        if let Some(mark) = held
+            && let Ok(value) = HeaderValue::from_str(&mark.etag())
         {
             request = request.header(header::IF_NONE_MATCH, value);
         }
@@ -172,7 +173,9 @@ impl StoreClient {
                 reason: no.to_string(),
                 location: snafu::location!(),
             })?;
-        if let Some(generation) = number_in(&reply, TEMPLATE_GENERATION) {
+        let generation = reply.headers.get(TEMPLATE_GENERATION);
+        let generation = generation.and_then(|value| FeedMark::parse(value.to_str().ok()?));
+        if let Some(generation) = generation {
             template_catalog::raise(&self.generation, generation);
         }
         Ok(reply)
@@ -214,7 +217,7 @@ impl StoreClient {
     pub async fn changed<T: Validated + DeserializeOwned>(
         &self,
         path: &InternalPath,
-        held: Option<u64>,
+        held: Option<&FeedMark>,
     ) -> Result<Option<T>> {
         let reply = self.send_with(Method::GET, path, None, held).await?;
         if reply.status == StatusCode::NOT_MODIFIED {
@@ -279,7 +282,10 @@ impl StoreClient {
     }
 
     /// The policy snapshot, or `None` when the held revision is still current.
-    pub async fn policy_snapshot(&self, held: Option<u64>) -> Result<Option<TenantPolicySnapshot>> {
+    pub async fn policy_snapshot(
+        &self,
+        held: Option<&FeedMark>,
+    ) -> Result<Option<TenantPolicySnapshot>> {
         self.changed(
             &InternalPath::new("/internal/v1/tenants/policies/snapshot"),
             held,
@@ -299,11 +305,12 @@ impl StoreClient {
         Ok(snapshot)
     }
 
-    /// What changed in the node registry after revision `after`: at most `limit` rows, and more
-    /// only to finish a revision.
-    pub async fn nodes_watch(&self, after: u64, limit: usize) -> Result<NodeWatchBatch> {
+    /// What changed in the node registry after `held`: at most `limit` rows, and more only to
+    /// finish a revision.
+    pub async fn nodes_watch(&self, held: &FeedMark, limit: usize) -> Result<NodeWatchBatch> {
         let path = InternalPath::new("/internal/v1/nodes/watch")
-            .query("after", after)
+            .query_opt("epoch", held.known_epoch())
+            .query("after", held.revision)
             .query("limit", limit);
         let (_, batch) = self.call(Method::GET, &path, None).await?;
         Ok(batch)

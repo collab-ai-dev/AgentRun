@@ -353,13 +353,14 @@ async fn an_older_file_takes_nothing_back() {
 #[tokio::test]
 async fn a_restart_with_the_same_file_moves_no_revision() {
     let cell = Cell::new().await;
-    let revision = cell.server.state().auth.policies().revision();
+    let mark = cell.server.state().auth.policies().mark();
+    assert!(mark.is_some());
     for _ in 0..3 {
         let config = ServerConfig::parse(&config_text(cell.dir.path(), "")).unwrap();
         let again = Cell::boot(config, &cell.transport, &cell.secrets, &cell.placer)
             .await
             .unwrap();
-        assert_eq!(again.state().auth.policies().revision(), revision);
+        assert_eq!(again.state().auth.policies().mark(), mark);
     }
 }
 

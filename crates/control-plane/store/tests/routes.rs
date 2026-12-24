@@ -7,6 +7,8 @@ mod support;
 use agentrun_cp_store::backend::{Row, Value as Cell};
 use agentrun_cp_store::logic;
 use agentrun_cp_store::schema::Table;
+use agentrun_identity::ArtifactPurpose;
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{self, NodeInstanceKey};
 use axum::http::Method;
 use serde_json::{Value, json};
@@ -142,7 +144,7 @@ async fn a_policy_moves_the_snapshot_revision_and_a_poll_holding_it_answers_304(
         .to_str()
         .unwrap()
         .to_owned();
-    assert_eq!(etag, "\"0\"");
+    assert_eq!(etag, format!("\"{}.0\"", body["epoch"].as_str().unwrap()));
     let policy = h
         .post(
             "/internal/v1/tenants/policies",
@@ -164,7 +166,8 @@ async fn a_policy_moves_the_snapshot_revision_and_a_poll_holding_it_answers_304(
     let changed = unchanged.expect(200).clone();
     assert!(changed["revision"].as_u64().unwrap() > 0);
     assert_eq!(changed["policies"].as_array().unwrap().len(), 1);
-    let held = format!("\"{}\"", changed["revision"]);
+    let epoch = changed["epoch"].as_str().unwrap();
+    let held = format!("\"{epoch}.{}\"", changed["revision"]);
     let not_modified = h
         .call_with(
             Method::GET,
@@ -220,6 +223,12 @@ async fn warm_profiles_are_bounded_by_their_budget_and_their_number() {
     h.put(&path("p1"), API, profile(&format!("{t}/b"), 6, 10))
         .await
         .expect(200);
+    // A profile named without an owner would never have stock.
+    for template in ["base", "base@3", "not a name"] {
+        h.put(&path("p1"), API, profile(template, 1, 10))
+            .await
+            .refused(400, "invalid_request");
+    }
     // Over a lowered budget a count may still go down.
     h.put(&path("p1"), API, profile(&format!("{t}/b"), 5, 3))
         .await
@@ -278,6 +287,21 @@ async fn the_warm_controller_records_and_clears_a_profile_failure() {
         snapshot.expect(200)["warm_profiles"][0]["last_failure"]["reason"],
         "create_failed"
     );
+    // The same settings again are no news; other ones are another profile, which did not fail.
+    let revision = snapshot.body["revision"].as_u64();
+    h.clock.advance(100_000);
+    let same = h
+        .put(&path, API, profile(&format!("{t}/a"), 1, 1_000))
+        .await;
+    assert_eq!(same.expect(200)["last_failure"]["reason"], "create_failed");
+    let read = h.get("/internal/v1/tenants/policies/snapshot", API).await;
+    assert_eq!(read.expect(200)["revision"].as_u64(), revision);
+    let changed = h
+        .put(&path, API, profile(&format!("{t}/a"), 2, 1_000))
+        .await;
+    assert!(changed.expect(200)["last_failure"].is_null());
+    let read = h.get("/internal/v1/tenants/policies/snapshot", API).await;
+    assert!(read.expect(200)["revision"].as_u64() > revision);
     let cleared = h
         .put(&format!("{path}/failure"), ADMIN, json!({"failure": null}))
         .await;
@@ -288,6 +312,23 @@ async fn the_warm_controller_records_and_clears_a_profile_failure() {
 }
 
 // ---- nodes and tenures
+
+#[tokio::test]
+async fn a_node_sells_what_its_catalog_lists_once() {
+    let h = Harness::new();
+    let mut record = node_record(&node("node-a", 1), "tagaaaaa");
+    for descriptors in [json!([]), json!(["cpu_millis", "sandbox", "cpu_millis"])] {
+        record["catalog"]["descriptors"] = descriptors;
+        h.post("/internal/v1/registry/nodes", API, record.clone())
+            .await
+            .refused(400, "invalid_request");
+    }
+    assert_eq!(h.read(|tx| tx.count(Table::NodeTags, &[])).unwrap(), 0);
+    record["catalog"]["descriptors"] = json!(["sandbox", "cpu_millis"]);
+    h.post("/internal/v1/registry/nodes", API, record)
+        .await
+        .expect(200);
+}
 
 #[tokio::test]
 async fn a_registration_binds_the_tag_and_withdraws_the_older_incarnation() {
@@ -431,7 +472,10 @@ async fn contacts_are_taken_in_a_batch_under_the_tenure_and_move_no_feed() {
     // One node starts again: its old incarnation is withdrawn.
     let again = node("node-7", 100);
     register(&h, &again, "tag00007").await;
-    let feed = h.read(|tx| logic::nodes::watch(tx, 0, 256)).unwrap();
+    let start = FeedMark::default();
+    let feed = h
+        .read(move |tx| logic::nodes::watch(tx, &start, 256))
+        .unwrap();
     let batch = |fence: u64, at: i64| {
         let of = |(n, node): (usize, &NodeInstanceKey)| json!({"instance": node_json(node), "observed_at": at + n as i64});
         let contacts: Vec<_> = nodes.iter().enumerate().map(of).collect();
@@ -465,8 +509,8 @@ async fn contacts_are_taken_in_a_batch_under_the_tenure_and_move_no_feed() {
     register(&h, &nodes[3], "tag00003").await;
     let last = last_contact(&h, &nodes[3]).await;
     assert_eq!(last["last_contact_at"], START_MS + 61_000);
-    let after = feed.current_revision as i64;
-    let news = h.read(move |tx| logic::nodes::watch(tx, after, 256));
+    let after = FeedMark::new(feed.epoch.clone(), feed.current_revision);
+    let news = h.read(move |tx| logic::nodes::watch(tx, &after, 256));
     assert!(news.unwrap().events.is_empty());
     // One batch costs what one contact costs.
     let statements = |n: usize| {
@@ -535,12 +579,13 @@ async fn the_node_watch_answers_rows_after_its_cursor() {
     let h = Harness::new();
     let first = h.get("/internal/v1/nodes/snapshot", API).await;
     let cursor = first.expect(200)["revision"].as_u64().unwrap();
+    let epoch = first.expect(200)["epoch"].as_str().unwrap();
     for (i, tag) in ["tagaaaaa", "tagbbbbb", "tagccccc"].iter().enumerate() {
         register(&h, &node(&format!("node-{i}"), i as u128 + 1), tag).await;
     }
     let watch = h
         .get(
-            &format!("/internal/v1/nodes/watch?after={cursor}&limit=2"),
+            &format!("/internal/v1/nodes/watch?epoch={epoch}&after={cursor}&limit=2"),
             API,
         )
         .await;
@@ -548,11 +593,24 @@ async fn the_node_watch_answers_rows_after_its_cursor() {
     assert_eq!(batch["requested_after"], cursor);
     assert_eq!(batch["events"].as_array().unwrap().len(), 2);
     let next = batch["current_revision"].as_u64().unwrap();
-    let rest = h
-        .get(&format!("/internal/v1/nodes/watch?after={next}"), API)
-        .await;
+    assert_eq!(batch["more"], true);
+    let path = format!("/internal/v1/nodes/watch?epoch={epoch}&after={next}");
+    let rest = h.get(&path, API).await;
     let rest = rest.expect(200).clone();
     assert_eq!(rest["events"].as_array().unwrap().len(), 1);
+    assert_eq!(rest["more"], false);
+    let other = "/internal/v1/nodes/watch?epoch=ab&after=1";
+    let over = h.get(other, API).await.expect(200).clone();
+    assert_eq!(over["reset"], true);
+    assert_eq!(over["epoch"], epoch);
+    assert_eq!(over["events"], json!([]));
+    // A revision is of one history: alone it names no place.
+    for path in [
+        "/internal/v1/nodes/watch?after=1",
+        "/internal/v1/template-catalog/changes?generation=1",
+    ] {
+        h.get(path, API).await.refused(400, "invalid_request");
+    }
     h.get("/internal/v1/nodes/watch?after=x", API)
         .await
         .refused(400, "invalid_request");
@@ -777,9 +835,7 @@ async fn pending_operations_are_read_oldest_write_first_and_failures_end_them() 
 #[tokio::test]
 async fn a_migration_ends_with_where_its_sandbox_is() {
     let h = Harness::new();
-    let mut body = create_operation(op(1), TENANT, "m1", "a");
-    body["kind"] = json!("migrate");
-    body["requested_completion"] = json!("migration_settled");
+    let body = operation_of("migrate", op(1), TENANT, "m1", "a");
     h.post("/internal/v1/operations", API, body)
         .await
         .expect(201);
@@ -791,6 +847,9 @@ async fn a_migration_ends_with_where_its_sandbox_is() {
     assert_eq!(view["status"], "failed");
     assert_eq!(view["result"]["reason"], "no_target");
     assert_eq!(view["result"]["outcome"], "running_on_source");
+    assert_eq!(view["phase"], "finalizing");
+    assert_eq!(view["error"]["code"], "capacity_unavailable");
+    assert_eq!(view["error"]["retryable"], true);
     // A non-migration is refused.
     h.post(
         "/internal/v1/operations",
@@ -817,10 +876,8 @@ async fn an_archive_commit_writes_artifact_anchor_and_operation_in_one_transacti
     register(&h, &a, "tagaaaaa").await;
     let sb = sandbox("tagaaaaa", 1);
     let pause = op(5);
-    let mut create = create_operation(pause, TENANT, "pause-1", "p");
-    create["kind"] = json!("pause");
+    let mut create = operation_of("pause", pause, TENANT, "pause-1", "p");
     create["sandbox_id"] = json!(sb);
-    create["requested_completion"] = json!("archive_committed");
     h.post("/internal/v1/operations", API, create)
         .await
         .expect(201);
@@ -1370,6 +1427,15 @@ async fn an_exhausted_handoff_leaves_its_checkpoint_archived() {
     h.put(&format!("/internal/v1/anchors/{sb}"), API, revert)
         .await
         .expect(200);
+    // Attempts and time remain: another driver may still find a node.
+    h.post(
+        &format!("/internal/v1/handoffs/{sb}:exhaust"),
+        API,
+        json!(null),
+    )
+    .await
+    .refused(409, "lifecycle_conflict");
+    h.clock.advance(600_000);
     let exhausted = h
         .post(
             &format!("/internal/v1/handoffs/{sb}:exhaust"),
@@ -1422,6 +1488,43 @@ async fn a_handoff_of_an_aborted_migration_is_superseded() {
     assert_eq!(reply.expect(200)["outcome"], "superseded");
 }
 
+#[tokio::test]
+async fn a_page_starts_after_a_row_and_after_nothing_else() {
+    let h = Harness::new();
+    let sb = sandbox("tagaaaaa", 1);
+    let replicated = format!(
+        "/internal/v1/anchors/replicated?node_id=node-a&instance_uid={}&",
+        instance(1)
+    );
+    for (path, role) in [
+        ("/internal/v1/anchors/pending?", ADMIN),
+        (&replicated, ADMIN),
+        ("/internal/v1/anchors/archived?tenant_id=tenant01&", API),
+        ("/internal/v1/handoffs?", ADMIN),
+    ] {
+        h.get(&format!("{path}after=sbx"), role)
+            .await
+            .refused(400, "invalid_request");
+        h.get(&format!("{path}after={sb}"), role).await.expect(200);
+    }
+    for (path, role, bad, good) in [
+        ("/internal/v1/node-evacuations", ADMIN, "Node%20A", "node-a"),
+        (
+            "/internal/v1/template-catalog",
+            API,
+            "tenant01",
+            "tenant01%2Fbase",
+        ),
+    ] {
+        h.get(&format!("{path}?after={bad}"), role)
+            .await
+            .refused(400, "invalid_request");
+        h.get(&format!("{path}?after={good}"), role)
+            .await
+            .expect(200);
+    }
+}
+
 // ---- evacuations and notices
 
 #[tokio::test]
@@ -1461,13 +1564,31 @@ async fn an_evacuation_runs_until_its_sweep_ends_it() {
     )
     .await
     .refused(403, "forbidden");
-    let mut done = progress;
+    // A sweep of the tenure before, which looked earlier, sets nothing back.
+    for (started, observed) in [(2, START_MS - 1), (2, START_MS)] {
+        let mut late = progress.clone();
+        late["started"] = json!(started);
+        late["observed_at"] = json!(observed);
+        let kept = h
+            .post("/internal/v1/node-evacuations/node-a:progress", ADMIN, late)
+            .await;
+        assert_eq!(kept.expect(200)["started"], 3);
+    }
+    let mut done = progress.clone();
     done["state"] = json!("completed");
-    h.post("/internal/v1/node-evacuations/node-a:progress", ADMIN, done)
-        .await
-        .expect(200);
+    h.post(
+        "/internal/v1/node-evacuations/node-a:progress",
+        ADMIN,
+        done.clone(),
+    )
+    .await
+    .expect(200);
     let read = h.get("/internal/v1/node-evacuations/node-a", API).await;
     assert_eq!(read.expect(200)["state"], "completed");
+    // The last write again is answered; a sweep that did not see the end is told of it.
+    let sweep = |p: Value| h.post("/internal/v1/node-evacuations/node-a:progress", ADMIN, p);
+    sweep(done).await.expect(200);
+    sweep(progress).await.refused(409, "lifecycle_conflict");
     assert_eq!(
         h.post(
             "/internal/v1/node-evacuations/node-a:cancel",
@@ -1498,8 +1619,9 @@ async fn an_evacuation_runs_until_its_sweep_ends_it() {
 #[tokio::test]
 async fn notices_are_owed_once_and_forgotten_when_answered() {
     let h = Harness::new();
+    let (s1, s2) = (sandbox("tagaaaaa", 1), sandbox("tagaaaaa", 2));
     let notice = |subject: &str| json!({"kind": "cancel_fork_child", "subject": subject, "node_id": "node-a", "instance_uid": instance(1).to_string(), "tenant_id": TENANT});
-    let batch = json!({"notices": [notice("s1"), notice("s2"), notice("s1")]});
+    let batch = json!({"notices": [notice(&s1), notice(&s2), notice(&s1)]});
     assert_eq!(
         h.post("/internal/v1/node-notices", ADMIN, batch)
             .await
@@ -1516,16 +1638,33 @@ async fn notices_are_owed_once_and_forgotten_when_answered() {
         .await;
     assert_eq!(after.expect(200)["notices"].as_array().unwrap().len(), 1);
     let answered = format!(
-        "/internal/v1/node-notices/{first}?kind=cancel_fork_child&subject=s1&node_id=node-a"
+        "/internal/v1/node-notices/{first}?kind=cancel_fork_child&subject={s1}&node_id=node-a"
     );
     assert_eq!(h.delete(&answered, ADMIN).await.status.as_u16(), 204);
     assert_eq!(h.delete(&answered, ADMIN).await.status.as_u16(), 204);
     let page = h.get("/internal/v1/node-notices", ADMIN).await;
     assert_eq!(page.expect(200)["notices"].as_array().unwrap().len(), 1);
-    let no_instance = json!({"notices": [{"kind": "cancel_fork_child", "subject": "s3", "node_id": "node-a", "instance_uid": null, "tenant_id": TENANT}]});
-    h.post("/internal/v1/node-notices", ADMIN, no_instance)
-        .await
-        .refused(400, "invalid_request");
+    // What a node would refuse in every round is not owed to it.
+    let artifact = template_artifact(TENANT, 1);
+    let instance = instance(1).to_string();
+    for (kind, subject, instance, tenant) in [
+        ("cancel_fork_child", &s2, Value::Null, TENANT),
+        ("cancel_fork_child", &artifact, json!(instance), TENANT),
+        ("cancel_fork_child", &s2, json!(instance), "tenant02"),
+        ("release_kept_copy", &s2, Value::Null, TENANT),
+        ("release_kept_copy", &artifact, json!(instance), TENANT),
+        ("release_kept_copy", &artifact, Value::Null, "tenant02"),
+    ] {
+        let batch = json!({"notices": [{
+            "kind": kind, "subject": subject, "node_id": "node-a", "instance_uid": instance,
+            "tenant_id": tenant
+        }]});
+        h.post("/internal/v1/node-notices", ADMIN, batch)
+            .await
+            .refused(400, "invalid_request");
+    }
+    let page = h.get("/internal/v1/node-notices", ADMIN).await;
+    assert_eq!(page.expect(200)["notices"].as_array().unwrap().len(), 1);
 }
 
 // ---- artifacts
@@ -1710,7 +1849,7 @@ async fn an_artifact_is_staged_sealed_made_ready_read_and_deleted() {
         .post(
             "/internal/v1/artifacts/query",
             API,
-            json!({"tenant_id": TENANT, "kind": "snapshot"}),
+            json!({"tenant_id": TENANT, "kind": "snapshot", "limit": 10}),
         )
         .await;
     assert_eq!(listed.expect(200)["artifacts"].as_array().unwrap().len(), 1);
@@ -1718,7 +1857,7 @@ async fn an_artifact_is_staged_sealed_made_ready_read_and_deleted() {
         .post(
             "/internal/v1/artifacts/query",
             API,
-            json!({"tenant_id": TENANT, "kind": "rootfs"}),
+            json!({"tenant_id": TENANT, "kind": "rootfs", "limit": 10}),
         )
         .await;
     assert!(none.expect(200)["artifacts"].as_array().unwrap().is_empty());
@@ -1761,7 +1900,7 @@ async fn an_operation_stages_its_artifact_in_its_own_transaction() {
     let artifact = h.get(&format!("/internal/v1/artifacts/{id}"), ADMIN).await;
     let record = artifact.expect(200);
     assert_eq!(record["state"], "staging");
-    assert_eq!(record["refcount"], 1, "the staging operation's reference");
+    assert_eq!(record["refcount"], 0, "its operation holds nothing");
     let mut other = create_operation(op(2), TENANT, "fork2", "f");
     other["artifact_stage"] = stage(&artifact_id(3), op(3), "snapshot");
     h.post("/internal/v1/operations", API, other)
@@ -1872,10 +2011,11 @@ async fn templates_are_registered_read_distributed_and_deleted_by_version() {
     assert_eq!(catalog["entries"].as_array().unwrap().len(), 1);
     assert_eq!(catalog["entries"][0]["latest"]["record"]["version"], 2);
     let generation = catalog["generation"].as_u64().unwrap();
+    let epoch = catalog["epoch"].as_str().unwrap();
     assert!(generation > 0);
     let changes = h
         .get(
-            &format!("/internal/v1/template-catalog/changes?generation={generation}"),
+            &format!("/internal/v1/template-catalog/changes?epoch={epoch}&generation={generation}"),
             API,
         )
         .await;
@@ -1905,7 +2045,7 @@ async fn templates_are_registered_read_distributed_and_deleted_by_version() {
     assert_eq!(refs[0]["flat_disk"], true);
     let changes = h
         .get(
-            &format!("/internal/v1/template-catalog/changes?generation={generation}"),
+            &format!("/internal/v1/template-catalog/changes?epoch={epoch}&generation={generation}"),
             API,
         )
         .await;
@@ -2496,40 +2636,6 @@ async fn a_tenant_holds_at_most_five_toolkits() {
         .refused(429, "quota_exceeded");
 }
 
-/// A toolkit build's operation whose plan keeps the build and its sealed source.
-fn sealed_build(n: u128, key: &str) -> Value {
-    let id = op(n);
-    let toolkit = artifact_id(n);
-    let mut body = create_operation(id, TENANT, key, key);
-    body["kind"] = json!("toolkit_build");
-    body["requested_completion"] = json!("artifact_ready");
-    body["coordinator_plan"] = json!({
-        "source_node": null,
-        "target_node": {"node_id": "node-a", "instance_uid": op(900).to_string()},
-        "fork_source_request": null,
-        "accepted_at": START_MS,
-        "toolkit_build": {
-            "request": {
-                "operation_id": id.to_string(),
-                "toolkit": toolkit,
-                "tenant_id": TENANT,
-                "source": {"url": "https://tools.example.com/kit.tar"},
-                "format": "tar",
-                "extract": true,
-                "owner": {"uid": 0, "gid": 0},
-                "max_image_bytes": 20 << 20,
-                "deadline_ms": START_MS + 300_000,
-                "allowed_hosts": ["tools.example.com"]
-            },
-            "sealed_source": {"key_id": "0123456789abcdef", "sealed": "A".repeat(64)}
-        }
-    });
-    let mut stage = stage(&toolkit, id, "toolkit");
-    stage["toolkit"] = json!({"owner": {"uid": 0, "gid": 0}, "pushed": false});
-    body["artifact_stage"] = stage;
-    body
-}
-
 #[tokio::test]
 async fn a_toolkit_build_s_sealed_source_is_kept_while_it_runs_and_erased_when_it_ends() {
     let h = Harness::new();
@@ -2540,7 +2646,11 @@ async fn a_toolkit_build_s_sealed_source_is_kept_while_it_runs_and_erased_when_i
     };
     // Failed by the deadline sweep.
     let created = h
-        .post("/internal/v1/operations", API, sealed_build(60, "tk60"))
+        .post(
+            "/internal/v1/operations",
+            API,
+            operation_of("toolkit_build", op(60), TENANT, "tk60", "tk60"),
+        )
         .await;
     let view = created.expect(201).clone();
     assert_eq!(sealed(&view).unwrap()["key_id"], "0123456789abcdef");
@@ -2565,14 +2675,22 @@ async fn a_toolkit_build_s_sealed_source_is_kept_while_it_runs_and_erased_when_i
     assert_eq!(sealed(read.expect(200)), None);
     // A replay of its key answers the ended operation, sealed source erased.
     let replay = h
-        .post("/internal/v1/operations", API, sealed_build(60, "tk60"))
+        .post(
+            "/internal/v1/operations",
+            API,
+            operation_of("toolkit_build", op(60), TENANT, "tk60", "tk60"),
+        )
         .await;
     assert_eq!(sealed(replay.expect(200)), None);
 
     // Completed by its coordinator's milestone.
-    h.post("/internal/v1/operations", API, sealed_build(61, "tk61"))
-        .await
-        .expect(201);
+    h.post(
+        "/internal/v1/operations",
+        API,
+        operation_of("toolkit_build", op(61), TENANT, "tk61", "tk61"),
+    )
+    .await
+    .expect(201);
     let path = format!("/internal/v1/operations/{}", op(61));
     h.post(
         &format!("{path}/lease"),
@@ -2590,14 +2708,24 @@ async fn a_toolkit_build_s_sealed_source_is_kept_while_it_runs_and_erased_when_i
         )
         .await;
     assert!(sealed(running.expect(200)).is_some());
-    let done = h
-        .call(
-            Method::PATCH,
-            &path,
-            Some(ADMIN),
-            Some(milestone(2, "w1", 1, "completed")),
-        )
-        .await;
+    let mut last = milestone(2, "w1", 1, "completed");
+    last["artifact_progress"] = json!({
+        "state": "ready", "manifest_digest": null, "ready_revision": null, "error": null
+    });
+    // What it was to make is not there yet, whatever its coordinator says.
+    h.call(Method::PATCH, &path, Some(ADMIN), Some(last.clone()))
+        .await
+        .refused(409, "lifecycle_conflict");
+    let kit = digest("kit");
+    let settled = json!({
+        "operation_id": op(61).to_string(), "digest": kit, "size_bytes": 1,
+        "origin_id": "o1", "origin": format!("objects/{kit}.{}", copy(&kit))
+    });
+    let id = staged_id(op(61), TENANT, ArtifactPurpose::Toolkit);
+    h.post(&format!("/internal/v1/toolkits/{id}:ready"), ADMIN, settled)
+        .await
+        .expect(200);
+    let done = h.call(Method::PATCH, &path, Some(ADMIN), Some(last)).await;
     let done = done.expect(200).clone();
     assert_eq!(done["status"], "completed");
     assert_eq!(sealed(&done), None);

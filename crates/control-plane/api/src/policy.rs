@@ -1,7 +1,8 @@
 //! The tenant policy snapshot a replica serves from, and the authorization of a tenant's request.
 //!
-//! The snapshot is the last known good one: only a strictly higher revision replaces it, and it
-//! never expires, so a store outage costs freshness, never creates. A tenant's credential is
+//! The snapshot is the last known good one: only a strictly higher revision replaces it, or one of
+//! another feed epoch, whose revisions do not compare. It never expires, so a store outage costs
+//! freshness, never creates. A tenant's credential is
 //! checked against its policy at every route: a revoked tenant, a credential of another epoch, and
 //! a credential whose policy has not arrived each answer `403 forbidden`.
 
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_error::PublicCode;
 use agentrun_identity::TenantId;
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{TenantPolicy, TenantPolicySnapshot, TenantVirt};
 use agentrun_scheduling::VirtRequirement;
 use ahash::{AHashMap, AHashSet};
@@ -48,9 +50,9 @@ impl PolicyView {
         }
     }
 
-    /// The snapshot's revision.
-    pub fn revision(&self) -> u64 {
-        self.snapshot.revision
+    /// The snapshot's place in the store's feed.
+    pub fn mark(&self) -> FeedMark {
+        FeedMark::new(self.snapshot.epoch.clone(), self.snapshot.revision)
     }
 
     /// The whole snapshot, as the store answered it.
@@ -96,15 +98,17 @@ impl PolicyHolder {
         Self::default()
     }
 
-    /// Installs `snapshot` when nothing is held or its revision is strictly higher than the held
-    /// one's; whether it was installed. The held revision answered again is vouched for; an older
-    /// one says nothing of what is held.
+    /// Installs `snapshot` when nothing is held, when its revision is strictly higher than the held
+    /// one's, or when it is of another feed epoch: the store's database went back or was replaced,
+    /// and what it holds now is what there is. Whether it was installed. The held revision answered
+    /// again is vouched for; an older one says nothing of what is held.
     pub fn install(&self, snapshot: TenantPolicySnapshot) -> bool {
         let held = self.view.load();
         if let Some(held) = held.as_ref()
-            && snapshot.revision <= held.revision()
+            && snapshot.epoch == held.snapshot.epoch
+            && snapshot.revision <= held.snapshot.revision
         {
-            if snapshot.revision == held.revision() {
+            if snapshot.revision == held.snapshot.revision {
                 self.vouched_ago(Duration::ZERO);
             }
             return false;
@@ -155,9 +159,9 @@ impl PolicyHolder {
         self.view.load_full()
     }
 
-    /// The held revision.
-    pub fn revision(&self) -> Option<u64> {
-        self.view.load().as_ref().map(|view| view.revision())
+    /// The held snapshot's place in the store's feed.
+    pub fn mark(&self) -> Option<FeedMark> {
+        self.view.load().as_ref().map(|view| view.mark())
     }
 
     /// A tenant's policy.

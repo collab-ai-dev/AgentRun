@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use agentrun_cp_store::backend::{Cond, Row, Select, Value as Cell};
-use agentrun_cp_store::error::Refusal;
-use agentrun_cp_store::logic::{archives, artifacts};
+use agentrun_cp_store::error::{Refusal, StoreError};
+use agentrun_cp_store::logic::{archives, artifacts, copies as stored_copies};
 use agentrun_cp_store::schema::Table;
 use agentrun_internal_api::models::{ArchiveCommitOutcome, StoreArchiveCommit};
 use serde_json::{Value, json};
@@ -44,8 +44,7 @@ async fn a_commit_ends_only_the_pause_of_its_own_sandbox() {
     let sb = sandbox("tagaaaaa", 1);
     // Another tenant's fork, another sandbox's pause, and a fork of the sandbox itself.
     let fork = create_operation(op(1), "tenant02", "fork", "f");
-    let mut pause = create_operation(op(2), TENANT, "pause", "p");
-    pause["kind"] = json!("pause");
+    let mut pause = operation_of("pause", op(2), TENANT, "pause", "p");
     pause["sandbox_id"] = json!(sandbox("tagaaaaa", 2));
     let mut own_fork = create_operation(op(3), TENANT, "own", "o");
     own_fork["sandbox_id"] = json!(sb);
@@ -127,7 +126,7 @@ async fn a_handoff_moves_its_sandbox_only_where_its_migration_says() {
     assert_eq!(answer.expect(200)["outcome"], "committed");
 }
 
-/// A commit of `sandbox_id` whose closure is `objects`.
+/// A commit of `sandbox_id` whose closure is `objects`, each with a copy it stored.
 fn commit_of(sandbox_id: &str, n: u128, objects: &[String]) -> StoreArchiveCommit {
     let mut commit = Commit::new(sandbox_id, 0, n).body(&node("node-a", 1));
     let artifact = &mut commit["commit"]["artifact"];
@@ -152,6 +151,8 @@ fn holder(h: &Harness, id: &str, tenant: &str, names: &[String]) {
         row.set("artifact_id", id)?;
         row.set("tenant_id", tenant)?;
         tx.insert_new(&row)?;
+        let stored = serde_json::from_value::<Vec<_>>(copies(names)).unwrap();
+        stored_copies::bind(tx, "o1", &stored, None, id)?;
         artifacts::index_reach(tx, id, names.iter().cloned())
     })
     .unwrap();
@@ -173,11 +174,25 @@ async fn an_object_is_named_by_who_may_read_an_artifact_that_holds_it() {
     let h = Harness::new();
     register(&h, &node("node-a", 1), "tagaaaaa").await;
     let sandboxes: Vec<_> = (1..=9).map(|n| sandbox("tagaaaaa", n)).collect();
-    let commit = |n: usize, objects: &[String]| {
-        let commit = commit_of(&sandboxes[n], n as u128 + 1, objects);
+    // A commit that reuses the copies there are, or that brings its own of them.
+    let send = |n: usize, objects: &[String], own: bool| {
+        let mut commit = commit_of(&sandboxes[n], n as u128 + 1, objects);
+        for entry in commit.commit.artifact.copies.iter_mut().flatten() {
+            entry.new = Some(own);
+            if own && n > 0 {
+                entry.copy = copy(&format!("{}-{n}", entry.name));
+            }
+        }
         h.write(move |tx| archives::commit(tx, &commit))
     };
-    commit(0, &[digest("first")]).unwrap();
+    let commit = |n: usize, objects: &[String]| send(n, objects, false);
+    let untold = |refused: StoreError, name: &str| {
+        let StoreError::StaleCopies { objects, .. } = refused else {
+            panic!("{refused}");
+        };
+        assert_eq!(objects, [digest(name)]);
+    };
+    send(0, &[digest("first")], true).unwrap();
     let foreign = |n: u128| format!("art1-tenant02-{}", uuid_of(n));
     holder(&h, &foreign(1), "tenant02", &[digest("theirs")]);
     holder(&h, &foreign(2), "tenant02", &[digest("granted")]);
@@ -188,18 +203,25 @@ async fn an_object_is_named_by_who_may_read_an_artifact_that_holds_it() {
     // The tenant whose ID is a part of another's holds nothing for it.
     let longer = format!("art1-{TENANT}x-{}", uuid_of(4));
     holder(&h, &longer, "tenant01x", &[digest("longer")]);
-    for (n, seed) in ["first", "granted", "published", "unknown"]
-        .into_iter()
-        .enumerate()
-    {
+    for (n, seed) in ["first", "granted", "published"].into_iter().enumerate() {
         let outcome = commit(n + 1, &[digest(seed)]).unwrap();
         assert_eq!(outcome, ArchiveCommitOutcome::Committed, "{seed}");
     }
     for seed in ["theirs", "longer"] {
-        let refused = commit(5, &[digest("first"), digest(seed)]).unwrap_err();
-        assert_eq!(refused.refusal(), Some(Refusal::Forbidden), "{seed}");
-        assert!(refused.to_string().contains(&digest(seed)), "{refused}");
+        // As a copy that is taken: its node stores one of its own, and learns nothing else.
+        untold(
+            commit(5, &[digest("first"), digest(seed)]).unwrap_err(),
+            seed,
+        );
     }
+    let outcome = send(6, &[digest("longer")], true).unwrap();
+    assert_eq!(outcome, ArchiveCommitOutcome::Committed, "its own copy");
+    // A name that comes without a copy is no proof of anything.
+    let mut bare = commit_of(&sandboxes[7], 8, &[digest("theirs")]);
+    bare.commit.artifact.copies = None;
+    let refused = h.write(move |tx| archives::commit(tx, &bare)).unwrap_err();
+    assert_eq!(refused.refusal(), Some(Refusal::Forbidden));
+    assert!(refused.to_string().contains(&digest("theirs")), "{refused}");
     // Its own artifact beside the other's makes it readable again.
     let own = format!("art1-{TENANT}-{}", uuid_of(5));
     holder(&h, &own, TENANT, &[digest("theirs")]);
@@ -216,8 +238,7 @@ async fn an_object_is_named_by_who_may_read_an_artifact_that_holds_it() {
     .unwrap();
     let again = commit(2, &[digest("granted")]).unwrap();
     assert_eq!(again, ArchiveCommitOutcome::Committed, "a repeat");
-    let refused = commit(6, &[digest("granted")]).unwrap_err();
-    assert_eq!(refused.refusal(), Some(Refusal::Forbidden));
+    untold(commit(8, &[digest("granted")]).unwrap_err(), "granted");
 }
 
 /// A commit's round trips do not grow with the objects it names, nor its work with the artifacts

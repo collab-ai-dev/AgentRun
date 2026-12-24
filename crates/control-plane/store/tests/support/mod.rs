@@ -9,13 +9,13 @@ use std::sync::Arc;
 use agentrun_cp_store::backend::postgres::{PostgresDatabase, PostgresSettings, Transport};
 use agentrun_cp_store::backend::sqlite::SqliteDatabase;
 use agentrun_cp_store::backend::{
-    Access, Cond, Database, Lock, ManualClock, Row, Select, Tx, Value as Cell,
+    Access, Cond, Database, Horizon, Lock, ManualClock, Row, Select, Tx, Value as Cell,
 };
 use agentrun_cp_store::http::{self, AppState, Tokens};
 use agentrun_cp_store::logic::{artifacts, toolkits};
 use agentrun_cp_store::schema::Table;
 use agentrun_cp_store::{CallBounds, Store};
-use agentrun_identity::{ArtifactId, NodeTag, OperationId, SandboxId, TenantId};
+use agentrun_identity::{ArtifactId, ArtifactPurpose, NodeTag, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::{self, NodeInstanceKey};
 use agentrun_metrics::Registry;
@@ -355,7 +355,7 @@ pub fn node_record(node: &NodeInstanceKey, tag: &str) -> Value {
         "admitted": true,
         "beat_interval_secs": 5,
         "updated_at": 0,
-        "catalog": {"revision": 1, "descriptors": []},
+        "catalog": {"revision": 1, "descriptors": ["cpu_millis"]},
         "capabilities": [],
         "allocatable": {"cpu_millis": 8000},
         "network": {
@@ -587,22 +587,103 @@ pub fn op(n: u128) -> agentrun_identity::Uuid {
     ))
 }
 
+/// A fork with everything one is carried out by.
 pub fn create_operation(
     id: agentrun_identity::Uuid,
     tenant: &str,
     key: &str,
     digest_seed: &str,
 ) -> Value {
+    operation_of("fork", id, tenant, key, digest_seed)
+}
+
+/// The artifact the operation `id` stages.
+pub fn staged_id(id: agentrun_identity::Uuid, tenant: &str, purpose: ArtifactPurpose) -> String {
+    let tenant = TenantId::parse(tenant).unwrap();
+    ArtifactId::of_operation(false, tenant, OperationId::from_uuid(id), purpose).to_string()
+}
+
+/// An operation of `kind` (a pause, a fork, a migration or a toolkit build) with everything one is
+/// carried out by.
+pub fn operation_of(
+    kind: &str,
+    id: agentrun_identity::Uuid,
+    tenant: &str,
+    key: &str,
+    digest_seed: &str,
+) -> Value {
+    let sandbox = format!("ar1-{tenant}-{:025}-tagaaaaa", id.as_bytes()[15]);
+    let node = node_json(&node("node-a", 1));
+    let plan = |fork: Value, source: &Value, target: &Value| {
+        json!({
+            "source_node": source, "target_node": target, "fork_source_request": fork,
+            "accepted_at": START_MS
+        })
+    };
+    let stage = |artifact: &str, kind: &str| {
+        json!({
+            "artifact_id": artifact, "tenant_id": tenant, "created_by": tenant, "kind": kind,
+            "parent_id": null, "operation_id": id.to_string()
+        })
+    };
+    let (sandbox_id, completion, plan, stage) = match kind {
+        "pause" => (
+            json!(sandbox),
+            "archive_committed",
+            Value::Null,
+            Value::Null,
+        ),
+        "migrate" => (
+            json!(sandbox),
+            "migration_settled",
+            plan(Value::Null, &node, &Value::Null),
+            Value::Null,
+        ),
+        "fork" => {
+            let artifact = staged_id(id, tenant, ArtifactPurpose::ForkSource);
+            let request = json!({
+                "mutation": {
+                    "request_id": id.to_string(), "operation_id": id.to_string(),
+                    "operation_digest": digest(digest_seed), "tenant_id": tenant
+                },
+                "artifact_id": artifact, "fan_out": 0, "child_plan_digest": digest("children")
+            });
+            (
+                json!(sandbox),
+                "children_terminal",
+                plan(request, &node, &Value::Null),
+                stage(&artifact, "snapshot"),
+            )
+        }
+        "toolkit_build" => {
+            let toolkit = staged_id(id, tenant, ArtifactPurpose::Toolkit);
+            let mut plan = plan(Value::Null, &Value::Null, &node);
+            plan["toolkit_build"] = json!({
+                "request": {
+                    "operation_id": id.to_string(), "toolkit": toolkit, "tenant_id": tenant,
+                    "source": {"url": "https://tools.example.com/kit.tar"},
+                    "format": "tar", "extract": true, "owner": {"uid": 0, "gid": 0},
+                    "max_image_bytes": 20 << 20, "deadline_ms": START_MS + 300_000,
+                    "allowed_hosts": ["tools.example.com"]
+                },
+                "sealed_source": {"key_id": "0123456789abcdef", "sealed": "A".repeat(64)}
+            });
+            let mut stage = stage(&toolkit, "toolkit");
+            stage["toolkit"] = json!({"owner": {"uid": 0, "gid": 0}, "pushed": false});
+            (Value::Null, "artifact_ready", plan, stage)
+        }
+        other => panic!("no operation of kind {other} here"),
+    };
     json!({
         "operation_id": id.to_string(),
         "tenant_id": tenant,
         "idempotency_key": key,
         "request_digest": digest(digest_seed),
-        "sandbox_id": null,
-        "kind": "fork",
-        "requested_completion": "children_terminal",
-        "coordinator_plan": null,
-        "artifact_stage": null,
+        "sandbox_id": sandbox_id,
+        "kind": kind,
+        "requested_completion": completion,
+        "coordinator_plan": plan,
+        "artifact_stage": stage,
         "children": [],
         "deadline": START_MS + 60_000
     })
@@ -651,16 +732,9 @@ pub fn create_migration(
     sandbox_id: &str,
     target: &NodeInstanceKey,
 ) -> Value {
-    let mut create = create_operation(id, TENANT, &format!("migration-{id}"), "m");
-    create["kind"] = json!("migrate");
+    let mut create = operation_of("migrate", id, TENANT, &format!("migration-{id}"), "m");
     create["sandbox_id"] = json!(sandbox_id);
-    create["requested_completion"] = json!("migration_settled");
-    create["coordinator_plan"] = json!({
-        "source_node": null,
-        "target_node": node_json(target),
-        "fork_source_request": null,
-        "accepted_at": START_MS
-    });
+    create["coordinator_plan"]["target_node"] = node_json(target);
     create
 }
 
@@ -855,8 +929,20 @@ impl Tx for Counting<'_> {
         self.tx.stamp()
     }
 
-    fn horizon(&mut self) -> Answer<i64> {
+    fn horizon(&mut self) -> Answer<Horizon> {
         self.tx.horizon()
+    }
+
+    fn new_epoch(&mut self) -> Answer<String> {
+        self.tx.new_epoch()
+    }
+
+    fn each(&mut self, table: Table, visit: &mut dyn FnMut(&Row) -> Answer<()>) -> Answer<()> {
+        self.tx.each(table, visit)
+    }
+
+    fn load(&mut self, table: Table, rows: &[Row]) -> Answer<()> {
+        self.tx.load(table, rows)
     }
 
     fn get(&mut self, table: Table, key: &[Cell], lock: Lock) -> Answer<Option<Row>> {

@@ -232,6 +232,25 @@ pub enum StoreError {
         location: Location,
     },
 
+    /// The rows are of another history than the database's counter.
+    #[snafu(display(
+        "the rows hold stamps up to {stored} and the database is at {reached}: it was loaded from a copy, and no feed would answer its rows. Run `agentrun-store-maintenance new-epoch`"
+    ))]
+    StampsAhead {
+        stored: i64,
+        reached: i64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A database that must hold a store is empty, or one that must be empty is not.
+    #[snafu(display("{what}"))]
+    WrongDatabase {
+        what: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// Another process holds the SQLite file.
     #[snafu(display("another process holds {}", path.display()))]
     FileLocked {

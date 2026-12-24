@@ -20,6 +20,7 @@ use agentrun_cp_store::backend::sqlite::SqliteDatabase;
 use agentrun_cp_store::backend::{Database, SystemClock as StoreClock};
 use agentrun_cp_store::http::{AppState, Tokens, router};
 use agentrun_cp_store::{CallBounds, Store};
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     AnchorPruneRequest, AnchorStateQuery, ArtifactManifest, NodeContact, NodeContactQuery,
     NodeContacts, NodeInstanceKey, NodeNotice, NodeNoticeBatch, NodeNoticeRequest,
@@ -103,7 +104,7 @@ fn node_record(node: &NodeInstanceKey) -> Value {
         "admitted": true,
         "beat_interval_secs": 5,
         "updated_at": 0,
-        "catalog": {"revision": 1, "descriptors": []},
+        "catalog": {"revision": 1, "descriptors": ["cpu_millis"]},
         "capabilities": [],
         "allocatable": {"cpu_millis": 8000},
         "network": {
@@ -276,11 +277,9 @@ async fn the_admin_worker_reads_and_writes_the_store_under_its_role() {
         .find(|p| p.tenant_id == tenant)
         .unwrap();
     assert_eq!(policy.quota_mode, QuotaMode::Approx);
+    let mark = FeedMark::new(&policies.epoch, policies.revision);
     assert!(matches!(
-        store
-            .policy_snapshot(Some(policies.revision))
-            .await
-            .unwrap(),
+        store.policy_snapshot(Some(&mark)).await.unwrap(),
         PolicyRead::Unchanged { .. }
     ));
 
@@ -518,7 +517,10 @@ async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
 
     let claim = ReapLeaseClaim::new("admin-a".to_owned(), 15);
     reached("claim_tenure", store.claim_tenure("cell-a", &claim).await);
-    reached("node_changes", store.node_changes(0, 8).await);
+    reached(
+        "node_changes",
+        store.node_changes(&FeedMark::default(), 8).await,
+    );
     let contacts = NodeContacts::new("cell-a".to_owned(), 1, Vec::new());
     reached("record_contacts", store.record_contacts(&contacts).await);
     let query = NodeContactQuery::default();

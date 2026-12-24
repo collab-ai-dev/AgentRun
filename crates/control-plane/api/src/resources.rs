@@ -537,6 +537,8 @@ impl Resources {
             &internal::ArtifactQueryRequest {
                 tenant_id: caller.tenant.to_string(),
                 kind: Some(internal::ArtifactKind::Snapshot),
+                after: cursor.map(str::to_owned),
+                limit: u32::try_from(limit).unwrap_or(u32::MAX),
             },
         )?;
         let (_, list): (_, internal::InternalArtifactListResponse) = self
@@ -547,28 +549,9 @@ impl Resources {
                 Some(body),
             )
             .await?;
-        let mut ready: Vec<_> = list
-            .artifacts
-            .iter()
-            .filter(|a| {
-                a.state == internal::ArtifactState::Ready
-                    && a.recovery.is_none()
-                    && cursor.is_none_or(|c| a.artifact_id.as_str() > c)
-            })
-            .collect();
-        ready.sort_by(|a, b| a.artifact_id.cmp(&b.artifact_id));
-        let more = ready.len() > limit;
-        ready.truncate(limit);
-        let snapshots = ready
-            .iter()
-            .map(|a| snapshot(a))
-            .collect::<Result<Vec<_>>>()?;
-        let next_cursor = more
-            .then(|| snapshots.last().map(|s| s.artifact_id.clone()))
-            .flatten();
         Answer::ok(&public::SnapshotList {
-            snapshots,
-            next_cursor,
+            snapshots: list.artifacts.iter().map(snapshot).collect::<Result<_>>()?,
+            next_cursor: list.next,
         })
     }
 
@@ -1042,8 +1025,8 @@ impl Resources {
     /// the write. A store that does not answer leaves the write answered and the snapshot to its
     /// own poll.
     async fn read_back(&self) {
-        let held = self.policies.revision();
-        match self.store.policy_snapshot(held).await {
+        let held = self.policies.mark();
+        match self.store.policy_snapshot(held.as_ref()).await {
             Ok(Some(snapshot)) => {
                 self.policies.install(snapshot);
             }

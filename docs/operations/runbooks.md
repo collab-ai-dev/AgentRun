@@ -46,11 +46,37 @@ next retirement round ([control-plane/facts.md](../control-plane/facts.md#retire
 
 ## Restore the control store
 
-PostgreSQL's own replication and point-in-time recovery are the store's durability; the maintenance tool runs online backups, integrity checks and a scheduled restore drill. After a restore
-that lost no acknowledged commit, start the store, then the admin worker: the next rounds reconcile quota, deliver owed notices and settle pending resumes from the nodes' facts.
+PostgreSQL's own replication and point-in-time recovery are the store's durability; a nightly job takes a [copy](../control-plane/store.md#copies-of-the-database) and drills its restore.
+
+1. Stop the store's replicas. API servers serve their last policies and templates meanwhile.
+
+2. Put the database back, by the first of these that works:
+
+   - **Promote a replica of the database, or recover it to a point in time.** The server's timeline changes, and every reader of a feed reads again by itself. Where the recovery kept the
+   timeline (a file system snapshot, a `pg_dump` loaded by hand), run `agentrun-store-maintenance new-epoch` before the store starts.
+
+   - **Load a copy** into an empty database: `agentrun-store-maintenance restore --from FILE`. It starts a new epoch itself.
+
+3. Run `agentrun-store-maintenance integrity`. A store that refuses to start because its stamps are ahead of the database's counter needs `new-epoch`.
+
+4. Start the store. After a restore that lost no acknowledged commit, start the admin worker: the next rounds reconcile quota, deliver owed notices and settle pending resumes from the nodes' facts.
+
 **After a restore or failover that may have lost acknowledged commits**, the store's invariants no longer hold for what nodes did meanwhile
 ([decisions/open-questions.md](../decisions/open-questions.md#store-durability-after-a-lossy-restore)): keep the API servers in maintenance (no admission), drain every node,
 evacuate or end its sandboxes, and reopen admission only once every node's roster agrees with the anchors.
+
+Keep the collector in `dry_run` after a restore until the newest object the store knows is older than `min_object_age_secs`: an object uploaded after the copy has no record.
+
+## The store's feeds stand still
+
+`agentrun_control_store_feed_lag_seconds` above 15: a write transaction somewhere on the PostgreSQL server is open, and no policy, node or template change reaches a replica until it ends.
+
+1. The store's log names the transactions open longest: process, application, database, age. Without `pg_read_all_stats` it sees only its own user's; ask the server as its owner:
+`SELECT pid, application_name, datname, now() - xact_start FROM pg_stat_activity WHERE backend_xid IS NOT NULL ORDER BY xact_start`.
+
+2. End it by its process (`SELECT pg_terminate_backend(PID)`). A prepared transaction that nobody ends (`pg_prepared_xacts`) holds the feeds in the same way.
+
+3. Give the cell's database a server of its own.
 
 ## Rotate a credential
 

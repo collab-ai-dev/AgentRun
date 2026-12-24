@@ -48,10 +48,11 @@ impl Tenure {
         )
     }
 
-    /// The tenure on the wire.
-    pub fn lease(&self) -> ReapLease {
+    /// The tenure as the answer of a claim that was given it, or was not.
+    pub fn lease(&self, granted: bool) -> ReapLease {
         ReapLease {
             cell_id: self.name.clone(),
+            granted,
             holder: self.holder.clone(),
             fence: u64::try_from(self.fence).unwrap_or(0),
             lease_until: self.lease_until,
@@ -77,7 +78,7 @@ pub fn claim(tx: &mut dyn Tx, name: &str, claim: &ReapLeaseClaim) -> Result<Reap
             lease_until: until.max(t.lease_until),
             ..t
         },
-        Some(t) if t.lease_until > now => return Ok(t.lease()),
+        Some(t) if t.lease_until > now => return Ok(t.lease(false)),
         Some(t) => Tenure {
             name: name.to_owned(),
             holder: claim.holder.clone(),
@@ -98,7 +99,7 @@ pub fn claim(tx: &mut dyn Tx, name: &str, claim: &ReapLeaseClaim) -> Result<Reap
     } else {
         tx.insert(&next.row()?)?;
     }
-    Ok(next.lease())
+    Ok(next.lease(true))
 }
 
 /// Checks a fence a write carries against the current tenure, locked shared: the fence must be

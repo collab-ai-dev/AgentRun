@@ -3714,13 +3714,18 @@ components:
     ArtifactQueryRequest:
       type: object
       additionalProperties: false
-      required: [tenant_id, kind]
+      required: [tenant_id, kind, limit]
       properties:
         tenant_id: {$ref: "#/components/schemas/TenantId"}
         kind:
           oneOf:
             - {$ref: "#/components/schemas/ArtifactKind"}
             - {type: "null"}
+        after:
+          description: The artifact after which the page starts, in the order of the IDs.
+          type: string
+          maxLength: 128
+        limit: {type: integer, format: int32, minimum: 1, maximum: 1024}
     ArtifactReadyAnswer:
       type: object
       additionalProperties: false
@@ -4247,6 +4252,12 @@ components:
           description: The `after` of the page that follows; null where this page is the last.
           type: [string, "null"]
     ExpiryAction: {type: string, enum: [kill, pause]}
+    FeedEpoch:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: "^[0-9a-f-]+$"
+      description: One history of the store's database. The revisions of two epochs do not compare. A database that was loaded from a backup, and one that went on after a failover, have another epoch than before.
     GuestDiagnosticCpu:
       type: object
       additionalProperties: false
@@ -4415,6 +4426,11 @@ components:
         target: {$ref: "#/components/schemas/NodeInstanceKey"}
         operation_id: {$ref: "#/components/schemas/OperationId"}
         lease_until: {type: integer, format: int64}
+        source_closed:
+          type: boolean
+          description: >-
+            The handoff's source takes no attempt: it drains, or answers no peer. Another node may then have the last
+            attempt, which is the source's otherwise.
     HandoffAttempt:
       type: object
       additionalProperties: false
@@ -4609,8 +4625,11 @@ components:
     InternalArtifactListResponse:
       type: object
       additionalProperties: false
-      required: [artifacts]
+      required: [artifacts, next]
       properties:
+        next:
+          description: The `after` of the page that follows; null where this page is the last.
+          type: [string, "null"]
         artifacts:
           type: array
           items: {$ref: "#/components/schemas/InternalArtifactRecord"}
@@ -4832,6 +4851,11 @@ components:
       additionalProperties: false
       required: [reason, outcome, message]
       properties:
+        caller:
+          $ref: "#/components/schemas/NodeInstanceKey"
+          description: >-
+            The node that says so: the one that holds the sandbox, or the target the migration
+            accepted. Absent where the cell itself ends the migration.
         reason: {$ref: "#/components/schemas/MigrationReason"}
         outcome:
           oneOf:
@@ -6040,8 +6064,9 @@ components:
     NodeRegistrySnapshot:
       type: object
       additionalProperties: false
-      required: [revision, nodes]
+      required: [epoch, revision, nodes]
       properties:
+        epoch: {$ref: "#/components/schemas/FeedEpoch"}
         revision: {type: integer, format: int64, minimum: 0}
         nodes:
           type: array
@@ -6660,8 +6685,15 @@ components:
     NodeWatchBatch:
       type: object
       additionalProperties: false
-      required: [requested_after, current_revision, events]
+      required: [epoch, reset, requested_after, current_revision, more, events]
       properties:
+        epoch: {$ref: "#/components/schemas/FeedEpoch"}
+        reset:
+          description: The revision asked after is of another history of the database than `epoch`. The answer holds no row, and the feed is read again from its beginning.
+          type: boolean
+        more:
+          description: The page was cut at its limit. The next one starts after `current_revision`.
+          type: boolean
         requested_after: {type: integer, format: int64, minimum: 0}
         current_revision: {type: integer, format: int64, minimum: 0}
         events:
@@ -6793,6 +6825,11 @@ components:
       required: [error]
       properties:
         error: {$ref: "#/components/schemas/InternalError"}
+        caller:
+          $ref: "#/components/schemas/NodeInstanceKey"
+          description: >-
+            The node that says so, which must hold the operation's sandbox. Absent where the cell
+            itself ends the operation.
     OperationId: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
     OperationKind: {type: string, enum: [pause, fork, template_prepare, template_publish, migrate, toolkit_build]}
     OperationKnown:
@@ -6809,9 +6846,10 @@ components:
     OperationLease:
       type: object
       additionalProperties: false
-      required: [operation_id, holder, fence, lease_until]
+      required: [operation_id, granted, holder, fence, lease_until]
       properties:
         operation_id: {$ref: "#/components/schemas/OperationId"}
+        granted: {type: boolean, description: Whether the lease is the caller's. The rest of the answer is of whoever holds it.}
         holder: {type: string}
         fence: {type: integer, format: int64, minimum: 1}
         lease_until: {type: integer, format: int64}
@@ -7121,9 +7159,10 @@ components:
     ReapLease:
       type: object
       additionalProperties: false
-      required: [cell_id, holder, fence, lease_until, observer_resumed_at]
+      required: [cell_id, granted, holder, fence, lease_until, observer_resumed_at]
       properties:
         cell_id: {type: string}
+        granted: {type: boolean, description: Whether the tenure is the caller's. The rest of the answer is of whoever holds it.}
         holder: {type: string}
         fence: {type: integer, format: int64, minimum: 1}
         lease_until: {type: integer, format: int64}
@@ -7875,8 +7914,9 @@ components:
     StoreToolkitCatalog:
       type: object
       additionalProperties: false
-      required: [revision, toolkits, hosts]
+      required: [epoch, revision, toolkits, hosts]
       properties:
+        epoch: {$ref: "#/components/schemas/FeedEpoch"}
         revision: {type: integer, format: int64, minimum: 0, description: "Grows with every write of a toolkit or of the hosts. The read's entity tag, and what the answer of such a write names in the header `agentrun-toolkit-revision`: a list of at least that revision carries the write."}
         toolkits:
           type: array
@@ -7936,8 +7976,12 @@ components:
     TemplateCatalogChanges:
       type: object
       additionalProperties: false
-      required: [generation, entries, complete]
+      required: [epoch, reset, generation, entries, complete]
       properties:
+        epoch: {$ref: "#/components/schemas/FeedEpoch"}
+        reset:
+          description: The generation asked after is of another history of the database than `epoch`. The answer holds no entry, and the catalog is read again.
+          type: boolean
         generation: {type: integer, format: int64, minimum: 0}
         entries:
           type: array
@@ -7958,8 +8002,9 @@ components:
     TemplateCatalogPage:
       type: object
       additionalProperties: false
-      required: [generation, entries, next]
+      required: [epoch, generation, entries, next]
       properties:
+        epoch: {$ref: "#/components/schemas/FeedEpoch"}
         generation: {type: integer, format: int64, minimum: 0}
         entries:
           type: array
@@ -8702,8 +8747,9 @@ components:
     TenantPolicySnapshot:
       type: object
       additionalProperties: false
-      required: [revision, template_generation, policies, warm_profiles, warm_templates]
+      required: [epoch, revision, template_generation, policies, warm_profiles, warm_templates]
       properties:
+        epoch: {$ref: "#/components/schemas/FeedEpoch"}
         revision: {type: integer, minimum: 0}
         template_generation: {type: integer, minimum: 0}
         policies:
@@ -8715,4 +8761,4 @@ components:
         warm_templates:
           type: array
           items: {$ref: "#/components/schemas/WarmTemplateView"}
-      description: Answered with ETag "<revision>"; a matching If-None-Match answers 304 with no body. The revision moves when a policy or a warm profile changes and when a template record a profile needs changes.
+      description: Answered with ETag "<epoch>.<revision>"; a matching If-None-Match answers 304 with no body. The revision moves when a policy or a warm profile changes and when a template record a profile needs changes.

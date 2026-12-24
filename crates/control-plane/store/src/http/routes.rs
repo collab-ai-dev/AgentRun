@@ -1,6 +1,8 @@
 //! What serves each route of the table: it reads the path, the query and the body, runs one
 //! transaction of the logic layer, and answers.
 
+use agentrun_identity::{NodeId, SandboxId};
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use serde::Deserialize;
@@ -32,6 +34,17 @@ fn page(limit: Option<i64>) -> Result<i64> {
     Err(bad_request(format!("limit is 1 to {PAGE_MAX}")))
 }
 
+/// The sandbox a page starts after. A text that is none would start it in the middle of the order,
+/// and what is before it would never be read.
+fn after_sandbox(after: Option<String>) -> Result<Option<String>> {
+    match &after {
+        Some(text) if SandboxId::parse(text).is_err() => {
+            Err(bad_request("after is the sandbox ID of a page before"))
+        }
+        _ => Ok(after),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PageQuery {
@@ -42,7 +55,8 @@ struct PageQuery {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WatchQuery {
-    after: Option<i64>,
+    epoch: Option<String>,
+    after: Option<u64>,
     limit: Option<i64>,
 }
 
@@ -103,7 +117,8 @@ struct VersionsQuery {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChangesQuery {
-    generation: Option<i64>,
+    epoch: Option<String>,
+    generation: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,17 +160,25 @@ struct ExpiredQuery {
     kind: Option<String>,
 }
 
-/// The revisions of the entity tags a conditional read sends.
-fn held_revisions(headers: &HeaderMap) -> Vec<i64> {
+/// The place in a feed a query names. A revision is of one history, so one without its epoch says
+/// nothing.
+fn mark_of(epoch: Option<String>, revision: Option<u64>) -> Result<FeedMark> {
+    let revision = revision.unwrap_or(0);
+    match epoch {
+        Some(epoch) => Ok(FeedMark { epoch, revision }),
+        None if revision == 0 => Ok(FeedMark::default()),
+        None => Err(bad_request("a revision is asked after with its epoch")),
+    }
+}
+
+/// The marks of the entity tags a conditional read sends.
+fn held_marks(headers: &HeaderMap) -> Vec<FeedMark> {
     let lists = headers.get_all(header::IF_NONE_MATCH);
     let tags = lists.iter().filter_map(|list| list.to_str().ok());
     tags.flat_map(|list| list.split(','))
         .filter_map(|tag| {
-            tag.trim()
-                .trim_start_matches("W/")
-                .trim_matches('"')
-                .parse()
-                .ok()
+            let tag = tag.trim().trim_start_matches("W/");
+            FeedMark::parse(tag.trim_matches('"'))
         })
         .collect()
 }
@@ -189,26 +212,27 @@ pub(super) fn post_policy(c: &Call<'_>) -> Result<Reply> {
 }
 
 pub(super) fn get_snapshot(c: &Call<'_>) -> Result<Reply> {
-    let held = held_revisions(&c.headers);
+    let held = held_marks(&c.headers);
     let feed = c.store().policy_feed();
-    let (answer, generation) = match c.transaction(Access::Read, |tx| feed.poll(tx, &held))? {
-        Poll::NotModified {
-            revision,
-            generation,
-        } => {
-            let unchanged = Reply::empty(StatusCode::NOT_MODIFIED);
-            (unchanged.tagged(revision), generation)
+    let (answer, mark, generation) = match c.transaction(Access::Read, |tx| feed.poll(tx, &held))? {
+        Poll::NotModified { mark, generation } => {
+            (Reply::empty(StatusCode::NOT_MODIFIED), mark, generation)
         }
         Poll::Snapshot {
-            revision,
+            mark,
             generation,
             body,
         } => {
             let snapshot = Reply::of(StatusCode::OK, "application/json", body);
-            (snapshot.tagged(revision), generation)
+            (snapshot, mark, generation)
         }
     };
-    Ok(answer.with(TEMPLATE_GENERATION_HEADER, HeaderValue::from(generation)))
+    let answer = answer.tagged(&mark);
+    let generation = format!("{}.{generation}", mark.epoch);
+    Ok(match HeaderValue::from_str(&generation) {
+        Ok(generation) => answer.with(TEMPLATE_GENERATION_HEADER, generation),
+        Err(_) => answer,
+    })
 }
 
 pub(super) fn put_profile(c: &Call<'_>) -> Result<Reply> {
@@ -241,9 +265,9 @@ pub(super) fn get_nodes_watch(c: &Call<'_>) -> Result<Reply> {
     // The admin worker reaps lost nodes from it, and the collector reads the admitted
     // incarnations it delivers condemnations to.
     let q: WatchQuery = c.query()?;
-    let after = q.after.unwrap_or(0);
+    let after = mark_of(q.epoch, q.after)?;
     let limit = page(q.limit)?;
-    c.read(|tx| nodes::watch(tx, after, limit))
+    c.read(|tx| nodes::watch(tx, &after, limit))
 }
 
 pub(super) fn post_contacts(c: &Call<'_>) -> Result<Reply> {
@@ -360,20 +384,23 @@ pub(super) fn post_operation_lease(c: &Call<'_>) -> Result<Reply> {
 
 pub(super) fn get_pending_anchors(c: &Call<'_>) -> Result<Reply> {
     let q: PageQuery = c.query()?;
+    let after = after_sandbox(q.after)?;
     let limit = page(q.limit)?;
-    c.read(|tx| anchors::pending(tx, q.after.as_deref(), limit))
+    c.read(|tx| anchors::pending(tx, after.as_deref(), limit))
 }
 
 pub(super) fn get_replicated_anchors(c: &Call<'_>) -> Result<Reply> {
     let q: ReplicatedQuery = c.query()?;
+    let after = after_sandbox(q.after)?;
     let limit = page(q.limit)?;
-    c.read(|tx| anchors::replicated(tx, &q.node_id, &q.instance_uid, q.after.as_deref(), limit))
+    c.read(|tx| anchors::replicated(tx, &q.node_id, &q.instance_uid, after.as_deref(), limit))
 }
 
 pub(super) fn get_archived_anchors(c: &Call<'_>) -> Result<Reply> {
     let q: ArchivedQuery = c.query()?;
+    let after = after_sandbox(q.after)?;
     let limit = page(q.limit)?;
-    c.read(|tx| anchors::archived(tx, &q.tenant_id, q.after.as_deref(), limit))
+    c.read(|tx| anchors::archived(tx, &q.tenant_id, after.as_deref(), limit))
 }
 
 pub(super) fn get_archived_counts(c: &Call<'_>) -> Result<Reply> {
@@ -469,8 +496,9 @@ pub(super) fn post_replica_release(c: &Call<'_>) -> Result<Reply> {
 
 pub(super) fn get_handoffs(c: &Call<'_>) -> Result<Reply> {
     let q: PageQuery = c.query()?;
+    let after = after_sandbox(q.after)?;
     let limit = page(q.limit)?;
-    c.read(|tx| handoffs::list(tx, q.after.as_deref(), limit))
+    c.read(|tx| handoffs::list(tx, after.as_deref(), limit))
 }
 
 pub(super) fn get_handoff(c: &Call<'_>) -> Result<Reply> {
@@ -499,6 +527,12 @@ pub(super) fn exhaust_handoff(c: &Call<'_>) -> Result<Reply> {
 
 pub(super) fn get_evacuations(c: &Call<'_>) -> Result<Reply> {
     let q: PageQuery = c.query()?;
+    if q.after
+        .as_deref()
+        .is_some_and(|after| NodeId::parse(after).is_err())
+    {
+        return Err(bad_request("after is the node ID of a page before"));
+    }
     let limit = page(q.limit)?;
     c.read(|tx| evacuations::list(tx, q.after.as_deref(), limit))
 }
@@ -689,8 +723,8 @@ pub(super) fn get_catalog(c: &Call<'_>) -> Result<Reply> {
 
 pub(super) fn get_catalog_changes(c: &Call<'_>) -> Result<Reply> {
     let q: ChangesQuery = c.query()?;
-    let since = q.generation.unwrap_or(0);
-    c.read(|tx| templates::changes(tx, since))
+    let since = mark_of(q.epoch, q.generation)?;
+    c.read(|tx| templates::changes(tx, &since))
 }
 
 pub(super) fn get_template(c: &Call<'_>) -> Result<Reply> {
@@ -744,21 +778,21 @@ fn write_toolkits<T: serde::Serialize>(
 }
 
 pub(super) fn get_toolkits(c: &Call<'_>) -> Result<Reply> {
-    let held = held_revisions(&c.headers);
+    let held = held_marks(&c.headers);
     let catalog = c.transaction(Access::Read, |tx| {
         if !held.is_empty() {
-            let revision = toolkits::revision(tx)?;
-            if held.contains(&revision) {
-                return Ok(Err(revision));
+            let mark = toolkits::mark(tx)?;
+            if held.contains(&mark) {
+                return Ok(Err(mark));
             }
         }
         toolkits::catalog(tx).map(Ok)
     })?;
     match catalog {
-        Err(revision) => Ok(Reply::empty(StatusCode::NOT_MODIFIED).tagged(revision)),
+        Err(mark) => Ok(Reply::empty(StatusCode::NOT_MODIFIED).tagged(&mark)),
         Ok(catalog) => {
-            let revision = i64::try_from(catalog.revision).unwrap_or(0);
-            Ok(Reply::json(StatusCode::OK, &catalog)?.tagged(revision))
+            let answer = Reply::json(StatusCode::OK, &catalog)?;
+            Ok(answer.tagged(&FeedMark::new(catalog.epoch, catalog.revision)))
         }
     }
 }
@@ -793,7 +827,10 @@ pub(super) fn fail_toolkit(c: &Call<'_>) -> Result<Reply> {
 pub(super) fn put_toolkit_distribution(c: &Call<'_>) -> Result<Reply> {
     let artifact_id = c.param("artifact_id")?;
     let request: models::ToolkitPushRequest = c.body()?;
-    write_toolkits(c, |tx| toolkits::distribute(tx, artifact_id, &request))
+    let pushed = c.store().limits().pushed;
+    write_toolkits(c, |tx| {
+        toolkits::distribute(tx, artifact_id, &request, pushed)
+    })
 }
 
 pub(super) fn get_tools_releases(c: &Call<'_>) -> Result<Reply> {

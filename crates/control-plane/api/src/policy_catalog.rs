@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use agentrun_error::PublicCode;
 use agentrun_identity::TenantId;
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     NetworkPolicyCursor, NetworkPolicyMetadata, NetworkPolicyPin, NetworkPolicyRecord,
     NetworkPolicyReference, NetworkPolicySyncMode, NetworkPolicySyncRequest,
@@ -187,8 +188,8 @@ impl Scope {
 /// The ceilings of the tenants' policies.
 #[derive(Debug, Default)]
 struct Ceilings {
-    /// The revision of the policies that name them.
-    of: Option<u64>,
+    /// Which policies name them.
+    of: Option<FeedMark>,
     named: AHashMap<TenantId, NetworkPolicyReference>,
     known: AHashMap<TenantId, NetworkPolicyMetadata>,
     /// When the task last asked for one that is not known, on the replica's clock.
@@ -200,10 +201,11 @@ struct Ceilings {
 impl Ceilings {
     /// Takes the ceilings of the policies `view` in place of the ones before.
     fn of_policies(&mut self, view: &PolicyView) {
-        if self.of == Some(view.revision()) {
+        let mark = view.mark();
+        if self.of.as_ref() == Some(&mark) {
             return;
         }
-        self.of = Some(view.revision());
+        self.of = Some(mark);
         self.named = view
             .snapshot()
             .policies

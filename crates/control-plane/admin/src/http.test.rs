@@ -51,6 +51,7 @@ fn response(status: &str, headers: &str, body: &str) -> String {
 async fn a_claim_goes_to_its_route_with_the_bearer_and_decodes() {
     let lease = ReapLease {
         cell_id: "default".to_owned(),
+        granted: true,
         holder: "a".to_owned(),
         fence: 3,
         lease_until: 10,

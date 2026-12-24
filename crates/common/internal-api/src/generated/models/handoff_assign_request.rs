@@ -14,6 +14,9 @@ pub struct HandoffAssignRequest {
     pub operation_id: agentrun_identity::Uuid,
     #[serde(rename = "lease_until")]
     pub lease_until: i64,
+    /// The handoff's source takes no attempt: it drains, or answers no peer. Another node may then have the last attempt, which is the source's otherwise.
+    #[serde(rename = "source_closed", skip_serializing_if = "Option::is_none")]
+    pub source_closed: Option<bool>,
 }
 
 impl HandoffAssignRequest {
@@ -28,6 +31,7 @@ impl HandoffAssignRequest {
             target,
             operation_id,
             lease_until,
+            source_closed: None,
         }
     }
 }

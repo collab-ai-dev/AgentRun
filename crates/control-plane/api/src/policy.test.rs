@@ -11,13 +11,30 @@ fn tenant() -> TenantId {
 #[test]
 fn only_a_strictly_higher_revision_replaces_the_snapshot() {
     let holder = PolicyHolder::new();
-    assert!(holder.revision().is_none());
+    assert!(holder.mark().is_none());
     assert!(holder.install(snapshot(3, vec![policy("tenant01", 1, false)])));
     assert!(!holder.install(snapshot(3, vec![])));
     assert!(!holder.install(snapshot(2, vec![])));
     assert!(holder.get(tenant()).is_some());
     assert!(holder.install(snapshot(4, vec![])));
     assert!(holder.get(tenant()).is_none());
+}
+
+#[test]
+fn a_snapshot_of_another_history_replaces_a_higher_revision() {
+    let holder = PolicyHolder::new();
+    holder.install(snapshot(900, vec![policy("tenant01", 7, false)]));
+    // The store was restored to a day before, and counts from there under a new epoch.
+    let mut restored = snapshot(3, vec![policy("tenant01", 6, false)]);
+    restored.epoch = "restored".to_owned();
+    assert!(holder.install(restored.clone()));
+    assert_eq!(holder.mark(), Some(FeedMark::new("restored".to_owned(), 3)));
+    assert_eq!(holder.get(tenant()).unwrap().auth_epoch, 6);
+    // Within a history only a higher revision is news.
+    assert!(!holder.install(restored.clone()));
+    restored.revision = 2;
+    assert!(!holder.install(restored));
+    assert_eq!(holder.mark().unwrap().revision, 3);
 }
 
 #[test]

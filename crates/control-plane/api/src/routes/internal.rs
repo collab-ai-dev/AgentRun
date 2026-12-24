@@ -21,10 +21,11 @@ use super::query::{only, pairs};
 use super::{State, internal_respond, split_verb};
 use crate::answer::{Answer, decode_internal};
 use crate::body::Received;
-use crate::error::{ApiError, Result};
+use crate::error::{AnsweredSnafu, ApiError, Result};
 use crate::keyring::Role;
+use crate::registry::Registered;
 use crate::store::{decode_reply, encode, refusal_of};
-use agentrun_error::PublicCode;
+use agentrun_error::{OperationKind, PublicCode};
 
 /// The internal routes, one router for each set of callers: a route is admitted by the router it
 /// stands in, before its body is read. A route stands in one of them.
@@ -185,6 +186,40 @@ fn caller_of(s: &State, node: &NodeId) -> Result<internal::NodeInstanceKey> {
     })
 }
 
+/// Tells a node whose registration the store lost to register again. Every other node goes on: one
+/// whose incarnation was withdrawn would register in vain, again and again.
+async fn known(s: &State, node: &NodeId) -> Result<()> {
+    let caller = caller_of(s, node)?;
+    let registry = s.service.owner().registry();
+    match registry.registered(node, caller.instance_uid).await {
+        Registered::No => AnsweredSnafu {
+            peer: crate::Peer::Store,
+            code: internal::InternalErrorCode::NodeRegistrationRequired,
+            message: "the store holds no registration of this incarnation",
+            detail: None,
+            retryable: false,
+            retry_after: None,
+        }
+        .fail(),
+        Registered::Yes | Registered::Withdrawn | Registered::Behind => Ok(()),
+    }
+}
+
+/// What a node is answered to a commit. A commit is never held up for the registry: only where it
+/// is refused may that be the reason.
+async fn committed(s: &State, node: &NodeId, answer: Result<Answer>) -> Result<Answer> {
+    if matches!(
+        answer,
+        Err(ApiError::Answered {
+            peer: crate::Peer::Store,
+            ..
+        })
+    ) {
+        known(s, node).await?;
+    }
+    answer
+}
+
 /// Relays a body to the store and answers the store's model.
 async fn relay<T: Validated + DeserializeOwned + Serialize>(
     s: &State,
@@ -286,13 +321,14 @@ async fn archive_commit(
                 caller: caller_of(&s, &node)?,
                 commit,
             };
-            relay::<internal::ArchiveCommitAnswer>(
+            let answer = relay::<internal::ArchiveCommitAnswer>(
                 &s,
                 Method::POST,
                 &InternalPath::new("/internal/v1/archives/commits"),
                 Some(encode("archive commit", &wrapped)?),
             )
-            .await
+            .await;
+            committed(&s, &node, answer).await
         }
         .await,
     )
@@ -307,8 +343,8 @@ async fn archive_handoff(
         async {
             let request: internal::HandoffCommitRequest = decode_internal("handoff commit", body)?;
             let caller = caller_of(&s, &node)?;
-            let answer = s.service.handoff_commit(caller, request).await?;
-            Answer::ok(&answer)
+            let answer = s.service.handoff_commit(caller, request).await;
+            committed(&s, &node, answer.and_then(|answer| Answer::ok(&answer))).await
         }
         .await,
     )
@@ -323,8 +359,8 @@ async fn archive_handoff_round(
         async {
             let request: internal::HandoffRoundRequest = decode_internal("handoff round", body)?;
             let caller = caller_of(&s, &node)?;
-            let answer = s.service.handoff_round(caller, request).await?;
-            Answer::ok(&answer)
+            let answer = s.service.handoff_round(caller, request).await;
+            committed(&s, &node, answer.and_then(|answer| Answer::ok(&answer))).await
         }
         .await,
     )
@@ -365,7 +401,7 @@ async fn archive_fail(
 ) -> Response {
     internal_respond(
         async {
-            caller_of(&s, &node)?;
+            let caller = caller_of(&s, &node)?;
             let request: internal::ArchiveFailRequest = decode_internal("archive failure", body)?;
             let sandbox = SandboxId::parse(&request.sandbox_id)
                 .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
@@ -401,9 +437,16 @@ async fn archive_fail(
                         reason,
                         request.outcome,
                         &request.message,
+                        Some(caller),
                     )
                     .await
                 {
+                    Err(error)
+                        if error.public_code(OperationKind::Other) == PublicCode::Forbidden =>
+                    {
+                        tracing::warn!(%node, %sandbox, %error, "a node reported the end of a migration that is not its own");
+                        return Err(error);
+                    }
                     // A migration whose handoff committed is the store's to settle.
                     Ok(_) | Err(_) => return Ok(Answer::no_content()),
                 }
@@ -426,7 +469,10 @@ async fn archive_fail(
                         .fixed("failure"),
                     Some(encode(
                         "operation failure",
-                        &internal::OperationFailureRequest { error },
+                        &internal::OperationFailureRequest {
+                            error,
+                            caller: Some(caller),
+                        },
                     )?),
                 )
                 .await?;
@@ -497,13 +543,14 @@ async fn replica_commit(
                 caller: caller_of(&s, &node)?,
                 commit,
             };
-            relay::<internal::ReplicaCommitAnswer>(
+            let answer = relay::<internal::ReplicaCommitAnswer>(
                 &s,
                 Method::POST,
                 &InternalPath::new("/internal/v1/replicas/commits"),
                 Some(encode("replica commit", &wrapped)?),
             )
-            .await
+            .await;
+            committed(&s, &node, answer).await
         }
         .await,
     )
@@ -522,13 +569,14 @@ async fn replica_release(
                 caller: caller_of(&s, &node)?,
                 release,
             };
-            relay::<internal::ReplicaReleaseAnswer>(
+            let answer = relay::<internal::ReplicaReleaseAnswer>(
                 &s,
                 Method::POST,
                 &InternalPath::new("/internal/v1/replicas/releases"),
                 Some(encode("replica release", &wrapped)?),
             )
-            .await
+            .await;
+            committed(&s, &node, answer).await
         }
         .await,
     )
@@ -607,10 +655,15 @@ async fn copies_present(
 /// A node synchronizes one tenant scope: the store's catalog answer, wrapped with the tenant's
 /// authority as this replica's policy snapshot holds it (its credential epoch as the mandatory
 /// epoch, whether it is revoked, and its ceiling pinned).
-async fn policy_sync(Axum(s): Axum<State>, body: Received) -> Response {
+async fn policy_sync(
+    Axum(s): Axum<State>,
+    Extension(node): Extension<NodeId>,
+    body: Received,
+) -> Response {
     internal_respond(
         async {
             let request: internal::NetworkPolicySyncRequest = decode_internal("policy sync", body)?;
+            known(&s, &node).await?;
             let tenant = agentrun_identity::TenantId::parse(&request.tenant_id)
                 .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
             let policy = s.auth.policies().get(tenant).ok_or_else(|| {
@@ -676,14 +729,16 @@ static HINT_TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 /// registered its peer endpoint, valid 120 s. A caller that names the generation it holds is
 /// answered no member while that is the cell's. The caller must be a member: its consumer endpoint
 /// is the one its incarnation registered. Each interest the caller posts is answered with the
-/// peers whose provider inventory, as this replica's facts last saw it, holds its digest.
+/// peers whose provider inventory, as this replica's facts last saw it, holds its digest. A node
+/// asks every few seconds, so it hears here first that the store lost its registration.
 async fn ranges_discover(
     Axum(s): Axum<State>,
     Extension(node): Extension<NodeId>,
     body: Received,
 ) -> Response {
-    internal_respond((|| {
+    let answer = async {
         let request: internal::RangeDiscoveryRequest = decode_internal("range discovery", body)?;
+        known(&s, &node).await?;
         let view = s.nodes.view();
         let caller = view.get(&node).and_then(|entry| entry.peer.as_ref());
         if caller.map(|peer| &peer.endpoint_id) != Some(&request.consumer_endpoint) {
@@ -722,7 +777,8 @@ async fn ranges_discover(
                 HINT_TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             ),
         })
-    })())
+    };
+    internal_respond(answer.await)
 }
 
 /// The tenant a warm controller's call acts for, one that may have sandboxes made for it.

@@ -38,11 +38,18 @@ fn admits(nodes: &[(u32, u128)]) -> Arc<NodeAdmissions> {
 }
 
 fn whole(revision: u64, nodes: Vec<NodeRecord>) -> NodeRegistrySnapshot {
-    NodeRegistrySnapshot { revision, nodes }
+    NodeRegistrySnapshot {
+        epoch: "e".to_owned(),
+        revision,
+        nodes,
+    }
 }
 
 fn page(after: u64, current: u64, events: Vec<(u64, NodeRecord)>) -> NodeWatchBatch {
     NodeWatchBatch {
+        epoch: "e".to_owned(),
+        reset: false,
+        more: false,
         requested_after: after,
         current_revision: current,
         events: events
@@ -128,7 +135,7 @@ fn a_page_changes_only_the_nodes_it_names() {
     let applied = table.apply(page(9, 10, vec![(10, again)]), read_at(300));
     assert_eq!(applied, Applied::Done);
     assert!(Arc::ptr_eq(&table.view(), &view));
-    assert_eq!(table.cursor(), 10);
+    assert_eq!(table.cursor().revision, 10);
     assert!(before.by_tag(&tag(1)).is_some(), "a view never changes");
     // The whole registry gives an unchanged node the entry it had.
     table.install(whole(11, vec![row(3, 1), row(2, 1)]), read_at(400));
@@ -184,7 +191,7 @@ fn a_page_that_does_not_follow_is_refused_whole() {
     assert!(refused(page(5, 8, vec![(8, row(3, 1)), (7, row(3, 1))])));
     assert!(refused(page(5, 7, vec![(8, row(3, 1))])));
     assert!(table.view().by_tag(&tag(3)).is_none());
-    assert_eq!(table.cursor(), 5);
+    assert_eq!(table.cursor().revision, 5);
     assert!(
         matches!(
             NodeTable::new().apply(page(0, 0, Vec::new()), read_at(1)),
@@ -199,10 +206,9 @@ fn a_full_page_is_not_the_whole_registry_yet() {
     let table = table();
     let events: Vec<_> = (0..WATCH_PAGE).map(|n| (6 + n as u64, row(2, 1))).collect();
     let last = 5 + WATCH_PAGE as u64;
-    assert_eq!(
-        table.apply(page(5, last, events), read_at(200)),
-        Applied::More
-    );
+    let mut full = page(5, last, events);
+    full.more = true;
+    assert_eq!(table.apply(full, read_at(200)), Applied::More);
     assert_eq!(
         table.read(),
         Some(read_at(100)),
@@ -253,7 +259,7 @@ fn follower() -> (Arc<Scripted>, NodeRegistry, ManualClock) {
 }
 
 fn watch(after: u64) -> String {
-    format!("/internal/v1/nodes/watch?after={after}&limit=256")
+    format!("/internal/v1/nodes/watch?epoch=e&after={after}&limit=256")
 }
 
 fn answer(scripted: &Scripted, path: &str, body: impl serde::Serialize) {
@@ -295,7 +301,7 @@ async fn a_change_arrives_by_the_feed_and_a_refused_page_reads_the_whole() {
     answer(&scripted, SNAPSHOT, whole(3, vec![row(1, 1)]));
     registry.refresh().await.unwrap();
     assert!(registry.table().view().by_tag(&tag(2)).is_none());
-    assert_eq!(registry.table().cursor(), 3);
+    assert_eq!(registry.table().cursor().revision, 3);
 }
 
 /// An ID of a create attempt minted at `ms`, by a node of tag `n`.
@@ -359,7 +365,7 @@ async fn a_registration_is_in_the_table_before_the_feed_answers_it() {
     registry.table().learn(row(2, 1));
     assert!(registry.table().view().by_tag(&tag(2)).is_some());
     assert_eq!(
-        registry.table().cursor(),
+        registry.table().cursor().revision,
         5,
         "the feed goes on where it was"
     );
@@ -373,5 +379,57 @@ async fn a_registration_is_in_the_table_before_the_feed_answers_it() {
         node.unwrap().instance.instance_uid,
         instance(9),
         "the answer to an earlier registration came late"
+    );
+}
+
+#[tokio::test]
+async fn a_node_whose_registration_is_lost_is_told_and_no_other_is() {
+    let (scripted, registry, clock) = follower();
+    let node = |n: u32| NodeId::parse(&format!("node{n}")).unwrap();
+    let mut withdrawn = row(2, 5);
+    withdrawn.admitted = false;
+    answer(
+        &scripted,
+        SNAPSHOT,
+        whole(5, vec![row(1, 3), row(2, 6), withdrawn]),
+    );
+    clock.advance_ms(2_000);
+    registry.refresh().await.unwrap();
+    let reads = || scripted.count(STORE, "GET", SNAPSHOT);
+    let before = reads();
+    for (n, incarnation, is) in [
+        (1, 3, Registered::Yes),
+        (1, 2, Registered::Withdrawn),
+        (2, 6, Registered::Yes),
+        (2, 5, Registered::Withdrawn),
+    ] {
+        assert_eq!(
+            registry.registered(&node(n), instance(incarnation)).await,
+            is
+        );
+    }
+    assert_eq!(reads(), before, "what the table holds asks nobody");
+    // Another replica answered the registration a moment ago: one read finds it.
+    answer(&scripted, &watch(5), page(5, 6, vec![(6, row(3, 1))]));
+    assert_eq!(
+        registry.registered(&node(3), instance(1)).await,
+        Registered::Yes
+    );
+    // The store holds nothing of the next one, nor of a boot after the one it holds.
+    clock.advance_ms(1_000);
+    answer(&scripted, &watch(6), page(6, 6, Vec::new()));
+    assert_eq!(
+        registry.registered(&node(4), instance(1)).await,
+        Registered::No
+    );
+    assert_eq!(
+        registry.registered(&node(1), instance(4)).await,
+        Registered::Behind,
+        "the store is asked once a second, for all nodes"
+    );
+    clock.advance_ms(1_000);
+    assert_eq!(
+        registry.registered(&node(1), instance(4)).await,
+        Registered::No
     );
 }

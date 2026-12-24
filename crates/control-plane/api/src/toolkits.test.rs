@@ -33,7 +33,7 @@ fn row(n: u8, state: &str) -> StoreToolkit {
 }
 
 fn list(revision: u64, rows: &[StoreToolkit]) -> Value {
-    json!({"revision": revision, "toolkits": rows, "hosts": ["cdn.example.net"]})
+    json!({"epoch": "e", "revision": revision, "toolkits": rows, "hosts": ["cdn.example.net"]})
 }
 
 fn reads(scripted: &Scripted) -> usize {

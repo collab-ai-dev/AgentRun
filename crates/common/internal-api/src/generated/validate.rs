@@ -129,6 +129,7 @@ pub fn validate(name: &str, value: &Value) -> Option<Result<(), Violation>> {
         "ExecutionId" => check_execution_id,
         "ExpiredOperationPage" => check_expired_operation_page,
         "ExpiryAction" => check_expiry_action,
+        "FeedEpoch" => check_feed_epoch,
         "GuestDiagnosticCpu" => check_guest_diagnostic_cpu,
         "GuestDiagnosticGuard" => check_guest_diagnostic_guard,
         "GuestDiagnosticMemory" => check_guest_diagnostic_memory,
@@ -660,6 +661,7 @@ pub const NAMES: &[&str] = &[
     "ExecutionId",
     "ExpiredOperationPage",
     "ExpiryAction",
+    "FeedEpoch",
     "GuestDiagnosticCpu",
     "GuestDiagnosticGuard",
     "GuestDiagnosticMemory",
@@ -1537,7 +1539,7 @@ pub fn patterns_compile() -> bool {
     [
         &RE_0, &RE_1, &RE_2, &RE_3, &RE_4, &RE_5, &RE_6, &RE_7, &RE_8, &RE_9, &RE_10, &RE_11,
         &RE_12, &RE_13, &RE_14, &RE_15, &RE_16, &RE_17, &RE_18, &RE_19, &RE_20, &RE_21, &RE_22,
-        &RE_23, &RE_24, &RE_25, &RE_26, &RE_27,
+        &RE_23, &RE_24, &RE_25, &RE_26, &RE_27, &RE_28,
     ]
     .iter()
     .all(|r| r.is_some())
@@ -5514,42 +5516,44 @@ static RE_4: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{3
 static RE_5: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"^(0|[1-9][0-9]{0,4})[.](0|[1-9][0-9]{0,4})[.](0|[1-9][0-9]{0,4})$").ok()
 });
-static RE_6: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^/").ok());
-static RE_7: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_-]{0,63}$").ok());
+static RE_6: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9a-f-]+$").ok());
+static RE_7: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^/").ok());
 static RE_8: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_-]{0,63}$").ok());
+static RE_9: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$").ok());
-static RE_9: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]{1,64}$").ok());
 static RE_10: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$").ok());
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]{1,64}$").ok());
 static RE_11: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$").ok());
+static RE_12: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$").ok());
-static RE_12: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9.-]*$").ok());
-static RE_13: LazyLock<Option<Regex>> =
+static RE_13: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9.-]*$").ok());
+static RE_14: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,31}$").ok());
-static RE_14: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[1-9][0-9]{0,18}$").ok());
-static RE_15: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[a-z0-9]{8}$").ok());
-static RE_16: LazyLock<Option<Regex>> = LazyLock::new(|| {
+static RE_15: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[1-9][0-9]{0,18}$").ok());
+static RE_16: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[a-z0-9]{8}$").ok());
+static RE_17: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"^(blobs/(sha256:[0-9a-f]{64}|uuid7:[0-9a-z]{8}-[0-9a-f]{12}7[0-9a-f]{19})|roots/sha256:[0-9a-f]{64})$").ok()
 });
-static RE_17: LazyLock<Option<Regex>> = LazyLock::new(|| {
+static RE_18: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"^(sha256:[0-9a-f]{64}|uuid7:[0-9a-z]{8}-[0-9a-f]{12}7[0-9a-f]{19})$").ok()
 });
-static RE_18: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[1-9][0-9]{0,19}$").ok());
-static RE_19: LazyLock<Option<Regex>> =
+static RE_19: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[1-9][0-9]{0,19}$").ok());
+static RE_20: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^ar1-[a-z0-9]{8}-[a-z0-9]{25}-[a-z0-9]{8}$").ok());
-static RE_20: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{16}$").ok());
-static RE_21: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]+$").ok());
-static RE_22: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,127}$").ok());
+static RE_21: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{16}$").ok());
+static RE_22: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]+$").ok());
 static RE_23: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^(0|[1-9][0-9]{0,19})$").ok());
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,127}$").ok());
 static RE_24: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^(0|[1-9][0-9]{0,19})$").ok());
+static RE_25: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$").ok());
-static RE_25: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9A-Za-z._+-]+$").ok());
-static RE_26: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,63}$").ok());
+static RE_26: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9A-Za-z._+-]+$").ok());
 static RE_27: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,63}$").ok());
+static RE_28: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,62}$").ok());
 
 #[inline]
@@ -6789,6 +6793,7 @@ fn check_artifact_query_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "tenant_id"), at, "missing field tenant_id")?;
     refuse(missing(v, "kind"), at, "missing field kind")?;
+    refuse(missing(v, "limit"), at, "missing field limit")?;
     for (k93, x94) in v.as_object().into_iter().flatten() {
         let at95 = &At::Key(at, k93);
         match k93.as_str() {
@@ -6803,6 +6808,15 @@ fn check_artifact_query_request(v: &Value, at: &At<'_>) -> R {
                     at95,
                     "does not match exactly one member of oneOf",
                 )?;
+            }
+            "after" => {
+                refuse(!(x94.is_string()), at95, "not string")?;
+                refuse(chars_above(x94, 128), at95, "longer than 128 characters")?;
+            }
+            "limit" => {
+                refuse(!(is_integer(x94)), at95, "not integer")?;
+                refuse(below(x94, 1), at95, "below 1")?;
+                refuse(above(x94, 1024), at95, "above 1024")?;
             }
             _ => {
                 return at95.fail("unknown field");
@@ -8594,6 +8608,14 @@ fn check_expiry_action(v: &Value, at: &At<'_>) -> R {
     Ok(())
 }
 
+fn check_feed_epoch(v: &Value, at: &At<'_>) -> R {
+    refuse(!(v.is_string()), at, "not string")?;
+    refuse(chars_below(v, 1), at, "shorter than 1 characters")?;
+    refuse(chars_above(v, 64), at, "longer than 64 characters")?;
+    refuse(!fits(&RE_6, v), at, "does not match ^[0-9a-f-]+$")?;
+    Ok(())
+}
+
 fn check_guest_diagnostic_cpu(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(
@@ -9286,6 +9308,9 @@ fn check_handoff_assign_request(v: &Value, at: &At<'_>) -> R {
             }
             "lease_until" => {
                 refuse(!(is_integer(x272)), at273, "not integer")?;
+            }
+            "source_closed" => {
+                refuse(!(x272.is_boolean()), at273, "not boolean")?;
             }
             _ => {
                 return at273.fail("unknown field");
@@ -10024,7 +10049,7 @@ fn check_http_readiness(v: &Value, at: &At<'_>) -> R {
                     at318,
                     "longer than 2048 characters",
                 )?;
-                refuse(!fits(&RE_6, x317), at318, "does not match ^/")?;
+                refuse(!fits(&RE_7, x317), at318, "does not match ^/")?;
             }
             _ => {
                 return at318.fail("unknown field");
@@ -10043,9 +10068,17 @@ fn check_instance_uid(v: &Value, at: &At<'_>) -> R {
 fn check_internal_artifact_list_response(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "artifacts"), at, "missing field artifacts")?;
+    refuse(missing(v, "next"), at, "missing field next")?;
     for (k319, x320) in v.as_object().into_iter().flatten() {
         let at321 = &At::Key(at, k319);
         match k319.as_str() {
+            "next" => {
+                refuse(
+                    !(x320.is_string() || x320.is_null()),
+                    at321,
+                    "not string or null",
+                )?;
+            }
             "artifacts" => {
                 refuse(!(x320.is_array()), at321, "not array")?;
                 for (i, x322) in x320.as_array().into_iter().flatten().enumerate() {
@@ -10873,6 +10906,9 @@ fn check_migration_failure_request(v: &Value, at: &At<'_>) -> R {
     for (k361, x362) in v.as_object().into_iter().flatten() {
         let at363 = &At::Key(at, k361);
         match k361.as_str() {
+            "caller" => {
+                check_node_instance_key(x362, at363)?;
+            }
             "reason" => {
                 check_migration_reason(x362, at363)?;
             }
@@ -11592,7 +11628,7 @@ fn check_network_policy_document(v: &Value, at: &At<'_>) -> R {
 fn check_network_policy_id(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(
-        !fits(&RE_7, v),
+        !fits(&RE_8, v),
         at,
         "does not match ^[a-z][a-z0-9_-]{0,63}$",
     )?;
@@ -11936,7 +11972,7 @@ fn check_network_policy_transport(v: &Value, at: &At<'_>) -> R {
 fn check_network_policy_version(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(
-        !fits(&RE_8, v),
+        !fits(&RE_9, v),
         at,
         "does not match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
     )?;
@@ -13116,7 +13152,7 @@ fn check_node_export(v: &Value, at: &At<'_>) -> R {
             "name" => {
                 refuse(!(x574.is_string()), at575, "not string")?;
                 refuse(
-                    !fits(&RE_9, x574),
+                    !fits(&RE_10, x574),
                     at575,
                     "does not match ^[A-Za-z0-9._-]{1,64}$",
                 )?;
@@ -13164,7 +13200,7 @@ fn check_node_export_request(v: &Value, at: &At<'_>) -> R {
             "name" => {
                 refuse(!(x577.is_string()), at578, "not string")?;
                 refuse(
-                    !fits(&RE_9, x577),
+                    !fits(&RE_10, x577),
                     at578,
                     "does not match ^[A-Za-z0-9._-]{1,64}$",
                 )?;
@@ -13271,7 +13307,7 @@ fn check_node_id(v: &Value, at: &At<'_>) -> R {
     refuse(chars_below(v, 1), at, "shorter than 1 characters")?;
     refuse(chars_above(v, 63), at, "longer than 63 characters")?;
     refuse(
-        !fits(&RE_10, v),
+        !fits(&RE_11, v),
         at,
         "does not match ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
     )?;
@@ -13736,7 +13772,7 @@ fn check_node_mount_declaration(v: &Value, at: &At<'_>) -> R {
                 refuse(!(x624.is_string()), at625, "not string")?;
                 refuse(chars_above(x624, 32), at625, "longer than 32 characters")?;
                 refuse(
-                    !fits(&RE_11, x624),
+                    !fits(&RE_12, x624),
                     at625,
                     "does not match ^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$",
                 )?;
@@ -13867,7 +13903,7 @@ fn check_node_mount_source(v: &Value, at: &At<'_>) -> R {
                 refuse(!(x630.is_string()), at631, "not string")?;
                 refuse(chars_above(x630, 64), at631, "longer than 64 characters")?;
                 refuse(
-                    !fits(&RE_12, x630),
+                    !fits(&RE_13, x630),
                     at631,
                     "does not match ^[a-z0-9][a-z0-9.-]*$",
                 )?;
@@ -13894,7 +13930,7 @@ fn check_node_mount_source(v: &Value, at: &At<'_>) -> R {
             "owner" => {
                 refuse(!(x630.is_string()), at631, "not string")?;
                 refuse(
-                    !fits(&RE_13, x630),
+                    !fits(&RE_14, x630),
                     at631,
                     "does not match ^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,31}$",
                 )?;
@@ -13915,7 +13951,7 @@ fn check_node_mount_source(v: &Value, at: &At<'_>) -> R {
             "secret_ref" => {
                 refuse(!(x630.is_string()), at631, "not string")?;
                 refuse(
-                    !fits(&RE_8, x630),
+                    !fits(&RE_9, x630),
                     at631,
                     "does not match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
                 )?;
@@ -15220,11 +15256,15 @@ fn check_node_registration_request(v: &Value, at: &At<'_>) -> R {
 
 fn check_node_registry_snapshot(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
+    refuse(missing(v, "epoch"), at, "missing field epoch")?;
     refuse(missing(v, "revision"), at, "missing field revision")?;
     refuse(missing(v, "nodes"), at, "missing field nodes")?;
     for (k736, x737) in v.as_object().into_iter().flatten() {
         let at738 = &At::Key(at, k736);
         match k736.as_str() {
+            "epoch" => {
+                check_feed_epoch(x737, at738)?;
+            }
             "revision" => {
                 refuse(!(is_integer(x737)), at738, "not integer")?;
                 refuse(below(x737, 0), at738, "below 0")?;
@@ -16431,7 +16471,7 @@ fn check_node_sandbox_record(v: &Value, at: &At<'_>) -> R {
 
 fn check_node_sequence(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
-    refuse(!fits(&RE_14, v), at, "does not match ^[1-9][0-9]{0,18}$")?;
+    refuse(!fits(&RE_15, v), at, "does not match ^[1-9][0-9]{0,18}$")?;
     Ok(())
 }
 
@@ -16454,7 +16494,7 @@ fn check_node_tag(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(chars_below(v, 8), at, "shorter than 8 characters")?;
     refuse(chars_above(v, 8), at, "longer than 8 characters")?;
-    refuse(!fits(&RE_15, v), at, "does not match ^[a-z0-9]{8}$")?;
+    refuse(!fits(&RE_16, v), at, "does not match ^[a-z0-9]{8}$")?;
     Ok(())
 }
 
@@ -17325,6 +17365,8 @@ fn check_node_warm_spec(v: &Value, at: &At<'_>) -> R {
 
 fn check_node_watch_batch(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
+    refuse(missing(v, "epoch"), at, "missing field epoch")?;
+    refuse(missing(v, "reset"), at, "missing field reset")?;
     refuse(
         missing(v, "requested_after"),
         at,
@@ -17335,10 +17377,20 @@ fn check_node_watch_batch(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field current_revision",
     )?;
+    refuse(missing(v, "more"), at, "missing field more")?;
     refuse(missing(v, "events"), at, "missing field events")?;
     for (k922, x923) in v.as_object().into_iter().flatten() {
         let at924 = &At::Key(at, k922);
         match k922.as_str() {
+            "epoch" => {
+                check_feed_epoch(x923, at924)?;
+            }
+            "reset" => {
+                refuse(!(x923.is_boolean()), at924, "not boolean")?;
+            }
+            "more" => {
+                refuse(!(x923.is_boolean()), at924, "not boolean")?;
+            }
             "requested_after" => {
                 refuse(!(is_integer(x923)), at924, "not integer")?;
                 refuse(below(x923, 0), at924, "below 0")?;
@@ -17806,6 +17858,9 @@ fn check_operation_failure_request(v: &Value, at: &At<'_>) -> R {
             "error" => {
                 check_internal_error(x973, at974)?;
             }
+            "caller" => {
+                check_node_instance_key(x973, at974)?;
+            }
             _ => {
                 return at974.fail("unknown field");
             }
@@ -17865,6 +17920,7 @@ fn check_operation_known(v: &Value, at: &At<'_>) -> R {
 fn check_operation_lease(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "operation_id"), at, "missing field operation_id")?;
+    refuse(missing(v, "granted"), at, "missing field granted")?;
     refuse(missing(v, "holder"), at, "missing field holder")?;
     refuse(missing(v, "fence"), at, "missing field fence")?;
     refuse(missing(v, "lease_until"), at, "missing field lease_until")?;
@@ -17873,6 +17929,9 @@ fn check_operation_lease(v: &Value, at: &At<'_>) -> R {
         match k978.as_str() {
             "operation_id" => {
                 check_operation_id(x979, at980)?;
+            }
+            "granted" => {
+                refuse(!(x979.is_boolean()), at980, "not boolean")?;
             }
             "holder" => {
                 refuse(!(x979.is_string()), at980, "not string")?;
@@ -18132,7 +18191,7 @@ fn check_origin_copies_request(v: &Value, at: &At<'_>) -> R {
 fn check_origin_id(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(
-        !fits(&RE_10, v),
+        !fits(&RE_11, v),
         at,
         "does not match ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
     )?;
@@ -18142,7 +18201,7 @@ fn check_origin_id(v: &Value, at: &At<'_>) -> R {
 fn check_origin_object_key(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(
-        !fits(&RE_16, v),
+        !fits(&RE_17, v),
         at,
         "does not match ^(blobs/(sha256:[0-9a-f]{64}|uuid7:[0-9a-z]{8}-[0-9a-f]{12}7[0-9a-f]{19})|roots/sha256:[0-9a-f]{64})$",
     )?;
@@ -18152,7 +18211,7 @@ fn check_origin_object_key(v: &Value, at: &At<'_>) -> R {
 fn check_origin_object_name(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(
-        !fits(&RE_17, v),
+        !fits(&RE_18, v),
         at,
         "does not match ^(sha256:[0-9a-f]{64}|uuid7:[0-9a-z]{8}-[0-9a-f]{12}7[0-9a-f]{19})$",
     )?;
@@ -18833,7 +18892,7 @@ fn check_range_provider_hint(v: &Value, at: &At<'_>) -> R {
             "generation" => {
                 refuse(!(x1065.is_string()), at1066, "not string")?;
                 refuse(
-                    !fits(&RE_18, x1065),
+                    !fits(&RE_19, x1065),
                     at1066,
                     "does not match ^[1-9][0-9]{0,19}$",
                 )?;
@@ -18841,7 +18900,7 @@ fn check_range_provider_hint(v: &Value, at: &At<'_>) -> R {
             "sequence" => {
                 refuse(!(x1065.is_string()), at1066, "not string")?;
                 refuse(
-                    !fits(&RE_18, x1065),
+                    !fits(&RE_19, x1065),
                     at1066,
                     "does not match ^[1-9][0-9]{0,19}$",
                 )?;
@@ -19027,6 +19086,7 @@ fn check_ready_artifact_descriptor(v: &Value, at: &At<'_>) -> R {
 fn check_reap_lease(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "cell_id"), at, "missing field cell_id")?;
+    refuse(missing(v, "granted"), at, "missing field granted")?;
     refuse(missing(v, "holder"), at, "missing field holder")?;
     refuse(missing(v, "fence"), at, "missing field fence")?;
     refuse(missing(v, "lease_until"), at, "missing field lease_until")?;
@@ -19040,6 +19100,9 @@ fn check_reap_lease(v: &Value, at: &At<'_>) -> R {
         match k1074.as_str() {
             "cell_id" => {
                 refuse(!(x1075.is_string()), at1076, "not string")?;
+            }
+            "granted" => {
+                refuse(!(x1075.is_boolean()), at1076, "not boolean")?;
             }
             "holder" => {
                 refuse(!(x1075.is_string()), at1076, "not string")?;
@@ -20179,7 +20242,7 @@ fn check_sandbox_host_usage(v: &Value, at: &At<'_>) -> R {
 fn check_sandbox_id(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(
-        !fits(&RE_19, v),
+        !fits(&RE_20, v),
         at,
         "does not match ^ar1-[a-z0-9]{8}-[a-z0-9]{25}-[a-z0-9]{8}$",
     )?;
@@ -20901,7 +20964,7 @@ fn check_sealed_toolkit_source(v: &Value, at: &At<'_>) -> R {
             "key_id" => {
                 refuse(!(x1235.is_string()), at1236, "not string")?;
                 refuse(
-                    !fits(&RE_20, x1235),
+                    !fits(&RE_21, x1235),
                     at1236,
                     "does not match ^[0-9a-f]{16}$",
                 )?;
@@ -20915,7 +20978,7 @@ fn check_sealed_toolkit_source(v: &Value, at: &At<'_>) -> R {
                     "longer than 131072 characters",
                 )?;
                 refuse(
-                    !fits(&RE_21, x1235),
+                    !fits(&RE_22, x1235),
                     at1236,
                     "does not match ^[A-Za-z0-9_-]+$",
                 )?;
@@ -21220,7 +21283,7 @@ fn check_store_template_record(v: &Value, at: &At<'_>) -> R {
             "name" => {
                 refuse(!(x1271.is_string()), at1272, "not string")?;
                 refuse(
-                    !fits(&RE_22, x1271),
+                    !fits(&RE_23, x1271),
                     at1272,
                     "does not match ^[a-z0-9][a-z0-9._-]{0,127}$",
                 )?;
@@ -21368,7 +21431,7 @@ fn check_store_template_registration(v: &Value, at: &At<'_>) -> R {
             "name" => {
                 refuse(!(x1284.is_string()), at1285, "not string")?;
                 refuse(
-                    !fits(&RE_22, x1284),
+                    !fits(&RE_23, x1284),
                     at1285,
                     "does not match ^[a-z0-9][a-z0-9._-]{0,127}$",
                 )?;
@@ -21614,12 +21677,16 @@ fn check_store_toolkit_body(v: &Value, at: &At<'_>) -> R {
 
 fn check_store_toolkit_catalog(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
+    refuse(missing(v, "epoch"), at, "missing field epoch")?;
     refuse(missing(v, "revision"), at, "missing field revision")?;
     refuse(missing(v, "toolkits"), at, "missing field toolkits")?;
     refuse(missing(v, "hosts"), at, "missing field hosts")?;
     for (k1307, x1308) in v.as_object().into_iter().flatten() {
         let at1309 = &At::Key(at, k1307);
         match k1307.as_str() {
+            "epoch" => {
+                check_feed_epoch(x1308, at1309)?;
+            }
             "revision" => {
                 refuse(!(is_integer(x1308)), at1309, "not integer")?;
                 refuse(below(x1308, 0), at1309, "below 0")?;
@@ -21802,12 +21869,20 @@ fn check_tcp_readiness(v: &Value, at: &At<'_>) -> R {
 
 fn check_template_catalog_changes(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
+    refuse(missing(v, "epoch"), at, "missing field epoch")?;
+    refuse(missing(v, "reset"), at, "missing field reset")?;
     refuse(missing(v, "generation"), at, "missing field generation")?;
     refuse(missing(v, "entries"), at, "missing field entries")?;
     refuse(missing(v, "complete"), at, "missing field complete")?;
     for (k1326, x1327) in v.as_object().into_iter().flatten() {
         let at1328 = &At::Key(at, k1326);
         match k1326.as_str() {
+            "epoch" => {
+                check_feed_epoch(x1327, at1328)?;
+            }
+            "reset" => {
+                refuse(!(x1327.is_boolean()), at1328, "not boolean")?;
+            }
             "generation" => {
                 refuse(!(is_integer(x1327)), at1328, "not integer")?;
                 refuse(below(x1327, 0), at1328, "below 0")?;
@@ -21876,12 +21951,16 @@ fn check_template_catalog_page_m1(v: &Value, at: &At<'_>) -> R {
 
 fn check_template_catalog_page(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
+    refuse(missing(v, "epoch"), at, "missing field epoch")?;
     refuse(missing(v, "generation"), at, "missing field generation")?;
     refuse(missing(v, "entries"), at, "missing field entries")?;
     refuse(missing(v, "next"), at, "missing field next")?;
     for (k1334, x1335) in v.as_object().into_iter().flatten() {
         let at1336 = &At::Key(at, k1334);
         match k1334.as_str() {
+            "epoch" => {
+                check_feed_epoch(x1335, at1336)?;
+            }
             "generation" => {
                 refuse(!(is_integer(x1335)), at1336, "not integer")?;
                 refuse(below(x1335, 0), at1336, "below 0")?;
@@ -22237,7 +22316,7 @@ fn check_template_mount_slot(v: &Value, at: &At<'_>) -> R {
                 refuse(!(x1366.is_string()), at1367, "not string")?;
                 refuse(chars_above(x1366, 32), at1367, "longer than 32 characters")?;
                 refuse(
-                    !fits(&RE_11, x1366),
+                    !fits(&RE_12, x1366),
                     at1367,
                     "does not match ^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$",
                 )?;
@@ -22255,7 +22334,7 @@ fn check_template_mount_slot(v: &Value, at: &At<'_>) -> R {
                 refuse(!(x1366.is_string()), at1367, "not string")?;
                 refuse(chars_above(x1366, 64), at1367, "longer than 64 characters")?;
                 refuse(
-                    !fits(&RE_12, x1366),
+                    !fits(&RE_13, x1366),
                     at1367,
                     "does not match ^[a-z0-9][a-z0-9.-]*$",
                 )?;
@@ -22336,7 +22415,7 @@ fn check_template_publish_plan(v: &Value, at: &At<'_>) -> R {
             "name" => {
                 refuse(!(x1372.is_string()), at1373, "not string")?;
                 refuse(
-                    !fits(&RE_22, x1372),
+                    !fits(&RE_23, x1372),
                     at1373,
                     "does not match ^[a-z0-9][a-z0-9._-]{0,127}$",
                 )?;
@@ -22821,7 +22900,7 @@ fn check_template_vm_shape(v: &Value, at: &At<'_>) -> R {
 fn check_tenancy(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(
-        !fits(&RE_23, v),
+        !fits(&RE_24, v),
         at,
         "does not match ^(0|[1-9][0-9]{0,19})$",
     )?;
@@ -22854,7 +22933,7 @@ fn check_tenant_id(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(chars_below(v, 8), at, "shorter than 8 characters")?;
     refuse(chars_above(v, 8), at, "longer than 8 characters")?;
-    refuse(!fits(&RE_15, v), at, "does not match ^[a-z0-9]{8}$")?;
+    refuse(!fits(&RE_16, v), at, "does not match ^[a-z0-9]{8}$")?;
     Ok(())
 }
 
@@ -22863,7 +22942,7 @@ fn check_tenant_name(v: &Value, at: &At<'_>) -> R {
     refuse(chars_below(v, 1), at, "shorter than 1 characters")?;
     refuse(chars_above(v, 63), at, "longer than 63 characters")?;
     refuse(
-        !fits(&RE_10, v),
+        !fits(&RE_11, v),
         at,
         "does not match ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
     )?;
@@ -23028,6 +23107,7 @@ fn check_tenant_policy(v: &Value, at: &At<'_>) -> R {
 
 fn check_tenant_policy_snapshot(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
+    refuse(missing(v, "epoch"), at, "missing field epoch")?;
     refuse(missing(v, "revision"), at, "missing field revision")?;
     refuse(
         missing(v, "template_generation"),
@@ -23048,6 +23128,9 @@ fn check_tenant_policy_snapshot(v: &Value, at: &At<'_>) -> R {
     for (k1427, x1428) in v.as_object().into_iter().flatten() {
         let at1429 = &At::Key(at, k1427);
         match k1427.as_str() {
+            "epoch" => {
+                check_feed_epoch(x1428, at1429)?;
+            }
             "revision" => {
                 refuse(!(is_integer(x1428)), at1429, "not integer")?;
                 refuse(below(x1428, 0), at1429, "below 0")?;
@@ -23223,7 +23306,7 @@ fn check_toolkit_host(v: &Value, at: &At<'_>) -> R {
     refuse(chars_below(v, 1), at, "shorter than 1 characters")?;
     refuse(chars_above(v, 253), at, "longer than 253 characters")?;
     refuse(
-        !fits(&RE_24, v),
+        !fits(&RE_25, v),
         at,
         "does not match ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$",
     )?;
@@ -23462,7 +23545,7 @@ fn check_tools_kernel(v: &Value, at: &At<'_>) -> R {
                 refuse(chars_below(x1469, 1), at1470, "shorter than 1 characters")?;
                 refuse(chars_above(x1469, 64), at1470, "longer than 64 characters")?;
                 refuse(
-                    !fits(&RE_25, x1469),
+                    !fits(&RE_26, x1469),
                     at1470,
                     "does not match ^[0-9A-Za-z._+-]+$",
                 )?;
@@ -23533,7 +23616,7 @@ fn check_tools_release(v: &Value, at: &At<'_>) -> R {
 fn check_tools_release_name(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(
-        !fits(&RE_26, v),
+        !fits(&RE_27, v),
         at,
         "does not match ^[a-z0-9][a-z0-9._-]{0,63}$",
     )?;
@@ -23806,7 +23889,7 @@ fn check_warm_key(v: &Value, at: &At<'_>) -> R {
 fn check_warm_profile_id(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(
-        !fits(&RE_27, v),
+        !fits(&RE_28, v),
         at,
         "does not match ^[a-z0-9][a-z0-9._-]{0,62}$",
     )?;

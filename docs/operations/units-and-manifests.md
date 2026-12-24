@@ -60,7 +60,7 @@ A node that needs more threads or descriptors than the host allows refuses to st
 |---|---|---|
 | API servers | `agentrun-api-server.service`, or the Deployment | 2 or more; stateless; a disruption budget |
 | Control store | `agentrun-store.service` over PostgreSQL, or the Deployment | 2 or more replicas over one database |
-| Store maintenance | A timer or a CronJob | Backups and the restore drill |
+| Store maintenance | `store-maintenance.yaml`, a CronJob; off Kubernetes, a timer that runs `backup --into` and then `drill --newest-in` | One run a night, never two at once |
 | Admin worker | `agentrun-admin.service`, or the Deployment | 2 (one holds the tenure) |
 | Collector | `agentrun-collector.service`, or the Deployment | 2 (one holds each origin's tenure) |
 | Public ingress | `agentrun-ingress.service` ([below](#the-ingresss-unit)), or the Deployment | 2 or more; a disruption budget |

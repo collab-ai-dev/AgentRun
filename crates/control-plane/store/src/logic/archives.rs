@@ -6,10 +6,11 @@
 use agentrun_identity::{ArtifactId, OperationId, SandboxId};
 use agentrun_internal_api::models::{
     ArchiveAbandonOutcome, ArchiveCommitOutcome, ArchiveCommitRequest, HandoffAttempt,
-    InternalOperationView, NodeInstanceKey, OperationKind, OperationStatus, RecoveryBinding,
+    HandoffOutcome, InternalOperationView, MigrationFailureRequest, MigrationReason,
+    NetworkPolicyDocument, NodeInstanceKey, OperationKind, OperationStatus, RecoveryBinding,
     ReplicaCommitOutcome, ReplicaReleaseOutcome, SandboxAnchor, SandboxProgress,
-    StoreArchiveAbandon, StoreArchiveCommit, StoreHandoffCommit, StoreReplicaCommit,
-    StoreReplicaRelease,
+    SandboxRestoreSpec, StoreArchiveAbandon, StoreArchiveCommit, StoreHandoffCommit,
+    StoreReplicaCommit, StoreReplicaRelease,
 };
 
 use super::{
@@ -17,7 +18,7 @@ use super::{
 };
 use crate::anchor::{self, Command, Decision, Refused};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{Refusal, Result, refuse, tell};
 use crate::schema::Table;
 
 /// The clock allowance past an attempt's deadline before its row may go.
@@ -120,7 +121,7 @@ fn check_repeat(
     commit_not_after: i64,
 ) -> Result<()> {
     if attempt.node_id != node_id {
-        return refuse(
+        return tell(
             Refusal::Forbidden,
             "the attempt was settled for another node",
         );
@@ -197,7 +198,30 @@ fn replay_by_key(
                 && b.tenancy == tenancy.to_string()
                 && b.operation_id == commit.artifact.pause_operation_id
         });
+        if bound
+            && existing.record.manifest_digest.as_deref()
+                != Some(commit.artifact.manifest_digest.as_str())
+        {
+            return refuse(
+                Refusal::LifecycleConflict,
+                format!("artifact {artifact_id} was committed with another manifest"),
+            );
+        }
         if bound {
+            // Another attempt committed it: this one is settled the same, and so is what it ends.
+            settle_attempt(
+                tx,
+                &commit.archive_attempt_id,
+                &commit.sandbox_id,
+                artifact_id,
+                tenancy,
+                commit.commit_not_after,
+                caller_node,
+                COMMITTED,
+            )?;
+            if let Some(op) = &commit.operation_id {
+                operations::complete_archive(tx, op)?;
+            }
             return Ok(Replayed::Answer(ArchiveCommitOutcome::Committed));
         }
         return refuse(
@@ -233,11 +257,34 @@ fn check_commit(commit: &ArchiveCommitRequest, tenant: &str) -> Result<i64> {
     Ok(t)
 }
 
-fn store_policy(tx: &mut dyn Tx, tenant: &str, commit: &ArchiveCommitRequest) -> Result<()> {
-    if let Some(document) = &commit.network_policy_content {
-        network::retain_content(tx, tenant, document)?;
+/// Keeps the inline network policy a checkpoint's run is bound to: a resume elsewhere binds it by
+/// its digest alone. A commit whose policy nobody holds is refused, and the sandbox stays where it
+/// is, since what was committed could not run again.
+fn hold_policy(
+    tx: &mut dyn Tx,
+    tenant: &str,
+    spec: &SandboxRestoreSpec,
+    document: Option<&NetworkPolicyDocument>,
+) -> Result<()> {
+    let named = spec.effective_network.policy.inline_digest.as_deref();
+    match (named, document) {
+        (None, None) => Ok(()),
+        (Some(named), None) if network::holds(tx, tenant, named)? => Ok(()),
+        (Some(named), None) => refuse(
+            Refusal::InvalidRequest,
+            format!("policy_content_missing: nobody holds the inline network policy {named}"),
+        ),
+        (named, Some(document)) => {
+            let held = network::retain_content(tx, tenant, document)?;
+            if named == Some(held.as_str()) {
+                return Ok(());
+            }
+            refuse(
+                Refusal::InvalidRequest,
+                format!("the network policy sent is {held}, not the one the sandbox runs under"),
+            )
+        }
     }
-    Ok(())
 }
 
 fn archive_command(
@@ -263,6 +310,55 @@ fn archive_refusal(refused: Refused) -> ArchiveCommitOutcome {
     }
 }
 
+/// Answers a commit that is refused for good, and ends the operation it was to complete: its node
+/// gives the attempt up, and nobody else would tell who asked for it.
+fn refused_for_good(
+    tx: &mut dyn Tx,
+    commit: &ArchiveCommitRequest,
+    outcome: ArchiveCommitOutcome,
+) -> Result<ArchiveCommitOutcome> {
+    let why = match outcome {
+        ArchiveCommitOutcome::Expired => "the archive was committed too late",
+        ArchiveCommitOutcome::Deleted => "the sandbox was deleted before its archive's commit",
+        _ => "the sandbox had moved on before its archive's commit",
+    };
+    if let Some(op) = &commit.operation_id {
+        operations::supersede(tx, op, why)?;
+    }
+    Ok(outcome)
+}
+
+/// Answers a handoff that is refused for good, and ends its migration where the anchor says how: an
+/// evacuation counts the move as in flight until then.
+fn moved_for_good(
+    tx: &mut dyn Tx,
+    migration: &agentrun_identity::Uuid,
+    anchor: Option<&SandboxAnchor>,
+    outcome: ArchiveCommitOutcome,
+) -> Result<ArchiveCommitOutcome> {
+    let (reason, at, message) = match (outcome, anchor) {
+        (ArchiveCommitOutcome::Deleted, _) => (
+            MigrationReason::SandboxEnded,
+            HandoffOutcome::Ended,
+            "the sandbox was deleted before it moved",
+        ),
+        (ArchiveCommitOutcome::Superseded, Some(SandboxAnchor::ArchivedAnchor(_))) => (
+            MigrationReason::Aborted,
+            HandoffOutcome::Archived,
+            "the sandbox was archived before it moved",
+        ),
+        _ => return Ok(outcome),
+    };
+    let failure = MigrationFailureRequest {
+        caller: None,
+        reason,
+        outcome: Some(at),
+        message: message.to_owned(),
+    };
+    operations::fail_migration(tx, migration, &failure)?;
+    Ok(outcome)
+}
+
 /// Applies one node's archive commit: the artifact ready with its recovery binding and its
 /// objects, the anchor `Archived`, and the operation completed, in one transaction.
 pub fn commit(tx: &mut dyn Tx, request: &StoreArchiveCommit) -> Result<ArchiveCommitOutcome> {
@@ -270,7 +366,12 @@ pub fn commit(tx: &mut dyn Tx, request: &StoreArchiveCommit) -> Result<ArchiveCo
     let caller = &request.caller;
     let (tenant, _) = sandbox_parts(&commit.sandbox_id)?;
     let t = check_commit(commit, &tenant)?;
-    let names = artifacts::ask_names(tx, &commit.artifact.manifest, &tenant)?;
+    let names = artifacts::ask_names(
+        tx,
+        &commit.artifact.manifest,
+        commit.artifact.copies.as_deref(),
+        &tenant,
+    )?;
     // The anchor; then the operation it ends; then the artifact it binds.
     let current = anchors::load(tx, &commit.sandbox_id, Lock::Update)?;
     if let Some(op) = &commit.operation_id
@@ -285,7 +386,7 @@ pub fn commit(tx: &mut dyn Tx, request: &StoreArchiveCommit) -> Result<ArchiveCo
     }
     let now = tx.now_ms()?;
     if commit.commit_not_after < now {
-        return Ok(ArchiveCommitOutcome::Expired);
+        return refused_for_good(tx, commit, ArchiveCommitOutcome::Expired);
     }
     if commit.commit_not_after > now + COMMIT_HORIZON_MS {
         return refuse(
@@ -302,12 +403,12 @@ pub fn commit(tx: &mut dyn Tx, request: &StoreArchiveCommit) -> Result<ArchiveCo
         anchors::Caller { node: Some(caller) },
     )? {
         Ok(d) => d,
-        Err(refused) => return Ok(archive_refusal(refused)),
+        Err(refused) => return refused_for_good(tx, commit, archive_refusal(refused)),
     };
     artifacts::commit_checkpoint(
         tx,
         &commit.artifact,
-        &names,
+        names,
         &tenant,
         binding_of(&commit.sandbox_id, t, commit.artifact.pause_operation_id),
         caller,
@@ -327,7 +428,8 @@ pub fn commit(tx: &mut dyn Tx, request: &StoreArchiveCommit) -> Result<ArchiveCo
     if let Some(op) = &commit.operation_id {
         operations::complete_archive(tx, op)?;
     }
-    store_policy(tx, &tenant, commit)?;
+    let document = commit.network_policy_content.as_ref();
+    hold_policy(tx, &tenant, &commit.restore_spec, document)?;
     collect(tx)?;
     Ok(ArchiveCommitOutcome::Committed)
 }
@@ -354,6 +456,12 @@ pub fn abandon(tx: &mut dyn Tx, request: &StoreArchiveAbandon) -> Result<Archive
         } else {
             ArchiveAbandonOutcome::Abandoned
         });
+    }
+    if a.commit_not_after > tx.now_ms()? + COMMIT_HORIZON_MS {
+        return refuse(
+            Refusal::InvalidRequest,
+            "commit_not_after lies more than a day and the clock allowance ahead",
+        );
     }
     let outcome = match artifacts::load(tx, &a.artifact_id, Lock::Update, false)? {
         Some(existing) => {
@@ -425,7 +533,12 @@ pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<ArchiveC
     let caller = &request.caller;
     let (tenant, _) = sandbox_parts(&commit.sandbox_id)?;
     let t = check_commit(commit, &tenant)?;
-    let names = artifacts::ask_names(tx, &commit.artifact.manifest, &tenant)?;
+    let names = artifacts::ask_names(
+        tx,
+        &commit.artifact.manifest,
+        commit.artifact.copies.as_deref(),
+        &tenant,
+    )?;
     let current = anchors::load(tx, &commit.sandbox_id, Lock::Update)?;
     let migration = operations::observed(
         tx,
@@ -465,7 +578,14 @@ pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<ArchiveC
         anchors::Caller { node: Some(caller) },
     )? {
         Ok(d) => d,
-        Err(refused) => return Ok(archive_refusal(refused)),
+        Err(refused) => {
+            return moved_for_good(
+                tx,
+                &plan.migration_id,
+                current.as_ref(),
+                archive_refusal(refused),
+            );
+        }
     };
     let archived = match &decided.decision {
         Decision::Write(Some(a)) => a.clone(),
@@ -488,7 +608,7 @@ pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<ArchiveC
     artifacts::commit_checkpoint(
         tx,
         &commit.artifact,
-        &names,
+        names,
         &tenant,
         binding_of(&commit.sandbox_id, t, commit.artifact.pause_operation_id),
         caller,
@@ -541,7 +661,8 @@ pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<ArchiveC
         }
         operations::save_change(tx, &mut stored)?;
     }
-    store_policy(tx, &tenant, commit)?;
+    let document = commit.network_policy_content.as_ref();
+    hold_policy(tx, &tenant, &commit.restore_spec, document)?;
     collect(tx)?;
     Ok(ArchiveCommitOutcome::Committed)
 }
@@ -577,7 +698,12 @@ pub fn replica_commit(
             "the replica's artifact is not the round's recovery checkpoint",
         );
     }
-    let names = artifacts::ask_names(tx, &commit.artifact.manifest, &tenant)?;
+    let names = artifacts::ask_names(
+        tx,
+        &commit.artifact.manifest,
+        commit.artifact.copies.as_deref(),
+        &tenant,
+    )?;
     let current = anchors::load(tx, &commit.sandbox_id, Lock::Update)?;
     if let Some(existing) = artifacts::load(tx, &commit.artifact.artifact_id, Lock::Update, false)?
     {
@@ -623,16 +749,15 @@ pub fn replica_commit(
     artifacts::commit_checkpoint(
         tx,
         &commit.artifact,
-        &names,
+        names,
         &tenant,
         binding_of(&commit.sandbox_id, t, round_uuid),
         caller,
         None,
     )?;
     anchors::commit(tx, &commit.sandbox_id, current, decided, &command)?;
-    if let Some(document) = &commit.network_policy_content {
-        network::retain_content(tx, &tenant, document)?;
-    }
+    let document = commit.network_policy_content.as_ref();
+    hold_policy(tx, &tenant, &commit.restore_spec, document)?;
     Ok(ReplicaCommitOutcome::Committed)
 }
 

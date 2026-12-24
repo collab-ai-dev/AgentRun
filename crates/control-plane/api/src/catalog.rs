@@ -18,6 +18,7 @@ use std::time::Duration;
 use agentrun_domain::RegisteredPin;
 use agentrun_error::PublicCode;
 use agentrun_identity::{TemplateName, TenantId};
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     InternalArtifactRecord, InternalErrorCode, StoreTemplateRecord,
 };
@@ -110,20 +111,23 @@ struct TemplateRead {
 /// Kept template reads. All of them belong to one generation.
 #[derive(Debug, Default)]
 struct KeptTemplates {
-    generation: u64,
+    generation: FeedMark,
     reads: Halves<TemplateRead, StoreTemplateRecord>,
 }
 
 impl KeptTemplates {
     /// The reads kept under `generation`; a newer one than the kept reads' ends them all.
-    fn at(&mut self, generation: u64) -> Option<&mut Halves<TemplateRead, StoreTemplateRecord>> {
-        if generation > self.generation {
+    fn at(
+        &mut self,
+        generation: &FeedMark,
+    ) -> Option<&mut Halves<TemplateRead, StoreTemplateRecord>> {
+        if !self.generation.passed(generation) {
             *self = KeptTemplates {
-                generation,
+                generation: generation.clone(),
                 reads: Halves::default(),
             };
         }
-        (generation == self.generation).then_some(&mut self.reads)
+        (*generation == self.generation).then_some(&mut self.reads)
     }
 }
 
@@ -140,7 +144,7 @@ pub struct Catalog {
     clock: Arc<dyn Clock>,
     names: Arc<TemplateCatalog>,
     templates: Mutex<KeptTemplates>,
-    template_flights: FlightGroup<(TemplateRead, u64), Shared<StoreTemplateRecord>>,
+    template_flights: FlightGroup<(TemplateRead, FeedMark), Shared<StoreTemplateRecord>>,
     /// The kept snapshots, and how often one was forgotten.
     snapshots: Mutex<(u64, Halves<SnapshotRead, InternalArtifactRecord>)>,
     snapshot_flights: FlightGroup<(SnapshotRead, u64), Shared<InternalArtifactRecord>>,
@@ -230,7 +234,7 @@ impl Catalog {
         let kept = self
             .templates
             .lock()
-            .at(asked)
+            .at(&asked)
             .and_then(|reads| reads.get(&read));
         if let Some((at, record)) = kept
             && (!matches!(wanted, Wanted::Version(_)) || now.saturating_sub(at) < nanos(PINNED_MAX))
@@ -240,11 +244,11 @@ impl Catalog {
         }
         reads.with(TemplateReadSource::Store).inc();
         self.template_flights
-            .run((read.clone(), asked), async || {
+            .run((read.clone(), asked.clone()), async || {
                 let record = Arc::new(self.read_version(&read).await.map_err(Arc::new)?);
                 // A generation that rose meanwhile ends the answer: it serves who asked.
                 if self.names.known() == asked
-                    && let Some(reads) = self.templates.lock().at(asked)
+                    && let Some(reads) = self.templates.lock().at(&asked)
                 {
                     // Who asks for a name pins the version it stands for next.
                     if let Ok(version) = u32::try_from(record.version) {

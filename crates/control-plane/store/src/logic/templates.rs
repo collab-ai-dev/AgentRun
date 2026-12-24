@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     ArtifactKind, ArtifactState, DistributionLevel, InternalArtifactRecord, NodeClass,
     RegisteredStartupRef, RegisteredTemplateRef, StoreDistributedTemplates,
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{artifacts, copies, from_json, to_json, tools};
-use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
+use crate::backend::{Cond, Horizon, Lock, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, UnprovenSnafu, refuse, tell};
 use crate::schema::Table;
 
@@ -493,8 +494,46 @@ fn check_held(
     UnprovenSnafu { objects }.fail()
 }
 
+/// The version an earlier try of `request` made, if it made one: the artifact is the same, and so
+/// is what it registers. The tools it was pinned to stand, whichever release is active by now.
+fn registered(
+    tx: &mut dyn Tx,
+    name: &Name,
+    request: &StoreTemplateRegistration,
+    grants: &[String],
+) -> Result<Option<StoreTemplateRecord>> {
+    let made =
+        versions_of(tx, vec![Value::text(&request.artifact_id)])?.remove(&request.artifact_id);
+    let Some(version) = made else {
+        return Ok(None);
+    };
+    let of = &version.body.record;
+    let same = of.owner == name.owner
+        && of.name == name.name
+        && of.manifest_digest == request.manifest_digest
+        && of.backend == request.backend
+        && of.origin == request.origin
+        && of.start == request.start
+        && of.mount_slots == request.mount_slots
+        && of.runtime == request.runtime
+        && version.body.grants == grants;
+    if !same {
+        return refuse(
+            Refusal::LifecycleConflict,
+            format!(
+                "artifact {} is registered as another version",
+                request.artifact_id
+            ),
+        );
+    }
+    let mut record = record_of(tx, name, &version)?;
+    record.created = false;
+    Ok(Some(record))
+}
+
 /// Registers a template's next version, or answers the version that already holds the same
-/// content (manifest, backend, origin, start, slots, audience and tools pin).
+/// content (manifest, backend, origin, start, slots, audience and tools pin), wherever its copies
+/// are. One that brings a startup checkpoint makes a version that holds it.
 pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<Registered> {
     let owner = &request.owner;
     let name = &request.name;
@@ -543,6 +582,14 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
     };
     // The template name, then the tools release (shared).
     let held = Name::load(tx, owner, name, Lock::Update)?;
+    if let Some(held) = &held
+        && let Some(record) = registered(tx, held, request, &grants)?
+    {
+        return Ok(Registered {
+            record,
+            created: false,
+        });
+    }
     if tx
         .get(Table::Tenants, &[Value::text(owner)], Lock::Share)?
         .is_none()
@@ -566,7 +613,6 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         "manifest_digest": request.manifest_digest,
         "backend": request.backend,
         "origin": request.origin,
-        "durable_location": request.durable_location,
         "start": request.start,
         "mount_slots": request.mount_slots,
         "grants": grants,
@@ -575,15 +621,18 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         "runtime": request.runtime,
     });
     let key = content_key(&identity.to_string());
-    let same = tx.select(
-        &Select::from(Table::Templates)
-            .when(Cond::Eq("owner", Value::text(owner)))
-            .when(Cond::Eq("name", Value::text(name)))
-            .when(Cond::Eq("content_key", Value::text(&key)))
-            .when(Cond::IsNull("deleted_at"))
-            .limit(1),
-    )?;
-    if let (Some(row), Some(held)) = (same.first(), &held) {
+    let same = Select::from(Table::Templates)
+        .when(Cond::Eq("content_key", Value::text(&key)))
+        .when(Cond::Eq("owner", Value::text(owner)))
+        .when(Cond::Eq("name", Value::text(name)))
+        .when(Cond::IsNull("deleted_at"))
+        .limit(1);
+    // A registration with a startup checkpoint is of a version that has none yet.
+    let same = match &request.startup {
+        Some(_) => None,
+        None => tx.select(&same)?.pop(),
+    };
+    if let (Some(row), Some(held)) = (&same, &held) {
         let mut record = record_of(tx, held, &Version::of(row)?)?;
         record.created = false;
         return Ok(Registered {
@@ -769,6 +818,12 @@ fn put_startup(
             "a startup checkpoint is a snapshot of the template's owner",
         );
     }
+    if artifact.record.recovery.is_some() {
+        return refuse(
+            Refusal::InvalidRequest,
+            "a sandbox's own checkpoint is its tenant's alone, and starts no other",
+        );
+    }
     if artifact.state != "ready" {
         return tell(
             Refusal::LifecycleConflict,
@@ -829,7 +884,7 @@ fn put_startup(
     if let Some(old) = existing.filter(|old| *old != startup.artifact_id) {
         let holder = startup_holder(&name.owner, &name.name, version.version, &class);
         artifacts::drop_ref(tx, &old, &holder)?;
-        artifacts::release_if_unreferenced(tx, &old)?;
+        artifacts::release_replaced(tx, &old)?;
     }
     Ok(())
 }
@@ -1121,13 +1176,19 @@ fn entries(tx: &mut dyn Tx, names: &[Name]) -> Result<Vec<TemplateCatalogEntry>>
 /// One page of the template catalog, under the generation at the read.
 pub fn catalog(tx: &mut dyn Tx, after: Option<&str>, limit: i64) -> Result<TemplateCatalogPage> {
     let horizon = tx.horizon()?;
-    let generation = generation(tx, horizon)?;
+    let generation = generation(tx, horizon.stamp)?;
     let limit = limit.min(CATALOG_PAGE);
     let mut select = Select::from(Table::TemplateNames)
         .asc("owner")
         .asc("name")
         .limit(limit + 1);
-    if let Some((owner, name)) = after.and_then(|a| a.split_once('/')) {
+    if let Some(after) = after {
+        let Some((owner, name)) = after.split_once('/') else {
+            return refuse(
+                Refusal::InvalidRequest,
+                "a catalog page starts after an owner and a name",
+            );
+        };
         select = select.when(Cond::After(
             &["owner", "name"],
             vec![Value::text(owner), Value::text(name)],
@@ -1135,6 +1196,7 @@ pub fn catalog(tx: &mut dyn Tx, after: Option<&str>, limit: i64) -> Result<Templ
     }
     let (names, more) = names(tx, &select, limit)?;
     Ok(TemplateCatalogPage {
+        epoch: horizon.epoch,
         generation: u64::try_from(generation).unwrap_or(0),
         entries: entries(tx, &names)?,
         next: names
@@ -1144,10 +1206,23 @@ pub fn catalog(tx: &mut dyn Tx, after: Option<&str>, limit: i64) -> Result<Templ
     })
 }
 
-/// The entries of the names written after `since`, at or below the horizon.
-pub fn changes(tx: &mut dyn Tx, since: i64) -> Result<TemplateCatalogChanges> {
-    let horizon = tx.horizon()?;
+/// The entries of the names written after `since`, at or below the horizon. A generation of
+/// another history is answered with a reset and no entry.
+pub fn changes(tx: &mut dyn Tx, since: &FeedMark) -> Result<TemplateCatalogChanges> {
+    let Horizon {
+        epoch,
+        stamp: horizon,
+    } = tx.horizon()?;
     let generation = generation(tx, horizon)?;
+    let Some(since) = super::followed(since, &epoch, horizon) else {
+        return Ok(TemplateCatalogChanges {
+            epoch,
+            reset: true,
+            generation: u64::try_from(generation).unwrap_or(0),
+            entries: Vec::new(),
+            complete: false,
+        });
+    };
     let select = Select::from(Table::TemplateNames)
         .when(Cond::Gt("stamp", Value::Int(since)))
         .when(Cond::Le("stamp", Value::Int(horizon)))
@@ -1155,13 +1230,17 @@ pub fn changes(tx: &mut dyn Tx, since: i64) -> Result<TemplateCatalogChanges> {
         .limit(CHANGES_MAX + 1);
     let (names, more) = names(tx, &select, CHANGES_MAX)?;
     Ok(TemplateCatalogChanges {
+        epoch,
+        reset: false,
         generation: u64::try_from(generation).unwrap_or(0),
         entries: entries(tx, &names)?,
         complete: !more,
     })
 }
 
-/// Every template nodes are asked to hold, at its name's level.
+/// Every template nodes are asked to hold, at its name's level: the latest version of each name,
+/// and beside it the version that a start from the bare name restores while the latest has no
+/// checkpoint yet. Where not all fit, every name has its latest.
 pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
     let select = Select::from(Table::TemplateNames)
         .when(Cond::NotNull("distribution_level"))
@@ -1169,33 +1248,39 @@ pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
         .asc("name")
         .limit(DISTRIBUTED_MAX);
     let (names, _) = names(tx, &select, DISTRIBUTED_MAX)?;
-    let versions = resolved(tx, &names, &[WarmTemplateKind::Latest])?;
+    let kinds = [WarmTemplateKind::Latest, WarmTemplateKind::ReadySnapshot];
+    let versions = resolved(tx, &names, &kinds)?;
+    let mut wanted = latest_of(&names, &versions)?;
+    for name in &names {
+        if name.resolved(WarmTemplateKind::ReadySnapshot)?
+            != name.resolved(WarmTemplateKind::Latest)?
+        {
+            let ready = version_in(&versions, name, WarmTemplateKind::ReadySnapshot)?;
+            wanted.extend(ready.map(|v| (name, v)));
+        }
+    }
+    let most = usize::try_from(DISTRIBUTED_MAX).unwrap_or(usize::MAX);
+    if wanted.len() > most {
+        tracing::warn!(
+            left_out = wanted.len() - most,
+            "nodes are not told of every version that starts restore"
+        );
+        wanted.truncate(most);
+    }
     let mut out = Vec::new();
-    for record in records(tx, &latest_of(&names, &versions)?)? {
+    for record in records(tx, &wanted)? {
         let Some(level) = record.distribution else {
             continue;
         };
+        let ready = record.startup_artifacts.iter();
+        let ready = ready.filter(|a| a.state == ArtifactState::Ready);
         let mut startups = Vec::new();
-        for a in &record.startup_artifacts {
-            if a.state != ArtifactState::Ready {
-                continue;
+        for artifact in ready {
+            let startup = startup_ref(artifact);
+            if startup.is_none() {
+                tracing::error!(artifact = %artifact.artifact_id, "a startup checkpoint lacks what a restore needs; no node is told of it");
             }
-            startups.push(RegisteredStartupRef {
-                artifact_id: a.artifact_id.clone(),
-                manifest_digest: a.manifest_digest.clone().unwrap_or_default(),
-                compatibility_fingerprint: a.compatibility_fingerprint.clone().unwrap_or_default(),
-                cpu_template: a.cpu_template.clone().unwrap_or_default(),
-                restore_format: a.restore_format.clone().unwrap_or_default(),
-                agent_wire: a.agent_wire.clone().unwrap_or_default(),
-                boot_fingerprint: a.boot_fingerprint.clone().unwrap_or_default(),
-                vcpus: a.vcpus.unwrap_or(1),
-                mem_mib: a.mem_mib.unwrap_or(1),
-                disk_mib: a.disk_mib.unwrap_or(1),
-                ready_revision: a.ready_revision.unwrap_or(1),
-                object_url: a.durable_locations.first().cloned().unwrap_or_default(),
-                memory_chain: a.memory_chain.clone(),
-                rootfs_chain: a.rootfs_chain.clone(),
-            });
+            startups.extend(startup);
         }
         out.push(RegisteredTemplateRef {
             runtime: record.runtime.clone(),
@@ -1216,6 +1301,27 @@ pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
         });
     }
     Ok(StoreDistributedTemplates { templates: out })
+}
+
+/// What a node reads a startup checkpoint by, or none where the record does not say all of it: a
+/// value nobody stated would be believed.
+fn startup_ref(a: &InternalArtifactRecord) -> Option<RegisteredStartupRef> {
+    Some(RegisteredStartupRef {
+        artifact_id: a.artifact_id.clone(),
+        manifest_digest: a.manifest_digest.clone()?,
+        compatibility_fingerprint: a.compatibility_fingerprint.clone()?,
+        cpu_template: a.cpu_template.clone()?,
+        restore_format: a.restore_format.clone()?,
+        agent_wire: a.agent_wire.clone()?,
+        boot_fingerprint: a.boot_fingerprint.clone()?,
+        vcpus: a.vcpus?,
+        mem_mib: a.mem_mib?,
+        disk_mib: a.disk_mib?,
+        ready_revision: a.ready_revision?,
+        object_url: a.durable_locations.first()?.clone(),
+        memory_chain: a.memory_chain.clone(),
+        rootfs_chain: a.rootfs_chain.clone(),
+    })
 }
 
 /// Asks nodes to hold a name's latest version at a level, or stops asking. A settled form is

@@ -306,7 +306,7 @@ impl ApiService {
                 internal::HandoffOutcome::PausedOnSource
             };
             let failed = self
-                .fail_migration(operation, reason, Some(outcome), &message)
+                .fail_migration(operation, reason, Some(outcome), &message, None)
                 .await?;
             return Ok(view_of(&failed));
         };
@@ -418,6 +418,7 @@ impl ApiService {
                 internal::MigrationReason::NoTarget,
                 Some(outcome_here),
                 &format!("the target did not hold room: {error}"),
+                None,
             )
             .await?;
             return Ok(());
@@ -501,7 +502,7 @@ impl ApiService {
         };
         let message = refused.to_string();
         tracing::warn!(sandbox = %p.sandbox, source = %p.source.node_id, ?reason, %message, "a migration's source refused its handoff");
-        self.fail_migration(p.operation, reason, Some(outcome_here), &message)
+        self.fail_migration(p.operation, reason, Some(outcome_here), &message, None)
             .await?;
         Ok(())
     }
@@ -591,15 +592,18 @@ impl ApiService {
     }
 
     /// Ends a migration that did not move its sandbox, and gives back the room its target
-    /// holds; an ended one stays as it ended.
+    /// holds; an ended one stays as it ended. `node` is the one that says so, which the store asks
+    /// to be a side of the migration.
     pub async fn fail_migration(
         self: &Arc<Self>,
         operation: OperationId,
         reason: internal::MigrationReason,
         outcome: Option<internal::HandoffOutcome>,
         message: &str,
+        node: Option<internal::NodeInstanceKey>,
     ) -> Result<internal::InternalOperationView> {
         let body = internal::MigrationFailureRequest {
+            caller: node,
             reason,
             outcome,
             message: message.to_owned(),
@@ -682,6 +686,7 @@ impl ApiService {
                 internal::MigrationReason::Aborted,
                 None,
                 "the migrator aborted the migration",
+                None,
             )
             .await?;
         Ok(view_of(&view))
@@ -1024,6 +1029,7 @@ impl ApiService {
                     target: key_of(&next),
                     operation_id: operation.uuid(),
                     lease_until,
+                    source_closed: None,
                 };
                 self.store()
                     .call::<internal::AnchorWrite>(

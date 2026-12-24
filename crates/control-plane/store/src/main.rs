@@ -13,7 +13,7 @@ use std::sync::Arc;
 use agentrun_cp_store::backend::SystemClock;
 use agentrun_cp_store::config::{self, BackendSettings, DatabaseFlags, MetricsFlags};
 use agentrun_cp_store::http::{self, AppState, RoleTokens, Tokens};
-use agentrun_cp_store::logic::Limits;
+use agentrun_cp_store::logic::{Limits, Pushed};
 use agentrun_cp_store::metrics::METRICS;
 use agentrun_cp_store::serve::ListenFlags;
 use agentrun_cp_store::{CallBounds, Store};
@@ -44,6 +44,15 @@ struct Flags {
     /// publications, startup and toolkit builds).
     #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(i64).range(1..=1024))]
     max_open_operations: i64,
+    /// The toolkits of one tenant that every node holds.
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=1024))]
+    max_pushed_toolkits_per_tenant: u32,
+    /// The toolkits of the cell that every node holds.
+    #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=1024))]
+    max_pushed_toolkits: u32,
+    /// The size of the toolkits that every node holds, in MiB.
+    #[arg(long, default_value_t = 16_384, value_parser = clap::value_parser!(u64).range(1..=1 << 30))]
+    max_pushed_toolkits_mib: u64,
     /// The API server role's token file: one token to a line, the oldest first.
     #[arg(long, required_unless_present = "install_secrets")]
     api_server_token_file: Option<PathBuf>,
@@ -222,6 +231,11 @@ async fn serve(flags: Flags) -> Result<(), String> {
     };
     let limits = Limits {
         max_open_operations: flags.max_open_operations,
+        pushed: Pushed {
+            per_tenant: flags.max_pushed_toolkits_per_tenant,
+            total: flags.max_pushed_toolkits,
+            total_bytes: flags.max_pushed_toolkits_mib << 20,
+        },
     };
     let db = tokio::task::spawn_blocking(move || config::open(&settings, Arc::new(SystemClock)))
         .await
@@ -243,6 +257,7 @@ async fn serve(flags: Flags) -> Result<(), String> {
         registry: &REGISTRY,
     };
     tokio::spawn(state.store.clone().watch_database());
+    tokio::spawn(state.store.clone().watch_backlog());
     let listener = flags
         .listen
         .bind(identity)

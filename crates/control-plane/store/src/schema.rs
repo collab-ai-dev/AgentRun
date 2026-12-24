@@ -6,7 +6,16 @@
 //! text for every layout number ever used, so the change fails until [`LAYOUT`] moves to a new number.
 
 /// The layout number this build declares. A number is never used twice.
-pub const LAYOUT: i64 = 5;
+pub const LAYOUT: i64 = 6;
+
+/// The columns that hold the stamps of the feeds, with the rows a feed reads of each. Every one is
+/// the first of an index.
+pub const STAMPED: [(Table, &str, &str); 4] = [
+    (Table::Nodes, "stamp", ""),
+    (Table::Tenants, "policy_stamp", ""),
+    (Table::TemplateNames, "stamp", ""),
+    (Table::Operations, "stamp", " WHERE open = 1"),
+];
 
 /// A column's type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,7 +221,7 @@ macro_rules! tables {
 tables! {
     StoreLayout => TableDef {
         name: "store_layout",
-        columns: &[int("layout")],
+        columns: &[int("layout"), text("epoch"), int("stamp_offset")],
         key: &["layout"],
         indexes: &[],
         foreign_keys: &[],
@@ -355,6 +364,7 @@ tables! {
             int("pending"),
             int("replicated"),
             int_null("written_at"),
+            text_null("inline_policy"),
             int("updated_at"),
             text("body"),
         ],
@@ -368,6 +378,11 @@ tables! {
             ),
             partial("anchors_tombstones", &["written_at"], Partial::NotNull("written_at")),
             index("anchors_tenant_state", &["tenant_id", "state", "sandbox_id"]),
+            partial(
+                "anchors_inline_policy",
+                &["tenant_id", "inline_policy"],
+                Partial::NotNull("inline_policy"),
+            ),
         ],
         foreign_keys: &[],
         checks: &[],
@@ -426,10 +441,10 @@ tables! {
             int("owed_at"),
         ],
         key: &["notice_id"],
-        indexes: &[unique(
-            "node_notices_owed",
-            &["kind", "subject", "node_id"],
-        )],
+        indexes: &[
+            unique("node_notices_owed", &["kind", "subject", "node_id"]),
+            index("node_notices_node", &["node_id"]),
+        ],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,
@@ -449,12 +464,17 @@ tables! {
             int_null("deleted_at"),
             text_null("releasing_origin"),
             int_null("purged_at"),
+            // Whether it is a sandbox's recovery checkpoint, which no list of snapshots shows.
+            int("recovery"),
             int("updated_at"),
             text("body"),
         ],
         key: &["artifact_id"],
         indexes: &[
-            index("artifacts_tenant", &["tenant_id", "state", "kind"]),
+            index(
+                "artifacts_tenant",
+                &["tenant_id", "state", "kind", "recovery", "artifact_id"],
+            ),
             index("artifacts_parent", &["parent_id"]),
             partial(
                 "artifacts_toolkits",
@@ -621,7 +641,7 @@ tables! {
         ],
         key: &["owner", "name", "version"],
         indexes: &[
-            index("templates_artifact", &["artifact_id"]),
+            unique("templates_artifact", &["artifact_id"]),
             index("templates_content", &["owner", "name", "content_key"]),
         ],
         foreign_keys: &[],
@@ -688,9 +708,9 @@ tables! {
     };
     NetworkPolicyContents => TableDef {
         name: "network_policy_contents",
-        columns: &[text("tenant_id"), text("digest"), text("body")],
+        columns: &[text("tenant_id"), text("digest"), int("used_at"), text("body")],
         key: &["tenant_id", "digest"],
-        indexes: &[],
+        indexes: &[index("network_policy_contents_used", &["used_at"])],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,
@@ -706,7 +726,7 @@ tables! {
             int("revision"),
         ],
         key: &["tenant_id", "policy_id", "version"],
-        indexes: &[],
+        indexes: &[index("network_policy_versions_revision", &["tenant_id", "revision"])],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,

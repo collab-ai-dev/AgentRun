@@ -3,16 +3,17 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use agentrun_cp_rules::operation;
 use agentrun_internal_api::models::{
-    ExpiredOperationPage, HandoffOutcome, InternalError, InternalOperationView,
-    MigrationFailureRequest, OperationChanges, OperationCreateRequest, OperationEvent,
-    OperationEventBatch, OperationFailureRequest, OperationKind, OperationLease,
+    ExpiredOperationPage, HandoffOutcome, InternalError, InternalErrorCode, InternalOperationView,
+    MigrationFailureRequest, NodeInstanceKey, OperationChanges, OperationCreateRequest,
+    OperationEvent, OperationEventBatch, OperationFailureRequest, OperationKind, OperationLease,
     OperationLeaseRequest, OperationPhase, OperationQuery, OperationStatus, OperationUpdateRequest,
-    SandboxProgress,
+    RequestedCompletion, SandboxProgress,
 };
 use serde_json::Value as Json;
 
-use super::{artifacts, from_json, to_json};
+use super::{admitted, anchors, artifacts, from_json, readable, ruled, to_json};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, refuse, tell};
 use crate::schema::Table;
@@ -110,7 +111,8 @@ pub fn load(
 }
 
 /// Writes a change of an operation: moves its revision and its stamp, and ends it when its status
-/// is terminal. An operation that ends keeps no sealed source of a toolkit build.
+/// is terminal. An operation that ends keeps no sealed source of a toolkit build, and one that
+/// fails leaves nothing staged.
 pub fn save_change(tx: &mut dyn Tx, stored: &mut Stored) -> Result<()> {
     let now = tx.now_ms()?;
     stored.view.revision = stored.view.revision.saturating_add(1);
@@ -121,6 +123,14 @@ pub fn save_change(tx: &mut dyn Tx, stored: &mut Stored) -> Result<()> {
         erase_sealed(&mut stored.view);
     }
     tx.update(&row_of(stored, ended)?)?;
+    let view = &stored.view;
+    if view.status == OperationStatus::Failed
+        && let Some(stage) = &view.artifact_stage
+    {
+        let why = view.error.as_ref();
+        let why = why.map_or("the build's operation failed", |e| e.message.as_str());
+        artifacts::abandon(tx, &stage.artifact_id, &view.operation_id, why)?;
+    }
     Ok(())
 }
 
@@ -210,6 +220,7 @@ pub fn create(tx: &mut dyn Tx, request: &OperationCreateRequest, max_open: i64) 
             created: false,
         });
     }
+    ruled(operation::check_create(request))?;
     if asked_by_tenant(request.kind) {
         check_open(tx, &request.tenant_id, max_open)?;
     }
@@ -246,12 +257,6 @@ pub fn create(tx: &mut dyn Tx, request: &OperationCreateRequest, max_open: i64) 
     };
     tx.insert(&row_of(&stored, None)?)?;
     if let Some(stage) = &request.artifact_stage {
-        if stage.operation_id != request.operation_id || stage.tenant_id != request.tenant_id {
-            return refuse(
-                Refusal::InvalidRequest,
-                "the staged artifact names another operation or tenant",
-            );
-        }
         artifacts::stage(tx, stage)?;
     }
     Ok(Created {
@@ -304,6 +309,27 @@ fn same_milestone(view: &InternalOperationView, update: &OperationUpdateRequest)
         && view.error == update.error
 }
 
+/// Checks that what an operation was asked to make is there, whatever its coordinator says.
+fn check_made(tx: &mut dyn Tx, view: &InternalOperationView) -> Result<()> {
+    if view.requested_completion == RequestedCompletion::ChildrenTerminal {
+        return Ok(());
+    }
+    let Some(stage) = &view.artifact_stage else {
+        return Ok(());
+    };
+    let made = artifacts::load(tx, &stage.artifact_id, Lock::Share, false)?;
+    if made.is_some_and(|a| a.state == "ready") {
+        return Ok(());
+    }
+    refuse(
+        Refusal::LifecycleConflict,
+        format!(
+            "the operation's artifact {} is not ready",
+            stage.artifact_id
+        ),
+    )
+}
+
 /// Applies a milestone fenced by the operation's revision and its coordinator's lease.
 pub fn update(
     tx: &mut dyn Tx,
@@ -351,6 +377,10 @@ pub fn update(
             "the migration's handoff has committed",
         );
     }
+    ruled(operation::check_step(&stored.view, update))?;
+    if update.status == OperationStatus::Completed {
+        check_made(tx, &stored.view)?;
+    }
     let v = &mut stored.view;
     v.status = update.status;
     v.phase = update.phase;
@@ -363,12 +393,50 @@ pub fn update(
     Ok(stored.view)
 }
 
+/// Checks that the node which reports an operation's failure may end it: it holds the sandbox, or
+/// it is the target the migration accepted. An operation that ended is answered as it ended
+/// before anything is checked, so that a repeat is told the same. The anchor is locked before the
+/// operation, as the commits lock them.
+fn check_reporter(
+    tx: &mut dyn Tx,
+    operation_id: &agentrun_identity::Uuid,
+    caller: &NodeInstanceKey,
+) -> Result<Option<InternalOperationView>> {
+    let Some(stored) = load(tx, operation_id, Lock::None)? else {
+        return refuse(Refusal::NotFound, format!("no operation {operation_id}"));
+    };
+    let view = stored.view;
+    if terminal(view.status) {
+        return Ok(Some(view));
+    }
+    let target = view
+        .coordinator_plan
+        .as_ref()
+        .and_then(|plan| plan.target_node.as_ref());
+    let holds = match &view.sandbox_id {
+        Some(sandbox) => anchors::holds(tx, sandbox, caller)?,
+        None => false,
+    };
+    if holds || (target == Some(caller) && admitted(tx, caller)?) {
+        return Ok(None);
+    }
+    tell(
+        Refusal::Forbidden,
+        "the node does not hold the operation's sandbox",
+    )
+}
+
 /// Ends an operation nothing coordinates with the error it ended on.
 pub fn fail(
     tx: &mut dyn Tx,
     operation_id: &agentrun_identity::Uuid,
     request: &OperationFailureRequest,
 ) -> Result<InternalOperationView> {
+    if let Some(caller) = &request.caller
+        && let Some(ended) = check_reporter(tx, operation_id, caller)?
+    {
+        return Ok(ended);
+    }
     let Some(mut stored) = load(tx, operation_id, Lock::Update)? else {
         return refuse(Refusal::NotFound, format!("no operation {operation_id}"));
     };
@@ -382,9 +450,31 @@ pub fn fail(
         );
     }
     stored.view.status = OperationStatus::Failed;
+    stored.view.phase = OperationPhase::Finalizing;
     stored.view.error = Some(request.error.clone());
     save_change(tx, &mut stored)?;
     Ok(stored.view)
+}
+
+/// The error a migration that did not move its sandbox ends on, for a reader that knows no
+/// `reason`: another try may find room, a node or the store again, and one that the sandbox itself
+/// refused meets the same.
+fn migration_error(reason: Option<&str>, message: &str) -> InternalError {
+    let (code, retryable) = match reason {
+        Some("no_target" | "target_failed") => (InternalErrorCode::CapacityUnavailable, true),
+        Some("store_unavailable" | "source_failed" | "stop_timeout" | "deadline") => {
+            (InternalErrorCode::OwnerUnavailable, true)
+        }
+        Some("sandbox_ended") => (InternalErrorCode::Gone, false),
+        _ => (InternalErrorCode::LifecycleConflict, false),
+    };
+    InternalError {
+        code,
+        message: message.to_owned(),
+        public_detail: None,
+        retryable,
+        request_id: agentrun_identity::Uuid::default(),
+    }
 }
 
 /// The result a migration's end records: why, where the sandbox is, and the message.
@@ -412,6 +502,11 @@ pub fn fail_migration(
     operation_id: &agentrun_identity::Uuid,
     request: &MigrationFailureRequest,
 ) -> Result<InternalOperationView> {
+    if let Some(caller) = &request.caller
+        && let Some(ended) = check_reporter(tx, operation_id, caller)?
+    {
+        return Ok(ended);
+    }
     let Some(mut stored) = load(tx, operation_id, Lock::Update)? else {
         return refuse(Refusal::NotFound, format!("no operation {operation_id}"));
     };
@@ -431,6 +526,8 @@ pub fn fail_migration(
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned));
     stored.view.status = OperationStatus::Failed;
+    stored.view.phase = OperationPhase::Finalizing;
+    stored.view.error = Some(migration_error(reason.as_deref(), &request.message));
     stored.view.result = Some(migration_result(
         reason.as_deref(),
         request.outcome,
@@ -463,6 +560,7 @@ pub fn lease(
     if held && !incumbent {
         return Ok(OperationLease {
             operation_id: *operation_id,
+            granted: false,
             holder: stored.lease_holder.clone().unwrap_or_default(),
             fence: u64::try_from(stored.lease_fence).unwrap_or(0),
             lease_until: stored.lease_until,
@@ -479,6 +577,7 @@ pub fn lease(
     tx.update(&row_of(&stored, ended)?)?;
     Ok(OperationLease {
         operation_id: *operation_id,
+        granted: true,
         holder: request.holder.clone(),
         fence: u64::try_from(stored.lease_fence).unwrap_or(0),
         lease_until: stored.lease_until,
@@ -513,9 +612,13 @@ pub fn pending(
     after: i64,
     limit: i64,
 ) -> Result<OperationEventBatch> {
-    let horizon = tx.horizon()?;
+    let horizon = tx.horizon()?.stamp;
     let scopes = open_of(kinds)?;
-    let mut found: Vec<Stored> = Vec::new();
+    let mut found: Vec<(i64, Option<Stored>)> = Vec::new();
+    let of = |row: &Row| -> Result<(i64, Option<Stored>)> {
+        let stored = readable("operation", row.text("operation_id")?, stored_of(row))?;
+        Ok((row.int("stamp")?, stored))
+    };
     for scope in &scopes {
         let mut select = Select::from(Table::Operations)
             .when(Cond::Gt("stamp", Value::Int(after)))
@@ -523,27 +626,28 @@ pub fn pending(
             .limit(limit + 1);
         select.filter.extend(scope.iter().cloned());
         for row in tx.select(&select)? {
-            found.push(stored_of(&row)?);
+            found.push(of(&row)?);
         }
     }
-    found.sort_by_key(|stored| stored.stamp);
+    found.sort_by_key(|(stamp, _)| *stamp);
     let mut next = None;
     if found.len() as i64 > limit {
         let last = usize::try_from(limit - 1)
             .ok()
             .and_then(|i| found.get(i))
-            .map_or(after, |stored| stored.stamp);
-        found.retain(|stored| stored.stamp < last);
+            .map_or(after, |(stamp, _)| *stamp);
+        found.retain(|(stamp, _)| *stamp < last);
         for scope in &scopes {
             let mut select =
                 Select::from(Table::Operations).when(Cond::Eq("stamp", Value::Int(last)));
             select.filter.extend(scope.iter().cloned());
             for row in tx.select(&select)? {
-                found.push(stored_of(&row)?);
+                found.push(of(&row)?);
             }
         }
         next = Some(last);
     }
+    let mut found: Vec<Stored> = found.into_iter().filter_map(|(_, stored)| stored).collect();
     found.sort_by_key(|stored| (stored.stamp, stored.view.operation_id));
     Ok(OperationEventBatch {
         current_revision: u64::try_from(horizon).unwrap_or(0),
@@ -712,8 +816,9 @@ pub fn supersede(
         return Ok(());
     }
     stored.view.status = OperationStatus::Failed;
+    stored.view.phase = OperationPhase::Finalizing;
     stored.view.error = Some(InternalError {
-        code: agentrun_internal_api::models::InternalErrorCode::OperationSuperseded,
+        code: InternalErrorCode::OperationSuperseded,
         message: message.to_owned(),
         public_detail: None,
         retryable: false,
@@ -744,6 +849,9 @@ pub fn end_migration(
     }
     stored.view.status = status;
     stored.view.phase = OperationPhase::Finalizing;
+    if status == OperationStatus::Failed {
+        stored.view.error = Some(migration_error(reason, message));
+    }
     stored.view.result = Some(result);
     save_change(tx, &mut stored)
 }

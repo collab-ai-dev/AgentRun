@@ -114,7 +114,8 @@ pub async fn run<P: Ports>(
     held: Held,
 ) -> Result<()> {
     let now = ctx.clock.monotonic();
-    let generation = match ctx.store.policy_snapshot(policies.revision()).await {
+    let held_policies = policies.mark();
+    let generation = match ctx.store.policy_snapshot(held_policies.as_ref()).await {
         Ok(PolicyRead::Unchanged {
             template_generation,
         }) => Some(template_generation),

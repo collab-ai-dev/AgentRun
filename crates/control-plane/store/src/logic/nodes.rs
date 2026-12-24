@@ -1,13 +1,15 @@
 //! Admitted node incarnations and their tags, node contact under the reap tenure, and the node
 //! feeds: the snapshot and the watch.
 
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     NodeContactQuery, NodeContactState, NodeContactStates, NodeContacts, NodeContactsRecorded,
     NodeRecord, NodeRegistrySnapshot, NodeWatchBatch, NodeWatchEvent,
 };
+use ahash::AHashSet;
 
 use super::{from_json, instance_text, tenures, to_json};
-use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
+use crate::backend::{Cond, Horizon, Lock, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, refuse};
 use crate::schema::Table;
 
@@ -44,10 +46,36 @@ fn row_of(
     )
 }
 
+/// Refuses a node that sells what its catalog does not list, or lists a resource twice: placement
+/// knows a resource by its place in the catalog, and would give its number to another one.
+fn check_resources(record: &NodeRecord) -> Result<()> {
+    let mut listed = AHashSet::with_capacity(record.catalog.descriptors.len());
+    for name in &record.catalog.descriptors {
+        if !listed.insert(name) {
+            return refuse(
+                Refusal::InvalidRequest,
+                format!("the catalog lists {name} twice"),
+            );
+        }
+    }
+    match record
+        .allocatable
+        .keys()
+        .find(|name| !listed.contains(name))
+    {
+        Some(name) => refuse(
+            Refusal::InvalidRequest,
+            format!("allocatable names {name}, which the catalog does not list"),
+        ),
+        None => Ok(()),
+    }
+}
+
 /// Persists an incarnation the API server verified: binds the node's tag at its first accepted
 /// registration, admits the incarnation, and withdraws every other incarnation of the node ID.
 pub fn register(tx: &mut dyn Tx, record: &NodeRecord) -> Result<NodeRecord> {
     let node_id = &record.instance.node_id;
+    check_resources(record)?;
     // The tag binding first, then the node rows.
     let binding = tx.get(
         Table::NodeTags,
@@ -148,10 +176,26 @@ fn heard(tx: &mut dyn Tx, contacts: &[(Value, i64)]) -> Result<()> {
         .map(drop)
 }
 
-/// Retires one exact incarnation for good.
+/// Whether an incarnation of `node_id` is admitted.
+pub fn admitted(tx: &mut dyn Tx, node_id: &str) -> Result<bool> {
+    let of_node = [
+        Cond::Eq("node_id", Value::text(node_id)),
+        Cond::Eq("admitted", Value::Int(1)),
+    ];
+    Ok(tx.count(Table::Nodes, &of_node)? > 0)
+}
+
+/// Retires one exact incarnation for good. Nobody will answer the notices owed to it, and those
+/// owed to its node go too once the node has no admitted incarnation left.
 pub fn retire(tx: &mut dyn Tx, node_id: &str, instance_uid: &str) -> Result<NodeRecord> {
     let instance = super::uuid_text("instance", instance_uid)?;
     let key = [Value::text(node_id), Value::text(instance_text(&instance))];
+    // The tag binding first, as a registration: one of the node's sees this retirement or is seen.
+    tx.select(
+        &Select::from(Table::NodeTags)
+            .when(Cond::Eq("node_id", Value::text(node_id)))
+            .lock(Lock::Update),
+    )?;
     let Some(row) = tx.get(Table::Nodes, &key, Lock::Update)? else {
         return refuse(
             Refusal::NotFound,
@@ -167,6 +211,16 @@ pub fn retire(tx: &mut dyn Tx, node_id: &str, instance_uid: &str) -> Result<Node
     let stamp = tx.stamp()?;
     let last_contact_at = row.int("last_contact_at")?;
     tx.update(&row_of(&record, Some(RETIRED), last_contact_at, stamp)?)?;
+    let of_node = Cond::Eq("node_id", Value::text(node_id));
+    let admitted = Cond::Eq("admitted", Value::Int(1));
+    let mut owed = vec![of_node.clone()];
+    if tx.count(Table::Nodes, &[of_node, admitted])? > 0 {
+        owed.push(Cond::Eq(
+            "instance_uid",
+            Value::text(instance_text(&instance)),
+        ));
+    }
+    tx.delete_where(Table::NodeNotices, &owed)?;
     Ok(record)
 }
 
@@ -279,17 +333,31 @@ pub fn snapshot(tx: &mut dyn Tx) -> Result<NodeRegistrySnapshot> {
             .asc("instance_uid"),
     )?;
     Ok(NodeRegistrySnapshot {
-        revision: u64::try_from(horizon).unwrap_or(0),
+        epoch: horizon.epoch,
+        revision: u64::try_from(horizon.stamp).unwrap_or(0),
         nodes: rows.iter().map(record_of).collect::<Result<_>>()?,
     })
 }
 
 /// Node rows with a stamp after the cursor and at or below the horizon, in stamp order. A page
 /// never ends inside a stamp; a page cut at its limit answers its last stamp as the next cursor;
-/// a shorter page answers the horizon.
-pub fn watch(tx: &mut dyn Tx, after: i64, limit: i64) -> Result<NodeWatchBatch> {
-    let horizon = tx.horizon()?;
-    let after = after.max(0);
+/// a shorter page answers the horizon. A cursor of another history is answered with a reset and
+/// no row.
+pub fn watch(tx: &mut dyn Tx, after: &FeedMark, limit: i64) -> Result<NodeWatchBatch> {
+    let Horizon {
+        epoch,
+        stamp: horizon,
+    } = tx.horizon()?;
+    let Some(after) = super::followed(after, &epoch, horizon) else {
+        return Ok(NodeWatchBatch {
+            epoch,
+            reset: true,
+            requested_after: after.revision,
+            current_revision: 0,
+            more: true,
+            events: Vec::new(),
+        });
+    };
     let mut rows = tx.select(
         &Select::from(Table::Nodes)
             .when(Cond::Gt("stamp", Value::Int(after)))
@@ -299,8 +367,9 @@ pub fn watch(tx: &mut dyn Tx, after: i64, limit: i64) -> Result<NodeWatchBatch> 
             .asc("instance_uid")
             .limit(limit),
     )?;
-    let cursor = if (rows.len() as i64) < limit {
-        horizon.max(after)
+    let more = rows.len() as i64 >= limit;
+    let cursor = if !more {
+        horizon
     } else {
         let last = match rows.last() {
             Some(row) => row.int("stamp")?,
@@ -325,8 +394,11 @@ pub fn watch(tx: &mut dyn Tx, after: i64, limit: i64) -> Result<NodeWatchBatch> 
         });
     }
     Ok(NodeWatchBatch {
+        epoch,
+        reset: false,
         requested_after: u64::try_from(after).unwrap_or(0),
         current_revision: u64::try_from(cursor).unwrap_or(0),
+        more,
         events,
     })
 }

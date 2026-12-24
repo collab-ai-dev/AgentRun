@@ -1,6 +1,7 @@
 //! Node notices: what the store holds owed to nodes (the release of a kept copy, the cancel of a
 //! fork child), written by the transaction that owes it and forgotten when the node answers.
 
+use agentrun_identity::{ArtifactId, SandboxId};
 use agentrun_internal_api::models::{
     NodeNotice, NodeNoticeBatch, NodeNoticeKind, NodeNoticePage, NodeNoticeRequest,
 };
@@ -48,12 +49,7 @@ fn notice_of(row: &Row) -> Result<NodeNotice> {
 
 /// Owes one notice, unless it is owed already. A cancel names the exact incarnation it goes to.
 pub fn owe(tx: &mut dyn Tx, notice: &NodeNoticeRequest) -> Result<()> {
-    if notice.kind == NodeNoticeKind::CancelForkChild && notice.instance_uid.is_none() {
-        return refuse(
-            Refusal::InvalidRequest,
-            "a cancel names the exact incarnation it goes to",
-        );
-    }
+    check(notice)?;
     let row = Row::new(
         Table::NodeNotices,
         vec![
@@ -93,6 +89,25 @@ pub fn owe(tx: &mut dyn Tx, notice: &NodeNoticeRequest) -> Result<()> {
         ),
     }
     .fail()
+}
+
+/// Refuses a notice that its node could only refuse, round after round.
+fn check(notice: &NodeNoticeRequest) -> Result<()> {
+    let wrong = |why| refuse(Refusal::InvalidRequest, why);
+    let of = match notice.kind {
+        NodeNoticeKind::ReleaseKeptCopy if notice.instance_uid.is_some() => {
+            return wrong("a release goes to its node, whatever incarnation runs there");
+        }
+        NodeNoticeKind::ReleaseKeptCopy => ArtifactId::parse(&notice.subject).map(|id| id.tenant()),
+        NodeNoticeKind::CancelForkChild if notice.instance_uid.is_none() => {
+            return wrong("a cancel names the exact incarnation it goes to");
+        }
+        NodeNoticeKind::CancelForkChild => SandboxId::parse(&notice.subject).map(|id| id.tenant()),
+    };
+    match of {
+        Ok(tenant) if tenant.as_str() == notice.tenant_id => Ok(()),
+        _ => wrong("a release is of an artifact and a cancel of a sandbox, each of its tenant's"),
+    }
 }
 
 /// Owes the release of a kept copy of `artifact_id` to `node_id`.

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_internal_api::boundary;
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{InternalError, InternalErrorCode};
 use agentrun_internal_api::validate::Validated;
 use agentrun_metrics::Registry;
@@ -41,7 +42,8 @@ pub use table::{CallName, ROUTES, Route};
 
 use body::BodyMemory;
 
-/// The header that carries the template generation beside a policy snapshot.
+/// The header that carries the template generation beside a policy snapshot, after the feed epoch
+/// and a full stop.
 pub const TEMPLATE_GENERATION_HEADER: &str = "agentrun-template-generation";
 
 /// The header a write that changed what a template read answers carries: a feed whose template
@@ -438,9 +440,9 @@ impl Reply {
         }
     }
 
-    /// The answer under the entity tag of its revision.
-    pub fn tagged(self, revision: i64) -> Self {
-        match HeaderValue::from_str(&format!("\"{revision}\"")) {
+    /// The answer under the entity tag of its place in a feed.
+    pub fn tagged(self, mark: &FeedMark) -> Self {
+        match HeaderValue::from_str(&mark.etag()) {
             Ok(tag) => self.with("etag", tag),
             Err(_) => self,
         }

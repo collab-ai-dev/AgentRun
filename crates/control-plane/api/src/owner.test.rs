@@ -19,7 +19,7 @@ const NOW_MS: u64 = 1_800_000_000_000;
 const PATIENCE: Duration = Duration::from_secs(5);
 const STORE: &str = "http://store";
 const SNAPSHOT: &str = "/internal/v1/nodes/snapshot";
-const WATCH: &str = "/internal/v1/nodes/watch?after=1&limit=256";
+const WATCH: &str = "/internal/v1/nodes/watch?epoch=e&after=1&limit=256";
 const A: &str = "http://nodea";
 const B: &str = "http://nodeb";
 const ID: &str = "ar1-tenant01-0000000000000000000000001-node0001";
@@ -42,6 +42,7 @@ fn tenant() -> TenantId {
 
 fn registry() -> NodeRegistrySnapshot {
     NodeRegistrySnapshot {
+        epoch: "e".to_owned(),
         revision: 1,
         nodes: vec![
             node_record(
@@ -550,7 +551,7 @@ async fn a_registration_behind_a_read() -> (Arc<Fixture>, tokio::task::JoinHandl
     }
     let mut feed = registry();
     let event = json!({"revision": 2, "node": feed.nodes.remove(1)});
-    let page = json!({"requested_after": 1, "current_revision": 2, "events": [event]});
+    let page = json!({"epoch": "e", "reset": false, "more": false, "requested_after": 1, "current_revision": 2, "events": [event]});
     f.scripted.answer(STORE, "GET", WATCH, 200, page);
     (f, earlier)
 }

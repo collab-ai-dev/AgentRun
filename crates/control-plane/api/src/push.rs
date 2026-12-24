@@ -219,8 +219,8 @@ impl PolicyPush {
     /// Reads the policy snapshot where the store has a newer one than the replica holds, and
     /// installs it.
     pub async fn refresh(&self) -> Result<bool> {
-        let held = self.policies.revision();
-        match self.store.policy_snapshot(held).await? {
+        let held = self.policies.mark();
+        match self.store.policy_snapshot(held.as_ref()).await? {
             Some(snapshot) => Ok(self.policies.install(snapshot)),
             None => {
                 self.policies.vouched_ago(Duration::ZERO);

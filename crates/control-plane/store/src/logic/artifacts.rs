@@ -8,21 +8,21 @@
 //! A ready record names every object its restore reads, or it does not become ready: the
 //! collector takes for garbage what no record names.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use agentrun_artifact_format::{ArtifactKind as FormatKind, Blob, Manifest};
 use agentrun_identity::{ArtifactId, ContentDigest, CopyId, ObjectDigest};
 use agentrun_internal_api::models::{
     ArtifactKind, ArtifactManifest, ArtifactQueryRequest, ArtifactReadyRequest,
     ArtifactSealRequest, ArtifactStageRequest, ArtifactState, InternalArtifactListResponse,
-    InternalArtifactRecord, MemoryChainRef, NodeInstanceKey, ObjectCopyRef, RootfsChainRef,
-    StoreToolkitBody, StoreToolkitState,
+    InternalArtifactRecord, MemoryChainRef, NodeInstanceKey, ObjectCopyRef, OperationKind,
+    RootfsChainRef, StoreToolkitBody, StoreToolkitState,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{copies, from_json, templates, to_json, toolkits};
+use super::{copies, from_json, operations, templates, to_json, toolkits};
 use crate::backend::{Cond, Lock, Of, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse, tell};
+use crate::error::{Refusal, Result, StaleCopiesSnafu, refuse, tell};
 use crate::schema::Table;
 
 /// The stored state of an artifact only peers hold (a handoff's checkpoint). The wire has no such
@@ -174,6 +174,7 @@ fn row_of(artifact: &Artifact) -> Result<Row> {
             Value::opt_int(r.deleted_at),
             Value::opt_text(artifact.releasing_origin.clone()),
             Value::opt_int(artifact.purged_at),
+            Value::from(r.recovery.is_some()),
             Value::Int(r.updated_at),
             Value::text(to_json("artifact", &body)?),
         ],
@@ -316,6 +317,9 @@ pub fn save(tx: &mut dyn Tx, artifact: &mut Artifact, contents: bool) -> Result<
 }
 
 /// Adds a reference; answers whether it was new.
+///
+/// The operation that made it is written like a holder and counts for none: it holds nothing back
+/// from a release.
 pub fn add_ref(tx: &mut dyn Tx, artifact_id: &str, holder: &str, kind: &str) -> Result<bool> {
     let key = [Value::text(artifact_id), Value::text(holder)];
     if tx.get(Table::ArtifactRefs, &key, Lock::Update)?.is_some() {
@@ -329,7 +333,9 @@ pub fn add_ref(tx: &mut dyn Tx, artifact_id: &str, holder: &str, kind: &str) -> 
             Value::text(kind),
         ],
     )?)?;
-    tx.add(Table::Artifacts, &[Value::text(artifact_id)], "refcount", 1)?;
+    if kind != refs::OPERATION {
+        tx.add(Table::Artifacts, &[Value::text(artifact_id)], "refcount", 1)?;
+    }
     Ok(true)
 }
 
@@ -408,6 +414,53 @@ pub fn purge(tx: &mut dyn Tx, origin: &str, ids: &[String]) -> Result<()> {
         ],
     )
     .map(drop)
+}
+
+/// Settles what `operation` staged and did not finish, when it fails: a toolkit's build fails with
+/// it, and any other record is released, for nobody goes on with it.
+pub fn abandon(
+    tx: &mut dyn Tx,
+    artifact_id: &str,
+    operation: &agentrun_identity::Uuid,
+    why: &str,
+) -> Result<()> {
+    let Some(mut artifact) = load(tx, artifact_id, Lock::Update, false)? else {
+        return Ok(());
+    };
+    if artifact.record.operation_id != Some(*operation)
+        || !matches!(artifact.state.as_str(), "staging" | "sealed")
+    {
+        return Ok(());
+    }
+    if artifact.toolkit_state == Some(StoreToolkitState::Building) {
+        return toolkits::settle_failed(tx, &mut artifact, why);
+    }
+    if artifact.record.kind == ArtifactKind::Toolkit {
+        return Ok(());
+    }
+    release(tx, &mut artifact)
+}
+
+/// Lets go of a startup checkpoint that a newer one of its version and class replaced. One that a
+/// preparation or a publication made has no other use; one its owner made as a snapshot, or whose
+/// operation nobody remembers, stays the owner's.
+pub fn release_replaced(tx: &mut dyn Tx, artifact_id: &str) -> Result<()> {
+    let Some(artifact) = load(tx, artifact_id, Lock::None, false)? else {
+        return Ok(());
+    };
+    let Some(operation) = artifact.record.operation_id else {
+        return Ok(());
+    };
+    let made_for_it = operations::load(tx, &operation, Lock::None)?.is_some_and(|made| {
+        matches!(
+            made.view.kind,
+            OperationKind::TemplatePrepare | OperationKind::TemplatePublish
+        )
+    });
+    if made_for_it {
+        release_if_unreferenced(tx, artifact_id)?;
+    }
+    Ok(())
 }
 
 /// Releases an artifact nothing references any more.
@@ -787,31 +840,56 @@ pub fn unreadable(
 #[derive(Debug)]
 pub struct NamesAsked {
     unreadable: BTreeSet<String>,
+    /// Whether they are names of copies, which the caller may store again.
+    copies: bool,
 }
 
-/// Asks which of a closure's objects belong only to artifacts `tenant` may not read. A commit
-/// asks before its first lock, and refuses by the answer only once it knows that it is no repeat
-/// of one that is done.
-pub fn ask_names(tx: &mut dyn Tx, manifest: &ArtifactManifest, tenant: &str) -> Result<NamesAsked> {
-    let names = manifest
-        .blobs
-        .iter()
-        .map(|b| blob_name(&b.digest))
-        .collect();
-    let unreadable = unreadable(tx, &names, tenant)?;
-    Ok(NamesAsked { unreadable })
+/// Asks which of a closure's objects belong only to artifacts `tenant` may not read. A copy that
+/// the commit's own publication stored proves that its node held the bytes; every other name is
+/// one the commit only refers to. A commit asks before its first lock, and refuses by the answer
+/// only once it knows that it is no repeat of one that is done. A checkpoint that only peers hold
+/// names no copy, and is asked by its manifest.
+pub fn ask_names(
+    tx: &mut dyn Tx,
+    manifest: &ArtifactManifest,
+    copies: Option<&[ObjectCopyRef]>,
+    tenant: &str,
+) -> Result<NamesAsked> {
+    let copies = copies.filter(|copies| !copies.is_empty());
+    let names = match copies {
+        Some(copies) => copies
+            .iter()
+            .filter(|c| c.new != Some(true))
+            .map(|c| c.name.clone())
+            .collect(),
+        None => manifest
+            .blobs
+            .iter()
+            .map(|b| blob_name(&b.digest))
+            .collect(),
+    };
+    Ok(NamesAsked {
+        unreadable: unreadable(tx, &names, tenant)?,
+        copies: copies.is_some(),
+    })
 }
 
 impl NamesAsked {
-    /// Refuses a closure that names an object of another tenant alone.
-    fn check(&self) -> Result<()> {
-        match self.unreadable.first() {
-            Some(name) => tell(
-                Refusal::Forbidden,
-                format!("the tenant may not name the object {name}"),
-            ),
-            None => Ok(()),
+    /// Refuses a closure that names an object of another tenant alone. A copy that it reuses is
+    /// told as one that is taken: its node stores one of its own, which proves that it holds the
+    /// bytes, and nobody learns who else does.
+    fn check(self) -> Result<()> {
+        let Some(name) = self.unreadable.first() else {
+            return Ok(());
+        };
+        if self.copies {
+            let objects: Vec<String> = self.unreadable.into_iter().collect();
+            return StaleCopiesSnafu { objects }.fail();
         }
+        tell(
+            Refusal::Forbidden,
+            format!("the tenant may not name the object {name}"),
+        )
     }
 }
 
@@ -957,10 +1035,16 @@ pub fn ready(
     let Some(peek) = peek else {
         return refuse(Refusal::NotFound, format!("no artifact {artifact_id}"));
     };
-    let names = ask_names(tx, &request.manifest, &peek.record.tenant_id)?;
-    if let Some(parent) = &peek.record.parent_id {
-        tx.get(Table::Artifacts, &[Value::text(parent)], Lock::Update)?;
-    }
+    let names = ask_names(
+        tx,
+        &request.manifest,
+        Some(&request.copies),
+        &peek.record.tenant_id,
+    )?;
+    let parent = match &peek.record.parent_id {
+        Some(parent) => load(tx, parent, Lock::Update, false)?,
+        None => None,
+    };
     let Some(mut artifact) = load(tx, artifact_id, Lock::Update, false)? else {
         return refuse(Refusal::NotFound, format!("no artifact {artifact_id}"));
     };
@@ -976,6 +1060,12 @@ pub fn ready(
                 == Some(request.manifest_digest.as_str()) =>
         {
             fill_contents(tx, &mut artifact)?;
+            if let Some(other) = unlike(&artifact.record, request) {
+                return refuse(
+                    Refusal::LifecycleConflict,
+                    format!("artifact {artifact_id} is ready with another {other}"),
+                );
+            }
             return Ok(artifact.record);
         }
         "sealed" => {}
@@ -995,6 +1085,24 @@ pub fn ready(
         artifact.record.kind,
     )?;
     names.check()?;
+    if artifact.record.parent_id.is_some() && parent.is_none_or(|p| p.state != "ready") {
+        return tell(
+            Refusal::LifecycleConflict,
+            "the artifact this one was made of is deleted",
+        );
+    }
+    if artifact.record.kind == ArtifactKind::Snapshot
+        && [
+            request.vcpus.is_some(),
+            request.mem_mib.is_some(),
+            request.disk_mib.is_some(),
+        ] != [true; 3]
+    {
+        return refuse(
+            Refusal::InvalidRequest,
+            "a snapshot states the vCPUs, the memory and the disk of its guest",
+        );
+    }
     let stamp = tx.stamp()?;
     let r = &mut artifact.record;
     r.manifest = Some(request.manifest.clone());
@@ -1030,6 +1138,33 @@ pub fn ready(
     let mut out = load(tx, artifact_id, Lock::None, true)?.map_or(artifact.record, |a| a.record);
     out.ready_revision = u64::try_from(stamp).ok();
     Ok(out)
+}
+
+/// What a repeated ready transition says otherwise than the one that was stored: its answer would
+/// tell the caller that its own was.
+fn unlike(stored: &InternalArtifactRecord, said: &ArtifactReadyRequest) -> Option<&'static str> {
+    let sorted = |names: &[String]| {
+        let mut names = names.to_vec();
+        names.sort_unstable();
+        names
+    };
+    [
+        (stored.memory_chain == said.memory_chain, "memory chain"),
+        (stored.rootfs_chain == said.rootfs_chain, "disk chain"),
+        (stored.vcpus == said.vcpus, "number of vCPUs"),
+        (stored.mem_mib == said.mem_mib, "memory size"),
+        (stored.disk_mib == said.disk_mib, "disk size"),
+        (
+            stored.durable_locations == said.durable_locations,
+            "location",
+        ),
+        (
+            sorted(&stored.object_digests) == sorted(&said.object_digests),
+            "list of objects",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(same, what)| (!same).then_some(what))
 }
 
 /// Reads one artifact. A reader's read applies the access rule, and a denial answers as absence;
@@ -1073,6 +1208,12 @@ pub fn delete(tx: &mut dyn Tx, artifact_id: &str, tenant: &str) -> Result<Intern
         fill_contents(tx, &mut artifact)?;
         return Ok(artifact.record);
     }
+    if matches!(artifact.state.as_str(), "staging" | "sealed") {
+        return tell(
+            Refusal::LifecycleConflict,
+            "the snapshot is still being made; its operation's end releases it",
+        );
+    }
     let holders = tx.select(
         &Select::from(Table::ArtifactRefs)
             .when(Cond::Eq("artifact_id", Value::text(artifact_id)))
@@ -1093,43 +1234,57 @@ pub fn delete(tx: &mut dyn Tx, artifact_id: &str, tenant: &str) -> Result<Intern
     Ok(artifact.record)
 }
 
-/// The ready artifacts a tenant may read: its own and those granted to it.
+/// A page of the ready artifacts a tenant may read, its own and those granted to it, in the order
+/// of their IDs. The recovery checkpoints of its sandboxes are none of them.
 pub fn query(
     tx: &mut dyn Tx,
     request: &ArtifactQueryRequest,
 ) -> Result<InternalArtifactListResponse> {
-    let mut filter = vec![
-        Cond::Eq("tenant_id", Value::text(&request.tenant_id)),
-        Cond::Eq("state", Value::text("ready")),
-    ];
+    let limit = i64::from(request.limit);
+    let mut page = Select::from(Table::Artifacts)
+        .when(Cond::Eq("state", Value::text("ready")))
+        .when(Cond::Eq("recovery", Value::Int(0)))
+        .asc("artifact_id")
+        .limit(limit + 1);
     if let Some(kind) = request.kind {
-        filter.push(Cond::Eq("kind", Value::text(kind_text(kind))));
+        page = page.when(Cond::Eq("kind", Value::text(kind_text(kind))));
     }
-    let mut select = Select::from(Table::Artifacts).asc("artifact_id");
-    select.filter = filter;
-    let mut out = Vec::new();
-    for row in tx.select(&select)? {
-        let mut a = of_row(&row)?;
-        a.record.grants = grants_of(tx, &a.record.artifact_id)?;
-        out.push(a.record);
+    if let Some(after) = &request.after {
+        page = page.when(Cond::Gt("artifact_id", Value::text(after)));
     }
-    let granted = tx.select(
-        &Select::from(Table::ArtifactGrants)
-            .when(Cond::Eq("grantee", Value::text(&request.tenant_id)))
-            .asc("artifact_id"),
-    )?;
-    for row in granted {
-        let id = row.text("artifact_id")?.to_owned();
-        if let Some(mut a) = load(tx, &id, Lock::None, false)? {
-            if a.state != "ready" || request.kind.is_some_and(|k| k != a.record.kind) {
-                continue;
-            }
-            a.record.grants = grants_of(tx, &id)?;
-            out.push(a.record);
+    let own = Cond::Eq("tenant_id", Value::text(&request.tenant_id));
+    let mut found: BTreeMap<String, InternalArtifactRecord> = BTreeMap::new();
+    for readable in [own, granted("artifact_id", &request.tenant_id)] {
+        for row in tx.select(&page.clone().when(readable))? {
+            let record = of_row(&row)?.record;
+            found.insert(record.artifact_id.clone(), record);
         }
     }
-    out.sort_by(|a, b| a.artifact_id.cmp(&b.artifact_id));
-    Ok(InternalArtifactListResponse { artifacts: out })
+    let full = found.len() as i64 > limit;
+    let mut artifacts: Vec<_> = found
+        .into_values()
+        .take(usize::try_from(limit).unwrap_or(0))
+        .collect();
+    let ids = artifacts.iter().map(|a| Value::text(&a.artifact_id));
+    let grants = tx.select(
+        &Select::from(Table::ArtifactGrants)
+            .when(Cond::In("artifact_id", ids.collect()))
+            .asc("artifact_id")
+            .asc("grantee"),
+    )?;
+    let mut granted_to: HashMap<String, Vec<String>> = HashMap::new();
+    for row in &grants {
+        let to = granted_to.entry(row.text("artifact_id")?.to_owned());
+        to.or_default().push(row.text("grantee")?.to_owned());
+    }
+    for artifact in &mut artifacts {
+        artifact.grants = granted_to.remove(&artifact.artifact_id).unwrap_or_default();
+    }
+    let next = artifacts.last().filter(|_| full);
+    Ok(InternalArtifactListResponse {
+        next: next.map(|a| a.artifact_id.clone()),
+        artifacts,
+    })
 }
 
 /// The recovery checkpoint a node-driven commit records: ready (or held by peers) with its
@@ -1138,7 +1293,7 @@ pub fn query(
 pub fn commit_checkpoint(
     tx: &mut dyn Tx,
     artifact: &agentrun_internal_api::models::ArchiveArtifact,
-    names: &NamesAsked,
+    names: NamesAsked,
     tenant_id: &str,
     binding: agentrun_internal_api::models::RecoveryBinding,
     origin: &NodeInstanceKey,

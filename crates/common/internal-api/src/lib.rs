@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod boundary;
+pub mod feed;
 
 #[path = "generated/models/mod.rs"]
 pub mod models;

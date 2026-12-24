@@ -7,6 +7,7 @@ mod support;
 
 use agentrun_cp_store::logic::{anchors, archives, notices};
 use agentrun_cp_store::metrics::{METRICS, RerunCause};
+use agentrun_cp_store::watch::{self, Backlog};
 use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::{NodeNotice, NodeNoticeKind, NodeNoticeRequest};
 use serde_json::json;
@@ -14,10 +15,16 @@ use support::*;
 
 const NOTICES: &str = "/internal/v1/node-notices";
 
+/// The fork child a test calls `name`.
+fn child(name: &str) -> String {
+    let n = name.bytes().fold(0, |n, b| n * 256 + u128::from(b));
+    sandbox("tagaaaaa", n)
+}
+
 fn cancel(subject: &str, node_instance: u128) -> NodeNoticeRequest {
     NodeNoticeRequest {
         kind: NodeNoticeKind::CancelForkChild,
-        subject: subject.to_owned(),
+        subject: child(subject),
         node_id: "node-a".to_owned(),
         instance_uid: Some(instance(node_instance)),
         tenant_id: TENANT.to_owned(),
@@ -103,7 +110,7 @@ async fn a_late_answer_forgets_no_newer_notice() {
     assert_eq!(owed(&h), std::slice::from_ref(&second));
     // The number with another subject beside it is not this notice.
     let mut other = second.clone();
-    other.notice.subject = "s2".to_owned();
+    other.notice.subject = child("s2");
     let answer = h.delete(&answered(&other), ADMIN).await;
     assert_eq!(answer.status.as_u16(), 204);
     assert_eq!(owed(&h), std::slice::from_ref(&second));
@@ -113,4 +120,34 @@ async fn a_late_answer_forgets_no_newer_notice() {
     let third = owed(&h);
     assert_eq!(third.len(), 1);
     assert_eq!(third[0].notice.instance_uid, Some(instance(2)));
+}
+
+#[tokio::test]
+async fn what_waits_is_counted_by_what_it_waits_for() {
+    let h = Harness::new();
+    let a = node("node-a", 1);
+    register(&h, &a, "tagaaaaa").await;
+    h.write(|tx| notices::owe(tx, &cancel("one", 1))).unwrap();
+    h.clock.advance(30_000);
+    h.write(|tx| notices::owe(tx, &cancel("two", 1))).unwrap();
+    h.post(
+        "/internal/v1/operations",
+        API,
+        create_operation(op(1), TENANT, "k", "a"),
+    )
+    .await
+    .expect(201);
+    let kinds = |found: &watch::Waiting| -> Vec<(Backlog, i64)> {
+        let counted = found.counts.iter().copied();
+        counted.filter(|(_, rows)| *rows > 0).collect()
+    };
+    let found = h.read(watch::waiting).unwrap();
+    assert_eq!(
+        kinds(&found),
+        [(Backlog::OpenOperations, 1), (Backlog::Notices, 2)]
+    );
+    assert_eq!(found.oldest_notice_ms, 30_000);
+    h.clock.advance(60_000);
+    let found = h.read(watch::waiting).unwrap();
+    assert!(kinds(&found).contains(&(Backlog::OverdueOperations, 1)));
 }

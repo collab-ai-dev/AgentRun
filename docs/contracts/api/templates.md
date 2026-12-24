@@ -64,4 +64,4 @@ A mount slot: `name`, `provider`, `access`, `guest_path?`, `volume?`, `required?
 | `DELETE /v1/warm-profiles/{profile_id}` | idempotency key | `200` with the final profile; its stock is retired by the controller |
 
 A tenant holds at most 8 profiles, one per source text; the sum of counts is at most the tenant's quota limit (`429 quota_exceeded` past
-it); a bare template name is refused.
+it); a bare template name is refused. A `PUT` of the settings that are there changes nothing; one that changes a setting forgets `last_failure`.

@@ -153,6 +153,7 @@ impl Fixture {
         self.plane.client.set_admissions(Arc::clone(&admissions));
         self.table.set_admissions(admissions);
         let snapshot = NodeRegistrySnapshot {
+            epoch: "e".to_owned(),
             revision: 1,
             nodes: nodes.iter().map(|(n, i)| registered(*n, *i)).collect(),
         };

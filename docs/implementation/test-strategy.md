@@ -78,7 +78,7 @@ fail on.
 | Disk chains | Deltas, holds, pins, cuts, folds and rebases: the visible disk equals the model's after random operations and crashes between steps |
 | Lifecycle | Each node state machine of [lifecycle/README.md](../lifecycle/README.md#state-machines): every command in every state, with crashes at every commit point |
 | Anchors | The seven anchor transitions under concurrent callers and lost replies |
-| Collection | Condemn, deliver, decide, delete and republish, with delayed collectors |
+| Collection | Condemn, deliver, decide, delete and republish, with delayed collectors: every order of events of one object with two copies, two nodes and two collectors, and each rule left out in turn, which must lose a copy; random walks of the collector over the store itself |
 | Placement | The fair order against a decision that compares every tenant; the view kept in place against the view built whole |
 
 ## Interoperability

@@ -243,6 +243,7 @@ impl ApiService {
                 request_id: OperationId::new_create().uuid(),
                 ..internal::InternalError::default()
             },
+            caller: None,
         };
         let path = InternalPath::new("/internal/v1/operations")
             .segment(view.operation_id)

@@ -85,7 +85,7 @@ impl Lease {
                 source,
                 location: snafu::location!(),
             })?;
-        if answer.holder != holder {
+        if !answer.granted {
             return Ok(Acquired::Elsewhere);
         }
         let state = Arc::new(Mutex::new(State {
@@ -182,7 +182,7 @@ async fn renew<S: StoreApi>(
         tokio::time::sleep(period).await;
         let sent = clock.monotonic();
         match store.lease_operation(operation_id, &request).await {
-            Ok(answer) if answer.holder == request.holder && answer.fence == fence => {
+            Ok(answer) if answer.granted && answer.fence == fence => {
                 let mut s = state.lock();
                 s.until = s.until.max(kept(&*clock, sent, &answer, ttl));
             }

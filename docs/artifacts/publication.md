@@ -180,6 +180,9 @@ copy whose row is not `present`), records the content digest, and moves the arti
 - A copy that a collector took between the lookup and the ready transition undoes the transaction, and the answer is `stale_copies` with
 the objects concerned: a decision of the store, not an error, so the same request is never sent again. The node uploads a new copy of
 each and asks again. For a publication the admin worker drives, the worker starts the node's publication again with those names.
+- A reused copy of an object that only artifacts of other tenants hold is answered the same way, whether it is there or not. The copy
+the node then stores of its own proves that it has the bytes, and nobody learns who else does. A name that comes without any copy is
+refused with `403`.
 
 **The repair after `stale_copies`** is one more `send` of the same job, under the next fence. Its order carries the refused root's
 location, every copy that root bound, and the names the store answered. The remote process plans from them: a new copy of each object

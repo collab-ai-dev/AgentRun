@@ -10,7 +10,12 @@ const STORE: &str = "http://store";
 const WHOLE: &str = "/internal/v1/template-catalog?limit=256";
 
 fn empty() -> TemplateCatalog {
-    TemplateCatalog::new(watch::Sender::new(0))
+    TemplateCatalog::new(watch::Sender::new(FeedMark::default()))
+}
+
+/// The generation `revision` of the store's one history.
+fn at(revision: u64) -> FeedMark {
+    FeedMark::new("e", revision)
 }
 
 fn tenant(text: &str) -> TenantId {
@@ -55,15 +60,18 @@ fn entry(name: &str, latest: u64, prepared: Option<u64>) -> TemplateCatalogEntry
 }
 
 fn page(generation: u64, entries: &[TemplateCatalogEntry], next: Option<&str>) -> Value {
-    json!({"generation": generation, "entries": entries, "next": next})
+    json!({"epoch": "e", "generation": generation, "entries": entries, "next": next})
 }
 
 fn changes(generation: u64, entries: &[TemplateCatalogEntry], complete: bool) -> Value {
-    json!({"generation": generation, "entries": entries, "complete": complete})
+    json!({
+        "epoch": "e", "reset": false, "generation": generation, "entries": entries,
+        "complete": complete
+    })
 }
 
 fn since(generation: u64) -> String {
-    format!("/internal/v1/template-catalog/changes?generation={generation}")
+    format!("/internal/v1/template-catalog/changes?epoch=e&generation={generation}")
 }
 
 fn store() -> (Arc<StoreClient>, Arc<Scripted>) {
@@ -85,7 +93,7 @@ fn it_answers_what_the_store_would_and_says_nothing_else() {
     shared.latest.grants = vec!["tenant02".to_owned()];
     let mut public = entry("open", 2, None);
     public.latest.published = true;
-    catalog.install(3, vec![shared, public]);
+    catalog.install(&at(3), vec![shared, public]);
 
     let ask = |reader: &str, name: &str, wanted| {
         catalog
@@ -131,7 +139,7 @@ async fn it_reads_the_whole_catalog_once_and_then_what_changed() {
         page(6, &[entry("b", 1, None)], None),
     );
     catalog.catch_up(&store).await.unwrap();
-    assert_eq!(catalog.generation(), Some(4));
+    assert_eq!(catalog.generation(), Some(at(4)));
     assert_eq!(
         (
             latest(&catalog, "tenant01/a"),
@@ -148,7 +156,10 @@ async fn it_reads_the_whole_catalog_once_and_then_what_changed() {
         changes(6, &[entry("a", 2, None)], true),
     );
     catalog.catch_up(&store).await.unwrap();
-    assert_eq!((catalog.generation(), catalog.known()), (Some(6), 6));
+    assert_eq!(
+        (catalog.generation(), catalog.known()),
+        (Some(at(6)), at(6))
+    );
     assert_eq!(latest(&catalog, "tenant01/a"), Some(2));
     assert_eq!(scripted.count(STORE, "GET", WHOLE), 1);
 
@@ -168,7 +179,7 @@ async fn it_reads_the_whole_catalog_once_and_then_what_changed() {
         page(9, &[entry("a", 4, None)], None),
     );
     catalog.catch_up(&store).await.unwrap();
-    assert_eq!(catalog.generation(), Some(9));
+    assert_eq!(catalog.generation(), Some(at(9)));
     assert_eq!(latest(&catalog, "tenant01/a"), Some(4));
     assert_eq!(
         latest(&catalog, "tenant01/b"),
@@ -180,29 +191,29 @@ async fn it_reads_the_whole_catalog_once_and_then_what_changed() {
 #[test]
 fn an_older_read_takes_nothing_back() {
     let catalog = empty();
-    catalog.install(4, vec![entry("a", 1, None)]);
-    catalog.apply(9, vec![entry("a", 3, None)]);
+    catalog.install(&at(4), vec![entry("a", 1, None)]);
+    catalog.apply(&at(9), vec![entry("a", 3, None)]);
     // A whole read that began at 7, and changes that were asked for before.
-    catalog.install(7, vec![entry("a", 2, None)]);
-    catalog.apply(8, vec![entry("a", 2, None)]);
-    assert_eq!(catalog.generation(), Some(9));
+    catalog.install(&at(7), vec![entry("a", 2, None)]);
+    catalog.apply(&at(8), vec![entry("a", 2, None)]);
+    assert_eq!(catalog.generation(), Some(at(9)));
     assert_eq!(latest(&catalog, "tenant01/a"), Some(3));
     assert!(!catalog.learn(8));
-    assert_eq!(catalog.known(), 9);
+    assert_eq!(catalog.known(), at(9));
 }
 
 #[test]
 fn a_name_this_replica_wrote_waits_for_its_own_write() {
     let catalog = empty();
-    catalog.install(4, vec![entry("a", 1, None), entry("b", 1, None)]);
+    catalog.install(&at(4), vec![entry("a", 1, None), entry("b", 1, None)]);
     catalog.wrote(&named("tenant01/a"), 9);
-    assert_eq!(catalog.known(), 9, "a kept read of before ends too");
+    assert_eq!(catalog.known(), at(9), "a kept read of before ends too");
     assert_eq!(latest(&catalog, "tenant01/a"), None);
     assert_eq!(latest(&catalog, "tenant01/b"), Some(1));
     // An older transaction still holds the store's generation below the write.
-    catalog.apply(8, vec![entry("b", 2, None)]);
+    catalog.apply(&at(8), vec![entry("b", 2, None)]);
     assert_eq!(latest(&catalog, "tenant01/a"), None);
-    catalog.apply(9, vec![entry("a", 2, None)]);
+    catalog.apply(&at(9), vec![entry("a", 2, None)]);
     assert_eq!(latest(&catalog, "tenant01/a"), Some(2));
     // A checkpoint of version 2 is deleted here: every name that records it waits.
     let mut prepared = entry("b", 3, Some(3));
@@ -216,7 +227,7 @@ fn a_name_this_replica_wrote_waits_for_its_own_write() {
             ..internal::TemplateStartup::default()
         }];
     }
-    catalog.apply(10, vec![prepared]);
+    catalog.apply(&at(10), vec![prepared]);
     catalog.wrote_artifact(checkpoint, 11);
     assert_eq!(latest(&catalog, "tenant01/b"), None);
     assert_eq!(latest(&catalog, "tenant01/a"), Some(2));
@@ -227,9 +238,9 @@ fn a_name_this_replica_wrote_waits_for_its_own_write() {
 
 #[test]
 fn a_full_catalog_leaves_names_out_and_never_answers_an_old_state() {
-    let catalog = TemplateCatalog::bounded(watch::Sender::new(0), 2, usize::MAX);
+    let catalog = TemplateCatalog::bounded(watch::Sender::new(FeedMark::default()), 2, usize::MAX);
     catalog.install(
-        1,
+        &at(1),
         vec![
             entry("a", 1, None),
             entry("b", 1, None),
@@ -240,17 +251,17 @@ fn a_full_catalog_leaves_names_out_and_never_answers_an_old_state() {
     let all = ["tenant01/a", "tenant01/b", "tenant01/c"];
     assert_eq!(answered(all), [Some(1), Some(1), None]);
     // A change of a name it holds is taken, and of one it does not is not.
-    catalog.apply(2, vec![entry("a", 2, None), entry("c", 2, None)]);
+    catalog.apply(&at(2), vec![entry("a", 2, None), entry("c", 2, None)]);
     assert_eq!(answered(all), [Some(2), Some(1), None]);
 
     let small = TemplateCatalog::bounded(
-        watch::Sender::new(0),
+        watch::Sender::new(FeedMark::default()),
         9,
         Entry::of(entry("a", 1, None)).unwrap().1.bytes,
     );
-    small.install(1, vec![entry("a", 1, None)]);
+    small.install(&at(1), vec![entry("a", 1, None)]);
     assert_eq!(latest(&small, "tenant01/a"), Some(1));
-    small.apply(2, vec![entry("a", 2, Some(1))]);
+    small.apply(&at(2), vec![entry("a", 2, Some(1))]);
     assert_eq!(
         latest(&small, "tenant01/a"),
         None,
@@ -295,10 +306,30 @@ async fn the_task_reads_only_when_a_higher_generation_is_heard_of() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_store_that_went_back_is_read_whole_again() {
+    let (store, scripted) = store();
+    let catalog = empty();
+    catalog.install(&at(40), vec![entry("a", 9, None)]);
+    catalog.wrote(&named("tenant01/a"), 41);
+    // The database was put back: its generation is lower, and it is of another history.
+    assert!(raise(&catalog.known, FeedMark::new("f", 7)));
+    let mut reset = changes(7, &[], false);
+    (reset["epoch"], reset["reset"]) = (json!("f"), json!(true));
+    scripted.answer(STORE, "GET", &since(40), 200, reset);
+    let mut whole = page(7, &[entry("a", 6, None)], None);
+    whole["epoch"] = json!("f");
+    scripted.answer(STORE, "GET", WHOLE, 200, whole);
+    follows(&catalog, &store, 60_000).await;
+    assert_eq!(catalog.generation(), Some(FeedMark::new("f", 7)));
+    assert_eq!(latest(&catalog, "tenant01/a"), Some(6));
+    assert_eq!(scripted.count(STORE, "GET", WHOLE), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_store_that_is_away_costs_no_answer_and_few_calls() {
     let (store, scripted) = store();
     let catalog = empty();
-    catalog.install(4, vec![entry("a", 1, None)]);
+    catalog.install(&at(4), vec![entry("a", 1, None)]);
     catalog.learn(5);
     follows(&catalog, &store, 600_000).await;
     assert_eq!(latest(&catalog, "tenant01/a"), Some(1));
@@ -310,7 +341,7 @@ async fn a_store_that_is_away_costs_no_answer_and_few_calls() {
 async fn a_generation_an_open_transaction_holds_back_is_asked_for_with_pauses() {
     let (store, scripted) = store();
     let catalog = empty();
-    catalog.install(4, Vec::new());
+    catalog.install(&at(4), Vec::new());
     catalog.wrote(&named("tenant01/a"), 5);
     scripted.answer(STORE, "GET", &since(4), 200, changes(4, &[], true));
     follows(&catalog, &store, 10_000).await;
@@ -327,18 +358,25 @@ fn a_file_of_the_catalog_starts_a_replica_and_a_damaged_one_does_not() {
     assert!(!path.exists());
     let mut shared = entry("a", 7, Some(5));
     shared.latest.grants = vec!["tenant02".to_owned()];
-    catalog.install(9, vec![shared, entry("b", 1, None)]);
-    assert_eq!(catalog.keep(&path, None).unwrap(), Some(9));
+    catalog.install(&at(9), vec![shared, entry("b", 1, None)]);
+    assert_eq!(catalog.keep(&path, None).unwrap(), Some(at(9)));
     let written = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
-    assert_eq!(catalog.keep(&path, Some(9)).unwrap(), Some(9), "unchanged");
+    assert_eq!(
+        catalog.keep(&path, Some(at(9))).unwrap(),
+        Some(at(9)),
+        "unchanged"
+    );
     assert!(!path.exists());
 
     std::fs::write(&path, &written).unwrap();
     set_private(&path);
     let started = empty();
-    assert_eq!(started.restore(&path).unwrap(), Some(9));
-    assert_eq!((started.generation(), started.known()), (Some(9), 9));
+    assert_eq!(started.restore(&path).unwrap(), Some(at(9)));
+    assert_eq!(
+        (started.generation(), started.known()),
+        (Some(at(9)), at(9))
+    );
     assert_eq!(latest(&started, "tenant01/a"), Some(7));
     let ready = started.resolve(tenant("tenant01"), &named("tenant01/a"), Wanted::Ready);
     assert_eq!(ready.unwrap().version, 5);

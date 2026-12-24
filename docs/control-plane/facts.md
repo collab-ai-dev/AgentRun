@@ -108,6 +108,7 @@ Every fact belongs to one exact `(node_id, instance_uid)`; the incarnation is a 
 | Place | Check |
 |---|---|
 | Registration | Registering an incarnation withdraws every other admitted incarnation of the node ID in the same transaction; a withdrawn incarnation cannot register again |
+| A registration the store lost (a restore, a failover without the last commits) | The node's next read of its peers or of a policy catalog, or a refused commit, is answered `409 node_registration_required`, and it registers again. The API server reads the registry once before it says so, as its table may only be behind; a withdrawn incarnation is never told so |
 | Opening inventory | A stream whose inventory names another node or incarnation is dropped |
 | Each report | A report whose identity differs from the inventory is refused |
 | Scheduler | A fact from an incarnation the membership does not name is dropped; an inventory older than the one held is refused |

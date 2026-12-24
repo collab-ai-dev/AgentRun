@@ -223,6 +223,7 @@ fn node_record(node: &SimNode) -> Result<NodeRecord> {
         .iter()
         .map(|(name, quantity)| (name.as_str().to_owned(), serde_json::Value::from(quantity)))
         .collect();
+    let descriptors: Vec<&String> = allocatable.keys().collect();
     let value = serde_json::json!({
         "instance": {
             "node_id": node.node_id.as_str(),
@@ -235,7 +236,7 @@ fn node_record(node: &SimNode) -> Result<NodeRecord> {
         "admitted": true,
         "beat_interval_secs": node.spec.beat_secs,
         "updated_at": 0,
-        "catalog": {"revision": 1, "descriptors": []},
+        "catalog": {"revision": 1, "descriptors": descriptors},
         "capabilities": ["virt.hardware"],
         "allocatable": allocatable,
         "network": {

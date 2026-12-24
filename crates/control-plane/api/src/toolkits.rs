@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use agentrun_error::{Condition, PublicCode};
 use agentrun_identity::TenantId;
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{StoreToolkit, StoreToolkitCatalog, StoreToolkitState};
 use agentrun_internal_api::path::InternalPath;
 use ahash::AHashMap;
@@ -121,8 +122,8 @@ impl Toolkits {
 
 #[derive(Debug, Default)]
 struct Written {
-    /// The number of the list held.
-    revision: Option<u64>,
+    /// The mark of the list held.
+    mark: Option<FeedMark>,
     /// The rows this replica wrote after that list, with the number of each write.
     rows: AHashMap<String, (u64, Arc<StoreToolkit>)>,
 }
@@ -159,7 +160,7 @@ impl ToolkitCatalog {
     /// The toolkits as the store has them now; what is held where the store does not answer.
     pub async fn now(&self) -> Result<Arc<Toolkits>> {
         match self.fresh().await {
-            Err(error) if error.is_unreachable() && self.written.lock().revision.is_some() => {
+            Err(error) if error.is_unreachable() && self.written.lock().mark.is_some() => {
                 Ok(self.held())
             }
             answered => answered,
@@ -212,11 +213,8 @@ impl ToolkitCatalog {
         let mut written = self.written.lock();
         let revision = revision.unwrap_or(0);
         let last = written.rows.get(&toolkit.id).map(|(last, _)| *last);
-        if written
-            .revision
-            .max(last)
-            .is_some_and(|known| known >= revision)
-        {
+        let listed = written.mark.as_ref().map(|mark| mark.revision);
+        if listed.max(last).is_some_and(|known| known >= revision) {
             return;
         }
         let row = Arc::new(toolkit.clone());
@@ -228,21 +226,27 @@ impl ToolkitCatalog {
 
     /// Asks the store for the list, where it changed since the one held.
     pub async fn refresh(&self) -> Result<()> {
-        let held = self.written.lock().revision;
+        let held = self.written.lock().mark.clone();
         let changed: Option<StoreToolkitCatalog> = self
             .store
-            .changed(&InternalPath::new("/internal/v1/toolkits"), held)
+            .changed(&InternalPath::new("/internal/v1/toolkits"), held.as_ref())
             .await?;
         let Some(list) = changed else { return Ok(()) };
         let mut written = self.written.lock();
         // Two reads may pass each other: the older one says nothing new.
-        if written.revision.is_some_and(|held| held >= list.revision) {
+        let mark = FeedMark::new(list.epoch.clone(), list.revision);
+        if written.mark.as_ref().is_some_and(|held| held.passed(&mark)) {
             return Ok(());
         }
-        written.revision = Some(list.revision);
+        // What was written in another history of the store is over with it.
+        let same = written
+            .mark
+            .as_ref()
+            .is_none_or(|held| held.epoch == mark.epoch);
         written
             .rows
-            .retain(|_, (revision, _)| *revision > list.revision);
+            .retain(|_, (revision, _)| same && *revision > mark.revision);
+        written.mark = Some(mark);
         let mut toolkits = Toolkits::from(list);
         for (id, (_, row)) in &written.rows {
             toolkits.by_id.insert(id.clone(), Arc::clone(row));

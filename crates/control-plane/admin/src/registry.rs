@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{NodeInstanceKey, NodeRecord};
 
 use crate::error::CallResult;
@@ -24,29 +25,27 @@ pub struct RegistryFeed {
 #[derive(Debug, Default)]
 struct Followed {
     registry: Arc<Registry>,
-    /// The revision the registry carries.
-    revision: u64,
+    /// How far the feed was read.
+    mark: FeedMark,
 }
 
 impl RegistryFeed {
     /// The registry with every change the store's horizon has passed. A read that fails changes
-    /// nothing: the next one goes on from the same revision.
+    /// nothing: the next one goes on from the same mark. A store whose database is of another
+    /// history is read again from the beginning.
     pub async fn refresh<S: StoreApi>(&self, store: &S) -> CallResult<Arc<Registry>> {
         let mut held = self.held.lock().await;
         loop {
-            let batch = store.node_changes(held.revision, FEED_PAGE).await?;
-            if batch.current_revision < held.revision {
-                // The database went back, as after a restore: what was read from it is another
-                // history's.
+            let batch = store.node_changes(&held.mark, FEED_PAGE).await?;
+            if batch.reset {
                 tracing::warn!(
-                    held = held.revision,
-                    answered = batch.current_revision,
-                    "the node feed went back: reading the registry again from its beginning"
+                    held = %held.mark,
+                    epoch = batch.epoch,
+                    "the store's database is of another history: reading the registry again"
                 );
                 *held = Followed::default();
                 continue;
             }
-            let more = batch.events.len() >= FEED_PAGE as usize;
             if !batch.events.is_empty() {
                 let registry = Arc::make_mut(&mut held.registry);
                 for event in batch.events {
@@ -54,8 +53,8 @@ impl RegistryFeed {
                     registry.nodes.insert(node, event.node);
                 }
             }
-            held.revision = batch.current_revision;
-            if !more {
+            held.mark = FeedMark::new(batch.epoch, batch.current_revision);
+            if !batch.more {
                 return Ok(Arc::clone(&held.registry));
             }
         }

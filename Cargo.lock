@@ -539,6 +539,7 @@ version = "0.1.0"
 dependencies = [
  "agentrun-allocator",
  "agentrun-artifact-format",
+ "agentrun-cp-rules",
  "agentrun-domain",
  "agentrun-error",
  "agentrun-identity",
@@ -556,6 +557,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http-body-util",
+ "jiff",
  "parking_lot",
  "postgres",
  "rcgen",
@@ -572,6 +574,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zstd",
 ]
 
 [[package]]

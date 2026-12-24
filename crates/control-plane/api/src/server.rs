@@ -25,6 +25,7 @@ use agentrun_cp_e2b::{E2bKey, FacadeConfig, KEYS_PER_TENANT_MAX, PathPrefix, Sdk
 use agentrun_domain::ReturnMargin;
 use agentrun_error::PublicCode;
 use agentrun_identity::{NodeId, TenantId};
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::seal::SealKeys;
 use agentrun_metrics::Registry;
@@ -458,7 +459,7 @@ struct Installed {
 /// What the boot snapshot file was last written from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct KeptFrom {
-    policies: u64,
+    policies: FeedMark,
     nodes: u64,
     tenants: usize,
     tools: u64,
@@ -472,7 +473,7 @@ pub struct ApiServer {
     clock: Arc<dyn Clock>,
     kept_from: Mutex<Option<KeptFrom>>,
     /// The generation of the template catalog its file holds.
-    kept_templates_at: Mutex<Option<u64>>,
+    kept_templates_at: Mutex<Option<FeedMark>>,
     push: Arc<PolicyPush>,
     quota: Arc<QuotaGate>,
     reloading: tokio::sync::Mutex<()>,
@@ -816,7 +817,7 @@ impl ApiServer {
         let path = templates_file(&config.api_server.boot_snapshot_file);
         match catalog.names().restore(&path) {
             Ok(Some(generation)) => tracing::warn!(
-                generation,
+                %generation,
                 "the replica starts with the template catalog of its file"
             ),
             Ok(None) => tracing::warn!("no template catalog was kept: creates wait for the store"),
@@ -1080,7 +1081,7 @@ impl ApiServer {
     pub async fn keep_templates(&self) -> Result<()> {
         let path = templates_file(&self.installed.lock().config.api_server.boot_snapshot_file);
         let names = Arc::clone(self.catalog.names());
-        let written = *self.kept_templates_at.lock();
+        let written = self.kept_templates_at.lock().clone();
         // Hundreds of megabytes at the most: off the tasks that serve.
         let kept = tokio::task::spawn_blocking(move || names.keep(&path, written))
             .await
@@ -1103,7 +1104,7 @@ impl ApiServer {
         ceilings: u64,
     ) -> Result<()> {
         let from = KeptFrom {
-            policies: snapshot.policies.revision,
+            policies: FeedMark::new(snapshot.policies.epoch.clone(), snapshot.policies.revision),
             nodes,
             tenants: snapshot.tenants.len(),
             tools: self.tools.changes(),

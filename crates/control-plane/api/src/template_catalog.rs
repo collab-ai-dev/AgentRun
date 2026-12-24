@@ -7,7 +7,8 @@
 //! above G is known, so a store that is away costs it nothing: no write is possible meanwhile.
 //!
 //! One task keeps it current ([`TemplateCatalog::follow`]): it reads the catalog whole once, then
-//! the changes since the generation held, each time a higher one is heard of. While it catches up
+//! the changes since the generation held, each time a higher one is heard of, and everything again
+//! where the store's history is another one than that of what is held. While it catches up
 //! or the store does not answer, what is held goes on answering, but for a name this replica wrote
 //! itself: that name waits for a generation at or above the write's own mark.
 //!
@@ -21,6 +22,7 @@ use std::time::Duration;
 
 use agentrun_domain::template_readable;
 use agentrun_identity::{TemplateName, TenantId};
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     StoreTemplateRecord, TemplateCatalogChanges, TemplateCatalogEntry, TemplateCatalogPage,
     TemplateCatalogVersion,
@@ -43,7 +45,7 @@ pub const NAMES_MAX: usize = 200_000;
 pub const BYTES_MAX: usize = 256 << 20;
 
 /// The format of the file this build writes and reads.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// The largest file read.
 const FILE_MAX: u64 = 2 * BYTES_MAX as u64;
@@ -178,7 +180,7 @@ impl Entry {
 #[derive(Debug, Default)]
 struct Names {
     /// The generation the names are right at; `None` before the first whole read.
-    generation: Option<u64>,
+    generation: Option<FeedMark>,
     names: AHashMap<TemplateName, Arc<Entry>>,
     bytes: usize,
     /// The names this replica wrote, each with the mark of its last write, until the catalog is
@@ -213,7 +215,7 @@ impl Names {
 
     /// No name of `names` is answered before the catalog is at `mark`.
     fn wait_for(&mut self, names: impl IntoIterator<Item = TemplateName>, mark: u64) {
-        if self.generation.is_some_and(|held| held >= mark) {
+        if self.at_least(mark) {
             return;
         }
         for name in names {
@@ -222,10 +224,23 @@ impl Names {
         }
     }
 
-    /// The names are right at `generation`.
-    fn reached(&mut self, generation: u64) {
+    /// Whether the names are right at `revision` of the history they are of.
+    fn at_least(&self, revision: u64) -> bool {
+        self.generation
+            .as_ref()
+            .is_some_and(|held| held.revision >= revision)
+    }
+
+    /// The names are right at `generation`. What this replica wrote in another history is over
+    /// with it.
+    fn reached(&mut self, generation: FeedMark) {
+        let same = self
+            .generation
+            .as_ref()
+            .is_none_or(|held| held.epoch == generation.epoch);
+        self.written
+            .retain(|_, mark| same && *mark > generation.revision);
         self.generation = Some(generation);
-        self.written.retain(|_, mark| *mark > generation);
         REPLICA_METRICS
             .template_catalog_names
             .set(i64::try_from(self.names.len()).unwrap_or(i64::MAX));
@@ -240,15 +255,18 @@ impl Names {
 pub struct TemplateCatalog {
     names: RwLock<Names>,
     /// The highest generation this replica has heard of.
-    known: watch::Sender<u64>,
+    known: watch::Sender<FeedMark>,
     bounds: (usize, usize),
 }
 
-/// Raises `known` to `generation`, never back. Whether it is news.
-pub(crate) fn raise(known: &watch::Sender<u64>, generation: u64) -> bool {
+/// Raises `known` to `generation`, never back within one history; the first word of another
+/// history replaces it. Whether it is news.
+pub(crate) fn raise(known: &watch::Sender<FeedMark>, generation: FeedMark) -> bool {
     known.send_if_modified(|known| {
-        let news = generation > *known;
-        *known = (*known).max(generation);
+        let news = generation.epoch != known.epoch || generation.revision > known.revision;
+        if news {
+            *known = generation;
+        }
         news
     })
 }
@@ -258,18 +276,19 @@ pub(crate) fn raise(known: &watch::Sender<u64>, generation: u64) -> bool {
 #[serde(deny_unknown_fields)]
 struct Header {
     format: u32,
+    epoch: String,
     generation: u64,
     body_sha256: String,
 }
 
 impl TemplateCatalog {
     /// An empty catalog that hears of generations through `known`.
-    pub fn new(known: watch::Sender<u64>) -> Self {
+    pub fn new(known: watch::Sender<FeedMark>) -> Self {
         Self::bounded(known, NAMES_MAX, BYTES_MAX)
     }
 
     /// An empty catalog of at most `names` names and `bytes` bytes.
-    fn bounded(known: watch::Sender<u64>, names: usize, bytes: usize) -> Self {
+    fn bounded(known: watch::Sender<FeedMark>, names: usize, bytes: usize) -> Self {
         TemplateCatalog {
             names: RwLock::default(),
             known,
@@ -287,19 +306,20 @@ impl TemplateCatalog {
 
     /// The highest generation this replica has heard of. An answer read under it is right until a
     /// higher one is known.
-    pub fn known(&self) -> u64 {
-        *self.known.borrow()
+    pub fn known(&self) -> FeedMark {
+        self.known.borrow().clone()
     }
 
     /// The generation the catalog is at; `None` before the first whole read.
-    pub fn generation(&self) -> Option<u64> {
-        self.read().generation
+    pub fn generation(&self) -> Option<FeedMark> {
+        self.read().generation.clone()
     }
 
-    /// Somebody who knows named `generation`: a policy poll, a write, an announcement. Whether it
-    /// is news.
-    pub fn learn(&self, generation: u64) -> bool {
-        raise(&self.known, generation)
+    /// Somebody who knows named `revision` of the store's history: a write, an announcement.
+    /// Whether it is news.
+    pub fn learn(&self, revision: u64) -> bool {
+        let epoch = self.known().epoch;
+        raise(&self.known, FeedMark::new(epoch, revision))
     }
 
     /// This replica wrote `name`, and the store marked it with `mark`: no answer from before the
@@ -348,54 +368,63 @@ impl TemplateCatalog {
 
     /// Installs a whole read that began at `generation`, unless what is held is newer: a slow read
     /// must not take back what a later read of the changes brought.
-    fn install(&self, generation: u64, entries: Vec<TemplateCatalogEntry>) {
+    fn install(&self, generation: &FeedMark, entries: Vec<TemplateCatalogEntry>) {
         let mut whole = Names::default();
         for (name, entry) in entries.into_iter().filter_map(Entry::of) {
             whole.put(name, entry, self.bounds);
         }
         let mut names = self.change();
-        if names.generation.is_some_and(|held| held >= generation) {
+        let held = names.generation.as_ref();
+        if held.is_some_and(|held| held.passed(generation)) {
             return;
         }
         whole.written = std::mem::take(&mut names.written);
+        whole.generation = names.generation.take();
         *names = whole;
-        names.reached(generation);
+        names.reached(generation.clone());
         drop(names);
-        self.learn(generation);
+        raise(&self.known, generation.clone());
     }
 
     /// Applies the changes since what is held: each entry replaces its name whole. A name never
     /// leaves the feed, since the latest version of a name cannot be deleted.
-    fn apply(&self, generation: u64, entries: Vec<TemplateCatalogEntry>) {
+    fn apply(&self, generation: &FeedMark, entries: Vec<TemplateCatalogEntry>) {
         let mut names = self.change();
-        if names.generation.is_none_or(|held| held >= generation) {
+        let follows = names
+            .generation
+            .as_ref()
+            .is_some_and(|held| held.epoch == generation.epoch && !held.passed(generation));
+        if !follows {
             return;
         }
         for (name, entry) in entries.into_iter().filter_map(Entry::of) {
             names.put(name, entry, self.bounds);
         }
-        names.reached(generation);
+        names.reached(generation.clone());
         drop(names);
-        self.learn(generation);
+        raise(&self.known, generation.clone());
     }
 
     /// Reads what the store has beyond what is held: the changes, or the catalog whole where
-    /// nothing is held or the changes were too many for one answer.
+    /// nothing is held, the changes were too many for one answer, or the store's history is
+    /// another one than that of what is held.
     pub async fn catch_up(&self, store: &StoreClient) -> Result<()> {
         let path = InternalPath::new("/internal/v1/template-catalog");
         if let Some(held) = self.generation() {
             let path = InternalPath::new("/internal/v1/template-catalog/changes")
-                .query("generation", held);
+                .query_opt("epoch", held.known_epoch())
+                .query("generation", held.revision);
             let (_, changes): (_, TemplateCatalogChanges) =
                 store.call(Method::GET, &path, None).await?;
-            if changes.complete {
-                self.apply(changes.generation, changes.entries);
+            if changes.complete && !changes.reset {
+                let reached = FeedMark::new(changes.epoch, changes.generation);
+                self.apply(&reached, changes.entries);
                 return Ok(());
             }
         }
         // The first page's generation is the safe one: a name written between two pages has a
         // higher mark, so the next read of the changes brings it again.
-        let mut began: Option<u64> = None;
+        let mut began: Option<FeedMark> = None;
         let mut after: Option<String> = None;
         let mut entries = Vec::new();
         loop {
@@ -404,14 +433,18 @@ impl TemplateCatalog {
                 path = path.query("after", after);
             }
             let (_, page): (_, TemplateCatalogPage) = store.call(Method::GET, &path, None).await?;
-            began.get_or_insert(page.generation);
+            let at = FeedMark::new(page.epoch, page.generation);
+            if at.epoch != began.get_or_insert(at.clone()).epoch {
+                // The store's history changed between two pages: they do not add up to one state.
+                return Ok(());
+            }
             entries.extend(page.entries);
             match page.next {
                 Some(next) if after.as_ref() != Some(&next) => after = Some(next),
                 _ => break,
             }
         }
-        self.install(began.unwrap_or(0), entries);
+        self.install(&began.unwrap_or_default(), entries);
         Ok(())
     }
 
@@ -422,8 +455,8 @@ impl TemplateCatalog {
         let mut held_back = HELD_BACK.0;
         loop {
             let behind = {
-                let known = *known.borrow_and_update();
-                self.generation().is_none_or(|held| held < known)
+                let known = known.borrow_and_update().clone();
+                self.generation().is_none_or(|held| !held.passed(&known))
             };
             if !behind {
                 (failed, held_back) = (PAUSES.0, HELD_BACK.0);
@@ -452,13 +485,14 @@ impl TemplateCatalog {
 
     /// Writes the catalog to `path` where it is at another generation than `written`, that of the
     /// file; the generation of the file then.
-    pub fn keep(&self, path: &Path, written: Option<u64>) -> Result<Option<u64>> {
+    pub fn keep(&self, path: &Path, written: Option<FeedMark>) -> Result<Option<FeedMark>> {
         let (generation, entries) = {
             let names = self.read();
             if names.generation == written {
                 return Ok(written);
             }
-            (names.generation, names.names.values().cloned().collect())
+            let held = names.names.values().cloned().collect();
+            (names.generation.clone(), held)
         };
         let encoded = |error| ApiError::Encode {
             what: "template catalog",
@@ -471,9 +505,11 @@ impl TemplateCatalog {
             serde_json::to_writer(&mut body, entry.as_ref()).map_err(encoded)?;
             body.push(b'\n');
         }
+        let mark = generation.clone().unwrap_or_default();
         let header = Header {
             format: FORMAT,
-            generation: generation.unwrap_or(0),
+            epoch: mark.epoch,
+            generation: mark.revision,
             body_sha256: boot::hex_sha256(&body),
         };
         let header = serde_json::to_vec(&header).map_err(encoded)?;
@@ -484,7 +520,7 @@ impl TemplateCatalog {
     /// Installs the catalog a file holds, for a replica that starts while the store is away; its
     /// generation, and `None` where there is no file. A caller goes on without it: what a file
     /// does not give is read from the store.
-    pub fn restore(&self, path: &Path) -> Result<Option<u64>> {
+    pub fn restore(&self, path: &Path) -> Result<Option<FeedMark>> {
         let refuse = |why: String| {
             ApiError::config(format!("the template catalog {}: {why}", path.display()))
         };
@@ -509,8 +545,9 @@ impl TemplateCatalog {
             .map(serde_json::from_slice)
             .collect::<std::result::Result<_, _>>()
             .map_err(|e| refuse(format!("an entry does not read: {e}")))?;
-        self.install(header.generation, entries);
-        Ok(Some(header.generation))
+        let generation = FeedMark::new(header.epoch, header.generation);
+        self.install(&generation, entries);
+        Ok(Some(generation))
     }
 }
 

@@ -31,7 +31,7 @@ function of the anchor and the command; every store backend runs the same functi
 | Resume | `Archived` at the expected artifact and tenancy; for a replica restore, `Active` with a replica and nothing pending, while the owner's incarnation is withdrawn | `Active` at tenancy + 1 with `pending` (for a replica restore the pending artifact is the replica, `replica_of` names the old owner, and the replica is cleared) | An archived resume; a handoff commit's assignment; a replica restore |
 | Revert | `Active` with the exact pending owner, tenancy and operation | `Archived` at the same tenancy with the pending artifact (a replica restore's replica becomes the archive), `reverted_owner` set | A resume, a kill, or the admin worker's settler |
 | Confirm | The same exact pending assignment | `Active` without `pending` | A resume (best effort), `advance`, or the settler |
-| Delete | Any state the expectation names | `Deleted` | A kill, or the lost-node reap |
+| Delete | Any state the expectation names. `active` names an owner and a tenancy, whether their resume is confirmed or not; `pending` names the resume as well | `Deleted` | A kill, or the lost-node reap |
 | Replicate | no anchor at tenancy 0, or `Active` at the caller's owner and tenancy with nothing pending | `Active` with the round's replica | The owner's replica commit |
 | Release | `Active` at the caller's owner and tenancy | no anchor at tenancy 0, else `Active` without a replica | The owner, for a run it ended on its own |
 
@@ -76,7 +76,16 @@ A handoff commit writes, in the transaction of its archive and its Resume, a **h
 row: the commit, the attempts given, the candidate list, the plan every attempt replays, and the
 source's stop time. The row changes only in a transaction that changes its anchor. A revert keeps
 it; a confirmation, an exhaustion and a delete remove it and end the migration's operation with
-where the sandbox is.
+where the sandbox is. **A confirmation on the source is a failed migration**: `target_failed`, with `running_on_source` or `paused_on_source` and no target.
+
+The store holds every driver to the same rules, so two that act at once give no node a second attempt:
+
+| Rule | Detail |
+|---|---|
+| Attempts | At most `retry_attempts`, within `retry_window_secs` of the commit |
+| A node | Gets one attempt; an operation ID names one attempt |
+| The last attempt | Is the source's while the source's incarnation is admitted: it holds the files. A driver that knows that the source takes nothing says so (`source_closed`), and then another node may have it |
+| Exhaustion | Is refused `409 lifecycle_conflict` while attempts and time are left |
 
 ## The directory
 

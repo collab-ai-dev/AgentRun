@@ -5,6 +5,8 @@
 
 mod support;
 
+use std::sync::Arc;
+
 use agentrun_identity::{OperationId, SandboxId};
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -257,4 +259,35 @@ async fn the_node_s_own_archive_does_not_leave_a_pause_open() {
     );
     let operations = cell.pause_operations(&id, &["p-1"]).await;
     assert_eq!(operations[0]["status"], "failed");
+}
+
+#[tokio::test]
+async fn a_node_that_does_not_hold_the_sandbox_cannot_fail_its_pause() {
+    let (cell, id) = cell_of(LATER).await;
+    let started = pause(&cell, &id, "k1", archived()).await;
+    assert_eq!(started.status, StatusCode::ACCEPTED, "{}", started.body);
+    let operation = started.body["operation_id"].as_str().unwrap();
+    let status = async || {
+        let operations = cell.pause_operations(&id, &["k1"]).await;
+        operations[0]["status"].clone()
+    };
+    let fail = async |node: &FakeNode| {
+        let body = json!({
+            "operation_id": operation, "sandbox_id": id.to_string(),
+            "failure": "publication_failed", "outcome": null, "message": "m",
+        });
+        let path = "/internal/v1/archives:fail";
+        cell.call(Method::POST, path, Some(&node.identity_token), Some(body))
+            .await
+    };
+    let holds = |node: &&Arc<FakeNode>| id.to_string().contains(&node.tag);
+    let owner = cell.nodes.iter().find(holds).unwrap();
+    let stranger = cell.nodes.iter().find(|node| !holds(node)).unwrap();
+    assert_eq!(status().await, "accepted");
+    let refused = fail(stranger).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(status().await, "accepted");
+    let taken = fail(owner).await;
+    assert_eq!(taken.status, StatusCode::NO_CONTENT, "{}", taken.body);
+    assert_eq!(status().await, "failed");
 }

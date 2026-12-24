@@ -373,6 +373,7 @@ where
         }
         let failure = OperationFailureRequest {
             error: internal_error(code, "the operation passed its deadline", false),
+            caller: None,
         };
         match ctx.store.fail_operation(view.operation_id, &failure).await {
             Ok(_) => ctx.metrics.operations_expired_total.inc(),

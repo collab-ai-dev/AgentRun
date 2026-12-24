@@ -22,6 +22,12 @@ fn staging(n: u128) -> Value {
     })
 }
 
+/// The epoch and the revision a list's tag names.
+fn mark(text: &str) -> (String, u64) {
+    let (epoch, revision) = text.trim_matches('"').split_once('.').unwrap();
+    (epoch.to_owned(), revision.parse().unwrap())
+}
+
 fn revision(reply: &Reply) -> u64 {
     let header = &reply.headers["agentrun-toolkit-revision"];
     header.to_str().unwrap().parse().unwrap()
@@ -35,23 +41,26 @@ async fn a_list_that_has_not_changed_answers_no_list() {
         h.call_with(Method::GET, LIST, Some(API), None, &held).await
     };
     // The next list's revision, once it is seen that the one held is answered no more.
+    let empty = h.get(LIST, API).await;
+    assert_eq!(empty.expect(200)["revision"], 0);
+    let epoch = mark(empty.headers["etag"].to_str().unwrap()).0;
     let mut held = 0;
     let mut moved = async |what: &str, by: Option<u64>| {
-        let list = read(&format!("\"{held}\"")).await;
+        let list = read(&format!("\"{epoch}.{held}\"")).await;
         let next = list.expect(200)["revision"].as_u64().unwrap();
         assert!(next > held, "{what}: {next}");
         if let Some(by) = by {
             assert_eq!(next, by, "{what} names the list that carries it");
         }
         let tag = list.headers["etag"].to_str().unwrap().to_owned();
-        assert_eq!(tag, format!("\"{next}\""));
+        assert_eq!(tag, format!("\"{epoch}.{next}\""));
+        // The same revision of another history of the database is another list.
+        read(&format!("\"other.{next}\"")).await.expect(200);
         let again = read(&tag).await;
         assert_eq!(*again.expect(304), Value::Null);
         held = next;
         list.body
     };
-    let empty = h.get(LIST, API).await;
-    assert_eq!(empty.expect(200)["revision"], 0);
     let hosts = json!({"hosts": ["registry.example"]});
     let put = h.put("/internal/v1/toolkits/hosts", ADMIN, hosts).await;
     moved("the hosts", Some(revision(&put))).await;
@@ -114,7 +123,8 @@ async fn the_list_reads_the_toolkits_it_answers_and_no_other_artifact() {
     let (list, reads) = counted(&h, toolkits::catalog);
     assert_eq!(list.toolkits.len(), 501);
     assert_eq!(reads.rows["artifacts"], 501);
-    assert_eq!(reads.statements, 3, "the revision, the toolkits, the hosts");
+    let what = "the epoch, the revision, the toolkits, the hosts";
+    assert_eq!(reads.statements, 4, "{what}");
 }
 
 /// Two stages at once each count the toolkits their tenant holds: the bound holds all the same.

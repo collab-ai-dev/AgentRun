@@ -1366,6 +1366,42 @@ async fn a_node_that_holds_the_cell_s_members_is_not_told_them_again() {
 }
 
 #[tokio::test]
+async fn a_node_the_store_forgot_is_told_to_register_again() {
+    use agentrun_cp_store::backend::{Access, Cond, Value as Column};
+    use agentrun_cp_store::schema::Table;
+
+    let (router, store) = store_router_and_store();
+    let cell = Cell::with(router, "").await;
+    let a = &cell.nodes[0];
+    let call = async |path: &str, body: Value| {
+        cell.call(Method::POST, path, Some(&a.identity_token), Some(body))
+            .await
+    };
+    let discover = json!({
+        "consumer_endpoint": "ab".repeat(32), "member_cursor": null, "members_generation": null,
+        "interests": [],
+    });
+    let discover = async || call("/internal/v1/artifacts/ranges:discover", discover.clone()).await;
+    assert_eq!(discover().await.status, StatusCode::OK);
+    // The database is restored to a time before the node registered.
+    let node = Cond::Eq("node_id", Column::text("nodea"));
+    store
+        .call_blocking(Access::Write, &|tx| {
+            tx.delete_where(Table::Nodes, std::slice::from_ref(&node))?;
+            tx.new_epoch().map(drop)
+        })
+        .unwrap();
+    cell.server.refresh_nodes().await.unwrap();
+    let forgotten = discover().await;
+    assert_eq!(forgotten.status, StatusCode::CONFLICT, "{}", forgotten.body);
+    assert_eq!(forgotten.body["code"], "node_registration_required");
+    assert_eq!(forgotten.body["retryable"], false);
+    let again = call("/internal/v1/nodes/register", a.registration()).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(discover().await.status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn node_commits_are_relayed_to_the_store_with_their_caller() {
     let cell = Cell::new().await;
     let a = &cell.nodes[0];

@@ -13,14 +13,15 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 use rusqlite::types::{ToSql, ToSqlOutput, ValueRef};
-use rusqlite::{Connection, ErrorCode, params_from_iter};
+use rusqlite::{Connection, ErrorCode, OpenFlags, params_from_iter};
 use snafu::ResultExt;
 
-use super::sql::{Dialect, Engine, Param, create_statements, inserted};
-use super::{Access, Clock, Row, Tx, Value, in_time, start_of};
+use super::sql::{Dialect, Engine, Param, create_statements, drawn_epoch, highest_stamp, inserted};
+use super::{Access, Clock, Horizon, Purpose, Row, Tx, Value, in_time, start_of};
 use crate::error::{
     BackendSnafu, CommitUnknownSnafu, ContendedSnafu, FileLockedSnafu, InvariantSnafu,
-    LayoutMismatchSnafu, ReadFileSnafu, Result, StoreError, UnavailableSnafu,
+    LayoutMismatchSnafu, ReadFileSnafu, Result, StampsAheadSnafu, StoreError, UnavailableSnafu,
+    WrongDatabaseSnafu,
 };
 use crate::schema::{ColumnType, LAYOUT, Table};
 
@@ -114,32 +115,90 @@ impl ToSql for Value {
     }
 }
 
+/// Holds `<file>.lock`: one process has the database.
+fn hold(path: &Path) -> Result<File> {
+    let lock_path = {
+        let mut p = path.as_os_str().to_owned();
+        p.push(".lock");
+        PathBuf::from(p)
+    };
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .context(ReadFileSnafu { path: &lock_path })?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => FileLockedSnafu { path: lock_path }.fail(),
+        Err(TryLockError::Error(error)) => Err(error).context(ReadFileSnafu { path: lock_path }),
+    }
+}
+
 impl SqliteDatabase {
     /// Opens (or creates) the database file at `path`: holds `<file>.lock`, sets the pragmas, and
     /// declares the layout.
     pub fn open(path: &Path, clock: Arc<dyn Clock>) -> Result<Self> {
-        let lock_path = {
-            let mut p = path.as_os_str().to_owned();
-            p.push(".lock");
-            PathBuf::from(p)
-        };
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .context(ReadFileSnafu { path: &lock_path })?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return FileLockedSnafu { path: lock_path }.fail();
-            }
-            Err(TryLockError::Error(error)) => {
-                return Err(error).context(ReadFileSnafu { path: lock_path });
-            }
-        }
+        let lock = hold(path)?;
         let conn = Connection::open(path).map_err(classify)?;
         Self::prepare(conn, Some(path.to_owned()), Some(lock), clock)
+    }
+
+    /// Opens the database file at `path` for `purpose`. Only a store that serves makes one where
+    /// none is; a reader holds no lock, so it reads beside the store.
+    pub fn open_for(path: &Path, clock: Arc<dyn Clock>, purpose: Purpose) -> Result<Self> {
+        let (flags, lock) = match purpose {
+            Purpose::Serve => return Self::open(path, clock),
+            Purpose::Read => (OpenFlags::SQLITE_OPEN_READ_ONLY, None),
+            Purpose::Repair => (OpenFlags::SQLITE_OPEN_READ_WRITE, Some(path)),
+        };
+        std::fs::metadata(path).context(ReadFileSnafu { path })?;
+        let lock = lock.map(hold).transpose()?;
+        let conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            .map_err(classify)?;
+        bounded(&conn)?;
+        if tables_of(&conn)?.is_empty() {
+            let what = format!("{} holds no store", path.display());
+            return WrongDatabaseSnafu { what }.fail();
+        }
+        Ok(SqliteDatabase {
+            path: Some(path.to_owned()),
+            conn: Mutex::new(conn),
+            _lock: lock,
+            clock,
+        })
+    }
+
+    /// Declares the layout in the file at `path`, which holds no table, and runs `body` in the same
+    /// transaction. Foreign keys are checked at its end: a row may name one loaded after it.
+    pub fn fill(
+        path: &Path,
+        clock: Arc<dyn Clock>,
+        body: &mut dyn FnMut(&mut dyn Tx) -> Result<()>,
+    ) -> Result<()> {
+        let lock = hold(path)?;
+        let conn = Connection::open(path).map_err(classify)?;
+        write_ahead(&conn)?;
+        bounded(&conn)?;
+        let db = SqliteDatabase {
+            path: Some(path.to_owned()),
+            conn: Mutex::new(conn),
+            _lock: Some(lock),
+            clock,
+        };
+        let empty = |conn: &Connection| {
+            if !tables_of(conn)?.is_empty() {
+                let what = format!(
+                    "{} holds tables: a restore needs an empty one",
+                    path.display()
+                );
+                return WrongDatabaseSnafu { what }.fail();
+            }
+            declare_in(conn)?;
+            conn.execute_batch("PRAGMA defer_foreign_keys=ON")
+                .map_err(classify)
+        };
+        db.run(Access::Write, None, &empty, body)
     }
 
     /// An in-memory database, for tests of the logic layer.
@@ -156,27 +215,33 @@ impl SqliteDatabase {
     ) -> Result<Self> {
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
         if path.is_some() {
-            let mode: String = conn
-                .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
-                .map_err(classify)?;
-            if !mode.eq_ignore_ascii_case("wal") {
-                return BackendSnafu {
-                    reason: format!("journal_mode is {mode}, not wal"),
-                }
-                .fail();
-            }
+            write_ahead(&conn)?;
         }
-        conn.execute_batch(
-            "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;",
-        )
-        .map_err(classify)?;
+        bounded(&conn)?;
         declare(&conn)?;
-        Ok(SqliteDatabase {
+        let db = SqliteDatabase {
             path,
             conn: Mutex::new(conn),
             _lock: lock,
             clock,
-        })
+        };
+        db.check_stamps()?;
+        Ok(db)
+    }
+
+    /// Refuses a file whose rows hold stamps above its counter.
+    pub fn check_stamps(&self) -> Result<()> {
+        let sql = format!(
+            "SELECT coalesce(({}), 0), value FROM stamps WHERE name = 'tx'",
+            highest_stamp()
+        );
+        let read = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
+        let conn = self.conn.lock();
+        let (stored, reached): (i64, i64) = conn.query_row(&sql, [], read).map_err(during(&sql))?;
+        if stored > reached {
+            return StampsAheadSnafu { stored, reached }.fail();
+        }
+        Ok(())
     }
 
     /// The database file, when it has one.
@@ -219,62 +284,23 @@ impl SqliteDatabase {
         Ok(problems)
     }
 
-    /// Loads rows in one transaction whose foreign keys are checked at its commit (a row may name
-    /// one loaded after it); a row whose key is present replaces it (the layout's own rows, made
-    /// at open). Answers the rows loaded.
-    pub fn load(&self, rows: &mut dyn Iterator<Item = Result<Row>>) -> Result<u64> {
-        let conn = self.conn.lock();
-        if !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys=ON;")
-            .map_err(classify)?;
-        let mut open = Open {
-            conn: &conn,
-            finished: false,
-        };
-        let result = (|| {
-            let mut tx = SqliteTx {
-                conn: &conn,
-                access: Access::Write,
-                clock: self.clock.as_ref(),
-                now: None,
-                stamp: None,
-                deadline: None,
-                statements: 0,
-            };
-            let mut loaded = 0;
-            for row in rows {
-                let row = row?;
-                if !tx.update(&row)? {
-                    tx.insert(&row)?;
-                }
-                loaded += 1;
-            }
-            Ok(loaded)
-        })();
-        open.finished = true;
-        match result {
-            Ok(loaded) => match conn.execute_batch("COMMIT") {
-                Ok(()) => Ok(loaded),
-                Err(error) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    Err(classify(error))
-                }
-            },
-            Err(error) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(error)
-            }
-        }
-    }
-
     /// Runs `body` as one transaction that sends no statement after `deadline`. A body that panics
     /// leaves no transaction open: the guard rolls it back as the panic unwinds.
     pub fn transaction_by(
         &self,
         access: Access,
         deadline: Option<Instant>,
+        body: &mut dyn FnMut(&mut dyn Tx) -> Result<()>,
+    ) -> Result<()> {
+        self.run(access, deadline, &|_| Ok(()), body)
+    }
+
+    /// Runs `first` and then `body` as one transaction.
+    fn run(
+        &self,
+        access: Access,
+        deadline: Option<Instant>,
+        first: &dyn Fn(&Connection) -> Result<()>,
         body: &mut dyn FnMut(&mut dyn Tx) -> Result<()>,
     ) -> Result<()> {
         let conn = self.conn.lock();
@@ -300,7 +326,7 @@ impl SqliteDatabase {
                 deadline,
                 statements: 0,
             };
-            body(&mut tx)
+            first(&conn).and_then(|()| body(&mut tx))
         };
         open.finished = true;
         match result {
@@ -339,6 +365,23 @@ impl Drop for Open<'_> {
     }
 }
 
+/// Keeps the writes beside the file, so readers and the writer never wait for each other.
+fn write_ahead(conn: &Connection) -> Result<()> {
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+        .map_err(classify)?;
+    if mode.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    let reason = format!("journal_mode is {mode}, not wal");
+    BackendSnafu { reason }.fail()
+}
+
+fn bounded(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;")
+        .map_err(classify)
+}
+
 /// Holds the layout: creates what is absent in an empty database and stamps the layout number;
 /// refuses a database of another layout.
 fn declare(conn: &Connection) -> Result<()> {
@@ -353,41 +396,36 @@ fn declare(conn: &Connection) -> Result<()> {
     }
 }
 
-fn declare_in(conn: &Connection) -> Result<()> {
-    let mut existing: Vec<String> = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-            )
-            .map_err(classify)?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(classify)?;
-        for row in rows {
-            existing.push(row.map_err(classify)?);
-        }
+/// The tables of the file, which are of this build's layout.
+fn tables_of(conn: &Connection) -> Result<Vec<String>> {
+    let sql = "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'";
+    let mut stmt = conn.prepare(sql).map_err(classify)?;
+    let existing: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .and_then(Iterator::collect)
+        .map_err(classify)?;
+    if existing.is_empty() {
+        return Ok(existing);
     }
     let layout_table = Table::StoreLayout.def().name;
-    if !existing.is_empty() {
-        if !existing.iter().any(|t| t == layout_table) {
-            return LayoutMismatchSnafu {
-                found: "none".to_owned(),
-                expected: LAYOUT,
-            }
-            .fail();
-        }
-        let found: Option<i64> = conn
+    let mut found = None;
+    if existing.iter().any(|t| t == layout_table) {
+        found = conn
             .query_row("SELECT max(layout) FROM store_layout", [], |r| r.get(0))
             .map_err(classify)?;
-        if found != Some(LAYOUT) {
-            return LayoutMismatchSnafu {
-                found: found.map_or_else(|| "none".to_owned(), |f| f.to_string()),
-                expected: LAYOUT,
-            }
-            .fail();
-        }
     }
+    if found != Some(LAYOUT) {
+        return LayoutMismatchSnafu {
+            found: found.map_or_else(|| "none".to_owned(), |f: i64| f.to_string()),
+            expected: LAYOUT,
+        }
+        .fail();
+    }
+    Ok(existing)
+}
+
+fn declare_in(conn: &Connection) -> Result<()> {
+    let existing = tables_of(conn)?;
     for table in Table::ALL {
         let def = table.def();
         if existing.iter().any(|t| t == def.name) {
@@ -398,7 +436,8 @@ fn declare_in(conn: &Connection) -> Result<()> {
         }
     }
     if existing.is_empty() {
-        conn.execute("INSERT INTO store_layout (layout) VALUES (?1)", [LAYOUT])
+        let row = (LAYOUT, drawn_epoch());
+        conn.execute("INSERT INTO store_layout VALUES (?1, ?2, 0)", row)
             .map_err(classify)?;
         conn.execute("INSERT INTO stamps (name, value) VALUES ('tx', 0)", [])
             .map_err(classify)?;
@@ -423,6 +462,21 @@ impl<'c> SqliteTx<'c> {
         self.statements += 1;
         self.conn.prepare_cached(sql).map_err(during(sql))
     }
+}
+
+/// The columns of a row, which are of `types`.
+fn values_of(row: &rusqlite::Row<'_>, types: &[ColumnType]) -> rusqlite::Result<Vec<Value>> {
+    let value = |(i, ty): (usize, &ColumnType)| match ty {
+        ColumnType::Int | ColumnType::Serial => {
+            let held = row.get::<_, Option<i64>>(i)?;
+            Ok(held.map_or(Value::Null, Value::Int))
+        }
+        ColumnType::Text => {
+            let held = row.get::<_, Option<String>>(i)?;
+            Ok(held.map_or(Value::Null, Value::Text))
+        }
+    };
+    types.iter().enumerate().map(value).collect()
 }
 
 impl Engine for SqliteTx<'_> {
@@ -454,12 +508,60 @@ impl Engine for SqliteTx<'_> {
         Ok(value)
     }
 
-    fn horizon(&mut self) -> Result<i64> {
-        self.conn
-            .query_row("SELECT value FROM stamps WHERE name = 'tx'", [], |r| {
-                r.get(0)
+    fn horizon(&mut self) -> Result<Horizon> {
+        let sql = "SELECT epoch, value FROM store_layout, stamps WHERE name = 'tx'";
+        let read = |r: &rusqlite::Row<'_>| {
+            Ok(Horizon {
+                epoch: r.get(0)?,
+                stamp: r.get(1)?,
             })
-            .map_err(classify)
+        };
+        let mut stmt = self.sends(sql)?;
+        stmt.query_row([], read).map_err(during(sql))
+    }
+
+    fn new_epoch(&mut self) -> Result<String> {
+        let lift = format!(
+            "UPDATE stamps SET value = max(value, coalesce(({}), 0)) WHERE name = 'tx'",
+            highest_stamp()
+        );
+        self.execute(&lift, &[])?;
+        let epoch = drawn_epoch();
+        let drawn = Param::One(Value::text(&epoch));
+        self.execute("UPDATE store_layout SET epoch = ?1", &[drawn])?;
+        self.stamp = None;
+        Ok(epoch)
+    }
+
+    fn stream(
+        &mut self,
+        _table: Table,
+        sql: &str,
+        types: &[ColumnType],
+        visit: &mut dyn FnMut(Vec<Value>) -> Result<()>,
+    ) -> Result<()> {
+        let mut stmt = self.sends(sql)?;
+        let mut rows = stmt.query([]).map_err(during(sql))?;
+        while let Some(row) = rows.next().map_err(during(sql))? {
+            visit(values_of(row, types).map_err(during(sql))?)?;
+        }
+        Ok(())
+    }
+
+    fn load_rows(&mut self, table: Table, rows: &[Row]) -> Result<()> {
+        let def = table.def();
+        let marks: Vec<String> = (1..=def.columns.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "INSERT OR REPLACE INTO {} VALUES ({})",
+            def.name,
+            marks.join(", ")
+        );
+        let mut stmt = self.sends(&sql)?;
+        for row in rows {
+            stmt.execute(params_from_iter(row.values()))
+                .map_err(during(&sql))?;
+        }
+        Ok(())
     }
 
     fn statements(&self) -> u64 {
@@ -481,20 +583,9 @@ impl Engine for SqliteTx<'_> {
         types: &[ColumnType],
     ) -> Result<Vec<Vec<Value>>> {
         let mut stmt = self.sends(sql)?;
-        let value = |row: &rusqlite::Row<'_>, i: usize, ty: ColumnType| match ty {
-            ColumnType::Int | ColumnType::Serial => row
-                .get::<_, Option<i64>>(i)
-                .map(|v| v.map_or(Value::Null, Value::Int)),
-            ColumnType::Text => row
-                .get::<_, Option<String>>(i)
-                .map(|v| v.map_or(Value::Null, Value::Text)),
-        };
-        stmt.query_map(params_from_iter(params.iter()), |row| {
-            let values = types.iter().enumerate().map(|(i, ty)| value(row, i, *ty));
-            values.collect()
-        })
-        .and_then(Iterator::collect)
-        .map_err(during(sql))
+        stmt.query_map(params_from_iter(params.iter()), |row| values_of(row, types))
+            .and_then(Iterator::collect)
+            .map_err(during(sql))
     }
 
     fn insert_rows(&mut self, table: Table, rows: &[Row]) -> Result<u64> {

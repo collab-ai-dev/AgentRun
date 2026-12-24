@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::time::Duration;
 
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     AnchorCommand, AnchorPruneAnswer, AnchorPruneRequest, AnchorStateQuery, AnchorStates,
     AnchorWrite, ArchivedAnchorCounts, ArtifactReadyAnswer, ArtifactReadyRequest,
@@ -48,11 +49,11 @@ pub trait StoreApi: Send + Sync + 'static {
         claim: &ReapLeaseClaim,
     ) -> impl Future<Output = CallResult<ReapLease>> + Send;
 
-    /// The registry's rows written after the revision `after`, `limit` of them and more only to
-    /// finish a revision.
+    /// The registry's rows written after `after`, `limit` of them and more only to finish a
+    /// revision.
     fn node_changes(
         &self,
-        after: u64,
+        after: &FeedMark,
         limit: u32,
     ) -> impl Future<Output = CallResult<NodeWatchBatch>> + Send;
 
@@ -257,10 +258,10 @@ pub trait StoreApi: Send + Sync + 'static {
     /// Every tools release.
     fn tools_releases(&self) -> impl Future<Output = CallResult<ToolsReleases>> + Send;
 
-    /// The policy snapshot, unless `held` is its current revision.
+    /// The policy snapshot, unless `held` is where its feed stands.
     fn policy_snapshot(
         &self,
-        held: Option<u64>,
+        held: Option<&FeedMark>,
     ) -> impl Future<Output = CallResult<PolicyRead>> + Send;
 
     /// Records (or clears) a warm profile's last failure.
@@ -360,10 +361,11 @@ impl StoreApi for HttpStore {
             .await
     }
 
-    async fn node_changes(&self, after: u64, limit: u32) -> CallResult<NodeWatchBatch> {
+    async fn node_changes(&self, after: &FeedMark, limit: u32) -> CallResult<NodeWatchBatch> {
         let path = InternalPath::new("/internal/v1/nodes/watch")
-            .query("after", after)
-            .query("limit", limit);
+            .query("after", after.revision)
+            .query("limit", limit)
+            .query_opt("epoch", after.known_epoch());
         self.json("read the node registry", Method::GET, path, NO_BODY)
             .await
     }
@@ -672,24 +674,23 @@ impl StoreApi for HttpStore {
             .await
     }
 
-    async fn policy_snapshot(&self, held: Option<u64>) -> CallResult<PolicyRead> {
+    async fn policy_snapshot(&self, held: Option<&FeedMark>) -> CallResult<PolicyRead> {
         let what = "read the policy snapshot";
         let mut call = self.call(
             what,
             Method::GET,
             InternalPath::new("/internal/v1/tenants/policies/snapshot"),
         );
-        if let Some(revision) = held {
-            call.headers
-                .push((IF_NONE_MATCH, format!("\"{revision}\"")));
+        if let Some(mark) = held {
+            call.headers.push((IF_NONE_MATCH, mark.etag()));
         }
         let raw = self.client.call(call).await?;
         let generation = raw
             .headers
             .get(TEMPLATE_GENERATION_HEADER)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
+            .and_then(FeedMark::parse)
+            .map_or(0, |mark| mark.revision);
         if raw.status == 304 {
             return Ok(PolicyRead::Unchanged {
                 template_generation: generation,

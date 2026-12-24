@@ -86,6 +86,7 @@ fn reaped(transport: &Arc<Scripted>) -> (Arc<NodeTable>, Arc<NodeClient>) {
     table.set_admissions(std::sync::Arc::clone(&admissions));
     table.install(
         agentrun_internal_api::models::NodeRegistrySnapshot {
+            epoch: "e".to_owned(),
             revision: 1,
             nodes: vec![crate::testkit::node_record(
                 "nodea",

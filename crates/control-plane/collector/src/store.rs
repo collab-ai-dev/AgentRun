@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     Condemnation, CondemnationDecisionRequest, CondemnationList, CondemnationPurgeRequest,
     CondemnationRecordRequest, NodeInstanceKey, NodeWatchBatch, NodeWatchEvent, ObjectReachAnswer,
@@ -289,11 +290,12 @@ impl ControlStore for HttpStore {
 
     async fn admitted_nodes(&self) -> Result<Vec<AdmittedNode>, CallError> {
         let mut nodes = BTreeMap::new();
-        let mut after = 0;
+        let mut read = FeedMark::default();
         loop {
             let path = InternalPath::new("/internal/v1/nodes/watch")
-                .query("after", after)
-                .query("limit", NODE_PAGE);
+                .query("after", read.revision)
+                .query("limit", NODE_PAGE)
+                .query_opt("epoch", read.known_epoch());
             let page: NodeWatchBatch = self
                 .caller
                 .call::<_, ()>(
@@ -304,7 +306,12 @@ impl ControlStore for HttpStore {
                     None,
                 )
                 .await?;
-            let more = page.events.len() >= NODE_PAGE;
+            if page.reset {
+                // The store's database was replaced between two pages.
+                nodes.clear();
+                read = FeedMark::default();
+                continue;
+            }
             // Rows come in the order they were written: a node withdrawn between two pages is
             // answered again as withdrawn.
             for NodeWatchEvent { node, .. } in page.events {
@@ -315,10 +322,10 @@ impl ControlStore for HttpStore {
                     nodes.remove(&key);
                 }
             }
-            if !more {
+            if !page.more {
                 break;
             }
-            after = page.current_revision;
+            read = FeedMark::new(page.epoch, page.current_revision);
         }
         Ok(nodes
             .into_values()

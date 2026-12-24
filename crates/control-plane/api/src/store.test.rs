@@ -63,7 +63,8 @@ async fn an_unmodified_snapshot_answers_none() {
         4
     );
     scripted.answer(STORE, "GET", path, 304, json!(null));
-    assert!(store.policy_snapshot(Some(4)).await.unwrap().is_none());
+    let held = agentrun_internal_api::feed::FeedMark::new("e", 4);
+    assert!(store.policy_snapshot(Some(&held)).await.unwrap().is_none());
 }
 
 #[tokio::test]

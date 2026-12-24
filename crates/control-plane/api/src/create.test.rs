@@ -489,6 +489,7 @@ fn a_build_goes_to_the_class_it_names_and_to_no_node_that_cannot_boot_the_versio
 
 fn catalog(states: &[(&str, &str, internal::StoreToolkitState)]) -> Toolkits {
     Toolkits::from(internal::StoreToolkitCatalog {
+        epoch: "e".to_owned(),
         revision: 1,
         toolkits: states
             .iter()

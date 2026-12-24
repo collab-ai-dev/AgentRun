@@ -1,6 +1,8 @@
 //! Tenants, their policies and their warm profiles, and the policy snapshot every API server polls.
 
+use agentrun_domain::TemplatePin;
 use agentrun_identity::TenantId;
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     StoreWarmFailureRecord, StoreWarmProfile, StoreWarmProfileSet, TenantPolicy,
     TenantPolicySnapshot, TenantRecord, TenantRegistration, WarmSource, WarmTemplateKind,
@@ -9,7 +11,7 @@ use agentrun_internal_api::models::{
 use ahash::AHashSet;
 
 use super::{from_json, network, templates, to_json};
-use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
+use crate::backend::{Cond, Horizon, Lock, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, refuse, tell};
 use crate::policy::{self, Change};
 use crate::schema::Table;
@@ -227,6 +229,19 @@ pub fn put_profile(
             format!("frozen_count {frozen} exceeds count {}", set.count),
         );
     }
+    let template = match &set.source {
+        WarmSource::BootStart(start) => &start.template,
+        WarmSource::WarmRestoreStart(start) => &start.template,
+    };
+    if TemplatePin::parse(template)
+        .and_then(TemplatePin::registered)
+        .is_err()
+    {
+        return tell(
+            Refusal::InvalidRequest,
+            "a warm profile's template is a registered one, named with its owner",
+        );
+    }
     let profiles = tx.select(
         &Select::from(Table::WarmProfiles)
             .when(Cond::Eq("tenant_id", Value::text(tenant_id)))
@@ -264,6 +279,15 @@ pub fn put_profile(
             format!("the profiles' counts ({total}) exceed the budget {budget}"),
         );
     }
+    // A deployment tool sends what is there: that moves no reader, and what failed still fails.
+    if let Some(held) = previous.as_ref().filter(|held| {
+        held.source == set.source
+            && held.count == set.count
+            && held.frozen_count.unwrap_or(0) == frozen
+            && held.network == set.network
+    }) {
+        return Ok(held.clone());
+    }
     let now = tx.now_ms()?;
     let profile = StoreWarmProfile {
         tenant_id: tenant_id.to_owned(),
@@ -272,14 +296,8 @@ pub fn put_profile(
         count: set.count,
         frozen_count: set.frozen_count,
         network: set.network.clone(),
-        last_failure: previous.as_ref().and_then(|p| {
-            // A changed source forgets the old source's failure.
-            if source_text(&p.source).ok().as_deref() == Some(source.as_str()) {
-                p.last_failure.clone()
-            } else {
-                None
-            }
-        }),
+        // What failed was another profile.
+        last_failure: None,
         created_at: previous.as_ref().map_or(now, |p| p.created_at),
         updated_at: now,
     };
@@ -398,32 +416,32 @@ pub fn highest_mark(
     Ok(highest)
 }
 
-/// The revision of the policy snapshot and the template generation. The revision is the highest
+/// The place of the policy feed and the template generation. The revision is the highest
 /// policy stamp at or below the horizon, or the highest catalog mark of a template a profile
 /// names, whichever is higher.
-pub fn revision(tx: &mut dyn Tx) -> Result<(i64, i64)> {
-    let horizon = tx.horizon()?;
+pub fn revision(tx: &mut dyn Tx) -> Result<(FeedMark, i64)> {
+    let Horizon {
+        epoch,
+        stamp: horizon,
+    } = tx.horizon()?;
     let policies = policy_stamp(tx, horizon)?;
     let generation = templates::generation(tx, horizon)?;
     let named = named_templates(tx)?;
     let mark = highest_mark(tx, &named, policies, horizon)?;
-    Ok((mark.unwrap_or(policies), generation))
+    let revision = u64::try_from(mark.unwrap_or(policies)).unwrap_or(0);
+    Ok((FeedMark { epoch, revision }, generation))
 }
 
 /// Every tenant policy, warm profile and warm view under one revision, and the template
 /// generation.
 pub fn snapshot(tx: &mut dyn Tx) -> Result<TenantPolicySnapshot> {
-    let (revision, generation) = revision(tx)?;
-    snapshot_at(tx, revision, generation)
+    let (at, generation) = revision(tx)?;
+    snapshot_at(tx, at, generation)
 }
 
-/// The snapshot, for a caller that read its revision and the template generation in this
+/// The snapshot, for a caller that read its place and the template generation in this
 /// transaction.
-pub fn snapshot_at(
-    tx: &mut dyn Tx,
-    revision: i64,
-    generation: i64,
-) -> Result<TenantPolicySnapshot> {
+pub fn snapshot_at(tx: &mut dyn Tx, at: FeedMark, generation: i64) -> Result<TenantPolicySnapshot> {
     let policies = tx
         .select(&Select::from(Table::TenantPolicies).asc("tenant_id"))?
         .iter()
@@ -455,7 +473,8 @@ pub fn snapshot_at(
         });
     }
     Ok(TenantPolicySnapshot {
-        revision: u64::try_from(revision).unwrap_or(0),
+        epoch: at.epoch,
+        revision: at.revision,
         template_generation: u64::try_from(generation).unwrap_or(0),
         policies,
         warm_profiles: profiles,

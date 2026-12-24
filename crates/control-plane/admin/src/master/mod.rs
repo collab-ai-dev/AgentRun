@@ -18,6 +18,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::TenantPolicySnapshot;
 use std::sync::RwLock;
 
@@ -63,13 +64,13 @@ impl Policies {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(snapshot));
     }
 
-    /// The revision held, for a conditional read.
-    pub fn revision(&self) -> Option<u64> {
+    /// The snapshot's place in the store's feed, for a conditional read.
+    pub fn mark(&self) -> Option<FeedMark> {
         self.snapshot
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(|s| s.revision)
+            .map(|s| FeedMark::new(s.epoch.clone(), s.revision))
     }
 }
 
@@ -89,6 +90,7 @@ pub struct Memory {
     tombstones: tombstones::PruneMemory,
     quota: quota::QuotaMemory,
     settle: settle::SettleMemory,
+    notices: notices::NoticeMemory,
     handoffs: handoffs::HandoffMemory,
     evacuation: evacuation::EvacuationMemory,
 }
@@ -207,7 +209,12 @@ impl<P: Ports> MasterRound<P> {
             &mut memory.settle,
             held
         ));
-        step!("notices", |held| notices::run(ctx, &registry, held));
+        step!("notices", |held| notices::run(
+            ctx,
+            &registry,
+            &mut memory.notices,
+            held
+        ));
         if let Some(migrator) = &ctx.migrator {
             step!("replicas", |held| replicas::run(
                 ctx, migrator, &registry, held

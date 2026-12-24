@@ -8,7 +8,10 @@ mod support;
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
+use agentrun_cp_store::backend::SystemClock;
+use agentrun_cp_store::config::{self, BackendSettings};
 use agentrun_cp_store::logic::nodes;
 use agentrun_cp_store::maintenance;
 use agentrun_internal_api::boundary;
@@ -90,15 +93,44 @@ fn the_maintenance_binary_backs_up_and_drills_a_sqlite_file() {
         "a drill of a missing backup is refused by --check: {text}"
     );
 
-    let (ok, text) = run(MAINTENANCE, &[&flags[..], &["integrity"]].concat());
+    let on = |db: &str, args: &[&str]| {
+        let flags = ["--backend", "sqlite", "--sqlite-path", db];
+        run(MAINTENANCE, &[&flags[..], args].concat())
+    };
+    // A mistyped path is no empty store that passes its check.
+    let (ok, text) = on(db, &["integrity"]);
+    assert!(!ok, "{text}");
+    assert!(!Path::new(db).exists(), "an inspection makes no database");
+    let settings = BackendSettings::Sqlite { path: db.into() };
+    drop(config::open(&settings, Arc::new(SystemClock)).unwrap());
+
+    let (ok, text) = on(db, &["integrity"]);
     assert!(ok && text.contains("\"passed\":true"), "{text}");
-    let (ok, text) = run(
-        MAINTENANCE,
-        &[&flags[..], &["backup", "--to", backup]].concat(),
-    );
+    let (ok, text) = on(db, &["backup", "--to", backup]);
     assert!(ok && text.contains("\"command\":\"backup\""), "{text}");
     let (ok, text) = run(MAINTENANCE, &["drill", "--from", backup]);
     assert!(ok && text.contains("\"passed\":true"), "{text}");
+
+    // Into a directory, with a file of metrics; the newest is drilled, and restored beside.
+    let kept = dir.path().join("kept");
+    std::fs::create_dir(&kept).unwrap();
+    let kept = kept.to_str().unwrap();
+    let metrics = dir.path().join("backup.prom");
+    let metrics = metrics.to_str().unwrap();
+    let into = ["backup", "--into", kept, "--keep", "1"];
+    let (ok, text) = on(db, &[&into[..], &["--metrics-file", metrics]].concat());
+    assert!(ok, "{text}");
+    assert!(std::fs::read_to_string(metrics).unwrap().contains("backup"));
+    let (ok, text) = run(MAINTENANCE, &["drill", "--newest-in", kept]);
+    assert!(ok, "{text}");
+    let other = dir.path().join("restored.db");
+    let other = other.to_str().unwrap();
+    let (ok, text) = on(other, &["restore", "--from", backup]);
+    assert!(ok, "{text}");
+    let (ok, text) = on(other, &["restore", "--from", backup]);
+    assert!(!ok, "a restore over a store: {text}");
+    let (ok, text) = on(other, &["new-epoch"]);
+    assert!(ok, "{text}");
 }
 
 #[test]

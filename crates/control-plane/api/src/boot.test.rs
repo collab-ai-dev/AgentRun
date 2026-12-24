@@ -12,6 +12,7 @@ fn boot() -> BootSnapshot {
         }],
         policies: snapshot(3, vec![policy("tenant01", 2, false)]),
         nodes: internal::NodeRegistrySnapshot {
+            epoch: "e".to_owned(),
             revision: 2,
             nodes: vec![node_record(
                 "nodea",

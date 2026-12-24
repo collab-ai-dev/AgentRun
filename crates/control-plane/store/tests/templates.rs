@@ -8,6 +8,7 @@ mod support;
 use agentrun_cp_store::backend::{Cond, Row, Select, Value as Cell};
 use agentrun_cp_store::logic::{templates, tenants};
 use agentrun_cp_store::schema::Table;
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{StoreTemplateRecord, WarmTemplateKind};
 use serde_json::{Value, json};
 use support::*;
@@ -258,16 +259,18 @@ async fn a_deleted_checkpoint_moves_the_revision_of_the_profile_that_names_its_v
     let reply = h.delete(&path(&other), API).await;
     reply.expect(200);
     assert_eq!(mark(&reply), None);
-    assert_eq!(h.read(tenants::revision).unwrap().0 as u64, before.revision);
+    assert_eq!(
+        h.read(tenants::revision).unwrap().0.revision,
+        before.revision
+    );
     let reply = h.delete(&path(&old), API).await;
     reply.expect(200);
     let after = h.read(tenants::snapshot).unwrap();
     assert!(after.revision > before.revision, "the poll reads again");
     assert_eq!(mark(&reply), Some(after.revision as i64));
     assert!(after.warm_templates[0].record.is_none());
-    let changed = h
-        .read(|tx| templates::changes(tx, before.template_generation as i64))
-        .unwrap();
+    let since = FeedMark::new(before.epoch.clone(), before.template_generation);
+    let changed = h.read(|tx| templates::changes(tx, &since)).unwrap();
     assert_eq!(changed.entries.len(), 1);
     let rows = |of: &str| {
         let of = Cond::Eq("artifact_id", Cell::text(of));

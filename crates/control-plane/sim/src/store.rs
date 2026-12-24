@@ -21,6 +21,7 @@ use agentrun_cp_store::logic::{
 use agentrun_cp_store::schema::Table;
 use agentrun_cp_store::{CallBounds, Store, StoreError};
 use agentrun_identity::TenantId;
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     AnchorCommand, AnchorPruneAnswer, AnchorPruneRequest, AnchorStateQuery, AnchorStates,
     AnchorWrite, ArchivedAnchorCounts, ArtifactReadyAnswer, ArtifactReadyOutcome,
@@ -309,8 +310,7 @@ impl StoreApi for SimStore {
         lease
     }
 
-    async fn node_changes(&self, after: u64, limit: u32) -> CallResult<NodeWatchBatch> {
-        let after = i64::try_from(after).unwrap_or(i64::MAX);
+    async fn node_changes(&self, after: &FeedMark, limit: u32) -> CallResult<NodeWatchBatch> {
         self.call("read the node registry", Access::Read, &|tx| {
             nodes::watch(tx, after, i64::from(limit))
         })
@@ -588,14 +588,14 @@ impl StoreApi for SimStore {
         self.call("read the tools releases", Access::Read, &toolkits::releases)
     }
 
-    async fn policy_snapshot(&self, held: Option<u64>) -> CallResult<PolicyRead> {
+    async fn policy_snapshot(&self, held: Option<&FeedMark>) -> CallResult<PolicyRead> {
         enum Snapshot {
             Unchanged(i64),
             Full(Box<TenantPolicySnapshot>),
         }
         let read = self.call("read the policy snapshot", Access::Read, &|tx| {
-            let (revision, generation) = tenants::revision(tx)?;
-            if held.is_some_and(|h| i64::try_from(h).is_ok_and(|h| h == revision)) {
+            let (at, generation) = tenants::revision(tx)?;
+            if held == Some(&at) {
                 return Ok(Snapshot::Unchanged(generation));
             }
             Ok(Snapshot::Full(Box::new(tenants::snapshot(tx)?)))

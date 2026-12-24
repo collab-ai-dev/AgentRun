@@ -2,7 +2,13 @@
 //!
 //! A read is `REPEATABLE READ READ ONLY` (one snapshot); a write is `READ COMMITTED` with explicit
 //! row locks. Text columns are `TEXT COLLATE "C"`, so text orders by bytes. The stamp of a write
-//! is its transaction ID, and a reader's horizon is one below the `xmin` of its snapshot.
+//! is its transaction ID above the offset the layout's row holds, and a reader's horizon is one
+//! below the `xmin` of its snapshot, above the same offset.
+//!
+//! The feed epoch is the layout row's, with the server's timeline: a standby that took over and a
+//! server restored to a point in time are of a new timeline, so a failover that lost commits is a
+//! new history without anybody saying so. A copy loaded by its rows is not: its stamps are above
+//! the new server's transaction IDs, and a store refuses it until an operator draws a new epoch.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -14,19 +20,19 @@ use parking_lot::Mutex;
 use postgres::config::{Host, SslMode};
 use postgres::error::SqlState;
 use postgres::types::{IsNull, ToSql, Type, WasNull, WrongType, to_sql_checked};
-use postgres::{Client, Config, NoTls, Statement};
+use postgres::{Client, Config, GenericClient, NoTls, Statement};
 
 use super::postgres_tls::PostgresTls;
-use super::sql::{Dialect, Engine, Param, create_statements, inserted};
-use super::{Access, Clock, Row, Tx, Value, in_time, start_of};
+use super::sql::{Dialect, Engine, Param, create_statements, drawn_epoch, highest_stamp, inserted};
+use super::{Access, Clock, Horizon, Purpose, Row, Tx, Value, in_time, start_of};
 use crate::call::Counted;
 use crate::error::{
     BackendSnafu, CommitUnknownSnafu, ConfigSnafu, ContendedSnafu, InvariantSnafu,
-    LayoutMismatchSnafu, Refusal, Result, StoreError, TimedOutSnafu, TooFewConnectionsSnafu,
-    UnavailableSnafu, refusal,
+    LayoutMismatchSnafu, Refusal, Result, StampsAheadSnafu, StoreError, TimedOutSnafu,
+    TooFewConnectionsSnafu, UnavailableSnafu, WrongDatabaseSnafu, refusal,
 };
 use crate::metrics::METRICS;
-use crate::schema::{ColumnType, LAYOUT, Table};
+use crate::schema::{Column, ColumnType, LAYOUT, Table};
 
 /// Statements one connection keeps prepared.
 const STATEMENT_CACHE: usize = 1024;
@@ -42,6 +48,12 @@ const TRANSACTION_TIMEOUT_MS: u64 = 15_000;
 const BOUNDS_TRANSACTIONS: i64 = 170_000;
 /// The code of a transaction the server ended at its bound.
 const TRANSACTION_TIMEOUT: &str = "25P04";
+/// How long an operator's change of the layout's row waits for the writes in flight.
+const REPAIR_WAIT_MS: u64 = 60_000;
+/// The rows one round trip of a read of a whole table brings.
+const WHOLE_READ_ROWS: usize = 1_000;
+/// The timeline of a server that does not say its own.
+const NO_TIMELINE: &str = "0";
 /// The connections a replica opens beside those of its call threads: the one that asks whether the
 /// database answers.
 const BESIDE_CALLS: i64 = 1;
@@ -89,6 +101,8 @@ impl fmt::Debug for PostgresSettings {
 struct Connection {
     client: Client,
     statements: AHashMap<String, Statement>,
+    /// The timeline of the server at the other end, which no session outlives.
+    timeline: String,
     _open: Counted,
 }
 
@@ -111,6 +125,7 @@ impl Idle {
 pub struct PostgresDatabase {
     config: Config,
     settings: PostgresSettings,
+    purpose: Purpose,
     idle: Mutex<Vec<Idle>>,
     /// Whether the server bounds a transaction itself.
     bounds_transactions: bool,
@@ -336,10 +351,171 @@ fn bound_transactions(client: &mut Client) -> Result<()> {
         .map_err(classify)
 }
 
+/// The timeline of the server's log. A server whose log cannot be asked about answers none, and a
+/// failover of it is told by `new-epoch` alone.
+fn timeline_of(client: &mut Client, purpose: Purpose) -> Result<String> {
+    let asked = client
+        .query_one(
+            "SELECT substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8)",
+            &[],
+        )
+        .and_then(|row| row.try_get(0));
+    match asked {
+        Ok(timeline) => Ok(timeline),
+        Err(error) => match error.code() {
+            // A standby takes no writes, and only a copy is read from one.
+            Some(code) if *code == SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE => {
+                if purpose != Purpose::Read {
+                    let reason = format!("a standby: {}", describe(&error));
+                    return UnavailableSnafu { reason }.fail();
+                }
+                Ok(NO_TIMELINE.to_owned())
+            }
+            Some(code)
+                if *code == SqlState::FEATURE_NOT_SUPPORTED
+                    || *code == SqlState::INSUFFICIENT_PRIVILEGE
+                    || *code == SqlState::UNDEFINED_FUNCTION =>
+            {
+                Ok(NO_TIMELINE.to_owned())
+            }
+            _ => Err(classify(error)),
+        },
+    }
+}
+
+/// Refuses a database whose rows hold stamps at or above the next transaction's.
+fn check_stamps_of(client: &mut Client) -> Result<()> {
+    let sql = format!(
+        "SELECT coalesce(({}), 0), stamp_offset + pg_snapshot_xmax(pg_current_snapshot())::text::bigint FROM store_layout",
+        highest_stamp()
+    );
+    let row = client.query_one(&sql, &[]).map_err(during(&sql))?;
+    let stored: i64 = row.try_get(0).map_err(during(&sql))?;
+    let next: i64 = row.try_get(1).map_err(during(&sql))?;
+    if stored >= next {
+        let reached = next - 1;
+        return StampsAheadSnafu { stored, reached }.fail();
+    }
+    Ok(())
+}
+
+/// The tables of `schema`, which are of this build's layout.
+fn tables_of(client: &mut impl GenericClient, schema: &str) -> Result<Vec<String>> {
+    let existing: Vec<String> = client
+        .query(
+            "SELECT table_name::text FROM information_schema.tables WHERE table_schema = $1",
+            &[&schema],
+        )
+        .map_err(classify)?
+        .iter()
+        .map(|r| r.try_get(0))
+        .collect::<std::result::Result<_, _>>()
+        .map_err(classify)?;
+    if existing.is_empty() {
+        return Ok(existing);
+    }
+    let layout_table = Table::StoreLayout.def().name;
+    let mut found: Option<i64> = None;
+    if existing.iter().any(|t| t == layout_table) {
+        found = client
+            .query_one("SELECT max(layout) FROM store_layout", &[])
+            .and_then(|row| row.try_get(0))
+            .map_err(classify)?;
+    }
+    if found != Some(LAYOUT) {
+        return LayoutMismatchSnafu {
+            found: found.map_or_else(|| "none".to_owned(), |f| f.to_string()),
+            expected: LAYOUT,
+        }
+        .fail();
+    }
+    Ok(existing)
+}
+
+/// Declares in the caller's transaction what `schema` lacks of the layout, one process at a time.
+/// Answers the tables that were there.
+fn declare_in(client: &mut impl GenericClient, schema: &str) -> Result<Vec<String>> {
+    client
+        .execute(
+            "SELECT pg_advisory_xact_lock($1)",
+            &[&layout_lock_key(schema)],
+        )
+        .map_err(classify)?;
+    client
+        .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
+        .map_err(classify)?;
+    let existing = tables_of(client, schema)?;
+    for table in Table::ALL {
+        let def = table.def();
+        if def.sqlite_only || existing.iter().any(|t| t == def.name) {
+            continue;
+        }
+        for statement in create_statements(Dialect::Postgres, def) {
+            client.batch_execute(&statement).map_err(classify)?;
+        }
+    }
+    if existing.is_empty() {
+        client
+            .execute(
+                "INSERT INTO store_layout (layout, epoch, stamp_offset) VALUES ($1, $2, 0)",
+                &[&LAYOUT, &drawn_epoch()],
+            )
+            .map_err(classify)?;
+    }
+    Ok(existing)
+}
+
 impl PostgresDatabase {
-    /// Opens the database: reaches it over the transport, checks it fits the replicas, and holds
-    /// the layout.
+    /// Opens the database for a store that serves it: reaches it over the transport, checks it fits
+    /// the replicas, declares what the layout lacks, and checks that its rows are of its history.
     pub fn open(settings: PostgresSettings) -> Result<Self> {
+        Self::open_for(settings, Purpose::Serve)
+    }
+
+    /// Opens the database for `purpose`. Only a store that serves declares a layout.
+    pub fn open_for(settings: PostgresSettings, purpose: Purpose) -> Result<Self> {
+        let mut db = Self::reach(settings, purpose)?;
+        let mut conn = db.dial()?;
+        if purpose == Purpose::Serve {
+            db.fit(&mut conn)?;
+            db.declare(&mut conn)?;
+            if !db.bounds_transactions {
+                tracing::warn!("PostgreSQL before 17 does not bound a transaction by itself");
+            }
+        } else if tables_of(&mut conn.client, &db.settings.schema)?.is_empty() {
+            let what = format!("the schema {} holds no store", db.settings.schema);
+            return WrongDatabaseSnafu { what }.fail();
+        }
+        db.settle(&mut conn)?;
+        db.idle.lock().push(Idle::new(conn));
+        Ok(db)
+    }
+
+    /// Declares the layout in the schema of `settings`, which holds no table, and runs `body` in
+    /// the same transaction. Foreign keys are checked at its end: a row may name one loaded after
+    /// it.
+    pub fn fill(
+        settings: PostgresSettings,
+        body: &mut dyn FnMut(&mut dyn Tx) -> Result<()>,
+    ) -> Result<()> {
+        let db = Self::reach(settings, Purpose::Repair)?;
+        let mut conn = db.dial()?;
+        let schema = &db.settings.schema;
+        let mut empty = |client: &mut Client| {
+            if !declare_in(client, schema)?.is_empty() {
+                let what =
+                    format!("the schema {schema} holds tables: a restore needs an empty one");
+                return WrongDatabaseSnafu { what }.fail();
+            }
+            client
+                .batch_execute("SET CONSTRAINTS ALL DEFERRED")
+                .map_err(classify)
+        };
+        db.run(&mut conn, Access::Write, None, &mut empty, body)
+    }
+
+    /// The database behind `settings`, not reached yet.
+    fn reach(settings: PostgresSettings, purpose: Purpose) -> Result<Self> {
         check_schema(&settings.schema)?;
         let mut config: Config = settings.url.parse().map_err(|e: postgres::Error| {
             ConfigSnafu {
@@ -382,6 +558,11 @@ impl PostgresDatabase {
             }
             Transport::TrustedProxy => None,
         };
+        // A copy of the largest table is one read, and takes the time it takes.
+        let (statement, wait) = match purpose {
+            Purpose::Serve => (STATEMENT_TIMEOUT_MS, LOCK_TIMEOUT_MS),
+            Purpose::Read | Purpose::Repair => (0, REPAIR_WAIT_MS),
+        };
         config
             .connect_timeout(CONNECT_TIMEOUT)
             .keepalives(true)
@@ -389,48 +570,72 @@ impl PostgresDatabase {
             .keepalives_interval(Duration::from_secs(2))
             .keepalives_retries(3)
             .options(&format!(
-                "-c statement_timeout={STATEMENT_TIMEOUT_MS} -c lock_timeout={LOCK_TIMEOUT_MS} -c idle_in_transaction_session_timeout={} -c search_path={}",
-                STATEMENT_TIMEOUT_MS * 3,
+                "-c statement_timeout={statement} -c lock_timeout={wait} -c idle_in_transaction_session_timeout={} -c search_path={}",
+                statement * 3,
                 settings.schema
             ));
         if config.get_application_name().is_none() {
             config.application_name(&application_name());
         }
-        let mut db = PostgresDatabase {
+        Ok(PostgresDatabase {
             config,
             settings,
+            purpose,
             idle: Mutex::new(Vec::new()),
             bounds_transactions: false,
             tls,
             clock: None,
-        };
-        let mut conn = db.connect()?;
-        db.fit(&mut conn)?;
-        db.declare(&mut conn)?;
-        if db.bounds_transactions {
-            bound_transactions(&mut conn.client)?;
-        } else {
-            tracing::warn!("PostgreSQL before 17 does not bound a transaction by itself");
-        }
-        db.idle.lock().push(Idle::new(conn));
-        Ok(db)
+        })
     }
 
+    /// A session of the store. Each new one reads which history it is in: a failover under a
+    /// running store ends every session there was.
     fn connect(&self) -> Result<Connection> {
+        let mut conn = self.dial()?;
+        self.settle(&mut conn)?;
+        Ok(conn)
+    }
+
+    fn settle(&self, conn: &mut Connection) -> Result<()> {
+        if self.bounds_transactions {
+            bound_transactions(&mut conn.client)?;
+        }
+        conn.timeline = timeline_of(&mut conn.client, self.purpose)?;
+        match self.purpose {
+            Purpose::Serve => check_stamps_of(&mut conn.client),
+            Purpose::Read | Purpose::Repair => Ok(()),
+        }
+    }
+
+    /// Refuses a database whose rows hold stamps its counter has not come to.
+    pub fn check_stamps(&self) -> Result<()> {
+        check_stamps_of(&mut self.connect()?.client)
+    }
+
+    /// The write transactions open longest, in every database of the server. The server shows one
+    /// of another user's only by its process, unless this user may read all of its statistics; what
+    /// a transaction runs is not read, for it may hold what its application keeps secret.
+    pub fn oldest_transactions(&self) -> Result<Vec<String>> {
+        let sql = "SELECT format('process %s, application %s, database %s, open %s s', pid, coalesce(nullif(application_name, ''), 'unknown'), coalesce(datname, 'unknown'), coalesce(extract(epoch FROM now() - xact_start)::bigint::text, 'unknown')) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND (backend_xid IS NOT NULL OR xact_start IS NOT NULL OR (state IS NULL AND backend_type IS NULL)) ORDER BY backend_xid IS NULL, xact_start NULLS LAST LIMIT 5";
+        let rows = self.connect()?.client.query(sql, &[]);
+        rows.map_err(during(sql))?
+            .iter()
+            .map(|row| row.try_get(0).map_err(during(sql)))
+            .collect()
+    }
+
+    fn dial(&self) -> Result<Connection> {
         let client = match &self.tls {
             Some(tls) => self.config.connect(tls.clone()),
             None => self.config.connect(NoTls),
         }
         .map_err(classify)?;
-        let mut conn = Connection {
+        Ok(Connection {
             client,
             statements: AHashMap::new(),
+            timeline: NO_TIMELINE.to_owned(),
             _open: Counted::one(METRICS.connections_open.with(())),
-        };
-        if self.bounds_transactions {
-            bound_transactions(&mut conn.client)?;
-        }
-        Ok(conn)
+        })
     }
 
     /// Reads what the server is, and refuses one whose connections the replicas and its other users
@@ -466,60 +671,8 @@ impl PostgresDatabase {
     }
 
     fn declare(&self, conn: &mut Connection) -> Result<()> {
-        let schema = self.settings.schema.clone();
         let mut tx = conn.client.transaction().map_err(classify)?;
-        tx.execute(
-            "SELECT pg_advisory_xact_lock($1)",
-            &[&layout_lock_key(&schema)],
-        )
-        .map_err(classify)?;
-        tx.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
-            .map_err(classify)?;
-        let existing: Vec<String> = tx
-            .query(
-                "SELECT table_name::text FROM information_schema.tables WHERE table_schema = $1",
-                &[&schema],
-            )
-            .map_err(classify)?
-            .iter()
-            .map(|r| r.try_get::<_, String>(0))
-            .collect::<std::result::Result<_, _>>()
-            .map_err(classify)?;
-        let layout_table = Table::StoreLayout.def().name;
-        if !existing.is_empty() {
-            if !existing.iter().any(|t| t == layout_table) {
-                return LayoutMismatchSnafu {
-                    found: "none".to_owned(),
-                    expected: LAYOUT,
-                }
-                .fail();
-            }
-            let found: Option<i64> = tx
-                .query_one("SELECT max(layout) FROM store_layout", &[])
-                .map_err(classify)?
-                .try_get(0)
-                .map_err(classify)?;
-            if found != Some(LAYOUT) {
-                return LayoutMismatchSnafu {
-                    found: found.map_or_else(|| "none".to_owned(), |f| f.to_string()),
-                    expected: LAYOUT,
-                }
-                .fail();
-            }
-        }
-        for table in Table::ALL {
-            let def = table.def();
-            if def.sqlite_only || existing.iter().any(|t| t == def.name) {
-                continue;
-            }
-            for statement in create_statements(Dialect::Postgres, def) {
-                tx.batch_execute(&statement).map_err(classify)?;
-            }
-        }
-        if existing.is_empty() {
-            tx.execute("INSERT INTO store_layout (layout) VALUES ($1)", &[&LAYOUT])
-                .map_err(classify)?;
-        }
+        declare_in(&mut tx, &self.settings.schema)?;
         tx.commit().map_err(classify)
     }
 
@@ -549,14 +702,33 @@ impl PostgresDatabase {
             Some(idle) if !idle.conn.client.is_closed() => idle.conn,
             _ => self.connect()?,
         };
+        let outcome = self.run(&mut conn, access, deadline, &mut |_| Ok(()), body);
+        if !conn.client.is_closed() {
+            let mut idle = self.idle.lock();
+            if idle.len() < self.settings.call_threads {
+                idle.push(Idle::new(conn));
+            }
+        }
+        outcome
+    }
+
+    /// Runs `first` and then `body` as one transaction of `conn`.
+    fn run(
+        &self,
+        conn: &mut Connection,
+        access: Access,
+        deadline: Option<Instant>,
+        first: &mut dyn FnMut(&mut Client) -> Result<()>,
+        body: &mut dyn FnMut(&mut dyn Tx) -> Result<()>,
+    ) -> Result<()> {
         let begin = match access {
             Access::Read => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
             Access::Write => "BEGIN ISOLATION LEVEL READ COMMITTED",
         };
         conn.client.batch_execute(begin).map_err(classify)?;
-        let result = {
+        let result = first(&mut conn.client).and_then(|()| {
             let mut tx = PostgresTx {
-                conn: &mut conn,
+                conn: &mut *conn,
                 access,
                 clock: self.clock.as_deref(),
                 now: None,
@@ -565,8 +737,8 @@ impl PostgresDatabase {
                 statements: 0,
             };
             body(&mut tx)
-        };
-        let outcome = match result {
+        });
+        match result {
             Ok(()) => match conn.client.batch_execute("COMMIT") {
                 Ok(()) => Ok(()),
                 // A read wrote nothing: whether its end was heard changes nothing.
@@ -582,14 +754,7 @@ impl PostgresDatabase {
                 }
                 Err(error)
             }
-        };
-        if !conn.client.is_closed() {
-            let mut idle = self.idle.lock();
-            if idle.len() < self.settings.call_threads {
-                idle.push(Idle::new(conn));
-            }
         }
-        outcome
     }
 }
 
@@ -638,6 +803,27 @@ impl PostgresTx<'_> {
     }
 }
 
+/// The names of columns, the lists that spell them, and each column of `rows` as one list.
+fn as_lists<'c>(
+    columns: impl Iterator<Item = (usize, &'c Column)>,
+    rows: &[Row],
+) -> (String, String, Vec<Param>) {
+    let (mut names, mut arrays, mut params) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, column) in columns {
+        let ty = match column.ty {
+            ColumnType::Text => "text",
+            ColumnType::Int | ColumnType::Serial => "bigint",
+        };
+        names.push(column.name);
+        arrays.push(format!("${}::{ty}[]", names.len()));
+        let values = rows.iter().map(|row| row.values().get(i).cloned());
+        params.push(Param::List(
+            values.map(|v| v.unwrap_or(Value::Null)).collect(),
+        ));
+    }
+    (names.join(", "), arrays.join(", "), params)
+}
+
 fn bound(params: &[Param]) -> Vec<&(dyn ToSql + Sync)> {
     params.iter().map(|p| p as &(dyn ToSql + Sync)).collect()
 }
@@ -667,13 +853,89 @@ impl Engine for PostgresTx<'_> {
         if let Some(stamp) = self.stamp {
             return Ok(stamp);
         }
-        let stamp = self.one("SELECT pg_current_xact_id()::text::bigint")?;
+        let stamp =
+            self.one("SELECT pg_current_xact_id()::text::bigint + stamp_offset FROM store_layout")?;
         self.stamp = Some(stamp);
         Ok(stamp)
     }
 
-    fn horizon(&mut self) -> Result<i64> {
-        self.one("SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint - 1")
+    fn horizon(&mut self) -> Result<Horizon> {
+        let sql = "SELECT epoch, pg_snapshot_xmin(pg_current_snapshot())::text::bigint - 1 + stamp_offset FROM store_layout";
+        let rows = self.rows(sql, &[], &[ColumnType::Text, ColumnType::Int])?;
+        match rows.first().map(Vec::as_slice) {
+            Some([Value::Text(epoch), Value::Int(stamp)]) => Ok(Horizon {
+                epoch: format!("{epoch}-{}", self.conn.timeline),
+                stamp: *stamp,
+            }),
+            _ => InvariantSnafu {
+                what: "store_layout",
+                detail: "it holds no row",
+            }
+            .fail(),
+        }
+    }
+
+    fn new_epoch(&mut self) -> Result<String> {
+        // A write that took a stamp read this row, and its commit is waited for: none of the old
+        // offset follows one of the new.
+        let alone = "LOCK TABLE store_layout IN ACCESS EXCLUSIVE MODE";
+        self.conn
+            .client
+            .batch_execute(alone)
+            .map_err(during(alone))?;
+        let epoch = drawn_epoch();
+        let sql = format!(
+            "UPDATE store_layout SET epoch = $1, stamp_offset = greatest(stamp_offset, coalesce(({}), 0) + 1 - pg_current_xact_id()::text::bigint)",
+            highest_stamp()
+        );
+        self.execute(&sql, &[Param::One(Value::text(&epoch))])?;
+        self.stamp = None;
+        Ok(format!("{epoch}-{}", self.conn.timeline))
+    }
+
+    fn stream(
+        &mut self,
+        table: Table,
+        sql: &str,
+        types: &[ColumnType],
+        visit: &mut dyn FnMut(Vec<Value>) -> Result<()>,
+    ) -> Result<()> {
+        let cursor = format!("whole_{}", table.def().name);
+        let declare = format!("DECLARE {cursor} NO SCROLL CURSOR FOR {sql}");
+        let opened = self.conn.client.batch_execute(&declare);
+        opened.map_err(during(&declare))?;
+        let fetch = format!("FETCH FORWARD {WHOLE_READ_ROWS} FROM {cursor}");
+        loop {
+            let rows = self.rows(&fetch, &[], types)?;
+            let read = rows.len();
+            for row in rows {
+                visit(row)?;
+            }
+            if read < WHOLE_READ_ROWS {
+                break;
+            }
+        }
+        let close = format!("CLOSE {cursor}");
+        let closed = self.conn.client.batch_execute(&close);
+        closed.map_err(during(&close))
+    }
+
+    fn load_rows(&mut self, table: Table, rows: &[Row]) -> Result<()> {
+        let def = table.def();
+        let (names, arrays, params) = as_lists(def.columns.iter().enumerate(), rows);
+        let sql = format!(
+            "INSERT INTO {} ({names}) OVERRIDING SYSTEM VALUE SELECT * FROM unnest({arrays})",
+            def.name
+        );
+        self.execute(&sql, &params)?;
+        for column in def.columns.iter().filter(|c| c.ty == ColumnType::Serial) {
+            let sql = format!(
+                "SELECT setval(pg_get_serial_sequence('{}', '{1}'), max({1})) FROM {0}",
+                def.name, column.name
+            );
+            self.one(&sql)?;
+        }
+        Ok(())
     }
 
     fn statements(&self) -> u64 {
@@ -720,26 +982,10 @@ impl Engine for PostgresTx<'_> {
 
     fn insert_rows(&mut self, table: Table, rows: &[Row]) -> Result<u64> {
         let def = table.def();
-        let mut names = Vec::new();
-        let mut arrays = Vec::new();
-        let mut params = Vec::new();
-        for (i, column) in inserted(def) {
-            let ty = match column.ty {
-                ColumnType::Text => "text",
-                ColumnType::Int | ColumnType::Serial => "bigint",
-            };
-            names.push(column.name);
-            arrays.push(format!("${}::{ty}[]", names.len()));
-            let values = rows.iter().map(|row| row.values().get(i).cloned());
-            params.push(Param::List(
-                values.map(|v| v.unwrap_or(Value::Null)).collect(),
-            ));
-        }
+        let (names, arrays, params) = as_lists(inserted(def), rows);
         let sql = format!(
-            "INSERT INTO {} ({}) SELECT * FROM unnest({}) ON CONFLICT DO NOTHING",
-            def.name,
-            names.join(", "),
-            arrays.join(", ")
+            "INSERT INTO {} ({names}) SELECT * FROM unnest({arrays}) ON CONFLICT DO NOTHING",
+            def.name
         );
         self.execute(&sql, &params)
     }

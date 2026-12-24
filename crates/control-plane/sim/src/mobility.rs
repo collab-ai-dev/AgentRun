@@ -181,7 +181,7 @@ pub(crate) fn node_record(key: &NodeInstanceKey, tag: &str) -> Value {
         "admitted": true,
         "beat_interval_secs": 5,
         "updated_at": 0,
-        "catalog": {"revision": 1, "descriptors": []},
+        "catalog": {"revision": 1, "descriptors": ["cpu_millis"]},
         "capabilities": [],
         "allocatable": {"cpu_millis": 8000},
         "network": {
@@ -492,6 +492,7 @@ impl Run {
             }
         }))?;
         let fail = MigrationFailureRequest {
+            caller: None,
             reason: agentrun_internal_api::models::MigrationReason::Aborted,
             outcome: None,
             message: "aborted".to_owned(),

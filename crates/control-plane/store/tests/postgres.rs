@@ -14,8 +14,10 @@ use agentrun_cp_store::backend::postgres::{PostgresDatabase, PostgresSettings, T
 use agentrun_cp_store::backend::{Access, Database, Lock, Row, Tx, Value};
 use agentrun_cp_store::logic::{anchors, archives, nodes, operations};
 use agentrun_cp_store::schema::Table;
+use agentrun_cp_store::watch::{FeedLag, waiting};
 use agentrun_cp_store::{CallBounds, Refusal, Store, StoreError};
 use agentrun_internal_api::boundary;
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     AnchorCommand, NodeInstanceKey, NodeRecord, OperationCreateRequest, SandboxAnchor,
     StoreArchiveCommit,
@@ -171,10 +173,11 @@ fn stamps_order_the_node_feed_below_the_horizon() {
     let Some((store, _)) = store("feeds") else {
         return;
     };
-    let start = read(&store, nodes::snapshot).unwrap().revision as i64;
+    let start = read(&store, nodes::snapshot).unwrap();
+    let start = FeedMark::new(start.epoch, start.revision);
     register(&store, &node("node-a", 1), "tagaaaaa");
     register(&store, &node("node-a", 2), "tagaaaaa");
-    let page = read(&store, move |tx| nodes::watch(tx, start, 1)).unwrap();
+    let page = read(&store, move |tx| nodes::watch(tx, &start, 1)).unwrap();
     assert_eq!(page.events.len(), 2);
     assert_eq!(page.events[0].revision, page.events[1].revision);
     let horizon = read(&store, nodes::snapshot).unwrap().revision;
@@ -231,13 +234,8 @@ fn concurrent_creates_of_one_operation_make_it_once() {
     let Some((store, _)) = store("operations") else {
         return;
     };
-    let request: OperationCreateRequest = boundary::from_value(json!({
-        "operation_id": op(1).to_string(), "tenant_id": TENANT, "idempotency_key": "k",
-        "request_digest": digest("a"), "sandbox_id": null, "kind": "fork",
-        "requested_completion": "children_terminal", "coordinator_plan": null,
-        "artifact_stage": null, "children": [], "deadline": 1_800_000_060_000_i64
-    }))
-    .unwrap();
+    let request: OperationCreateRequest =
+        boundary::from_value(create_operation(op(1), TENANT, "k", "a")).unwrap();
     let threads: Vec<_> = (0..4)
         .map(|_| {
             let store = store.clone();
@@ -334,14 +332,8 @@ fn a_commit_whose_answer_was_lost_is_unknown_and_its_body_runs_once() {
     let through = format!("{account}@127.0.0.1:{port}/{database}");
     let (store, _) = store_at("lost", through);
     for (n, heard) in [(1, Heard::Nothing), (2, Heard::Shutdown)] {
-        let request: OperationCreateRequest = boundary::from_value(json!({
-            "operation_id": op(n).to_string(), "tenant_id": TENANT,
-            "idempotency_key": format!("k{n}"), "request_digest": digest("a"),
-            "sandbox_id": null, "kind": "fork", "requested_completion": "children_terminal",
-            "coordinator_plan": null, "artifact_stage": null, "children": [],
-            "deadline": 1_800_000_060_000_i64
-        }))
-        .unwrap();
+        let request: OperationCreateRequest =
+            boundary::from_value(create_operation(op(n), TENANT, &format!("k{n}"), "a")).unwrap();
         let runs = AtomicUsize::new(0);
         *armed.lock() = Some(heard);
         let lost = write(&store, |tx| {
@@ -511,5 +503,48 @@ fn a_transaction_past_its_bound_is_timed_out_and_holds_nothing() {
     assert!(matches!(error, StoreError::TimedOut { .. }), "{error:?}");
     // Its stamp no longer holds the feeds back, and its connection runs the next transaction.
     let stamp = write(&store, |tx| tx.stamp()).unwrap();
-    assert!(read(&store, |tx| tx.horizon()).unwrap() >= stamp);
+    assert!(read(&store, |tx| tx.horizon()).unwrap().stamp >= stamp);
+}
+
+/// A forgotten transaction of another application stops every feed: the lag shows it, and the
+/// server says whose it is.
+#[test]
+fn the_feeds_lag_as_long_as_a_transaction_stays_open() {
+    let Some((store, _)) = store("lag") else {
+        return;
+    };
+    let url = std::env::var(URL_VARIABLE).unwrap();
+    let mut config: postgres::Config = url.parse().unwrap();
+    config.application_name("forgotten");
+    let mut other = config.connect(postgres::NoTls).unwrap();
+    other
+        .batch_execute("BEGIN; SELECT pg_current_xact_id()")
+        .unwrap();
+    let mut lag = FeedLag::default();
+    store.feed_lag(&mut lag).unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(store.feed_lag(&mut lag).unwrap() >= Duration::from_millis(100));
+    let open = store.database().oldest_transactions().unwrap();
+    assert!(
+        open.iter().any(|t| t.contains("application forgotten")),
+        "{open:?}"
+    );
+    other.batch_execute("ROLLBACK").unwrap();
+    // The tests beside this one have transactions of their own, and theirs end.
+    let until = Instant::now() + Duration::from_secs(20);
+    while store.feed_lag(&mut lag).unwrap() >= Duration::from_millis(100) {
+        assert!(Instant::now() < until, "the feeds go on");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What waits is counted from the tables as the logic leaves them.
+#[test]
+fn waiting_work_is_counted() {
+    let Some((store, _)) = store("waiting") else {
+        return;
+    };
+    let empty = read(&store, waiting).unwrap();
+    assert!(empty.counts.iter().all(|(_, rows)| *rows == 0));
+    assert_eq!(empty.oldest_notice_ms, 0);
 }

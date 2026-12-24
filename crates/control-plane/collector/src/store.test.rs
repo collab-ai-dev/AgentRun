@@ -56,7 +56,7 @@ fn node(id: &str, admitted: bool) -> Value {
         "admitted": admitted,
         "beat_interval_secs": 5,
         "updated_at": 0,
-        "catalog": {"revision": 1, "descriptors": []},
+        "catalog": {"revision": 1, "descriptors": ["cpu_millis"]},
         "capabilities": [],
         "allocatable": {"cpu_millis": 8000},
         "network": {
@@ -75,7 +75,7 @@ fn node(id: &str, admitted: bool) -> Value {
 fn answer(method: &str, path: &str) -> Response {
     let body = match (method, path) {
         ("PUT", "/internal/v1/reap-leases/collector%3Ao1") => json!({
-            "cell_id": "collector:o1", "holder": "c1", "fence": 2,
+            "cell_id": "collector:o1", "granted": true, "holder": "c1", "fence": 2,
             "lease_until": 61000, "observer_resumed_at": 1000
         }),
         ("GET", "/internal/v1/origins/o1/condemnations") => {
@@ -86,6 +86,7 @@ fn answer(method: &str, path: &str) -> Response {
         ("PUT", "/internal/v1/origins/o1/condemnations/4/decision") => condemnation("decided"),
         ("PUT", "/internal/v1/origins/o1/condemnations/4/purge") => condemnation("purged"),
         ("GET", "/internal/v1/nodes/watch") => json!({
+            "epoch": "e", "reset": false, "more": false,
             "requested_after": 0,
             "current_revision": 9,
             "events": [

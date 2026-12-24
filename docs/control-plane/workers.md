@@ -87,7 +87,7 @@ dropped sandbox answers `404`.
 
 7. **Settle** pending archived resumes ([Pending-resume settler](#pending-resume-settler)).
 
-8. **Notices** ([Node notices](#node-notices)).
+8. **Notices** ([Node notices](#node-notices)). A round goes on where the last one stopped: notices that nobody answers delay the others by a round and hide none.
 
 9. **Replicas** ([Replica restores](#replica-restores)).
 
@@ -159,6 +159,9 @@ stays.
 6. A sandbox's last migration is read before it is asked again; a final reason (unmovable, ended, aborted, deadline) is not tried again.
 
 7. At most 16 migrations of the node are in flight; the rest start in ID order, each request's idempotency key naming the incarnation, the sandbox and the 60 s window.
+
+The row only goes forward: the store takes no look older than the one it holds, never lowers the count of migrations
+started, and refuses a write to a row that ended.
 
 ## Warm controller
 

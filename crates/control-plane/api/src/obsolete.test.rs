@@ -41,6 +41,7 @@ fn fixture(nodes: u8) -> Fixture {
     client.set_admissions(Arc::clone(&admissions));
     table.set_admissions(admissions);
     let snapshot = internal::NodeRegistrySnapshot {
+        epoch: "e".to_owned(),
         revision: 1,
         nodes: records,
     };
@@ -187,6 +188,7 @@ async fn a_run_of_an_incarnation_that_is_gone_is_over() {
     let mut f = fixture(1);
     let run = f.run(1, 7);
     let none = internal::NodeRegistrySnapshot {
+        epoch: "e".to_owned(),
         revision: 2,
         nodes: Vec::new(),
     };

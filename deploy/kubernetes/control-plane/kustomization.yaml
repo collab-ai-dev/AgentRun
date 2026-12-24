@@ -1,4 +1,4 @@
-# The control plane: the store (two replicas over PostgreSQL), the API servers, the admin worker
+# The control plane: the store (two replicas over PostgreSQL) and its nightly copy, the API servers, the admin worker
 # (two replicas; one holds the cell tenure) and the collector (dry_run as shipped).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
@@ -8,6 +8,7 @@ labels:
       app.kubernetes.io/component: control-plane
 resources:
   - store.yaml
+  - store-maintenance.yaml
   - api-server.yaml
   - admin.yaml
   - collector.yaml

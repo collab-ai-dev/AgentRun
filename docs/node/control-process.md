@@ -334,7 +334,8 @@ Its other calls read: the peers that hold ranges (every 2 s), and the network po
 contents. Each cycle the node publishes its state snapshot on the fact streams that consumers
 dialed ([contracts/fact-plane.md](../contracts/fact-plane.md)). The cycle writes nothing to the
 store. A transport failure never drops a registered node back to registering; only a typed
-`node_registration_required` answer does. The same client is the archive authority: archive commit,
+`node_registration_required` answer does, which the API server gives a node whose registration the
+store lost ([control-plane/facts.md](../control-plane/facts.md#incarnation-fencing)). The same client is the archive authority: archive commit,
 handoff commit, abandon, archive failure reports, handoff rounds, replica
 commits and releases.
 
