@@ -237,6 +237,30 @@ async fn a_checkpoint_the_version_does_not_take_ends_the_build_and_a_busy_store_
 }
 
 #[tokio::test]
+async fn a_build_that_failed_at_its_node_ends_with_the_node_s_error() {
+    let rig = Rig::new();
+    let view = prepare_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    let mut failed = disposition(Disposition::NotApplied, NodeOperationPhase::Failed, false);
+    let code = InternalErrorCode::SnapshotNotReady;
+    failed.error = Some(internal_error(
+        code,
+        "the start command exited with 1",
+        false,
+    ));
+    let of_node = failed.error.clone();
+    (rig.nodes.state.lock().dispositions).insert(view.operation_id, failed);
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let ended = rig.store.operation_view(view.operation_id);
+    assert_eq!(ended.status, OperationStatus::Failed);
+    assert_eq!(ended.error, of_node);
+    let store = rig.store.state.lock();
+    assert!(store.seals.is_empty() && store.readies.is_empty() && store.startups.is_empty());
+    assert!(rig.nodes.state.lock().publications.is_empty());
+}
+
+#[tokio::test]
 async fn a_failed_publication_fails_the_build() {
     let rig = Rig::new();
     let view = prepare_op(&rig);

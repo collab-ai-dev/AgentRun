@@ -1,5 +1,6 @@
 use agentrun_internal_api::models::{
-    PushedToolkit, RegisteredTemplateRef, ToolsImage, ToolsRelease,
+    DistributionLevel, PushedToolkit, RegisteredStartupRef, RegisteredTemplateRef,
+    TemplateTargetPush, ToolsImage, ToolsRelease,
 };
 
 use super::*;
@@ -128,6 +129,132 @@ async fn a_failed_push_is_tried_again_after_a_pause() {
         .await
         .unwrap();
     assert_eq!(rig.nodes.state.lock().pushes.len(), 1);
+}
+
+#[tokio::test]
+async fn a_node_that_started_again_is_told_and_one_that_left_is_forgotten() {
+    let rig = Rig::new();
+    let (policies, mut memory) = (Policies::default(), TargetsMemory::default());
+    let mut round = async |records: Vec<agentrun_internal_api::models::NodeRecord>| {
+        let registry = Registry::from_records(records);
+        let facts = speaking(&rig, &registry);
+        let held = rig.hold().await;
+        let round = run(&rig.ctx, &registry, &facts, &policies, &mut memory, held);
+        round.await.unwrap();
+        let held: Vec<_> = memory.acked.keys().map(|node| node.instance_uid).collect();
+        (rig.nodes.state.lock().pushes.len(), held)
+    };
+    let (old, new) = (node_record("n1", 1, true), node_record("n1", 11, true));
+    let (first, second) = (old.instance.instance_uid, new.instance.instance_uid);
+    assert_eq!(round(vec![old]).await, (1, vec![first]));
+    assert_eq!(round(vec![new]).await, (2, vec![second]));
+    assert_eq!(round(Vec::new()).await, (2, Vec::new()));
+}
+
+/// The version's image is the same in all of them.
+#[tokio::test]
+async fn each_change_of_an_entry_and_each_release_that_comes_or_goes_is_pushed() {
+    let rig = Rig::new();
+    let (policies, mut memory) = (Policies::default(), TargetsMemory::default());
+    let registry = many(1);
+    let mut round = async || {
+        // The set is read again.
+        let held = pass_time(&rig, 30_000).await;
+        let facts = speaking(&rig, &registry);
+        let round = run(&rig.ctx, &registry, &facts, &policies, &mut memory, held);
+        round.await.unwrap();
+        let nodes = rig.nodes.state.lock();
+        (nodes.pushes.len(), nodes.targets["n0001"].clone())
+    };
+    rig.store.state.lock().distributed = vec![RegisteredTemplateRef {
+        artifact_id: "tpl".to_owned(),
+        manifest_digest: "sha256:00".to_owned(),
+        ..RegisteredTemplateRef::default()
+    }];
+    assert_eq!(round().await.0, 1);
+    assert_eq!(round().await.0, 1, "nothing changed");
+
+    let checkpoint = RegisteredStartupRef {
+        artifact_id: "ck".to_owned(),
+        ..RegisteredStartupRef::default()
+    };
+    rig.store.state.lock().distributed[0].startups = vec![checkpoint];
+    let (pushes, push) = round().await;
+    assert_eq!((pushes, push.templates[0].startups.len()), (2, 1));
+
+    rig.store.state.lock().distributed[0].level = DistributionLevel::Full;
+    let (pushes, push) = round().await;
+    assert_eq!(
+        (pushes, push.templates[0].level),
+        (3, DistributionLevel::Full)
+    );
+
+    let files = |push: &TemplateTargetPush| {
+        let images = push
+            .tools
+            .iter()
+            .flatten()
+            .map(|image| image.digest.clone());
+        let kernels = push.kernels.iter().flatten().map(|k| k.digest.clone());
+        images.chain(kernels).collect::<Vec<_>>()
+    };
+    for (n, state, kernels, told) in [
+        (4, ToolsReleaseState::Active, &["k1"][..], &["i", "k1"][..]),
+        (
+            5,
+            ToolsReleaseState::Active,
+            &["k1", "k2"],
+            &["i", "k1", "k2"],
+        ),
+        (6, ToolsReleaseState::Retired, &["k1", "k2"], &[]),
+    ] {
+        rig.store.state.lock().releases = vec![release(state, &["i"], kernels)];
+        let (pushes, push) = round().await;
+        assert_eq!((pushes, push.revision), (n, n as u64));
+        assert_eq!(files(&push), told);
+    }
+}
+
+/// A push may be answered after the set moved on: the node holds what it answered.
+#[test]
+fn an_answer_to_an_older_push_is_not_the_current_set() {
+    let node = NodeIdentity::of_key(&node_record("n1", 1, true).instance);
+    let mut memory = TargetsMemory::default();
+    memory.adopt(TargetSet::default());
+    let pushed = memory.revision();
+    memory.adopt(TargetSet {
+        toolkits: vec![PushedToolkit::default()],
+        ..TargetSet::default()
+    });
+    memory.answered(node.clone(), Some((3, pushed)), Duration::ZERO);
+    assert!(!memory.current(&node, 3), "it is pushed again");
+    memory.answered(node.clone(), Some((3, memory.revision())), Duration::ZERO);
+    assert!(memory.current(&node, 3));
+    assert!(!memory.current(&node, 4), "the next tenure tells it again");
+}
+
+#[tokio::test]
+async fn a_policy_that_was_not_read_does_not_have_the_set_read_again() {
+    let rig = Rig::new();
+    let (policies, mut memory) = (Policies::default(), TargetsMemory::default());
+    let registry = Registry::default();
+    let mut round = async |after: i64| {
+        rig.clock.advance(after);
+        let held = rig.hold().await;
+        let facts = speaking(&rig, &registry);
+        let round = run(&rig.ctx, &registry, &facts, &policies, &mut memory, held);
+        round.await.unwrap();
+        rig.store.state.lock().distributed_reads
+    };
+    rig.store.state.lock().policy.template_generation = 9;
+    assert_eq!(round(0).await, 1);
+    rig.store.state.lock().unavailable.insert("policy_snapshot");
+    assert_eq!(round(10_000).await, 1);
+    assert_eq!(round(19_999).await, 1);
+    assert_eq!(round(1).await, 2, "thirty seconds old");
+    // It is read again, and says what it said before.
+    rig.store.state.lock().unavailable.clear();
+    assert_eq!(round(5_000).await, 2);
 }
 
 #[tokio::test]

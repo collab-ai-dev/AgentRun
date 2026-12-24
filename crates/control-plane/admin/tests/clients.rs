@@ -13,25 +13,28 @@ use agentrun_cp_admin::api::{HttpApiServers, MigratorApi, WarmApi};
 use agentrun_cp_admin::http::HttpClient;
 use agentrun_cp_admin::nodes::{EncodedPush, HttpNodes, NodeApi, NodeTarget};
 use agentrun_cp_admin::{CallError, CallResult};
+use agentrun_error::ErrorExt;
 use agentrun_identity::Uuid;
 use agentrun_internal_api::models::{
-    MigrationRequest, NodeArtifactReleaseRequest, NodeCancelCreateRequest, NodeContactQuery,
-    NodeForkSourceRequest, NodeInstanceKey, NodeMaterializeRequest, NodePublicationRequest,
-    NodeRestoreAttempt, NodeRestoreFence, NodeTemplatePrepareRequest, NodeTemplatePublishRequest,
-    NodeToolkitBuildRequest, TemplateTargetPush, WarmCreateRequest, WarmResolveRequest,
-    WarmStockKillRequest, WarmStockListRequest,
+    InternalErrorCode, MigrationRequest, NodeArtifactReleaseRequest, NodeCancelCreateRequest,
+    NodeContactQuery, NodeForkSourceRequest, NodeInstanceKey, NodeMaterializeRequest,
+    NodePublicationRequest, NodeRestoreAttempt, NodeRestoreFence, NodeTemplatePrepareRequest,
+    NodeTemplatePublishRequest, NodeToolkitBuildRequest, TemplateTargetPush, WarmCreateRequest,
+    WarmResolveRequest, WarmStockKillRequest, WarmStockListRequest,
 };
 use agentrun_secret_file::{NodeTokens, Token};
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::response::IntoResponse;
-use http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{AppendHeaders, IntoResponse};
+use http::header::RETRY_AFTER;
+use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::net::TcpListener;
 
 const LONG: Duration = Duration::from_secs(60);
 const REFUSAL: &str = r#"{"code":"lifecycle_conflict","message":"no","retryable":false,"request_id":"0190e1f0000070008000000000000000"}"#;
+const NO_ROOM: &str = r#"{"code":"capacity_unavailable","message":"no room","retryable":true,"request_id":"0190e1f0000070008000000000000000"}"#;
 
 /// A request as it arrived.
 #[derive(Debug, PartialEq)]
@@ -49,6 +52,7 @@ struct Recorder {
     requests: Arc<Mutex<Vec<Request>>>,
     status: StatusCode,
     body: &'static str,
+    retry_after: Option<HeaderValue>,
     after: Duration,
 }
 
@@ -58,6 +62,7 @@ impl Recorder {
             requests: Arc::default(),
             status,
             body,
+            retry_after: None,
             after: Duration::ZERO,
         }
     }
@@ -97,7 +102,8 @@ async fn record(
         body: (!body.is_empty()).then(|| serde_json::from_slice(&body).unwrap()),
     });
     tokio::time::sleep(recorder.after).await;
-    (recorder.status, recorder.body)
+    let retry_after = recorder.retry_after.map(|secs| (RETRY_AFTER, secs));
+    (recorder.status, AppendHeaders(retry_after), recorder.body)
 }
 
 /// A base URL at which nobody listens.
@@ -357,11 +363,41 @@ async fn a_refusal_ends_the_search_for_an_api_server() {
     assert_eq!((refuses.take().len(), other.take().len()), (1, 0));
 }
 
+/// A create that was refused made nothing, and says when to ask again.
+#[tokio::test]
+async fn a_refused_create_is_an_answer_with_its_code_and_its_wait() {
+    let mut refuses = Recorder::new(StatusCode::SERVICE_UNAVAILABLE, NO_ROOM);
+    refuses.retry_after = Some(HeaderValue::from_static("7"));
+    let other = Recorder::new(StatusCode::CREATED, "{}");
+    let bases = [refuses.serve().await, other.serve().await];
+    let create = WarmCreateRequest::default();
+    let servers = api(&bases, LONG, LONG);
+    let error = servers.create(&create).await.unwrap_err();
+    assert!(error.is(InternalErrorCode::CapacityUnavailable));
+    assert!(!error.unknown() && !error.is_final());
+    assert_eq!(error.retry_after(), Some(Duration::from_secs(7)));
+    assert!(other.take().is_empty(), "it would be a second one");
+}
+
+#[tokio::test]
+async fn a_server_that_is_gone_costs_no_call() {
+    let up = Recorder::new(StatusCode::OK, "{}");
+    let bases = [up.serve().await, gone().await];
+    let servers = api(&bases, LONG, LONG);
+    for _ in 0..4 {
+        servers.recover("sbx-1").await.unwrap();
+    }
+    assert_eq!(up.take().len(), 4);
+}
+
 #[tokio::test]
 async fn a_call_that_no_api_server_answers_is_unknown() {
     let bases = [gone().await, gone().await];
     let error = api(&bases, LONG, LONG).recover("sbx-1").await.unwrap_err();
     assert!(error.unknown(), "{error:?}");
+    let create = WarmCreateRequest::default();
+    let error = api(&bases, LONG, LONG).create(&create).await.unwrap_err();
+    assert!(error.unknown(), "it may have been made: {error:?}");
     let error = api(&[], LONG, LONG).recover("sbx-1").await.unwrap_err();
     assert!(error.unknown(), "{error:?}");
 }
@@ -390,10 +426,12 @@ async fn a_pinned_call_stays_with_its_server_and_leaves_one_that_is_gone() {
     let bases = [first.serve().await, second.serve().await];
     let request = WarmResolveRequest::default();
     let servers = api(&bases, LONG, LONG);
-    for _ in 0..3 {
-        let _ = servers.resolve(&request, 5).await;
+    for (pin, asked) in [(5, (0, 3)), (4, (3, 0))] {
+        for _ in 0..3 {
+            let _ = servers.resolve(&request, pin).await;
+        }
+        assert_eq!((first.take().len(), second.take().len()), asked);
     }
-    assert_eq!((first.take().len(), second.take().len()), (0, 3));
     let servers = api(&[bases[0].clone(), gone().await], LONG, LONG);
     let _ = servers.resolve(&request, 5).await;
     assert_eq!(first.take().len(), 1);

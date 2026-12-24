@@ -79,6 +79,7 @@ fn a_worker_that_cannot_call_its_api_servers_does_not_start() {
         assert!(refused.contains(named), "{named}: {refused}");
     }
     assert_eq!(checked(&[&one.repeat(16), &TOKENS[..]].concat()), Ok(()));
+    assert_eq!(checked(&TOKENS), Ok(()), "no server to call, and no stock");
     let both = ["agentrun-admin", "--no-warm-controller"];
     assert!(Flags::try_parse_from(both.iter().chain(warm)).is_err());
 }

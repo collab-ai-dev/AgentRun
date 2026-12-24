@@ -569,6 +569,40 @@ async fn the_distributed_set_names_the_older_version_that_a_restore_still_takes(
     assert_eq!(set().await, [(two, vec![second])]);
 }
 
+/// Who reads the set twice finds a change where there is one, and nowhere else.
+#[tokio::test]
+async fn the_distributed_set_has_one_order_whatever_came_first() {
+    let h = Harness::new();
+    let mut owners = [tenant(&h, "acme").await, tenant(&h, "globex").await];
+    owners.sort();
+    let mut told = Vec::new();
+    for (n, owner) in [(1, &owners[1]), (2, &owners[0])] {
+        let template = template_artifact(owner, n);
+        let body = registration(owner, "python", &template, "o1");
+        h.post(TEMPLATES, API, body).await.expect(201);
+        let mut startups = Vec::new();
+        for (class, m) in [("t9", 10 * n), ("t1", 10 * n + 1)] {
+            let startup = ready_startup(&h, owner, m).await;
+            let mut body = startup_record(owner, &template, &startup);
+            body["startup"]["class"]["cpu_template"] = json!(class);
+            let path = "/internal/v1/templates:startup";
+            h.post(path, ADMIN, body).await.expect(200);
+            startups.insert(0, startup);
+        }
+        told.insert(0, (template, startups));
+    }
+    let set = h.get("/internal/v1/templates/distributed", ADMIN).await;
+    let set = set.expect(200)["templates"].clone();
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    let of = |entry: &Value| {
+        let startups = entry["startups"].as_array().unwrap().iter();
+        let startups = startups.map(|s| text(&s["artifact_id"]));
+        (text(&entry["artifact_id"]), startups.collect::<Vec<_>>())
+    };
+    let set: Vec<_> = set.as_array().unwrap().iter().map(of).collect();
+    assert_eq!(set, told);
+}
+
 #[tokio::test]
 async fn a_parent_goes_once_its_last_child_went() {
     let h = Harness::new();

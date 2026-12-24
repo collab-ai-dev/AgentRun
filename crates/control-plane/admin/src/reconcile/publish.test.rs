@@ -1,13 +1,13 @@
 use agentrun_internal_api::models::{
     ArtifactManifest, ArtifactState, CoordinatorPlan, Disposition, InternalError,
-    NodeOperationDisposition, NodeOperationPhase, NodePublicationPhase, NodePublicationStatus,
-    NodePublishStartup, NodeTemplatePublishRequest, ObjectCopyRef, OperationKind, OperationStatus,
-    PublishedStartupPlan, RegisteredTemplateRef, RestoreFormat, SealedArtifactDescriptor,
-    StartupSnapshotOf, TemplateTools, ToolsImage,
+    NodeOperationDisposition, NodeOperationPhase, NodePublicationFailure, NodePublicationPhase,
+    NodePublicationStatus, NodePublishStartup, NodeTemplatePublishRequest, ObjectCopyRef,
+    OperationKind, OperationStatus, PublishedStartupPlan, RegisteredTemplateRef, RestoreFormat,
+    SealedArtifactDescriptor, StartupSnapshotOf, TemplateStart, TemplateTools, ToolsImage,
 };
 
 use agentrun_artifact_format::test_support::{self, Overlay};
-use agentrun_artifact_format::{Blob, Frozen};
+use agentrun_artifact_format::{Blob, Frozen, RootRole};
 
 use super::*;
 use crate::registry::Registry;
@@ -169,14 +169,24 @@ fn the_registration_binds_the_published_images_and_the_startup_checkpoint() {
         restore_format: sealed().restore_format,
         cpu_template: "intel-v1".to_owned(),
     };
-    let r = registration("tenant01", &plan(), &published(), class, 77).unwrap();
+    let mut asked = plan();
+    asked.grants = vec!["tenant02".to_owned(), "tenant03".to_owned()];
+    asked.start = Some(TemplateStart {
+        argv: vec!["serve".to_owned()],
+        ..TemplateStart::default()
+    });
+    let r = registration("tenant01", &asked, &published(), class, 77).unwrap();
     assert_eq!(r.artifact_id, "tpl-v2");
     assert_eq!(r.name, "python");
     assert_eq!(r.owner, "tenant01");
+    assert_eq!(r.grants.as_ref(), Some(&asked.grants));
+    assert_eq!(r.start, asked.start);
     assert_eq!(r.durable_location, published().durable_location);
     // Two documents and two layers, each once and in order.
-    assert_eq!((r.object_digests.len(), r.copies.len()), (4, 4));
-    assert!(r.object_digests.is_sorted());
+    assert_eq!(r.copies, published().copies);
+    let mut named: Vec<_> = r.copies.iter().map(|copy| copy.name.clone()).collect();
+    named.sort();
+    assert_eq!((named.len(), &r.object_digests), (4, &named));
     assert_eq!(r.virtual_size, 1 << 30);
     assert_eq!(r.tools_release.as_deref(), Some("2026.11"));
     let startup = r.startup.unwrap();
@@ -348,6 +358,90 @@ async fn a_failed_publication_fails_the_operation_with_its_error() {
         InternalErrorCode::UnsupportedCombination
     );
     assert!(rig.store.state.lock().registrations.is_empty());
+}
+
+/// A node that publishes no template answers so for as long as it is asked: nothing started, and
+/// the caller hears it at once. A busy one is asked again.
+#[tokio::test]
+async fn a_publication_the_node_refuses_for_good_fails_and_a_busy_node_is_asked_again() {
+    let rig = Rig::new();
+    let view = publish_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    rig.nodes.state.lock().publish_refused = Some((InternalErrorCode::CapacityUnavailable, 503));
+    assert!(pass(&rig.ctx, &registry, &l, view.clone()).await.is_err());
+    let waiting = rig.store.operation_view(view.operation_id);
+    assert_ne!(waiting.status, OperationStatus::Failed);
+
+    rig.nodes.state.lock().publish_refused = Some((InternalErrorCode::UnsupportedCombination, 400));
+    let ended = pass(&rig.ctx, &registry, &l, waiting).await.unwrap();
+    assert_eq!(ended, Outcome::Done);
+    let failed = rig.store.operation_view(view.operation_id);
+    assert_eq!(failed.status, OperationStatus::Failed);
+    let code = failed.error.unwrap().code;
+    assert_eq!(code, InternalErrorCode::UnsupportedCombination);
+}
+
+/// The images are there, and the checkpoint's upload failed at the node.
+#[tokio::test]
+async fn a_version_whose_checkpoint_was_not_published_is_not_registered() {
+    let rig = Rig::new();
+    let view = publish_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    let applied = disposition(Disposition::Applied, NodeOperationPhase::Applied, true);
+    (rig.nodes.state.lock().dispositions).insert(view.operation_id, applied);
+    rig.nodes.state.lock().publication = Some(NodePublicationStatus {
+        phase: NodePublicationPhase::Failed,
+        failure: Some(NodePublicationFailure {
+            reason: "the origin refused the upload".to_owned(),
+            ..NodePublicationFailure::default()
+        }),
+        ..NodePublicationStatus::default()
+    });
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let failed = rig.store.operation_view(view.operation_id);
+    assert_eq!(failed.status, OperationStatus::Failed);
+    let error = failed.error.unwrap();
+    assert_eq!(error.code, InternalErrorCode::PublicationFailed);
+    assert_eq!(error.message, "the origin refused the upload");
+    let store = rig.store.state.lock();
+    assert!(store.readies.is_empty() && store.registrations.is_empty());
+}
+
+#[tokio::test]
+async fn a_checkpoint_that_still_uploads_is_written_once_and_readied_once() {
+    let rig = Rig::new();
+    let view = publish_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    let applied = disposition(Disposition::Applied, NodeOperationPhase::Applied, true);
+    (rig.nodes.state.lock().dispositions).insert(view.operation_id, applied);
+    rig.nodes.state.lock().publication = Some(NodePublicationStatus {
+        phase: NodePublicationPhase::Uploading,
+        ..NodePublicationStatus::default()
+    });
+    let mut writes = Vec::new();
+    for _ in 0..3 {
+        let view = rig.store.operation_view(view.operation_id);
+        pass(&rig.ctx, &registry, &l, view).await.unwrap();
+        writes.push(rig.store.state.lock().updates.len());
+    }
+    // The seal, and that it publishes: the later passes learned nothing.
+    assert_eq!(writes, [2, 2, 2]);
+    assert!(rig.store.state.lock().readies.is_empty());
+    let waits = rig.store.operation_view(view.operation_id);
+    let progress = waits.artifact_progress.as_ref().unwrap().state;
+    assert_eq!(progress, ArtifactProgressState::Publishing);
+
+    rig.nodes.state.lock().publication = Some(published_status());
+    {
+        let mut s = rig.store.state.lock();
+        s.ready_record.restore_format = Some(sealed().restore_format);
+        s.ready_record.cpu_template = Some("intel-v1".to_owned());
+    }
+    pass(&rig.ctx, &registry, &l, waits).await.unwrap();
+    assert_eq!(rig.store.state.lock().readies.len(), 1);
 }
 
 #[tokio::test]
@@ -537,7 +631,13 @@ async fn publish(rig: &Rig, published: NodeTemplatePublished) -> InternalOperati
 #[tokio::test]
 async fn a_publication_that_is_no_whole_version_is_not_registered() {
     type Break = fn(&mut NodeTemplatePublished);
-    let breaks: [(&str, Break); 7] = [
+    let breaks: [(&str, Break); 8] = [
+        ("the root lies over no layer", |p| {
+            let (disk, _) = test_support::image("disk", RootRole::Disk);
+            p.manifest_digest = disk.digest().to_string();
+            p.manifest = fields(&disk);
+            p.lower_manifests.clear();
+        }),
         ("the root's is no manifest", |p| {
             p.manifest.remove("blobs");
         }),
@@ -548,7 +648,11 @@ async fn a_publication_that_is_no_whole_version_is_not_registered() {
             p.lower_manifests[0].insert("kind".to_owned(), "disk".into());
         }),
         ("no copy of", |p| drop(p.copies.pop())),
-        ("which no manifest names", |p| p.lower_manifests.clear()),
+        ("which no manifest names", |p| {
+            let mut stray = p.copies[1].clone();
+            stray.name = format!("sha256:{:064}", 7);
+            p.copies.push(stray);
+        }),
         ("is no copy of the root's disk chain document", |p| {
             // A copy of the version, and not the one by which a node finds its root.
             p.durable_location = format!("origin://o/objects/{}.c1", p.copies[1].name);
@@ -601,6 +705,34 @@ async fn a_registration_answered_with_another_version_completes_nothing() {
     let error = ended.error.unwrap();
     assert_eq!(error.code, InternalErrorCode::LifecycleConflict);
     assert!(error.message.contains("tpl-v1"), "{}", error.message);
+}
+
+/// The name is another kind of template's, say. A store that is only busy is asked again.
+#[tokio::test]
+async fn a_version_the_store_refuses_fails_its_publication_and_a_busy_store_does_not() {
+    let rig = Rig::new();
+    let view = publish_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    let applied = disposition(Disposition::Applied, NodeOperationPhase::Applied, true);
+    (rig.nodes.state.lock().dispositions).insert(view.operation_id, applied);
+    rig.nodes.state.lock().publication = Some(published_status());
+    {
+        let mut s = rig.store.state.lock();
+        s.ready_record.restore_format = Some(sealed().restore_format);
+        s.ready_record.cpu_template = Some("intel-v1".to_owned());
+        s.registration_refused = Some((InternalErrorCode::Internal, 503));
+    }
+    assert!(pass(&rig.ctx, &registry, &l, view.clone()).await.is_err());
+    let waiting = rig.store.operation_view(view.operation_id);
+    assert_ne!(waiting.status, OperationStatus::Failed);
+
+    rig.store.state.lock().registration_refused = Some((InternalErrorCode::Forbidden, 403));
+    pass(&rig.ctx, &registry, &l, waiting).await.unwrap();
+    let failed = rig.store.operation_view(view.operation_id);
+    assert_eq!(failed.status, OperationStatus::Failed);
+    assert_eq!(failed.result, None);
+    assert_eq!(failed.error.unwrap().code, InternalErrorCode::Forbidden);
 }
 
 /// A worker may die between any two of its calls: the next one ends the publication as it would

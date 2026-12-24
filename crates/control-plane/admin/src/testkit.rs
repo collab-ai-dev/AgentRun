@@ -238,6 +238,7 @@ pub struct StoreState {
     pub readies: Vec<(String, ArtifactReadyRequest)>,
     /// Where set, every startup checkpoint's record is refused so.
     pub startup_refused: Option<(InternalErrorCode, u16)>,
+    pub registration_refused: Option<(InternalErrorCode, u16)>,
     /// Where set, every ready is refused `409 lifecycle_conflict` with this message.
     pub ready_conflict: Option<String>,
     /// Each ready answers the last of these as the objects whose copy was taken.
@@ -909,6 +910,9 @@ impl StoreApi for FakeStore {
     ) -> CallResult<StoreTemplateRecord> {
         self.life.call().await;
         let mut s = self.state.lock();
+        if let Some((code, status)) = s.registration_refused {
+            return Err(refused(code, status));
+        }
         let made = s.registrations.iter();
         let made = { made }.position(|r| r.artifact_id == registration.artifact_id);
         let version = made.unwrap_or(s.registrations.len()) + 1;
@@ -953,6 +957,7 @@ impl StoreApi for FakeStore {
     }
 
     async fn policy_snapshot(&self, held: Option<&FeedMark>) -> CallResult<PolicyRead> {
+        self.gate("policy_snapshot")?;
         let s = self.state.lock();
         if held.is_some_and(|held| held.revision == s.policy.revision) {
             return Ok(PolicyRead::Unchanged {
@@ -1046,6 +1051,7 @@ pub struct NodesState {
     pub prepares: Vec<NodeTemplatePrepareRequest>,
     /// What a startup build is refused with, where it is.
     pub prepare_refused: Option<(InternalErrorCode, u16)>,
+    pub publish_refused: Option<(InternalErrorCode, u16)>,
     pub publishes: Vec<(String, NodeTemplatePublishRequest)>,
     pub materialize: BTreeMap<(String, u32), Vec<CallResult<NodeMaterializeResult>>>,
     pub materialized: Vec<(String, NodeMaterializeRequest)>,
@@ -1283,6 +1289,9 @@ impl NodeApi for FakeNodes {
         state
             .publishes
             .push((sandbox_id.to_owned(), request.clone()));
+        if let Some((code, status)) = state.publish_refused {
+            return Err(refused(code, status));
+        }
         if let Some(made) = state.made.clone() {
             state
                 .dispositions

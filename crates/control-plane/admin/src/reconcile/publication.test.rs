@@ -1,6 +1,6 @@
 use agentrun_internal_api::models::{
-    ArtifactManifest, NodeInstanceKey, NodePublicationFailure, NodePublicationPhase,
-    NodePublicationStatus, ObjectCopyRef, RestoreFormat,
+    ArtifactManifest, MemoryChainRef, NodeInstanceKey, NodePublicationFailure,
+    NodePublicationPhase, NodePublicationStatus, ObjectCopyRef, RestoreFormat, RootfsChainRef,
 };
 
 use super::*;
@@ -22,17 +22,44 @@ fn status(phase: NodePublicationPhase) -> NodePublicationStatus {
     }
 }
 
+/// An object, a chain or a copy that is left out here is garbage to the collector.
 #[test]
 fn a_published_status_becomes_a_ready_request() {
-    let ready = judge(&status(NodePublicationPhase::Published))
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        ready.durable_locations,
-        vec!["origin://o/roots/x".to_owned()]
-    );
-    assert_eq!(ready.object_digests.len(), 1);
-    assert_eq!((ready.copies.len(), ready.object_count), (1, 1));
+    let digests: Vec<String> = (1..=3).map(|n| format!("sha256:0{n}")).collect();
+    let copy = |name: &String| ObjectCopyRef::new(name.clone(), "c1".to_owned());
+    let published = NodePublicationStatus {
+        operation_id: agentrun_identity::Uuid::from_bytes([9; 16]),
+        object_digests: digests.clone(),
+        copies: Some(digests.iter().map(copy).collect()),
+        object_count: Some(3),
+        memory_chain: Some(MemoryChainRef {
+            document_digest: "sha256:0a".to_owned(),
+        }),
+        rootfs_chain: Some(RootfsChainRef {
+            document_digest: "sha256:0b".to_owned(),
+        }),
+        vcpus: Some(2),
+        mem_mib: Some(2_048),
+        disk_mib: Some(10_240),
+        ..status(NodePublicationPhase::Published)
+    };
+    let of = published.clone();
+    let asked = ArtifactReadyRequest {
+        operation_id: of.operation_id,
+        manifest: of.manifest.unwrap(),
+        manifest_digest: "sha256:00".to_owned(),
+        durable_locations: vec!["origin://o/roots/x".to_owned()],
+        memory_chain: of.memory_chain,
+        rootfs_chain: of.rootfs_chain,
+        object_digests: digests,
+        object_count: 3,
+        copies: of.copies.unwrap(),
+        vcpus: Some(2),
+        mem_mib: Some(2_048),
+        disk_mib: Some(10_240),
+    };
+    assert!(asked.memory_chain.is_some() && asked.rootfs_chain.is_some());
+    assert_eq!(judge(&published), Some(Ok(asked)));
 }
 
 #[test]

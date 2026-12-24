@@ -31,7 +31,7 @@ use crate::error::{MalformedSnafu, Result};
 use crate::nodes::NodeApi;
 use crate::reconcile::publication::{self, Published};
 use crate::reconcile::{
-    Lease, Outcome, call, fail_with, internal_error, milestone, untold_error, version_result,
+    Lease, Outcome, call, fail_with, internal_error, milestone, told, untold_error, version_result,
 };
 use crate::registry::Registry;
 use crate::store::StoreApi;
@@ -79,8 +79,8 @@ pub fn judge(d: &NodeOperationDisposition) -> Publication {
 }
 
 /// Checks that what a node published is one version: every manifest parses, the root's is the one
-/// that the node names, there is a copy of exactly the objects that the manifests name, and the
-/// version is found by the root's own document.
+/// that the node names and lies over a layer, there is a copy of exactly the objects that the
+/// manifests name, and the version is found by the root's own document.
 fn check_published(published: &NodeTemplatePublished) -> std::result::Result<(), String> {
     let manifest = |fields: &HashMap<String, Value>, which: &str| {
         let value = Value::Object(fields.clone().into_iter().collect());
@@ -91,6 +91,10 @@ fn check_published(published: &NodeTemplatePublished) -> std::result::Result<(),
     if digest != published.manifest_digest {
         let stated = &published.manifest_digest;
         return Err(format!("the root's manifest is {digest}, not {stated}"));
+    }
+    if published.lower_manifests.is_empty() {
+        // Its writable disk alone boots nothing.
+        return Err("the root lies over no layer".to_owned());
     }
     let mut named: BTreeSet<String> = BTreeSet::new();
     let mut names = |of: &Manifest| named.extend(of.blobs.iter().map(|b| b.digest.to_string()));
@@ -233,10 +237,17 @@ pub async fn pass<P: Ports>(
             Ok(d) => d,
             Err(e) if e.is(InternalErrorCode::NotFound) => {
                 lease.check()?;
-                ctx.nodes
-                    .publish_template(&target, &publish.request.sandbox_id, &publish.request)
-                    .await
-                    .map_err(call("publish a template"))?;
+                let (request, sandbox) = (&publish.request, &publish.request.sandbox_id);
+                match ctx.nodes.publish_template(&target, sandbox, request).await {
+                    Ok(_) => {}
+                    // The node publishes no template, or not this one: asked again it answers the
+                    // same, and the caller is to hear it.
+                    Err(e) if e.is_final() => {
+                        let error = told(&e, "the node refused the publication");
+                        return end(ctx, lease, &view, error).await;
+                    }
+                    Err(e) => return Err(call("publish a template")(e)),
+                }
                 if view.phase != OperationPhase::Checkpointing {
                     milestone(&ctx.store, lease, &view, |u| {
                         u.status = OperationStatus::Running;
@@ -347,13 +358,7 @@ pub async fn pass<P: Ports>(
             let version = match ctx.store.register_template(&registration).await {
                 Ok(version) => version,
                 Err(e) if e.is_final() => {
-                    let error = e.body().cloned().unwrap_or_else(|| {
-                        internal_error(
-                            InternalErrorCode::Internal,
-                            "the version's registration was refused",
-                            false,
-                        )
-                    });
+                    let error = told(&e, "the version's registration was refused");
                     return end(ctx, lease, &view, error).await;
                 }
                 Err(e) => return Err(call("register a template")(e)),
