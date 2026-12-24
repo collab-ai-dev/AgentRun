@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_cp_store::StoreError;
 use agentrun_cp_store::backend::{Cond, Lock, Select, Tx};
-use agentrun_cp_store::error::Result;
+use agentrun_cp_store::error::{Refusal, Result};
 use agentrun_cp_store::logic::{
     anchors, archives, artifacts, condemnations, network, nodes, operations, retention, templates,
     tenants, tenures,
@@ -317,6 +317,36 @@ fn an_archive_is_committed_or_given_up() {
             (anchored, of.is_some_and(|a| a.0 == "ready")),
             (commit_won, commit_won)
         );
+    }
+}
+
+/// Two kills of a sandbox that never moved both find no anchor, and one writes it. The other is
+/// told that the sandbox is gone, and not to ask again.
+#[test]
+fn a_sandbox_with_no_anchor_is_killed_once() {
+    let h = Harness::new();
+    for round in 1..=ROUNDS {
+        let sandbox_id = sandbox("tagaaaaa", round);
+        let kills: [AnchorCommand; 2] = [0, 1].map(|side| {
+            typed(json!({
+                "command": "delete", "expect": {"kind": "absent"}, "reason": "killed",
+                "operation_id": op(2 * round + side).to_string(), "source": null,
+                "restore_spec": null, "expires_at": START_MS, "node_fence": null
+            }))
+        });
+        let answers = h.race(2, |i, tx| {
+            stagger(round, i);
+            anchors::put(tx, &sandbox_id, &kills[i])
+        });
+        let won: Vec<_> = (0..2).filter(|i| answers[*i].is_ok()).collect();
+        assert_eq!(won.len(), 1, "round {round}: {answers:?}");
+        let lost = answers[1 - won[0]].as_ref().unwrap_err();
+        assert_eq!(lost.refusal(), Some(Refusal::Gone), "round {round}: {lost}");
+        assert!(!lost.retryable());
+        let Some(SandboxAnchor::DeletedAnchor(kept)) = anchor(&h, &sandbox_id) else {
+            panic!("a kill was committed");
+        };
+        assert_eq!(kept.operation_id, Some(op(2 * round + won[0] as u128)));
     }
 }
 

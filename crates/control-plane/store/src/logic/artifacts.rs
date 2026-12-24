@@ -770,6 +770,24 @@ pub fn check_manifest(
     Ok(())
 }
 
+/// Refuses a manifest that names a parent other than its record's: no reference would hold it.
+fn check_parent(
+    manifest: &ArtifactManifest,
+    parent: Option<&InternalArtifactRecord>,
+) -> Result<()> {
+    let Some(named) = &manifest.parent else {
+        return Ok(());
+    };
+    let held = parent.and_then(|parent| parent.manifest_digest.as_deref());
+    if held == Some(blob_name(named).as_str()) {
+        return Ok(());
+    }
+    refuse(
+        Refusal::InvalidRequest,
+        "the manifest names a parent that its artifact does not hold",
+    )
+}
+
 /// The name a manifest's blob has at an origin.
 fn blob_name(digest: &str) -> String {
     format!("sha256:{digest}")
@@ -1084,6 +1102,7 @@ pub fn ready(
         &tenant,
         artifact.record.kind,
     )?;
+    check_parent(&request.manifest, parent.as_ref().map(|p| &p.record))?;
     names.check()?;
     if artifact.record.parent_id.is_some() && parent.is_none_or(|p| p.state != "ready") {
         return tell(
@@ -1306,6 +1325,7 @@ pub fn commit_checkpoint(
         tenant_id,
         ArtifactKind::Snapshot,
     )?;
+    check_parent(&artifact.manifest, None)?;
     names.check()?;
     let now = tx.now_ms()?;
     let stamp = tx.stamp()?;

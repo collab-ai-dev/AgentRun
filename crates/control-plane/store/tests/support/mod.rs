@@ -4,6 +4,8 @@
 
 #![allow(dead_code)]
 
+pub mod cell;
+
 use std::sync::Arc;
 
 use agentrun_cp_store::backend::postgres::{PostgresDatabase, PostgresSettings, Transport};

@@ -520,6 +520,9 @@ fn check_handoff(request: &StoreHandoffCommit, migration: &InternalOperationView
     if accepted != Some(&plan.target) {
         return refused("the handoff's target is not the one the migration accepted");
     }
+    if plan.target.node_id == request.caller.node_id {
+        return refused("a sandbox is not handed off to the node that runs it");
+    }
     if plan.retry_window_secs <= plan.restore_lease_secs {
         return refused("the retry window ends before the first restore's lease");
     }

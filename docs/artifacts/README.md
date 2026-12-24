@@ -53,7 +53,7 @@ An **artifact manifest** describes one artifact's closure:
 | `artifact_id` | The artifact's ID |
 | `kind` | One of the kinds above |
 | `tenant_id` | The owner; must equal the tenant inside `artifact_id` |
-| `parent` | The parent content digest (64 lowercase hexadecimal digits), or `null` |
+| `parent` | The parent content digest (64 lowercase hexadecimal digits), or `null`. The store takes only the digest of the parent the record holds: nothing would keep another. A recovery checkpoint has none |
 | `blobs` | One entry per stored file, in this key order: `name`, `digest` (SHA-256 as 64 lowercase hexadecimal digits), `size`, `media_type`; sorted by name |
 
 A manifest is **frozen** by validating it, sorting its blobs, and encoding it as compact JSON with the keys in the order of the table above (not
