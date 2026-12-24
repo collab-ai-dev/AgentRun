@@ -163,7 +163,7 @@ Processes: `CP` control process, `EW` egress worker, `RP` remote process, `NP` n
 Each point of the table stands once below. A point **crashed in the engine's tests** ends the operation at that boundary in a unit test of the node
 over a fake VMM driver, and the test restarts the engine on the same store; no debugger and no real process is involved. A **scenario** is one of
 `agentrun-bench`'s acceptance suite: with the breakpoint harness on a KVM host, or with the simulated backend, which breaks at the driver's call.
-No control-plane process is killed at a point: the acceptance suite runs the replicas and the admin workers inside its own process and no collector, and
+Of the control plane only admin workers are stopped and killed as processes, and at no chosen call: the acceptance suite runs the replicas and the admin workers inside its own process and no collector, and
 an aborted task runs its destructors, which a killed process does not. What their tests drop is the work at the boundary, over a store that keeps what
 was written.
 
@@ -181,9 +181,11 @@ was written.
 | L1 | A scenario of partial writes that ends the VMM at the header write, on a KVM host |
 | P8 | A scenario of the record of first reads, whose double fails `FlushMemory` |
 | K3 | Crashed in the API server's tests: each call of a kill is once the last that its replica makes, and another replica repeats the kill (test `whatever_call_goes_wrong_a_repeat_ends_the_sandbox`) |
-| W2 | Crashed in the admin worker's tests, between the children of a fork (test `the_next_worker_finishes_a_fork_and_makes_no_child_twice`) |
+| W1 | The holder among real admin workers over the real store is stopped until its lease is over, and goes on (test `a_holder_that_hangs_or_dies_loses_the_tenure_with_its_lease`). A write it still sends is refused by its fence (test `an_old_holder_s_tombstone_is_refused_by_its_fence`) |
+| W2 | Crashed in the admin worker's tests: each call of a fork is once the last that its worker makes, and another replica goes on (test `a_worker_may_die_at_any_call_of_a_fork`). The passes of builds and publications are ended in the same way |
+| AR1 | Crashed in the API server's tests: each call of a resume is once the last that its replica makes, and another replica repeats the resume (test `whatever_call_goes_wrong_a_repeat_has_the_sandbox_run`); the settler's tests start from an anchor whose restore was never sent (test `pending_resumes_settle_by_their_target_s_answer`) |
 | CL1, CL2, CL3 | Crashed in the collector's tests, or stopped at the read before a batch until its lease was over (tests `the_next_collector_finishes_a_condemnation_that_was_half_delivered`, `the_delayed_old_collector_deletes_nothing_it_should_not`, `a_republication_during_a_delete_keeps_its_new_copy`) |
-| AP1, AR1, A3 | Nothing stops at the point. The simulator ends a replica with creates under way (test `a_second_sandbox_outlives_only_a_replica_that_died_before_its_node_spoke`), the settler's tests start from an anchor whose restore was never sent (test `pending_resumes_settle_by_their_target_s_answer`), and the store answers a repeated commit from its record (test `every_transition_sent_again_after_a_lost_reply_is_a_replay`) |
-| W1, W3 | Nothing stops at the point. The simulator crashes admin workers between any two events (test `the_tenure_moves_when_its_holder_crashes_and_never_has_two_holders`), a late write is refused by its fence (test `an_old_holder_s_tombstone_is_refused_by_its_fence`), and the store refuses a reap whose evidence is old (test `the_lost_node_reap_carries_its_evidence_into_the_tombstone_transaction`) |
+| AP1, A3 | Nothing stops at the point. The simulator ends a replica with creates under way (test `a_second_sandbox_outlives_only_a_replica_that_died_before_its_node_spoke`), and the store answers a repeated commit from its record (test `every_transition_sent_again_after_a_lost_reply_is_a_replay`) |
+| W3 | Nothing stops at the point. The simulator crashes admin workers between any two events (test `the_tenure_moves_when_its_holder_crashes_and_never_has_two_holders`), and the store refuses a reap whose evidence is old (test `the_lost_node_reap_carries_its_evidence_into_the_tombstone_transaction`) |
 | P6, P7, S3, S4, C3, C4, C5, L2, L3, L4, F2, F3, R1, R2, M1, M2, RD1, RD2, E5, B1, B2, B3, B4, B5, B6, A4, A5 | Nothing stops at the point: it needs the VMM, the guest agent, the remote process or a fault device of a KVM host, and no scenario names it |
 | AR2, AR3, AR4, H1, H5, H6, H7, H8, H9, RP2, RS1, RS3, RS4, K2, K4, N1, N2, N3, G1, G2, V1 | Nothing, as above |
