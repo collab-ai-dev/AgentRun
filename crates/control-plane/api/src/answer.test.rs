@@ -164,3 +164,22 @@ fn same_shape_converts_twin_models() {
         agentrun_internal_api::models::PauseKind::FilesystemOnly
     );
 }
+
+/// What a node says of one sandbox is never given out as another's.
+#[test]
+fn a_document_that_names_another_sandbox_is_no_answer() {
+    let tenant = agentrun_identity::TenantId::parse("tenant01").unwrap();
+    let tag = agentrun_identity::NodeTag::parse("node0001").unwrap();
+    let [asked, other] = [1, 2].map(|n| SandboxId::new(tenant, n, tag));
+    let document = |of: SandboxId| serde_json::json!({"sandbox_id": of, "value": 7});
+    let read = |body| {
+        let peer = Peer::Node("nodea".to_owned());
+        document_of::<_, serde_json::Value>(peer, asked, &body)
+    };
+    assert_eq!(read(document(asked)).unwrap()["value"], 7);
+    let error = read(document(other)).unwrap_err();
+    assert_eq!(
+        error.public_code(agentrun_error::OperationKind::Other),
+        PublicCode::OwnerUnavailable
+    );
+}

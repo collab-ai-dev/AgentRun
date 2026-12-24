@@ -588,29 +588,31 @@ async fn a_resume_that_restarts_the_application_answers_it_started_and_replays_s
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn resume_of_a_running_sandbox_and_an_archived_pause_are_refused() {
+async fn a_resume_of_a_running_sandbox_answers_it_and_an_archived_pause_is_refused() {
     let node = TestNode::new();
     let sandbox = node.create();
     let router = node.router();
     let id = sandbox.to_string();
-    let resume = json!({
-        "request_id": agentrun_identity::Uuid::now_v7(),
-        "operation_id": agentrun_identity::Uuid::now_v7(),
-        "operation_digest": SemanticDigest::of_bytes(b"resume").to_string(),
-        "tenant_id": tenant().as_str(),
-        "remote_memory": ["device"],
-        "rootfs": ["assembled"],
-        "network_authority": {"mandatory_epoch": 0},
-    });
-    let answer = call(
-        &router,
-        "POST",
-        &verb(&id, "resume"),
-        Some(CONTROL),
-        &[],
-        Some(resume),
-    )
-    .await;
+    let resume = |restart: bool| {
+        let body = json!({
+            "request_id": agentrun_identity::Uuid::now_v7(),
+            "operation_id": agentrun_identity::Uuid::now_v7(),
+            "operation_digest": SemanticDigest::of_bytes(b"resume").to_string(),
+            "tenant_id": tenant().as_str(),
+            "remote_memory": ["device"],
+            "rootfs": ["assembled"],
+            "network_authority": {"mandatory_epoch": 0},
+            "restart_application": restart,
+        });
+        let path = verb(&id, "resume");
+        let router = &router;
+        async move { call(router, "POST", &path, Some(CONTROL), &[], Some(body)).await }
+    };
+    let runs = node.engine().get(sandbox).unwrap().execution_id();
+    let answer = resume(false).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
+    assert_eq!(answer.body["execution_id"], runs.unwrap().to_string());
+    let answer = resume(true).await;
     assert_eq!(answer.status, StatusCode::CONFLICT, "{:#}", answer.body);
     assert_eq!(answer.code(), "lifecycle_conflict");
     let archived =

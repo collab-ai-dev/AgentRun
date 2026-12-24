@@ -128,8 +128,8 @@ resume answers ready it reads the owner's record; where the record already has t
 more happens, otherwise it resizes through the ordinary path under the operation `v8(resume operation ‖ "resume-resize")`, so a
 retried resume resizes once. An archived resume applies the size only to an archived start (a resume that joins a pending
 restore runs at that restore's size and is resized after): a cold boot takes the size as the restore's resources and the limits
-at its vCPUs; a memory restore checks the bounds below, places with room for the larger of each dimension, and is resized after
-the restore.
+at its vCPUs; a memory restore checks the bounds below and that the size is on a 128 MiB step, places with room for the larger
+of each dimension, and is resized after the restore.
 
 **The node**, after the network is resolved and before it plans, checks the size; a refusal writes nothing and records no
 operation. Each dimension is the named value or the current one, and a size equal to the current one does nothing. A vCPU

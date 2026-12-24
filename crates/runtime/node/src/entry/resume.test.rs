@@ -136,3 +136,36 @@ fn a_resume_that_restarts_the_application_waits_for_its_readiness() {
     );
     assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
 }
+
+/// A resume meets a sandbox that runs already when another's was faster, or when the answer to it
+/// was lost and it did not start the run itself.
+#[test]
+fn a_resume_of_a_running_sandbox_answers_what_runs() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = node.create();
+    engine.pause(id, pause_request()).unwrap();
+    let paused = engine.get(id).unwrap().execution_id();
+    let resumed = engine.resume(id, mutation()).unwrap();
+    let again = engine.resume(id, mutation()).unwrap();
+    assert_eq!(again.state(), NodeState::Running);
+    assert_eq!(again.execution_id(), resumed.execution_id());
+    let generation = |view: &crate::SandboxView| view.entry().record.execution_generation;
+    assert_eq!(generation(&again), generation(&resumed));
+
+    // The application was not replaced, so who asked for that is not told that it was.
+    let restart = ResumeRequest {
+        restart_application: true,
+        ..ResumeRequest::plain(mutation())
+    };
+    let refused = engine.resume_with(id, restart).unwrap_err();
+    assert!(matches!(refused, EngineError::Conflict { .. }), "{refused}");
+    assert_eq!(node.guest.script.lock().restarts.len(), 0);
+
+    // One that names the run it found paused is told that this run is over.
+    let mut of_paused = mutation();
+    of_paused.run = paused;
+    let stale = engine.resume(id, of_paused).unwrap_err();
+    assert!(matches!(stale, EngineError::StaleRun { .. }), "{stale}");
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
+}

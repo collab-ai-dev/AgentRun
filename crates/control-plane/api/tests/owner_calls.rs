@@ -9,6 +9,7 @@ use agentrun_identity::SandboxId;
 use axum::http::{Method, StatusCode};
 use axum::response::{Html, IntoResponse};
 use serde_json::{Value, json};
+use support::acts::{Act, Acts};
 use support::life::{Calls, restore_spec};
 use support::*;
 
@@ -283,4 +284,52 @@ async fn a_sandbox_keeps_its_dns_servers_over_a_policy_update_and_a_restore() {
         sent.first().map(|request| request.restore_spec.clone())
     });
     assert_eq!(servers(&sent.unwrap().effective_network.dns), dns);
+}
+
+/// A sandbox's counters and the dumps of its guest's sentries are its tenant's: one call to its
+/// node reads them, and what the node says of another sandbox goes to nobody.
+#[tokio::test]
+async fn the_usage_and_the_dumps_of_a_sandbox_are_read_from_its_node_by_its_tenant_alone() {
+    let (cell, _, id) = cell_with_a_sandbox(0).await;
+    let peers = Acts::over(&cell);
+    let other = SandboxId::new(cell.tenant(), 9, cell.nodes[0].key_tag());
+    let usage = |of: &SandboxId| {
+        json!({"sandbox_id": of, "execution_id": cell.nodes[0].record(&id).execution_id,
+            "sampled_at_ms": 5, "host": {"cpu_usec": 70, "memory_bytes": 4_096}})
+    };
+    let dumps = |of: &SandboxId| json!({"sandbox_id": of, "sentries": []});
+    let dump = "/diagnostics/sentry-dumps";
+    for (method, what, sent, mine, foreign) in [
+        (
+            Method::GET,
+            "/usage",
+            Value::Null,
+            usage(&id),
+            usage(&other),
+        ),
+        (Method::POST, dump, json!({}), dumps(&id), dumps(&other)),
+    ] {
+        let path = format!("/v1/sandboxes/{id}{what}");
+        let call = format!("nodea {method} {}", what.rsplit('/').next().unwrap());
+        let ask = async |token: &str| {
+            let body = (!sent.is_null()).then(|| sent.clone());
+            cell.call(method.clone(), &path, Some(token), body).await
+        };
+        peers.next(&call, Act::Say(mine.clone()));
+        let read = ask(TENANT_TOKEN).await;
+        assert_eq!(read.status, StatusCode::OK, "{what}: {}", read.body);
+        assert_eq!(read.body, mine, "{what}");
+        assert_eq!(peers.take(), [call.as_str()], "{what}");
+
+        let stranger = ask(OTHER_TOKEN).await;
+        assert_eq!(stranger.status, StatusCode::NOT_FOUND, "{}", stranger.body);
+        assert!(!peers.take().contains(&call), "{what}: its node was asked");
+
+        peers.next(&call, Act::Say(foreign));
+        let read = ask(TENANT_TOKEN).await;
+        assert_eq!(read.status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
+        assert!(!read.body.to_string().contains(&other.to_string()));
+        assert!(peers.played(), "{what}");
+        peers.take();
+    }
 }

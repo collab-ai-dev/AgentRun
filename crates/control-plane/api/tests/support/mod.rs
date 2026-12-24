@@ -308,6 +308,34 @@ impl FakeNode {
         apply()
     }
 
+    /// What a resume of a sandbox that runs is answered: its run, as a replay where that resume had
+    /// it restored here from its archive.
+    fn runs_already(&self, id: &str, resume: &internal::NodeResumeRequest) -> Option<Response> {
+        let record = self.records.lock().get(id).cloned()?;
+        if record.state != internal::NodeSandboxLifecycle::Running
+            || self.journal.lock().contains_key(&resume.operation_id)
+        {
+            return None;
+        }
+        let request = OperationId::from_uuid(resume.operation_id);
+        let attempt = OperationId::resume_attempt(request, record.tenancy.parse().unwrap());
+        let sent = self.restores.sent.lock();
+        let restore = sent.iter().find(|r| r.operation_id == attempt.uuid());
+        Some(match restore {
+            None if resume.restart_application == Some(true) => {
+                refusal(StatusCode::CONFLICT, "lifecycle_conflict")
+            }
+            None => axum::Json(self.ready(&record)).into_response(),
+            Some(restore) if restore.operation_digest != resume.operation_digest => {
+                refusal(StatusCode::CONFLICT, "idempotency_conflict")
+            }
+            Some(_) => {
+                let replayed = [("idempotency-replayed", "true")];
+                (replayed, axum::Json(self.ready(&record))).into_response()
+            }
+        })
+    }
+
     fn remember(&self, mutation: &internal::NodeMutationRequest, answer: &impl Serialize) {
         self.journal.lock().insert(
             mutation.operation_id,
@@ -830,6 +858,9 @@ async fn node_verb(
         }
         "resume" => {
             let request: internal::NodeResumeRequest = serde_json::from_slice(&body).unwrap();
+            if let Some(answer) = node.runs_already(id, &request) {
+                return answer;
+            }
             (
                 internal::NodeMutationRequest {
                     request_id: request.request_id,
@@ -1009,10 +1040,12 @@ pub fn stated(node: &FakeNode, disk_mib: u64) -> Arc<NodeSnapshot> {
             Arc::new(NodeTraits {
                 capabilities: vec!["backend.simulated".to_owned()],
                 cpu_templates: vec!["t2".to_owned()],
-                restore_formats: vec![RestoreFormat {
-                    family: "simulated".to_owned(),
-                    revision: 1,
-                }],
+                restore_formats: ["firecracker", "simulated"]
+                    .map(|family| RestoreFormat {
+                        family: family.to_owned(),
+                        revision: 1,
+                    })
+                    .to_vec(),
                 origins: vec!["o1".to_owned()],
                 agent_wire_majors: vec![1],
                 memory_backends: vec!["device".to_owned()],

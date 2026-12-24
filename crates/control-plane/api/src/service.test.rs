@@ -297,10 +297,13 @@ fn an_archived_resume_s_size_is_checked_against_its_restore() {
     // A cold boot takes a smaller memory, and a mixed size, on the 128 MiB steps below the
     // maximum.
     assert!(check_archived_size(&growable, ColdBoot, Some(4), Some(640)).unwrap());
-    assert_eq!(
-        code_of(check_archived_size(&growable, ColdBoot, None, Some(600))),
-        InvalidRequest
-    );
+    // Between two steps no boot runs, and a memory restore is told so before it starts.
+    for mode in [ColdBoot, MemoryRestore] {
+        assert_eq!(
+            code_of(check_archived_size(&shrinkable, mode, None, Some(600))),
+            InvalidRequest
+        );
+    }
 }
 
 #[test]

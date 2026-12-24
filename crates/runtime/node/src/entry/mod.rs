@@ -215,7 +215,8 @@ pub fn accepts(state: NodeState, command: Command) -> bool {
         C::Kill => !matches!(state, S::Ended),
         C::DeleteRow => matches!(state, S::Ended),
         C::Pause | C::Patch => matches!(state, S::Running | S::Paused),
-        C::Resume => matches!(state, S::Paused | S::Archiving),
+        // A resume of a running sandbox answers what runs.
+        C::Resume => matches!(state, S::Running | S::Paused | S::Archiving),
         C::Snapshot | C::Rollback | C::Resize | C::Touch => matches!(state, S::Running),
     }
 }

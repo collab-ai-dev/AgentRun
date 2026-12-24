@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use agentrun_cp_api::config::ServerConfig;
 use agentrun_cp_api::metrics::API_METRICS;
 use agentrun_cp_placement::engine::{Born, Placed, Reason, Unplaceable};
-use agentrun_identity::{InstanceId, NodeId, SandboxId, TenantId, Uuid};
+use agentrun_identity::{InstanceId, NodeId, OperationId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models::{NodeSandboxLifecycle, NodeSandboxRecord};
 use agentrun_scheduling::{AdmissionGeneration, NodeKey, Unplaced};
 use axum::http::{Method, StatusCode};
@@ -119,6 +119,12 @@ async fn a_revoked_tenant_is_forbidden() {
         .await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
     assert_eq!(reply.body["code"], "forbidden");
+    let boot = json!({"source": {"kind": "boot", "template": "base"}});
+    let create = cell
+        .call(Method::POST, "/v1/sandboxes", Some(OTHER_TOKEN), Some(boot))
+        .await;
+    assert_eq!(create.status, StatusCode::FORBIDDEN, "{}", create.body);
+    assert!(cell.placer.requests.lock().is_empty(), "no node is asked");
 }
 
 #[tokio::test]
@@ -977,12 +983,67 @@ async fn the_samples_of_a_sandbox_outlive_its_row() {
     assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
 }
 
+/// They lie on the node that ran it last, which its anchor names after its end as well.
+#[tokio::test]
+async fn the_samples_of_a_sandbox_that_moved_are_read_where_it_ran_last() {
+    for is_archived in [true, false] {
+        let cell = Cell::new().await;
+        let id = cell.create().await;
+        let [home, away] = [&cell.nodes[0], &cell.nodes[1]];
+        cell.archive(home, &id, None).await;
+        let anchor = cell.assign(&id, away, OperationId::new_create()).await;
+        away.restored(&id, &anchor);
+        cell.confirm(&id).await;
+        if is_archived {
+            cell.archive(away, &id, None).await;
+        } else {
+            let path = format!("/v1/sandboxes/{id}");
+            let killed = cell
+                .call_with(Method::DELETE, &path, Some(TENANT_TOKEN), None, &key("k"))
+                .await;
+            assert_eq!(killed.status, StatusCode::OK, "{}", killed.body);
+        }
+        away.records.lock().remove(&id.to_string());
+        let samples = &away.restores.samples;
+        let tenant = id.tenant().to_string();
+        samples.lock().insert(id.to_string(), tenant);
+        let read = async || {
+            let path = format!("/v1/sandboxes/{id}/diagnostics");
+            cell.call(Method::GET, &path, Some(TENANT_TOKEN), None)
+                .await
+        };
+        let peers = support::acts::Acts::over(&cell);
+        let kept = read().await;
+        assert_eq!(kept.status, StatusCode::OK, "{is_archived}: {}", kept.body);
+        assert_eq!(kept.body["sandbox_id"], id.to_string());
+        let calls = peers.take();
+        let last = calls.last().map(String::as_str);
+        assert_eq!(
+            last,
+            Some("nodeb GET diagnostics"),
+            "{is_archived}: {calls:?}"
+        );
+        // Nobody says that there are none while the node cannot be asked.
+        cell.transport.remove(&away.origin);
+        let unknown = read().await;
+        assert_eq!(unknown.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(unknown.body["code"], "owner_unavailable");
+    }
+}
+
 #[tokio::test]
 async fn a_list_refuses_what_it_would_not_filter_by() {
     let cell = Cell::new().await;
     let list = |query: &'static str| cell.call(Method::GET, query, Some(TENANT_TOKEN), None);
     let known = list("/v1/sandboxes?state=running&state=paused&label=a%3Db").await;
     assert_eq!(known.status, StatusCode::OK, "{}", known.body);
+    let nodes = support::acts::Acts::over(&cell);
+    let labels: String = (0..17).map(|n| format!("&label=k{n}%3Dv")).collect();
+    let many = format!("/v1/sandboxes?limit=1{labels}");
+    let refused = cell
+        .call(Method::GET, &many, Some(TENANT_TOKEN), None)
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
     for query in [
         "/v1/sandboxes?state=asleep",
         "/v1/sandboxes?label=a",
@@ -1003,6 +1064,7 @@ async fn a_list_refuses_what_it_would_not_filter_by() {
         );
         assert_eq!(refused.body["code"], "invalid_request", "{query}");
     }
+    assert_eq!(nodes.take(), [""; 0], "nobody is asked");
 }
 
 /// The node carries out what the caller asked, and what it was not asked it is not told.
@@ -1238,6 +1300,14 @@ async fn the_children_of_a_fork_read_as_it_or_its_tenant_says() {
     let asked = read("asked", narrow).await;
     assert_eq!(asked, (json!(["device"]), json!(["assembled"])));
     assert_ne!(own, asked, "the tenant may use more than one of each");
+    // A create that says nothing gets the tenant's.
+    let request = cell.placer.requests.lock().last().unwrap().clone();
+    let workload: Value = serde_json::from_slice(&request.workload).unwrap();
+    let tenant_s = (
+        workload["remote_memory"].clone(),
+        workload["rootfs"].clone(),
+    );
+    assert_eq!(own, tenant_s);
     let none = json!({"count": 2, "spread": {"max_per_node": 0, "when_unsatisfiable": "relax"}});
     let path = format!("/v1/sandboxes/{id}:fork");
     let refused = cell
@@ -1740,6 +1810,20 @@ async fn node_registration_checks_the_identity() {
         .await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.body);
     assert_eq!(again.body["condemnations"], json!([]));
+    // The store holds what each tag names: its refusal is final, and the node reads why.
+    let mut taken = b.registration();
+    taken["node_tag"] = a.registration()["node_tag"].clone();
+    let mut another = b.registration();
+    another["node_tag"] = json!("node0009");
+    for (body, code) in [(taken, "node_tag_taken"), (another, "node_tag_conflict")] {
+        let path = "/internal/v1/nodes/register";
+        let refused = cell
+            .call(Method::POST, path, Some(&b.identity_token), Some(body))
+            .await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert_eq!(refused.body["code"], code);
+        assert_eq!(refused.body["retryable"], false);
+    }
 }
 
 #[tokio::test]
@@ -1906,6 +1990,59 @@ async fn a_node_the_store_forgot_is_told_to_register_again() {
     let again = call("/internal/v1/nodes/register", a.registration()).await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.body);
     assert_eq!(discover().await.status, StatusCode::OK);
+}
+
+/// A body names no sender. The store is told whose token came with it, and knows by that alone
+/// whether the sandbox is the sender's.
+#[tokio::test]
+async fn an_archive_goes_to_the_store_under_the_name_that_its_token_proves() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let [home, other] = [&cell.nodes[0], &cell.nodes[1]];
+    let callers: Arc<parking_lot::Mutex<Vec<Value>>> = Arc::default();
+    let seen = Arc::clone(&callers);
+    let listen = move |request: axum::extract::Request, next: axum::middleware::Next| {
+        let seen = Arc::clone(&seen);
+        async move {
+            let (head, body) = request.into_parts();
+            let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+            if head.uri.path().starts_with("/internal/v1/archives/") {
+                let sent: Value = serde_json::from_slice(&body).unwrap();
+                seen.lock().push(sent["caller"].clone());
+            }
+            let request = axum::extract::Request::from_parts(head, body.into());
+            next.run(request).await
+        }
+    };
+    let store = cell.store.clone().layer(axum::middleware::from_fn(listen));
+    cell.transport.serve(STORE, store);
+
+    let record = home.records.lock()[&id.to_string()].clone();
+    let commit = support::life::archive_commit(home, &record, &id, None)["commit"].clone();
+    let abandon = json!({
+        "sandbox_id": id, "artifact_id": commit["artifact"]["artifact_id"], "tenancy": "0",
+        "archive_attempt_id": commit["archive_attempt_id"],
+        "commit_not_after": commit["commit_not_after"],
+    });
+    let send = async |node: &FakeNode, verb: &str, body: &Value| {
+        let path = format!("/internal/v1/archives:{verb}");
+        let token = Some(&*node.identity_token);
+        let reply = cell
+            .call(Method::POST, &path, token, Some(body.clone()))
+            .await;
+        let caller = json!({"node_id": node.node_id, "instance_uid": node.instance});
+        assert_eq!(std::mem::take(&mut *callers.lock()), [caller], "{verb}");
+        reply
+    };
+    let foreign = send(other, "commit", &commit).await;
+    assert_eq!(foreign.status, StatusCode::OK, "{}", foreign.body);
+    assert_eq!(foreign.body["outcome"], "superseded");
+    let taken = send(home, "commit", &commit).await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.body);
+    assert_eq!(taken.body["outcome"], "committed");
+    let settled = send(home, "abandon", &abandon).await;
+    assert_eq!(settled.status, StatusCode::OK, "{}", settled.body);
+    assert_eq!(settled.body["outcome"], "committed");
 }
 
 #[tokio::test]

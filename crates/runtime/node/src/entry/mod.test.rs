@@ -18,6 +18,7 @@ fn table(state: NodeState) -> &'static [Command] {
             C::Touch,
             C::Patch,
             C::Resize,
+            C::Resume,
             C::CancelCreate,
             C::Get,
         ],

@@ -162,8 +162,7 @@ impl<D: Driver + 'static> Engine<D> {
         } else {
             false
         };
-        let resumed =
-            self.resume_sized(sandbox, request.mutation, request.vcpus, request.mem_mib)?;
+        let resumed = self.resume_sized(sandbox, request)?;
         if !request.restart_application || cold || resumed.state() != NodeState::Running {
             return Ok(resumed);
         }
@@ -197,19 +196,20 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Resumes a paused sandbox from its checkpoint.
     pub fn resume(&self, sandbox: SandboxId, mutation: Mutation) -> Result<SandboxView> {
-        self.resume_sized(sandbox, mutation, None, None)
+        self.resume_sized(sandbox, ResumeRequest::plain(mutation))
     }
 
     /// Resumes a paused sandbox from its checkpoint; a cold boot of a checkpoint of the disks
-    /// alone boots at the size `vcpus` and `mem_mib` name.
-    fn resume_sized(
-        &self,
-        sandbox: SandboxId,
-        mutation: Mutation,
-        vcpus: Option<u32>,
-        mem_mib: Option<u64>,
-    ) -> Result<SandboxView> {
+    /// alone boots at the size the request names. A sandbox that runs already is answered as it
+    /// is.
+    fn resume_sized(&self, sandbox: SandboxId, request: ResumeRequest) -> Result<SandboxView> {
         let core = &self.core;
+        let ResumeRequest {
+            mutation,
+            vcpus,
+            mem_mib,
+            restart_application,
+        } = request;
         core.check_alive()?;
         let _lock = core.lock(sandbox, Access::Mutate)?;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
@@ -225,6 +225,16 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let entry = live_row(core, sandbox)?;
         check_accepts(&entry, Command::Resume)?;
+        if entry.state == NodeState::Running {
+            // Another's resume was faster, or nobody paused it. Who asked for a new application
+            // did not get one.
+            check_run(&entry, mutation.run)?;
+            if restart_application {
+                let what = "a resume that restarts the application";
+                return Err(EngineError::conflict(sandbox, entry.state, what));
+            }
+            return Ok(self.view(entry));
+        }
         // A resume is hot work the pool's refill yields to.
         let _hot = crate::entry::HotWork::begin(&core.driver);
         // The archive is settled first, on the node.

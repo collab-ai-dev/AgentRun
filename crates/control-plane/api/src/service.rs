@@ -265,10 +265,11 @@ pub fn resize_owed(
 
 /// Checks the size an archived resume names against its restore's spec, as a node checks a local
 /// resume's; answers whether it differs from the spec's. A vCPU change needs `vcpus_max` and a
-/// count in `1..=vcpus_max`, a memory change `mem_resize` and at most its maximum (`409` each). A
-/// cold boot takes a memory whose distance to the maximum is a multiple of 128 MiB (`400`); a
-/// memory restore shrinks memory only of a `grow_and_shrink` boot (`409`) and does not grow one
-/// resource while it shrinks the other (`400`).
+/// count in `1..=vcpus_max`, a memory change `mem_resize` and at most its maximum (`409` each). The
+/// distance of the memory to the maximum is a multiple of 128 MiB (`400`): the resize after a
+/// memory restore would refuse another when the sandbox runs already. A memory restore shrinks
+/// memory only of a `grow_and_shrink` boot (`409`) and does not grow one resource while it shrinks
+/// the other (`400`).
 pub fn check_archived_size(
     spec: &internal::SandboxRestoreSpec,
     mode: internal::ResumeMode,
@@ -295,23 +296,18 @@ pub fn check_archived_size(
         if target_mem > resize.max_mib {
             return Err(conflict("a resume to a memory above its boot's maximum"));
         }
-        match mode {
-            internal::ResumeMode::ColdBoot => {
-                if !(resize.max_mib - target_mem).is_multiple_of(128) {
-                    return Err(invalid(
-                        "a cold boot's memory is its maximum less a multiple of 128 MiB",
-                    ));
-                }
-            }
-            internal::ResumeMode::MemoryRestore => {
-                if target_mem < current.mem_mib
-                    && resize.mode != internal::MemResizeMode::GrowAndShrink
-                {
-                    return Err(conflict(
-                        "a memory restore shrinks only a grow_and_shrink boot: pause it filesystem_only",
-                    ));
-                }
-            }
+        if mode == internal::ResumeMode::MemoryRestore
+            && target_mem < current.mem_mib
+            && resize.mode != internal::MemResizeMode::GrowAndShrink
+        {
+            return Err(conflict(
+                "a memory restore shrinks only a grow_and_shrink boot: pause it filesystem_only",
+            ));
+        }
+        if !(resize.max_mib - target_mem).is_multiple_of(agentrun_domain::MEMORY_STEP_MIB) {
+            return Err(invalid(
+                "a sandbox's memory is its maximum less a multiple of 128 MiB",
+            ));
         }
     }
     if mode == internal::ResumeMode::MemoryRestore {
@@ -344,6 +340,23 @@ pub fn archived_room(
         internal::ResumeMode::MemoryRestore => {
             (target.0.max(paused.vcpus), target.1.max(paused.mem_mib))
         }
+    }
+}
+
+/// Whether a node refused a resume for the state that the sandbox is in there.
+fn is_of_the_state(error: &ApiError) -> bool {
+    matches!(
+        error.public_code(agentrun_error::OperationKind::Other),
+        PublicCode::LifecycleConflict | PublicCode::ExplicitResumeRequired
+    )
+}
+
+/// Whether `anchor` names a node that runs the sandbox, or did.
+fn has_owner(anchor: &SandboxAnchor) -> bool {
+    match anchor {
+        SandboxAnchor::ActiveAnchor(active) => active.pending.is_none(),
+        SandboxAnchor::ArchivedAnchor(_) => false,
+        SandboxAnchor::DeletedAnchor(_) => true,
     }
 }
 
@@ -851,7 +864,10 @@ impl ApiService {
                     self.archive.resume_timeout
                 },
         };
-        let owner = loop {
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .verb("resume");
+        let (node, before, answer) = loop {
             let resolved = (self.owner)
                 .resolve(caller.tenant, sandbox, nodes::FAST)
                 .await?;
@@ -865,7 +881,37 @@ impl ApiService {
                 Resolved::Node { .. } if resolved.is_restoring() => {
                     self.store.anchor(&sandbox).await?
                 }
-                Resolved::Node { node, record } => break (node, record),
+                Resolved::Node { node, record } => {
+                    let call = OwnerCall {
+                        method: Method::POST,
+                        path: &path,
+                        deadline,
+                    };
+                    let resumed = self
+                        .on_owner_record::<internal::NodeResumeReady>(
+                            sandbox,
+                            (node, record),
+                            call,
+                            |owner| {
+                                let mut body = body.clone();
+                                if let Some(vcpus) = request.vcpus {
+                                    body.limits = Some(self.limits_at(owner, vcpus)?);
+                                }
+                                encode("resume", &body).map(Some)
+                            },
+                        )
+                        .await;
+                    match resumed {
+                        // The archive of a paused sandbox may commit between the two questions.
+                        Err(error) if is_of_the_state(&error) => {
+                            match self.store.anchor(&sandbox).await? {
+                                Some(anchor) if !has_owner(&anchor) => Some(anchor),
+                                _ => return Err(error),
+                            }
+                        }
+                        resumed => break resumed?,
+                    }
+                }
             };
             if let Some(found) = found
                 && let Some(reply) = self.restore_archived(&resume, found).await?
@@ -877,27 +923,6 @@ impl ApiService {
             }
             tokio::time::sleep(LOOK_AGAIN).await;
         };
-        let path = InternalPath::new("/internal/v1/sandboxes")
-            .segment(sandbox)
-            .verb("resume");
-        let (node, before, answer) = self
-            .on_owner_record::<internal::NodeResumeReady>(
-                sandbox,
-                owner,
-                OwnerCall {
-                    method: Method::POST,
-                    path: &path,
-                    deadline,
-                },
-                |owner| {
-                    let mut body = body.clone();
-                    if let Some(vcpus) = request.vcpus {
-                        body.limits = Some(self.limits_at(owner, vcpus)?);
-                    }
-                    encode("resume", &body).map(Some)
-                },
-            )
-            .await?;
         let record = convert::ready_record(&before, &answer.body);
         self.owner.publish(&node, &record);
         let record = self
@@ -1511,38 +1536,40 @@ impl ApiService {
     /// Reads the samples a sandbox's node stored of it, which outlive the run on that node. The
     /// node asked is the one that runs it; for a sandbox that ended or is archived, the one its
     /// anchor last named, else the one its ID was minted for (a kill of a sandbox that never
-    /// moved writes no anchor). A node that holds nothing of it answers `404`.
+    /// moved writes no anchor). A node that holds nothing of it answers `404`. One that ran it
+    /// before it moved still has the samples of that time and would answer them, so a hint alone
+    /// chooses no node: the owner is found by its record.
     pub async fn read_diagnostics<P: DeserializeOwned>(
         &self,
         caller: &TenantCaller,
         sandbox: SandboxId,
         query: &[(&'static str, u64)],
     ) -> Result<P> {
-        let owned = self
-            .read_document::<internal::SandboxDiagnostics, P>(caller, sandbox, "diagnostics", query)
-            .await;
-        let (ended, node) = match owned {
-            Err(error) => match error.public_code(agentrun_error::OperationKind::Other) {
-                // The resolver proved the sandbox this tenant's before it answered either.
-                PublicCode::Gone | PublicCode::ExplicitResumeRequired => {
-                    (error, self.last_node(sandbox).await?)
-                }
-                // A node keeps the samples of a sandbox for longer than its row. One without an
-                // anchor ran on the node that made its ID and nowhere else.
-                PublicCode::NotFound
-                    if error.peer_code().is_none() && sandbox.tenant() == caller.tenant =>
-                {
-                    match self.owner().place(sandbox, None).await {
-                        Ok(Found::Absent(made_it)) => (error, made_it),
-                        _ => return Err(error),
+        let node = match self.owner_node(caller, sandbox).await {
+            Ok((node, _)) => node,
+            Err(error) => {
+                let last = match error.public_code(agentrun_error::OperationKind::Other) {
+                    // The resolver proved the sandbox this tenant's before it answered either.
+                    PublicCode::Gone | PublicCode::ExplicitResumeRequired => {
+                        self.last_node(sandbox).await?
                     }
-                }
-                _ => return Err(error),
-            },
-            answered => return answered,
-        };
-        let Some(node) = node else {
-            return Err(ended);
+                    // A node keeps the samples of a sandbox for longer than its row. One without
+                    // an anchor ran on the node that made its ID and nowhere else.
+                    PublicCode::NotFound
+                        if error.peer_code().is_none() && sandbox.tenant() == caller.tenant =>
+                    {
+                        match self.owner().place(sandbox, None).await {
+                            Ok(Found::Absent(made_it)) => made_it,
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let Some(last) = last else {
+                    return Err(error);
+                };
+                last
+            }
         };
         let path = document_path(caller, sandbox, "diagnostics", query);
         let answer = self
@@ -1752,7 +1779,7 @@ impl ApiService {
             .fixed("diagnostics/sentry-dumps")
             .query("tenant_id", caller.tenant);
         let body = encode("sentry dumps", &request)?;
-        let (_, answer) = self
+        let (node, answer) = self
             .on_owner::<internal::SandboxSentryDumps>(
                 caller,
                 sandbox,
@@ -1764,7 +1791,7 @@ impl ApiService {
                 Some(body),
             )
             .await?;
-        same_shape("sentry dumps", &answer.body)
+        document_of(Peer::Node(node.node_id.to_string()), sandbox, &answer.body)
     }
 
     /// Issues a renewed connect ticket: reads no owner.

@@ -538,7 +538,9 @@ impl ErrorExt for EngineError {
                     I::ArtifactUnavailable
                 }
             }
-            EngineError::Archived { .. } => I::Conflict,
+            EngineError::Archived { .. } => {
+                return StatusCode::Public(PublicCode::ExplicitResumeRequired.answer());
+            }
             EngineError::ArchiveSettling { .. } => I::ArchiveSettling,
             EngineError::Halted { .. } => {
                 return StatusCode::Public(PublicCode::OwnerUnavailable.answer());

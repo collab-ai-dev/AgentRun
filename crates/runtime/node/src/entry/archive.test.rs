@@ -618,6 +618,9 @@ fn a_resume_whose_abandon_finds_the_archive_committed_is_refused() {
         .push(Some(ArchiveAnswer::Committed));
     let error = node.engine().resume(id, mutation()).unwrap_err();
     assert!(matches!(error, EngineError::Archived { .. }), "{error}");
+    let code = agentrun_error::ErrorExt::status_code(&error);
+    let explicit = agentrun_error::PublicCode::ExplicitResumeRequired;
+    assert_eq!(code, agentrun_error::StatusCode::Public(explicit.answer()));
     assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
 }
 

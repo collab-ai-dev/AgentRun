@@ -8,6 +8,11 @@ mod support;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agentrun_cp_api::clock::SystemClock;
+use agentrun_cp_derived::{
+    Change, DerivedBackend, DerivedConfig, Entry, HintState, Owner, Version,
+};
+use agentrun_cp_placement::planner::StartAnswer;
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_scheduling::{NodeKind, NodeSnapshot};
@@ -16,7 +21,8 @@ use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use support::life::{Calls, Fault, Faulty, refusing};
+use support::acts::{Act, Acts};
+use support::life::{Ahead, Calls, Fault, Faulty, now_ms, refusing};
 use support::restores::{Next, Stands};
 use support::*;
 
@@ -241,6 +247,69 @@ async fn a_caller_that_leaves_does_not_stop_the_resume() {
     assert_runs(&cell, &id, "nobody waits").await;
 }
 
+/// The restore belongs to the sandbox, not to the caller that asked for it first.
+#[tokio::test]
+async fn who_comes_after_a_caller_that_left_has_the_restore_that_goes_on() {
+    let (cell, id) = cell_with(Where::Archived).await;
+    for node in &cell.nodes {
+        let slow = Next::Slow(Duration::from_millis(400));
+        node.restores.next.lock().push_back(slow);
+    }
+    let left = tokio::time::timeout(Duration::from_millis(100), resume(&cell, &id, "r-1")).await;
+    assert!(left.is_err(), "it was not answered yet");
+    let peers = Acts::over(&cell);
+    let resumed = resume(&cell, &id, "r-2").await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+    let mut nodes = cell.nodes.iter();
+    let target = nodes.find(|n| !n.restores.sent.lock().is_empty()).unwrap();
+    let run = target.restores.sent.lock()[0].execution_id;
+    assert_eq!(resumed.body["execution_id"], run.to_string());
+    let calls = peers.take();
+    let asked = |c: &&String| c.ends_with("restore") || c.contains("restore-");
+    assert_eq!(calls.iter().find(asked), None, "{calls:?}");
+    assert_eq!(assert_runs(&cell, &id, "the second").await["tenancy"], "1");
+    assert_eq!(restores_sent(&cell), 1);
+}
+
+/// A read tells how far the sandbox is, and starts, settles and stops nothing.
+#[tokio::test]
+async fn a_read_of_a_sandbox_on_its_way_disturbs_nothing() {
+    for there in [
+        Where::AssignedUnsent,
+        Where::Restoring,
+        Where::RestoreFailed,
+    ] {
+        let (cell, id) = cell_with(there).await;
+        let before = cell.anchor(&id).await;
+        let peers = Acts::over(&cell);
+        let path = format!("/v1/sandboxes/{id}");
+        let read = cell
+            .call(Method::GET, &path, Some(TENANT_TOKEN), None)
+            .await;
+        assert_eq!(read.status, StatusCode::OK, "{there:?}: {}", read.body);
+        assert_eq!(read.body["state"], "restoring", "{there:?}");
+        // A visitor of a port is to come again.
+        let owner = data_plane_owner(&cell, &id).await;
+        assert_eq!(owner.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(owner.body["retryable"], true, "{}", owner.body);
+        let calls = peers.take();
+        let harmless = |call: &String| call.contains(" GET ");
+        assert!(calls.iter().all(harmless), "{there:?}: {calls:?}");
+        assert_eq!(cell.anchor(&id).await, before, "{there:?}");
+    }
+    let (cell, id) = cell_with(Where::Archived).await;
+    let owner = data_plane_owner(&cell, &id).await;
+    assert_eq!(owner.status, StatusCode::CONFLICT, "{}", owner.body);
+    assert_eq!(owner.body["code"], "explicit_resume_required");
+    assert_eq!(restores_sent(&cell), 0);
+}
+
+/// What an ingress asks about a sandbox that it does not find.
+async fn data_plane_owner(cell: &Cell, id: &SandboxId) -> Reply {
+    let path = format!("/internal/v1/data-plane/sandboxes/{id}/owner");
+    cell.call(Method::GET, &path, Some(DP_TOKEN), None).await
+}
+
 #[tokio::test]
 async fn all_who_resume_a_sandbox_have_one_restore() {
     let (cell, id) = cell_with(Where::Archived).await;
@@ -316,7 +385,9 @@ async fn a_caller_whose_time_is_over_hears_that_the_sandbox_is_on_its_way() {
     assert_eq!(resumed.body["retryable"], true);
     // It goes on without another call.
     tokio::time::sleep(Duration::from_millis(900)).await;
-    assert_runs(&cell, &id, "its caller left").await;
+    let anchor = assert_runs(&cell, &id, "its caller left").await;
+    assert_eq!(anchor["tenancy"], "1", "{anchor}");
+    assert_eq!(restores_sent(&cell), 1);
 }
 
 /// The node that the next resume would choose, and the other one.
@@ -819,4 +890,553 @@ async fn no_verb_widens_the_root_realizations_of_its_tenant() {
     let request = cell.placer.requests.lock().last().unwrap().clone();
     let workload: Value = serde_json::from_slice(&request.workload).unwrap();
     assert_eq!(workload["rootfs"], json!(["assembled"]));
+}
+
+/// How many restores the cell's nodes were sent.
+fn restores_sent(cell: &Cell) -> usize {
+    let sent = cell.nodes.iter().map(|n| n.restores.sent.lock().len());
+    sent.sum()
+}
+
+/// The node that the resume of an archived sandbox chooses first, and the other one.
+async fn in_turn() -> (usize, usize) {
+    let (cell, id) = cell_with(Where::Archived).await;
+    let resumed = resume(&cell, &id, "r-1").await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+    first_and_second(&cell)
+}
+
+/// The configuration of a replica whose callers wait 5 s for an archived resume, which fences an
+/// attempt and gives a target up only after `patience`.
+fn patient(cell: &Cell, patience: Duration) -> String {
+    let ms = patience.as_millis();
+    let text = config_text(cell.dir.path(), "");
+    let text = text.replace(
+        "restore_fence_after_ms = 500",
+        &format!("archived_resume_timeout_secs = 5\nrestore_fence_after_ms = {ms}"),
+    );
+    let silent = format!("silent_target_after_ms = {}", ms.max(1_000));
+    text.replace("silent_target_after_ms = 1000", &silent)
+}
+
+/// The anchor names the target before the target hears of it, and nothing else is asked or written:
+/// no node resumes what it does not hold, and no operation is made.
+#[tokio::test]
+async fn a_resume_from_the_archive_is_two_writes_and_one_restore() {
+    let (mut cell, id) = cell_with(Where::Archived).await;
+    let way = Faulty::new(&cell);
+    cell.router = cell.replica(&way, "").await.router();
+    way.take();
+    let resumed = resume(&cell, &id, "r-1").await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+    assert_eq!(resumed.body["application_start"], "restored");
+    let anchor = assert_runs(&cell, &id, "a resume").await;
+    let owner = cell.nodes.iter().find(|n| n.runs(&id)).unwrap();
+    let to_owner = format!("{} POST restore", owner.node_id);
+    assert_eq!(
+        way.take(),
+        [
+            "nodea GET sandboxes",
+            "store GET anchors",
+            "store GET artifacts",
+            "store PUT anchors",
+            to_owner.as_str(),
+            "store PUT anchors",
+        ]
+    );
+    let sent = owner.restores.sent.lock()[0].clone();
+    assert_eq!(anchor["tenancy"], sent.tenancy.as_str());
+    let lease = sent.lease_expires_at - now_ms();
+    assert!((1..=900_000).contains(&lease), "{lease}");
+    let run = resumed.body["execution_id"].as_str().unwrap();
+    assert_eq!(run, sent.execution_id.to_string());
+
+    // The same request has the same answer, and starts nothing.
+    let again = resume(&cell, &id, "r-1").await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.header("idempotency-replayed"), Some("true"));
+    for field in ["execution_id", "data_plane", "state"] {
+        assert_eq!(again.body[field], resumed.body[field], "{field}");
+    }
+    // Another one is told what runs, and the application of a run that it did not start stays.
+    let other = resume(&cell, &id, "r-2").await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.body);
+    assert_eq!(other.body["execution_id"], resumed.body["execution_id"]);
+    let restart = json!({"restart_application": true});
+    let refused = resume_with(&cell.router, &id, "r-3", restart.clone()).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(refused.body["code"], "lifecycle_conflict");
+    let changed = resume_with(&cell.router, &id, "r-1", restart).await;
+    assert_eq!(changed.body["code"], "idempotency_conflict");
+    assert_eq!(restores_sent(&cell), 1);
+    assert_eq!(cell.anchor(&id).await, anchor);
+}
+
+#[tokio::test]
+async fn an_archive_that_the_cell_does_not_hold_is_said_to_be_missing() {
+    let (cell, id) = cell_with(Where::Archived).await;
+    let before = cell.anchor(&id).await;
+    let peers = Acts::over(&cell);
+    let missing = Act::Refuse(StatusCode::NOT_FOUND, "not_found", false);
+    peers.next("store GET artifacts", missing);
+    let refused = resume(&cell, &id, "r-1").await;
+    assert_eq!(refused.body["code"], "artifact_unavailable");
+    assert!(!refused.status.is_success(), "{}", refused.body);
+    let made = peers.take();
+    assert!(
+        made.iter().all(|call| call.contains(" GET ")),
+        "nothing is written, and no node is told: {made:?}"
+    );
+    assert_eq!(cell.anchor(&id).await, before);
+}
+
+/// A paused sandbox whose archive commits while its resume is on its way to its node.
+#[tokio::test]
+async fn a_resume_goes_on_from_the_archive_that_committed_under_it() {
+    // The node settled the archive's commit first, or it ended its row before the verb came.
+    for (status, code) in [
+        (StatusCode::CONFLICT, "lifecycle_conflict"),
+        (StatusCode::CONFLICT, "explicit_resume_required"),
+        (StatusCode::NOT_FOUND, "not_found"),
+    ] {
+        for archived in [true, false] {
+            let case = format!("{code}, archived: {archived}");
+            let cell = Cell::new().await;
+            let id = cell.create().await;
+            let paused = {
+                let mut records = cell.nodes[0].records.lock();
+                let record = records.get_mut(&id.to_string()).unwrap();
+                record.state = internal::NodeSandboxLifecycle::PausedLocalReady;
+                serde_json::to_value(&*record).unwrap()
+            };
+            if archived {
+                cell.archive(&cell.nodes[0], &id, None).await;
+            }
+            let peers = Acts::over(&cell);
+            peers.next("nodea GET sandboxes", Act::Say(paused));
+            peers.next("nodea POST resume", Act::Refuse(status, code, false));
+            let resumed = resume(&cell, &id, "r-1").await;
+            if archived {
+                assert_eq!(resumed.status, StatusCode::OK, "{case}: {}", resumed.body);
+                let anchor = assert_runs(&cell, &id, &case).await;
+                assert_eq!(anchor["tenancy"], "1", "{case}");
+            } else if code != "not_found" {
+                // What the node says of a sandbox that it still holds stands, and is said once.
+                assert_eq!(resumed.status, status, "{case}: {}", resumed.body);
+                assert_eq!(resumed.body["code"], code, "{case}");
+                assert_eq!(restores_sent(&cell), 0, "{case}");
+            }
+            let resumes = peers.take();
+            let resumes = resumes.iter().filter(|c| c.ends_with("POST resume"));
+            let most = if archived || code != "not_found" {
+                1
+            } else {
+                2
+            };
+            assert!(resumes.count() <= most, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_target_that_refuses_is_taken_back_and_cannot_start_the_sandbox_later() {
+    let (first, second) = in_turn().await;
+    for on_record in [false, true] {
+        let (cell, id) = cell_with(Where::Archived).await;
+        let refusal = Next::Refuse {
+            code: "capacity_unavailable",
+            on_record,
+        };
+        cell.nodes[first].restores.next.lock().push_back(refusal);
+        let resumed = resume(&cell, &id, "r-1").await;
+        assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+        let anchor = assert_runs(&cell, &id, "the second target").await;
+        assert_eq!(anchor["tenancy"], "2", "{anchor}");
+        let other = &cell.nodes[second];
+        assert_eq!(anchor["owner"]["node_id"], other.node_id.as_str());
+        assert_eq!(other.restores.sent.lock()[0].tenancy, "2");
+        assert_eq!(other.restores.sent.lock().len(), 1);
+
+        // The restore it refused turns up once more.
+        let refused = &cell.nodes[first];
+        let sent = refused.restores.sent.lock().clone();
+        assert_eq!(sent.len(), 1, "it was asked once");
+        assert_eq!(sent[0].tenancy, "1");
+        assert!(!sent_late(refused, &id, &sent[0]).await.is_success());
+        assert!(!refused.runs(&id), "on record: {on_record}");
+    }
+}
+
+/// `node` gets `restore` from a replica that is long gone.
+async fn sent_late(
+    node: &Arc<FakeNode>,
+    id: &SandboxId,
+    restore: &internal::NodeRestoreRequest,
+) -> StatusCode {
+    let path = format!("/internal/v1/sandboxes/{id}:restore");
+    let body = Some(serde_json::to_value(restore).unwrap());
+    let token = Some(node.control_token.as_str());
+    let reply = call_at(&node.router(), Method::POST, &path, token, body, &[]).await;
+    reply.status
+}
+
+/// The anchor counts each attempt once, however often a write of it had to be sent.
+#[tokio::test]
+async fn an_anchor_write_whose_answer_is_lost_applies_once() {
+    let (first, _) = in_turn().await;
+    for (refusals, lost, tenancy) in [(0, 0, "1"), (1, 1, "2")] {
+        let (mut cell, id) = cell_with(Where::Archived).await;
+        for _ in 0..refusals {
+            cell.nodes[first]
+                .restores
+                .next
+                .lock()
+                .push_back(Next::Refuse {
+                    code: "capacity_unavailable",
+                    on_record: true,
+                });
+        }
+        let peers = Acts::over(&cell);
+        let way = Faulty::new(&cell);
+        cell.router = cell.replica(&way, "").await.router();
+        // The assignment, or the write that takes it back.
+        let writes = "store PUT anchors";
+        for _ in 0..lost {
+            peers.next(writes, Act::Hold(ready()));
+        }
+        peers.next(writes, Act::EffectThenDrop);
+        let resumed = resume(&cell, &id, "r-1").await;
+        assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+        assert!(peers.played());
+        let anchor = assert_runs(&cell, &id, "a lost answer").await;
+        assert_eq!(anchor["tenancy"], tenancy, "{refusals} refusals");
+        assert_eq!(restores_sent(&cell), refusals + 1);
+    }
+}
+
+/// A gate that is open.
+fn ready() -> Arc<tokio::sync::Notify> {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    gate.notify_one();
+    gate
+}
+
+/// It says that it does not know the end of the restore, and then that it is at work: a second VM
+/// could run beside the first.
+#[tokio::test(start_paused = true)]
+async fn a_target_that_may_still_restore_keeps_the_sandbox() {
+    let (mut cell, id) = cell_with(Where::Archived).await;
+    for node in &cell.nodes {
+        node.restores.next.lock().push_back(Next::Hold);
+    }
+    let way = Faulty::new(&cell);
+    let text = patient(&cell, Duration::from_millis(500));
+    cell.router = cell.replica_of(&way, &text).await.router();
+    way.take();
+    let resumed = resume(&cell, &id, "r-1").await;
+    assert_eq!(resumed.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resumed.body["code"], "restoring", "{}", resumed.body);
+    assert_eq!(resumed.body["retryable"], true);
+    let anchor = cell.anchor(&id).await;
+    assert_eq!(anchor["tenancy"], "1", "{anchor}");
+    assert!(anchor["pending"].is_object(), "{anchor}");
+    assert_eq!(restores_sent(&cell), 1);
+    let calls = way.take();
+    assert!(!calls.iter().any(|c| c.contains("fence")), "{calls:?}");
+}
+
+/// Who finds the restore of another asks its target now and then, and leaves it alone.
+#[tokio::test(start_paused = true)]
+async fn a_resume_waits_for_a_restore_under_way_and_disturbs_nothing() {
+    let (cell, id) = cell_with(Where::AssignedUnsent).await;
+    let target = &cell.nodes[1];
+    let key = id.to_string();
+    let stands = |stands| (target.restores).put(&key, 1, earlier().uuid(), stands);
+    stands(Stands::Restoring);
+    let calls = Calls::default();
+    let asked: Arc<parking_lot::Mutex<Vec<tokio::time::Instant>>> = Arc::default();
+    let times = Arc::clone(&asked);
+    calls.watch(&cell, &target.origin, target.router(), move |call| {
+        let mut times = times.lock();
+        if call.ends_with("restore-status") {
+            times.push(tokio::time::Instant::now());
+            // One connection breaks: that proves nothing.
+            return (times.len() == 2).then(|| StatusCode::BAD_GATEWAY.into_response());
+        }
+        None
+    });
+    let anchor = cell.anchor(&id).await;
+    let ends = async {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        target.restored(&id, &anchor);
+        stands(Stands::Running);
+    };
+    let (resumed, ()) = tokio::join!(resume(&cell, &id, "r-1"), ends);
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+    let made = calls.take();
+    let touched = |call: &&String| call.contains("fence") || call.ends_with("POST restore");
+    assert_eq!(made.iter().find(touched), None, "{made:?}");
+    let anchor = cell.anchor(&id).await;
+    assert_eq!(anchor["tenancy"], "1", "{anchor}");
+    assert_eq!(anchor["owner"]["node_id"], target.node_id.as_str());
+    let asked = asked.lock();
+    let waits: Vec<_> = asked.windows(2).map(|w| w[1] - w[0]).collect();
+    // Each wait is about twice the last one, and about a second in the end.
+    assert!(waits[0] < Duration::from_millis(200), "{waits:?}");
+    assert!((8..=12).contains(&asked.len()), "{waits:?}");
+    let longest = waits.iter().max().unwrap();
+    assert!(*longest <= Duration::from_millis(1_300), "{waits:?}");
+}
+
+/// The replica that chose the target stopped before it sent the restore, or its call is still on
+/// its way.
+#[tokio::test(start_paused = true)]
+async fn an_attempt_its_target_does_not_know_is_waited_for_first_and_fenced_later() {
+    for (ahead, is_old) in [(1_000, false), (60_000, true)] {
+        let (mut cell, id) = cell_with(Where::AssignedUnsent).await;
+        let way = Faulty::new(&cell);
+        let text = patient(&cell, Duration::from_secs(30));
+        let clock = Arc::new(Ahead(SystemClock::new(), ahead));
+        cell.router = cell.replica_at(&way, &text, clock).await.router();
+        way.take();
+        let resumed = resume(&cell, &id, "r-1").await;
+        let calls = way.take();
+        let fences = calls.iter().filter(|c| c.contains("fence")).count();
+        let anchor = cell.anchor(&id).await;
+        if !is_old {
+            assert_eq!(resumed.body["code"], "restoring", "{}", resumed.body);
+            assert_eq!((fences, restores_sent(&cell)), (0, 0), "{calls:?}");
+            assert_eq!(anchor["tenancy"], "1", "{anchor}");
+            assert!(anchor["pending"].is_object(), "{anchor}");
+            continue;
+        }
+        assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+        assert_eq!((fences, restores_sent(&cell)), (1, 1), "{calls:?}");
+        let anchor = assert_runs(&cell, &id, "an old attempt").await;
+        assert_eq!(anchor["tenancy"], "2", "{anchor}");
+        // The first replica's restore arrives after all.
+        let ran = cell.nodes.iter().find(|n| n.runs(&id)).unwrap();
+        let mut late = ran.restores.sent.lock()[0].clone();
+        late.tenancy = "1".to_owned();
+        late.operation_id = earlier().uuid();
+        let status = sent_late(&cell.nodes[1], &id, &late).await;
+        assert!(!status.is_success());
+        assert_runs(&cell, &id, "the late restore").await;
+    }
+}
+
+/// The target of another's restore does not answer. That its stream fell silent is a sign that it
+/// is gone; that this replica never had one is none.
+#[tokio::test(start_paused = true)]
+async fn a_silent_target_is_passed_over_only_where_it_was_heard_before() {
+    for heard in [true, false] {
+        let (mut cell, id) = cell_with(Where::AssignedUnsent).await;
+        let target = &cell.nodes[1];
+        cell.transport.remove(&target.origin);
+        if heard {
+            cell.placer.restate(target, |fact| fact.live = false);
+        } else {
+            let key = target.key();
+            cell.placer.facts.lock().retain(|fact| fact.key != key);
+        }
+        let before = cell.anchor(&id).await;
+        let way = Faulty::new(&cell);
+        let text = patient(&cell, Duration::from_secs(30));
+        cell.router = cell.replica_of(&way, &text).await.router();
+        let began = tokio::time::Instant::now();
+        let resumed = resume(&cell, &id, "r-1").await;
+        let after = cell.anchor(&id).await;
+        if heard {
+            assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+            assert!(began.elapsed() < Duration::from_secs(1));
+            assert_eq!(after["tenancy"], "2", "{after}");
+            assert_eq!(after["owner"]["node_id"], cell.nodes[0].node_id.as_str());
+        } else {
+            assert_eq!(resumed.body["code"], "restoring", "{}", resumed.body);
+            assert_eq!(after, before);
+        }
+    }
+}
+
+/// Another replica told the shared directory that the run is there: a tenant may have heard of it,
+/// and what it did since is only there.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_somebody_was_told_of_is_never_passed_over() {
+    let (mut cell, id) = cell_with(Where::RestoredUnconfirmed).await;
+    let target = &cell.nodes[1];
+    let entry = Entry {
+        sandbox_id: id.to_string(),
+        data_plane_address: "https://nodeb.data.test:443".to_owned(),
+        state: HintState::Running,
+        warm: None,
+        version: Version {
+            tenancy: 1,
+            owner: Owner {
+                node_id: target.node_id.clone(),
+                instance: target.instance.to_string(),
+            },
+            seq: 9,
+        },
+    };
+    let key = DerivedConfig::api_server("agentrun").sandbox_key(&id.to_string());
+    let round = [(key, Change::Publish(entry))];
+    cell.derived.write_directory(&round, 600).await.unwrap();
+    cell.transport.remove(&target.origin);
+    cell.placer.restate(target, |fact| fact.live = false);
+    let before = cell.anchor(&id).await;
+    let way = Faulty::new(&cell);
+    let text = patient(&cell, Duration::from_millis(500));
+    cell.router = cell.replica_of(&way, &text).await.router();
+    way.take();
+    let resumed = resume(&cell, &id, "r-1").await;
+    assert_eq!(resumed.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resumed.body["retryable"], true, "{}", resumed.body);
+    assert_eq!(cell.anchor(&id).await, before);
+    assert_eq!(restores_sent(&cell), 0);
+    let calls = way.take();
+    assert!(!calls.iter().any(|c| c.contains("PUT")), "{calls:?}");
+}
+
+/// A checkpoint of the disks alone boots at the size that its resume names. One of the memory runs
+/// at the size that it was taken at, and is resized then.
+#[tokio::test]
+async fn a_resume_of_another_size_boots_at_it_or_is_resized_once() {
+    for cold in [true, false] {
+        let cell = Cell::new().await;
+        let id = cell.create().await;
+        let home = &cell.nodes[0];
+        let record = home.records.lock()[&id.to_string()].clone();
+        let mut commit = support::life::archive_commit(home, &record, &id, None);
+        let spec = &mut commit["commit"]["restore_spec"];
+        spec["vcpus_max"] = json!(8);
+        spec["mem_resize"] = json!({"mode": "grow_and_shrink", "max_mib": 8_192});
+        if cold {
+            commit["commit"]["resume_mode"] = json!("cold_boot");
+        }
+        let path = "/internal/v1/archives/commits";
+        let (status, answer) = cell.store_call(Method::POST, path, commit).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        home.moved_away(&id);
+        let before = cell.anchor(&id).await;
+
+        let odd = resume_with(&cell.router, &id, "r-0", json!({"mem_mib": 4_097})).await;
+        assert_eq!(odd.status, StatusCode::BAD_REQUEST, "{}", odd.body);
+        assert_eq!(cell.anchor(&id).await, before);
+
+        let size = json!({"vcpus": 4, "mem_mib": 4_096});
+        let resumed = resume_with(&cell.router, &id, "r-1", size).await;
+        assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+        assert_eq!(resumed.body["vcpus"], 4);
+        assert_eq!(resumed.body["mem_mib"], 4_096);
+        assert_eq!(restores_sent(&cell), 1);
+        let owner = cell.nodes.iter().find(|n| n.runs(&id)).unwrap();
+        let sent = owner.restores.sent.lock()[0].restore_spec.clone();
+        let restored = (sent.resources.vcpus, sent.resources.mem_mib);
+        assert_eq!(restored, if cold { (4, 4_096) } else { (2, 2_048) });
+        let verbs = owner.verbs.lock();
+        let mut resizes = verbs.iter().filter(|(verb, _)| verb == "resize");
+        if cold {
+            assert!(resizes.next().is_none());
+        } else {
+            let (_, resize) = resizes.next().unwrap();
+            let to = (resize["vcpus"].clone(), resize["mem_mib"].clone());
+            assert_eq!(to, (json!(4), json!(4_096)), "{resize}");
+            assert!(resizes.next().is_none());
+        }
+    }
+}
+
+/// What a node, or a proxy before it, says amiss about a restore is no word that the run is not
+/// there.
+#[tokio::test]
+async fn a_strange_answer_about_a_restore_neither_takes_it_back_nor_repeats_it() {
+    let refuse = |status, code| Act::Refuse(status, code, false);
+    for strange in [
+        refuse(StatusCode::UNAUTHORIZED, "unauthenticated"),
+        refuse(StatusCode::FORBIDDEN, "forbidden"),
+        Act::Refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal", true),
+        Act::Page(StatusCode::OK),
+        Act::Page(StatusCode::UNAUTHORIZED),
+        Act::Page(StatusCode::NOT_FOUND),
+        Act::Page(StatusCode::CONFLICT),
+        Act::Drop,
+    ] {
+        let (cell, id) = cell_with(Where::RestoredUnconfirmed).await;
+        let peers = Acts::over(&cell);
+        peers.next("nodeb POST restore-status", strange.clone());
+        let mut resumed = resume(&cell, &id, "r-1").await;
+        assert!(peers.played(), "{strange:?}");
+        if resumed.status != StatusCode::OK {
+            assert!(resumed.status.is_server_error(), "{strange:?}");
+            resumed = resume(&cell, &id, "r-1").await;
+        }
+        assert_eq!(
+            resumed.status,
+            StatusCode::OK,
+            "{strange:?}: {}",
+            resumed.body
+        );
+        let anchor = assert_runs(&cell, &id, "a strange answer").await;
+        assert_eq!(anchor["tenancy"], "1", "{strange:?}");
+        assert_eq!(restores_sent(&cell), 0, "{strange:?}");
+    }
+    // The target ran it, and its answer is of no use.
+    for lost in [
+        Act::EffectThenDrop,
+        Act::EffectThenCut,
+        Act::EffectThenFlood,
+    ] {
+        let (cell, id) = cell_with(Where::Archived).await;
+        let peers = Acts::over(&cell);
+        for node in ["nodea", "nodeb"] {
+            peers.next(&format!("{node} POST restore"), lost.clone());
+        }
+        let resumed = resume(&cell, &id, "r-1").await;
+        assert_eq!(resumed.status, StatusCode::OK, "{lost:?}: {}", resumed.body);
+        let anchor = assert_runs(&cell, &id, "a lost answer").await;
+        assert_eq!(anchor["tenancy"], "1", "{lost:?}");
+        assert_eq!(restores_sent(&cell), 1, "{lost:?}");
+    }
+}
+
+/// The placement step counts a sandbox at the node that it was sent to before the node reports it,
+/// and gives the room back where the node refused it.
+#[tokio::test]
+async fn a_resume_tells_the_placement_step_what_it_sent_and_what_was_answered() {
+    let (first, second) = in_turn().await;
+    for (code, said) in [
+        ("capacity_unavailable", StartAnswer::Busy),
+        ("unsupported_combination", StartAnswer::Refused),
+    ] {
+        let (cell, id) = cell_with(Where::Archived).await;
+        let refuse = Next::Refuse {
+            code,
+            on_record: true,
+        };
+        cell.nodes[first].restores.next.lock().push_back(refuse);
+        let resumed = resume(&cell, &id, "r-1").await;
+        assert_eq!(resumed.status, StatusCode::OK, "{code}: {}", resumed.body);
+        let starts = cell.placer.starts.lock().clone();
+        assert_eq!(
+            starts,
+            [
+                (cell.nodes[first].key(), Some(said)),
+                (cell.nodes[second].key(), Some(StartAnswer::Started)),
+            ],
+            "{code}"
+        );
+    }
+}
+
+/// Its incarnation is over: whatever answers at its address is not the node that was assigned.
+#[tokio::test]
+async fn a_target_that_left_the_cell_is_passed_over_without_a_question() {
+    let (cell, id) = cell_with(Where::TargetWithdrawn).await;
+    let peers = Acts::over(&cell);
+    let resumed = resume(&cell, &id, "r-1").await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+    let anchor = assert_runs(&cell, &id, "elsewhere").await;
+    assert_eq!(anchor["tenancy"], "2", "{anchor}");
+    let calls = peers.take();
+    assert!(!calls.iter().any(|c| c.starts_with("nodeb")), "{calls:?}");
 }
