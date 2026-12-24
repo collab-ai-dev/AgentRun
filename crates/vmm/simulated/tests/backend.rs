@@ -447,6 +447,10 @@ fn an_image_is_refused_past_a_booted_guests_first_capture_as_firecracker_refuses
     };
     let layer = node.backend.snapshot(op(), &vm, layered).unwrap();
     assert_eq!(layer.memory, MemoryForm::Layered);
+    // The layer is the writer the node lent: the checkpoint has no memory file of its own, which
+    // a publication would store whole beside the layers.
+    assert!(!node.capture_dir("l2").join(MEMORY_FILE).exists());
+    assert!(layer.files.iter().all(|file| file.name != MEMORY_FILE));
     node.backend.kill(op(), vm).unwrap();
 
     // Each checkpoint states its memory's layout by the form it holds, as Firecracker's
