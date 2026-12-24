@@ -151,6 +151,10 @@ impl Endpoint {
         if uri.query().is_some() {
             return config(format!("endpoint {text:?} carries a query"));
         }
+        // It would be sent as a part of the host, and stand in every log line of the endpoint.
+        if let Some((_, host)) = authority.as_str().rsplit_once('@') {
+            return config(format!("the endpoint at {host} names a user"));
+        }
         Ok(Endpoint {
             scheme: scheme.to_owned(),
             authority: authority.as_str().to_owned(),

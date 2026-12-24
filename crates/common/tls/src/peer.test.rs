@@ -31,6 +31,12 @@ fn an_origin_is_a_scheme_a_host_and_a_port() {
             true,
         ),
         ("https://node-a", "https://node-a", "node-a", true),
+        (
+            "HTTPS://EXAMPLE.COM:443/",
+            "https://example.com:443",
+            "example.com",
+            true,
+        ),
     ] {
         let origin = HopOrigin::parse(given).unwrap();
         assert_eq!(origin.as_str(), text);

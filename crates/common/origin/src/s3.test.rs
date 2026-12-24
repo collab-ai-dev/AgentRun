@@ -59,17 +59,22 @@ async fn virtual_host_addressing_puts_the_bucket_in_the_host() {
 #[tokio::test]
 async fn an_endpoint_must_be_http_or_https_without_a_query() {
     let client = OriginClient::plain(Default::default()).unwrap();
-    for bad in ["ftp://x", "s3.example.com", "https://x/?a=b", "not a uri"] {
+    for bad in [
+        "ftp://x",
+        "s3.example.com",
+        "https://x/?a=b",
+        "not a uri",
+        "https://user@x",
+        "https://user:word@x/base",
+    ] {
         let provider = CredentialsProvider::fixed(Credentials::new("AK", "SK", None, None));
-        assert!(
-            S3Origin::with_credentials(
-                &config(bad, Addressing::Path, ""),
-                client.clone(),
-                provider
-            )
-            .is_err(),
-            "{bad}"
+        let refused = S3Origin::with_credentials(
+            &config(bad, Addressing::Path, ""),
+            client.clone(),
+            provider,
         );
+        let said = refused.map(|_| ()).unwrap_err().to_string();
+        assert!(!said.contains("word"), "{bad}: {said}");
     }
 }
 

@@ -143,7 +143,8 @@ pub fn check_env<'a>(env: impl IntoIterator<Item = (&'a str, &'a str)>) -> Resul
 
 /// The members `asked` names, each of which `tenant` allows, or all of `tenant` where none is
 /// asked. A member outside the tenant's set is refused by name: a caller that asks for one
-/// source and is given another would learn it only from how its guest behaves.
+/// source and is given another would learn it only from how its guest behaves. A list of none is
+/// refused too: nothing could start under it.
 pub fn narrowed<T: Copy + PartialEq + Display>(
     tenant: &[T],
     asked: Option<&[T]>,
@@ -152,6 +153,9 @@ pub fn narrowed<T: Copy + PartialEq + Display>(
     let Some(asked) = asked else {
         return Ok(tenant.to_vec());
     };
+    if asked.is_empty() {
+        return invalid(what, "names none of the tenant's");
+    }
     for member in asked {
         if !tenant.contains(member) {
             return invalid_member(what, &member.to_string(), "not the tenant's to use");

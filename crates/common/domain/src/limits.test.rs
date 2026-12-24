@@ -80,6 +80,7 @@ fn a_narrowed_list_is_the_tenant_s_or_the_part_the_caller_names() {
     let refused = narrowed(&tenant[..1], Some(&["assembled", "served"]), "root").unwrap_err();
     assert!(refused.to_string().contains("root \"served\""), "{refused}");
     assert!(is_invalid(Err::<(), _>(refused)));
+    assert!(is_invalid(narrowed(&tenant, Some(&[]), "root")));
 }
 
 #[test]
