@@ -26,6 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agentrun_cp_store::backend::{Access, Database, Purpose, SystemClock};
 use agentrun_cp_store::config::{self, DatabaseFlags};
 use agentrun_cp_store::maintenance::{self, BackupSummary};
+use agentrun_metrics::{Descriptor, Gauge, Registry, write_snapshot};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -193,34 +194,33 @@ fn facts(command: &str, summary: &BackupSummary) -> Value {
     })
 }
 
+static LAST_SUCCESS: Gauge = Gauge::new(Descriptor::new(
+    "agentrun_control_store_backup_last_success_seconds",
+    "When the last backup of the store was taken, in Unix seconds.",
+));
+static ROWS: Gauge = Gauge::new(Descriptor::new(
+    "agentrun_control_store_backup_rows",
+    "The rows the last backup of the store holds.",
+));
+static BYTES: Gauge = Gauge::new(Descriptor::new(
+    "agentrun_control_store_backup_bytes",
+    "The bytes of the last backup of the store.",
+));
+
 /// Replaces `path` with this backup's facts. A reader of the file sees the old ones or the new.
-fn write_metrics(path: &Path, summary: &BackupSummary, bytes: u64) -> std::io::Result<()> {
-    let mut text = String::new();
-    for (name, help, value) in [
-        (
-            "agentrun_control_store_backup_last_success_seconds",
-            "When the last backup of the store was taken, in Unix seconds.",
-            u64::try_from(summary.taken_ms / 1000).unwrap_or(0),
-        ),
-        (
-            "agentrun_control_store_backup_rows",
-            "The rows the last backup of the store holds.",
-            summary.rows(),
-        ),
-        (
-            "agentrun_control_store_backup_bytes",
-            "The bytes of the last backup of the store.",
-            bytes,
-        ),
-    ] {
-        text.push_str(&format!(
-            "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
-        ));
+fn write_metrics(
+    path: &Path,
+    summary: &BackupSummary,
+    bytes: u64,
+) -> std::result::Result<(), agentrun_metrics::Error> {
+    LAST_SUCCESS.set(summary.taken_ms / 1000);
+    ROWS.set(i64::try_from(summary.rows()).unwrap_or(i64::MAX));
+    BYTES.set(i64::try_from(bytes).unwrap_or(i64::MAX));
+    let registry = Registry::new();
+    for family in [&LAST_SUCCESS, &ROWS, &BYTES] {
+        registry.register(family);
     }
-    let mut partial = path.as_os_str().to_owned();
-    partial.push(format!(".{}", std::process::id()));
-    std::fs::write(&partial, text)?;
-    std::fs::rename(&partial, path)
+    write_snapshot(&registry, path)
 }
 
 fn run(flags: &Flags) -> Outcome<bool> {

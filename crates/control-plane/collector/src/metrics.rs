@@ -39,6 +39,19 @@ pub struct CollectorMetrics {
     pub mode: Gauge,
     /// Rounds, by how they ended.
     pub rounds_total: Counter<RoundLabel, { RoundLabel::CARDINALITY }>,
+    /// How long the condemnation a round waits with has been open; 0 where none waits.
+    pub condemnation_age_seconds: Gauge,
+    /// The admitted nodes that did not answer it.
+    pub unanswered_nodes: Gauge,
+    /// When a condemnation was last deleted and purged, in Unix seconds.
+    pub last_purge_timestamp_seconds: Gauge,
+    /// The bytes of the copies the last walk found that no record reaches, up to its bound.
+    pub unreached_bytes: Gauge,
+    /// The keys that the last walk met and that no collection deletes: no upload writes such a key,
+    /// or the origin did not say when it was uploaded.
+    pub unknown_keys: Gauge,
+    /// How long the last walk over the origin took.
+    pub listing_seconds: Gauge,
     /// Objects recorded as candidates of a condemnation.
     pub candidates_total: Counter,
     /// Objects a decision doomed.

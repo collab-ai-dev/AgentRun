@@ -25,7 +25,7 @@ use agentrun_internal_api::models::{
     AnchorPruneRequest, AnchorStateQuery, ArtifactManifest, NodeContact, NodeContactQuery,
     NodeContacts, NodeInstanceKey, NodeNotice, NodeNoticeBatch, NodeNoticeRequest,
     OperationLeaseRequest, QuotaMode, ReapLeaseClaim, StoreWarmFailureRecord, TenantRecord,
-    ToolkitFailRequest, ToolkitReadyRequest,
+    ToolkitReadyRequest,
 };
 use agentrun_internal_api::path::InternalPath;
 use agentrun_metrics::Registry;
@@ -626,13 +626,13 @@ async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
     );
     reached("pushed_toolkits", store.pushed_toolkits().await);
     let key = format!("objects/{}.{COPY}", digest(8));
-    let settled = ToolkitReadyRequest::new(operation, digest(8), 1, "o1".to_owned(), key);
+    let holder = "w1".to_owned();
+    let settled =
+        ToolkitReadyRequest::new(operation, holder, 1, digest(8), 1, "o1".to_owned(), key);
     reached(
         "toolkit_ready",
         store.toolkit_ready(&artifact, &settled).await,
     );
-    let failed = ToolkitFailRequest::new(operation, "a test".to_owned());
-    reached("toolkit_fail", store.toolkit_fail(&artifact, &failed).await);
     reached("tools_releases", store.tools_releases().await);
     reached("policy_snapshot", store.policy_snapshot(None).await);
     reached(

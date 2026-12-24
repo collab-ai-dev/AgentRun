@@ -266,10 +266,10 @@ async fn serve(flags: Flags) -> Result<(), String> {
     let health = flags.listen.serve_health(&state.store).await;
     health.map_err(|e| e.to_string())?;
     tokio::spawn(agentrun_tls::keep_identities(std::future::pending()));
+    let listen = flags.listen.clone();
     reload_on_hangup(flags, Arc::clone(&state.tokens))?;
-    let served = axum::serve(listener, http::router(state))
-        .with_graceful_shutdown(shutdown())
-        .await;
+    let router = http::router(state);
+    listen.serve(listener, router, shutdown()).await;
     agentrun_telemetry::finish_export(exporter);
-    served.map_err(|e| format!("the server failed: {e}"))
+    Ok(())
 }

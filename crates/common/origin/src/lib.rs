@@ -53,8 +53,8 @@ pub use latency::FirstByteTimes;
 pub use metrics::{METRICS, OriginMetrics, RequestOutcome};
 pub use origin::{
     Addressing, CompleteOutcome, ConditionalCreate, CredentialsConfig, DEFAULT_CONCURRENT_PARTS,
-    DEFAULT_PART_BYTES, DEFAULT_REQUEST_TIMEOUT, DeleteOutcome, FilesystemConfig, ListPage,
-    ListedObject, MAX_PARTS, MIN_PART_BYTES, ObjectMeta, Origin, OriginConfig, PartInfo,
+    DEFAULT_PART_BYTES, DEFAULT_REQUEST_TIMEOUT, DeleteOutcome, FilesystemConfig, ListFrom,
+    ListPage, ListedObject, MAX_PARTS, MIN_PART_BYTES, ObjectMeta, Origin, OriginConfig, PartInfo,
     PutOutcome, RangeStream, ReadBounds, S3Config, UploadSettings,
 };
 pub use s3::{ATTEMPTS, RETRY_DELAYS, S3Origin, SigV4Authorizer, parse_http_date};

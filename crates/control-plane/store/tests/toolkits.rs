@@ -64,17 +64,11 @@ async fn a_list_that_has_not_changed_answers_no_list() {
     let hosts = json!({"hosts": ["registry.example"]});
     let put = h.put("/internal/v1/toolkits/hosts", ADMIN, hosts).await;
     moved("the hosts", Some(revision(&put))).await;
-    let id = template_artifact(TENANT, 1);
-    h.post("/internal/v1/artifacts", ADMIN, staging(1))
-        .await
-        .expect(201);
+    let id = toolkit_build(&h, 1).await;
     let list = moved("a stage", None).await;
     assert_eq!(list["toolkits"][0]["state"], "building");
     let kit = digest("kit");
-    let settled = json!({
-        "operation_id": op(1).to_string(), "digest": kit, "size_bytes": 1,
-        "origin_id": "o1", "origin": format!("objects/{kit}.{}", copy(&kit))
-    });
+    let settled = toolkit_ready(1, &kit, &copy(&kit));
     let path = format!("{LIST}/{id}:ready");
     let ready = h.post(&path, ADMIN, settled.clone()).await;
     moved("a build's end", Some(revision(&ready))).await;

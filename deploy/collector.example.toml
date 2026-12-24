@@ -15,8 +15,8 @@ store_url = "https://store.cell-a.example.net:2671"
 #   dry_run  records what it would condemn in agentrun-store and tells no node;
 #   observe  runs the whole protocol and deletes nothing, its decided condemnation held by the
 #            nodes until the next round gives it up;
-#   enforce  deletes; refused at start for now, while a node's claims leave out what its running
-#            sandboxes read from the origin through a device.
+#   enforce  deletes; refused at start until rounds in observe under real load have ended with no
+#            read of a condemned object on any node.
 # Stay in dry_run until the ledger has been read, and in observe until its condemnations have been
 # checked: no node counts what touches a condemned object.
 mode = "dry_run"

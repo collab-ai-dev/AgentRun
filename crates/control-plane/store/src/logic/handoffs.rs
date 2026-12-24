@@ -200,6 +200,17 @@ fn refused(refused: Refused) -> Result<AnchorWrite> {
     }
 }
 
+/// The answer to a step of a recovery that is over: a sandbox that was deleted says so.
+fn none_open(current: Option<&SandboxAnchor>, sandbox_id: &str) -> Result<AnchorWrite> {
+    if let Some(SandboxAnchor::DeletedAnchor(_)) = current {
+        return refused(Refused::Deleted);
+    }
+    refuse(
+        Refusal::NotFound,
+        format!("no handoff recovery for {sandbox_id}"),
+    )
+}
+
 /// Gives an archived handoff its next target, consuming one attempt.
 pub fn assign(
     tx: &mut dyn Tx,
@@ -208,10 +219,7 @@ pub fn assign(
 ) -> Result<AnchorWrite> {
     let current = anchors::load(tx, sandbox_id, Lock::Update)?;
     let Some((mut recovery, _)) = load(tx, sandbox_id)? else {
-        return refuse(
-            Refusal::NotFound,
-            format!("no handoff recovery for {sandbox_id}"),
-        );
+        return none_open(current.as_ref(), sandbox_id);
     };
     let expect = tenancy(&request.expect_tenancy)?;
     let artifact_id = recovery.commit.artifact.artifact_id.clone();
@@ -332,10 +340,7 @@ pub fn confirm(
                 replaced: None,
             });
         }
-        return refuse(
-            Refusal::NotFound,
-            format!("no handoff recovery for {sandbox_id}"),
-        );
+        return none_open(current.as_ref(), sandbox_id);
     };
     let command = Command::Confirm(anchor::Settle {
         owner: request.owner.clone(),

@@ -88,6 +88,10 @@ pub struct StoreMetrics {
     /// Connections accepted, by transport: what tells an operator that no caller is left on
     /// cleartext before a permissive listener takes TLS only.
     pub connections_total: Counter<Hop, { Hop::CARDINALITY }>,
+    /// The connections to the store API that are open.
+    pub connections: Gauge,
+    /// Connections closed because no request came in their first seconds.
+    pub connections_cut_total: Counter,
     /// Requests admitted to a role, by the token shown: a rotated token goes once its line stands
     /// still.
     pub role_requests_total: Counter<RoleToken, { RoleToken::CARDINALITY }>,
@@ -146,6 +150,7 @@ pub static REQUESTS: agentrun_telemetry::RequestSeries = agentrun_telemetry::Req
 pub fn register_edge(registry: &agentrun_metrics::Registry) {
     registry.register(&EVENTS);
     registry.register_collection(&REQUESTS);
+    registry.register_collection(&agentrun_http_server::METRICS);
     registry.register(&agentrun_telemetry::LOG_EVENTS_DROPPED);
 }
 

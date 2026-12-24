@@ -1579,8 +1579,12 @@ async fn sync_held(
             }
             let answer = sync_answer(&body)?;
             let applied = catalog
-                .apply_sync(&tenant, &answer)
-                .map_err(|error| error.to_string())?;
+                .apply_sync(&tenant, &request, &answer)
+                .map_err(|error| {
+                    let refused = &agentrun_node::METRICS.network_policy_syncs_refused_total;
+                    refused.inc();
+                    error.to_string()
+                })?;
             if !applied.has_more {
                 break;
             }

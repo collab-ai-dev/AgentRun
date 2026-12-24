@@ -302,10 +302,33 @@ async fn the_warm_controller_records_and_clears_a_profile_failure() {
     assert!(changed.expect(200)["last_failure"].is_null());
     let read = h.get("/internal/v1/tenants/policies/snapshot", API).await;
     assert!(read.expect(200)["revision"].as_u64() > revision);
-    let cleared = h
-        .put(&format!("{path}/failure"), ADMIN, json!({"failure": null}))
-        .await;
-    assert!(cleared.expect(200)["last_failure"].is_null());
+    // One failure in every round is one change, and its end is another.
+    let revision = async || {
+        let read = h.get("/internal/v1/tenants/policies/snapshot", API).await;
+        read.expect(200)["revision"].as_u64().unwrap()
+    };
+    let at_first = revision().await;
+    let tell = async |failure: Value| {
+        let answer = h.put(&format!("{path}/failure"), ADMIN, failure).await;
+        answer.expect(200)["last_failure"].clone()
+    };
+    let failed = |message: &str, at: u64| json!({"failure": {"reason": "create_failed", "message": message, "at": at}});
+    for at in 10..20 {
+        let kept = tell(failed("no room", at)).await;
+        assert_eq!(kept["at"], 10, "the time it began");
+    }
+    let once = revision().await;
+    assert!(once > at_first);
+    assert_eq!(tell(failed("no image", 30)).await["at"], 30);
+    let other = revision().await;
+    assert!(other > once);
+    for _ in 0..2 {
+        assert!(tell(json!({"failure": null})).await.is_null());
+    }
+    let cleared = revision().await;
+    assert!(cleared > other);
+    assert!(tell(json!({"failure": null})).await.is_null());
+    assert_eq!(revision().await, cleared);
     h.put(&format!("{path}/failure"), API, json!({"failure": null}))
         .await
         .refused(403, "forbidden");
@@ -2464,43 +2487,37 @@ async fn tools_releases_are_staged_activated_and_retired() {
 #[tokio::test]
 async fn a_pushed_toolkit_names_the_copy_its_build_stored() {
     let h = Harness::new();
-    let id = artifact_id(33);
-    let mut body = stage(&id, op(33), "toolkit");
-    body["toolkit"] = json!({"owner": {"uid": 0, "gid": 0}, "pushed": true});
-    h.post("/internal/v1/artifacts", ADMIN, body)
-        .await
-        .expect(201);
+    let id = toolkit_build(&h, 33).await;
     // A build stores its image as a physical copy and answers the copy's key.
     let copy = "0190d0b1000070008000000000000033";
-    let key = format!("objects/{}.{copy}", digest("kit"));
     let settled = h
         .post(
             &format!("/internal/v1/toolkits/{id}:ready"),
             ADMIN,
-            json!({"operation_id": op(33).to_string(), "digest": digest("kit"), "size_bytes": 8192, "origin_id": "o1", "origin": key}),
+            toolkit_ready(33, &digest("kit"), copy),
         )
         .await;
     assert_eq!(settled.expect(200)["copy"], copy);
     // The origin is read only at a copy: what a node is pushed, and what a start is handed
     // from the catalog, name it.
+    let push = json!({"tenant_id": TENANT, "pushed": true});
+    let path = format!("/internal/v1/toolkits/{id}/distribution");
+    h.put(&path, API, push).await.expect(200);
     let images = h.get("/internal/v1/toolkits/pushed", ADMIN).await;
     assert_eq!(
         images.expect(200)["toolkits"],
-        json!([{"digest": digest("kit"), "size_bytes": 8192, "copy": copy}])
+        json!([{"digest": digest("kit"), "size_bytes": 4096, "copy": copy}])
     );
     let catalog = h.get("/internal/v1/toolkits", API).await;
     assert_eq!(catalog.expect(200)["toolkits"][0]["copy"], copy);
     // A key that is no copy of the image settles nothing.
-    let other = artifact_id(34);
-    let mut body = stage(&other, op(34), "toolkit");
-    body["toolkit"] = json!({"owner": {"uid": 0, "gid": 0}, "pushed": false});
-    h.post("/internal/v1/artifacts", ADMIN, body)
-        .await
-        .expect(201);
+    let other = toolkit_build(&h, 34).await;
+    let mut foreign = toolkit_ready(34, &digest("other"), copy);
+    foreign["origin"] = json!(format!("objects/{}.{copy}", digest("kit")));
     h.post(
         &format!("/internal/v1/toolkits/{other}:ready"),
         ADMIN,
-        json!({"operation_id": op(34).to_string(), "digest": digest("other"), "size_bytes": 1, "origin_id": "o1", "origin": key}),
+        foreign,
     )
     .await
     .refused(400, "invalid_request");
@@ -2509,13 +2526,7 @@ async fn a_pushed_toolkit_names_the_copy_its_build_stored() {
 #[tokio::test]
 async fn a_toolkit_builds_settles_is_pushed_and_deleted() {
     let h = Harness::new();
-    let id = artifact_id(30);
-    let mut body = stage(&id, op(30), "toolkit");
-    body["toolkit"] =
-        json!({"owner": {"uid": 1000, "gid": 1000}, "pushed": false, "description": "tools"});
-    h.post("/internal/v1/artifacts", ADMIN, body)
-        .await
-        .expect(201);
+    let id = toolkit_build(&h, 30).await;
     let catalog = h.get("/internal/v1/toolkits", API).await;
     let catalog = catalog.expect(200).clone();
     assert_eq!(catalog["toolkits"][0]["state"], "building");
@@ -2526,8 +2537,7 @@ async fn a_toolkit_builds_settles_is_pushed_and_deleted() {
     .await
     .refused(409, "lifecycle_conflict");
     let image = digest("image");
-    let key = format!("objects/{image}.{}", copy(&image));
-    let ready_body = json!({"operation_id": op(30).to_string(), "digest": image, "size_bytes": 4096, "origin_id": "o1", "origin": key});
+    let ready_body = toolkit_ready(30, &image, &copy(&image));
     let settled = h
         .post(
             &format!("/internal/v1/toolkits/{id}:ready"),
@@ -2546,13 +2556,20 @@ async fn a_toolkit_builds_settles_is_pushed_and_deleted() {
         .expect(200)["state"],
         "ready"
     );
-    h.post(
-        &format!("/internal/v1/toolkits/{id}:fail"),
-        ADMIN,
-        json!({"operation_id": op(30).to_string(), "error": "x"}),
-    )
-    .await
-    .refused(409, "lifecycle_conflict");
+    // Its operation completed in the same write.
+    let operation = format!("/internal/v1/operations/{}", op(30));
+    let read = h.get(&operation, ADMIN).await;
+    let read = read.expect(200);
+    assert_eq!(read["status"], "completed");
+    assert_eq!(read["artifact_progress"]["manifest_digest"], image);
+    let failure = json!({"error": {
+        "code": "artifact_unavailable", "message": "mkfs failed", "retryable": false,
+        "request_id": op(1).to_string()
+    }});
+    let kept = h
+        .post(&format!("{operation}/failure"), ADMIN, failure.clone())
+        .await;
+    assert_eq!(kept.expect(200)["status"], "completed");
     let pushed = h
         .put(
             &format!("/internal/v1/toolkits/{id}/distribution"),
@@ -2600,21 +2617,29 @@ async fn a_toolkit_builds_settles_is_pushed_and_deleted() {
     h.delete(&format!("/internal/v1/toolkits/{id}"), API)
         .await
         .refused(400, "invalid_request");
-    // A failed build leaves the tenant's count.
-    let failing = artifact_id(31);
-    let mut body = stage(&failing, op(31), "toolkit");
-    body["toolkit"] = json!({"owner": {"uid": 0, "gid": 0}, "pushed": false});
-    h.post("/internal/v1/artifacts", ADMIN, body)
+    // A failed build leaves the tenant's count, with its operation.
+    let failing = toolkit_build(&h, 31).await;
+    let settle = format!("/internal/v1/toolkits/{failing}:ready");
+    for (field, other) in [("holder", json!("w2")), ("lease_fence", json!(2))] {
+        let mut body = toolkit_ready(31, &image, &copy(&image));
+        body[field] = other;
+        h.post(&settle, ADMIN, body)
+            .await
+            .refused(409, "lifecycle_conflict");
+    }
+    let path = format!("/internal/v1/operations/{}/failure", op(31));
+    h.post(&path, ADMIN, failure).await.expect(200);
+    let list = h.get("/internal/v1/toolkits", API).await;
+    let list = list.expect(200)["toolkits"].as_array().unwrap().clone();
+    let failed = list.iter().find(|t| t["id"] == json!(failing)).unwrap();
+    assert_eq!(
+        (&failed["state"], &failed["error"]),
+        (&json!("failed"), &json!("mkfs failed"))
+    );
+    let body = toolkit_ready(31, &image, &copy(&image));
+    h.post(&settle, ADMIN, body)
         .await
-        .expect(201);
-    let failed = h
-        .post(
-            &format!("/internal/v1/toolkits/{failing}:fail"),
-            ADMIN,
-            json!({"operation_id": op(31).to_string(), "error": "mkfs failed"}),
-        )
-        .await;
-    assert_eq!(failed.expect(200)["state"], "failed");
+        .refused(409, "lifecycle_conflict");
     h.post(
         &format!("/internal/v1/toolkits/{failing}:melt"),
         ADMIN,
@@ -2722,15 +2747,12 @@ async fn a_toolkit_build_s_sealed_source_is_kept_while_it_runs_and_erased_when_i
         .await
         .refused(409, "lifecycle_conflict");
     let kit = digest("kit");
-    let settled = json!({
-        "operation_id": op(61).to_string(), "digest": kit, "size_bytes": 1,
-        "origin_id": "o1", "origin": format!("objects/{kit}.{}", copy(&kit))
-    });
+    let settled = toolkit_ready(61, &kit, &copy(&kit));
     let id = staged_id(op(61), TENANT, ArtifactPurpose::Toolkit);
     h.post(&format!("/internal/v1/toolkits/{id}:ready"), ADMIN, settled)
         .await
         .expect(200);
-    let done = h.call(Method::PATCH, &path, Some(ADMIN), Some(last)).await;
+    let done = h.get(&path, ADMIN).await;
     let done = done.expect(200).clone();
     assert_eq!(done["status"], "completed");
     assert_eq!(sealed(&done), None);

@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, HashMap};
 
 use agentrun_cp_rules::operation;
 use agentrun_internal_api::models::{
-    ExpiredOperationPage, HandoffOutcome, InternalError, InternalErrorCode, InternalOperationView,
-    MigrationFailureRequest, NodeInstanceKey, OperationChanges, OperationCreateRequest,
-    OperationEvent, OperationEventBatch, OperationFailureRequest, OperationKind, OperationLease,
-    OperationLeaseRequest, OperationPhase, OperationQuery, OperationStatus, OperationUpdateRequest,
-    RequestedCompletion, SandboxProgress,
+    ArtifactProgress, ArtifactProgressState, ExpiredOperationPage, HandoffOutcome, InternalError,
+    InternalErrorCode, InternalOperationView, MigrationFailureRequest, NodeInstanceKey,
+    OperationChanges, OperationCreateRequest, OperationEvent, OperationEventBatch,
+    OperationFailureRequest, OperationKind, OperationLease, OperationLeaseRequest, OperationPhase,
+    OperationQuery, OperationStatus, OperationUpdateRequest, RequestedCompletion, SandboxProgress,
+    ToolkitReadyRequest,
 };
 use serde_json::Value as Json;
 
@@ -391,6 +392,45 @@ pub fn update(
     v.error = update.error.clone();
     save_change(tx, &mut stored)?;
     Ok(stored.view)
+}
+
+/// The operation `id`, locked for the end that the same transaction gives it.
+pub(super) fn lock(tx: &mut dyn Tx, id: &agentrun_identity::Uuid) -> Result<Stored> {
+    match load(tx, id, Lock::Update)? {
+        Some(stored) => Ok(stored),
+        None => refuse(Refusal::NotFound, format!("no operation {id}")),
+    }
+}
+
+/// Completes a toolkit's build for the coordinator that holds its lease, beside the write that
+/// makes the toolkit ready.
+pub(super) fn complete_build(
+    tx: &mut dyn Tx,
+    mut build: Stored,
+    request: &ToolkitReadyRequest,
+) -> Result<()> {
+    if terminal(build.view.status) {
+        return tell(Refusal::LifecycleConflict, "the operation has ended");
+    }
+    let holds = build.lease_holder.as_deref() == Some(request.holder.as_str())
+        && i64::try_from(request.lease_fence) == Ok(build.lease_fence)
+        && build.lease_until > tx.now_ms()?;
+    if !holds {
+        return refuse(
+            Refusal::LifecycleConflict,
+            "the caller does not hold the operation's lease",
+        );
+    }
+    let v = &mut build.view;
+    v.status = OperationStatus::Completed;
+    v.phase = OperationPhase::Finalizing;
+    v.artifact_progress = Some(ArtifactProgress {
+        state: ArtifactProgressState::Ready,
+        manifest_digest: Some(request.digest.clone()),
+        ready_revision: None,
+        error: None,
+    });
+    save_change(tx, &mut build)
 }
 
 /// Checks that the node which reports an operation's failure may end it: it holds the sandbox, or

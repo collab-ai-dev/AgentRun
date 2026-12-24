@@ -18,6 +18,9 @@ use axum::serve::Listener;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SanType};
 use support::*;
 
+/// The metrics are the process's: a test that reads one runs beside no other.
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A CA of its own.
 struct Ca {
     pem: String,
@@ -63,6 +66,7 @@ fn flags(transport: ListenerMode, files: Option<&IdentityFiles>) -> ListenFlags 
         listen: "127.0.0.1:0".parse().unwrap(),
         transport,
         health_listen: None,
+        max_connections: 2,
         tls_cert: files.map(|f| f.certificate.clone()),
         tls_key: files.map(|f| f.key.clone()),
         tls_ca: files.map(|f| f.ca.clone()),
@@ -75,7 +79,8 @@ async fn serve(h: &Harness, flags: &ListenFlags) -> (SocketAddr, Option<HopIdent
     let listener = flags.bind(identity.clone()).await.unwrap();
     let address = listener.local_addr().unwrap().address;
     let app = h.app.clone();
-    tokio::spawn(async move { axum::serve(listener, app).await });
+    let served = flags.clone();
+    tokio::spawn(async move { served.serve(listener, app, std::future::pending()).await });
     (address, identity)
 }
 
@@ -104,6 +109,7 @@ async fn snapshot(
 
 #[tokio::test]
 async fn a_caller_shows_a_certificate_of_the_cell_and_then_its_role() {
+    let _alone = ALONE.lock().await;
     let (ca, other) = (Ca::new(), Ca::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let own = ca.issue(dirs[0].path());
@@ -127,6 +133,7 @@ async fn a_caller_shows_a_certificate_of_the_cell_and_then_its_role() {
 
 #[tokio::test]
 async fn a_permissive_port_serves_both_and_counts_the_callers_left_on_cleartext() {
+    let _alone = ALONE.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let files = Ca::new().issue(dir.path());
     let h = Harness::new();
@@ -147,6 +154,7 @@ async fn a_permissive_port_serves_both_and_counts_the_callers_left_on_cleartext(
 
 #[tokio::test]
 async fn a_rotated_certificate_reaches_new_connections_and_ends_no_call() {
+    let _alone = ALONE.lock().await;
     let (ca, dir) = (Ca::new(), tempfile::tempdir().unwrap());
     let files = ca.issue(dir.path());
     let h = Harness::new();
@@ -185,6 +193,7 @@ async fn cleartext(address: SocketAddr) -> std::io::Result<String> {
 
 #[tokio::test]
 async fn the_probe_port_answers_the_probes_and_nothing_of_the_store() {
+    let _alone = ALONE.lock().await;
     use tower::ServiceExt;
     let h = Harness::new();
     for (path, status) in [
@@ -236,4 +245,59 @@ fn the_store_is_not_started_in_cleartext_off_its_host() {
     let done = install.arg("--into").arg(&into).output().unwrap();
     assert!(done.status.success(), "{}", said(&done));
     assert!(into.join("scraper.token").is_file());
+}
+
+/// Sends one byte of a head after another, a quarter of a second apart; how long until the store
+/// closes.
+async fn drip(address: SocketAddr) -> Duration {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let began = tokio::time::Instant::now();
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (mut reads, mut writes) = stream.into_split();
+    let writing = tokio::spawn(async move {
+        for byte in "GET /healthz HTTP/1.1\r\nx-slow: "
+            .bytes()
+            .chain(std::iter::repeat(b'a'))
+        {
+            if writes.write_all(&[byte]).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+    let mut answer = Vec::new();
+    let _ = reads.read_to_end(&mut answer).await;
+    assert_eq!(answer, b"");
+    writing.abort();
+    began.elapsed()
+}
+
+#[tokio::test]
+async fn a_head_that_never_ends_holds_its_place_for_ten_seconds() {
+    let _alone = ALONE.lock().await;
+    let h = Harness::new();
+    let flags = flags(ListenerMode::LoopbackCleartext, None);
+    let (address, _) = serve(&h, &flags).await;
+    let slow = tokio::spawn(drip(address));
+    // A connection that says nothing at all is no better.
+    let silent = tokio::net::TcpStream::connect(address).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Both places are taken: the next caller waits for one of them, and is served then.
+    let waiting = tokio::spawn(async move { is_healthy(address).await });
+    let took = slow.await.unwrap();
+    let bounds = Duration::from_secs(9)..Duration::from_secs(14);
+    assert!(bounds.contains(&took), "{took:?}");
+    assert!(waiting.await.unwrap());
+    drop(silent);
+}
+
+/// Whether `/healthz` answers 200 over a connection of its own.
+async fn is_healthy(address: SocketAddr) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let ask = b"GET /healthz HTTP/1.1\r\nhost: store\r\nconnection: close\r\n\r\n";
+    stream.write_all(ask).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    answer.starts_with("HTTP/1.1 200")
 }

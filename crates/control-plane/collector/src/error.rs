@@ -225,6 +225,15 @@ pub enum CollectorError {
         location: Location,
     },
 
+    #[snafu(display(
+        "the origin listed {key} behind the key before it: a listing out of order says nothing of what is not there"
+    ))]
+    OutOfOrder {
+        key: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the store call {step} failed"))]
     Store {
         step: &'static str,
@@ -250,6 +259,9 @@ impl ErrorExt for CollectorError {
             CollectorError::Origin { source, .. } => source.status_code(),
             CollectorError::Store { source, .. } => source.status_code(),
             CollectorError::TenureLost { .. } => StatusCode::Internal(InternalCode::Conflict),
+            CollectorError::OutOfOrder { .. } => {
+                StatusCode::Internal(InternalCode::RemoteUnavailable)
+            }
             CollectorError::ReadConfig { .. }
             | CollectorError::ParseConfig { .. }
             | CollectorError::InvalidConfig { .. } => {

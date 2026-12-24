@@ -55,8 +55,12 @@ fn off_runtime<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 }
 
 /// The database of a harness, with the directory that holds it where it is a file.
-fn database(clock: Arc<ManualClock>, bounds: &CallBounds) -> (Database, Option<tempfile::TempDir>) {
-    if let Ok(url) = std::env::var(POSTGRES_URL_VARIABLE) {
+fn database(
+    clock: Arc<ManualClock>,
+    bounds: &CallBounds,
+    url: Option<String>,
+) -> (Database, Option<tempfile::TempDir>) {
+    if let Some(url) = url {
         let schema = format!("agentrun_t_{}", uuid::Uuid::new_v4().simple());
         let settings = PostgresSettings {
             url,
@@ -80,8 +84,13 @@ impl Harness {
     }
 
     pub fn with_bounds(bounds: CallBounds) -> Self {
+        Self::on(std::env::var(POSTGRES_URL_VARIABLE).ok(), bounds)
+    }
+
+    /// A store in a fresh schema of the PostgreSQL database at `url`, else on a SQLite file.
+    pub fn on(url: Option<String>, bounds: CallBounds) -> Self {
         let clock = Arc::new(ManualClock::new(START_MS));
-        let (db, dir) = database(clock.clone(), &bounds);
+        let (db, dir) = database(clock.clone(), &bounds, url);
         let store = Store::new(db, bounds);
         REGISTRY.register_collection(&agentrun_cp_store::metrics::METRICS);
         let tokens = Tokens::new(
@@ -113,6 +122,11 @@ impl Harness {
             })
             .unwrap();
         harness
+    }
+
+    /// The time of the clock the test sets.
+    pub fn clock_ms(&self) -> i64 {
+        agentrun_cp_store::backend::Clock::now_ms(&*self.clock)
     }
 
     /// Runs a write transaction on the calling thread (on PostgreSQL, on a thread of its own).
@@ -585,6 +599,26 @@ pub fn op(n: u128) -> agentrun_identity::Uuid {
     agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
         0x0000_0000_0000_8000_8000_0000_0000_0000 + n,
     ))
+}
+
+/// The toolkit of the build `n`, whose operation the coordinator `w1` holds at its first fence.
+pub async fn toolkit_build(h: &Harness, n: u128) -> String {
+    let path = "/internal/v1/operations";
+    let create = operation_of("toolkit_build", op(n), TENANT, &format!("kit-{n}"), "kit");
+    h.post(path, API, create).await.expect(201);
+    let lease = json!({"holder": "w1", "ttl_secs": 60});
+    h.post(&format!("{path}/{}/lease", op(n)), ADMIN, lease)
+        .await
+        .expect(200);
+    staged_id(op(n), TENANT, ArtifactPurpose::Toolkit)
+}
+
+/// What the coordinator `w1` settles the build `n` with: the image `digest`, stored as `copy`.
+pub fn toolkit_ready(n: u128, digest: &str, copy: &str) -> Value {
+    json!({
+        "operation_id": op(n).to_string(), "holder": "w1", "lease_fence": 1, "digest": digest,
+        "size_bytes": 4096, "origin_id": "o1", "origin": format!("objects/{digest}.{copy}")
+    })
 }
 
 /// A fork with everything one is carried out by.

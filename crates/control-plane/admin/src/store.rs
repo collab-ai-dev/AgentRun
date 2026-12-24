@@ -15,8 +15,8 @@ use agentrun_internal_api::models::{
     OperationLease, OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease,
     ReapLeaseClaim, SandboxAnchor, SandboxAnchorSnapshot, StoreDistributedTemplates,
     StoreTemplateRecord, StoreTemplateRegistration, StoreTemplateStartupRecord, StoreToolkit,
-    StoreWarmFailureRecord, StoreWarmProfile, TenantPolicySnapshot, ToolkitFailRequest,
-    ToolkitReadyRequest, ToolsReleases,
+    StoreWarmFailureRecord, StoreWarmProfile, TenantPolicySnapshot, ToolkitReadyRequest,
+    ToolsReleases,
 };
 use agentrun_internal_api::path::InternalPath;
 use http::Method;
@@ -241,18 +241,11 @@ pub trait StoreApi: Send + Sync + 'static {
     /// The pushed toolkits.
     fn pushed_toolkits(&self) -> impl Future<Output = CallResult<PushedToolkits>> + Send;
 
-    /// Settles a toolkit's build as ready.
+    /// Settles a toolkit's build as ready and completes its operation, in one write.
     fn toolkit_ready(
         &self,
         artifact_id: &str,
         request: &ToolkitReadyRequest,
-    ) -> impl Future<Output = CallResult<StoreToolkit>> + Send;
-
-    /// Settles a toolkit's build as failed.
-    fn toolkit_fail(
-        &self,
-        artifact_id: &str,
-        request: &ToolkitFailRequest,
     ) -> impl Future<Output = CallResult<StoreToolkit>> + Send;
 
     /// Every tools release.
@@ -653,18 +646,6 @@ impl StoreApi for HttpStore {
             .segment(artifact_id)
             .verb("ready");
         self.json("settle a toolkit ready", Method::POST, path, Some(request))
-            .await
-    }
-
-    async fn toolkit_fail(
-        &self,
-        artifact_id: &str,
-        request: &ToolkitFailRequest,
-    ) -> CallResult<StoreToolkit> {
-        let path = InternalPath::new("/internal/v1/toolkits")
-            .segment(artifact_id)
-            .verb("fail");
-        self.json("settle a toolkit failed", Method::POST, path, Some(request))
             .await
     }
 

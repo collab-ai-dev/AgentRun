@@ -423,6 +423,9 @@ pub struct EngineMetrics {
     /// Documents of network policies the node did not hold and read, by where from.
     pub network_policy_content_reads_total:
         Counter<PolicyReadSource, { PolicyReadSource::CARDINALITY }>,
+    /// Answers of a policy sync that were refused as a whole: they contradict themselves or what
+    /// the node holds. The node keeps its catalog and asks again.
+    pub network_policy_syncs_refused_total: Counter,
     /// 1 while the node cannot answer a condemnation, since a record of what it holds does not
     /// read: the collector waits for it, and the log names the record.
     pub condemnation_holders_unreadable: Gauge,

@@ -272,6 +272,15 @@ pub struct ListedObject {
     pub last_modified: Option<SystemTime>,
 }
 
+/// Where a page of a listing begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListFrom<'a> {
+    /// The page this token names.
+    Page(&'a str),
+    /// The first key after this one.
+    After(&'a str),
+}
+
 /// One page of a listing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ListPage {
@@ -441,7 +450,13 @@ impl Origin {
 
     /// One page of the keys under `prefix` (relative to the origin's prefix), after `token`.
     pub async fn list(&self, prefix: &str, token: Option<&str>) -> Result<ListPage> {
-        dispatch!(self, o => o.list(prefix, token).await)
+        self.list_from(prefix, token.map(ListFrom::Page)).await
+    }
+
+    /// Lists one page of the objects under `prefix`, from the page a token names or from the
+    /// first key after another: one that a reader keeps where no token of a listing outlives it.
+    pub async fn list_from(&self, prefix: &str, from: Option<ListFrom<'_>>) -> Result<ListPage> {
+        dispatch!(self, o => o.list(prefix, from).await)
     }
 }
 

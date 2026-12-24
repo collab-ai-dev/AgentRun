@@ -66,7 +66,7 @@ the round is the last resort a minute later. The end of a fork owes the cancel o
 | `fork` | Coordinator | [The fork coordinator](#fork-coordinator) |
 | `template_prepare` | Coordinator | Asks the node to build a startup checkpoint, then seals, publishes, readies and records it. A coordinator-driven publication runs so: the API server staged the artifact with the operation; the worker asks the node `PUT /internal/v1/artifacts/{id}/publication {operation_id, fence}` and reads its status until the node answers its manifest, chains, object digests and durable location; it then seals and readies the artifact on the store itself (indexing object lists over 4,096 first) |
 | `template_publish` | Coordinator | Records a published version and, if asked, its source's memory |
-| `toolkit_build` | Coordinator | Reads the build's result from the node its plan names and settles the toolkit `ready` or `failed`. A node that keeps no result of a build whose source the plan keeps sealed under a key the worker holds is sent the build again, until the build's deadline; otherwise a node that keeps no result 30 s past the start fails it |
+| `toolkit_build` | Coordinator | Reads the build's result from the node its plan names and settles the toolkit and its operation in **one** store write: `ready` completes the operation under its lease, and an operation that fails fails its toolkit. A node that keeps no result of a build whose source the plan keeps sealed under a key the worker holds is sent the build again, until the build's deadline; otherwise a node that keeps no result 30 s past the start fails it |
 | `pause` | Node | None |
 | `migrate` | Node | None; the store refuses to fail one whose handoff has committed; the handoff round steps it |
 

@@ -214,7 +214,6 @@ pub struct StoreState {
     pub registrations: Vec<StoreTemplateRegistration>,
     pub toolkits: Vec<PushedToolkit>,
     pub toolkit_ready: Vec<(String, ToolkitReadyRequest)>,
-    pub toolkit_fail: Vec<(String, ToolkitFailRequest)>,
     pub releases: Vec<ToolsRelease>,
     pub policy: TenantPolicySnapshot,
     pub warm_failures: Vec<(String, String, StoreWarmFailureRecord)>,
@@ -773,21 +772,12 @@ impl StoreApi for FakeStore {
         artifact_id: &str,
         request: &ToolkitReadyRequest,
     ) -> CallResult<StoreToolkit> {
-        self.state
-            .lock()
+        let mut state = self.state.lock();
+        if let Some(view) = state.operations.get_mut(&request.operation_id) {
+            view.status = OperationStatus::Completed;
+        }
+        state
             .toolkit_ready
-            .push((artifact_id.to_owned(), request.clone()));
-        Ok(StoreToolkit::default())
-    }
-
-    async fn toolkit_fail(
-        &self,
-        artifact_id: &str,
-        request: &ToolkitFailRequest,
-    ) -> CallResult<StoreToolkit> {
-        self.state
-            .lock()
-            .toolkit_fail
             .push((artifact_id.to_owned(), request.clone()));
         Ok(StoreToolkit::default())
     }

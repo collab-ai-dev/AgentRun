@@ -305,3 +305,29 @@ async fn a_runtime_of_another_shape_is_refused() {
         .await
         .refused(400, "invalid_request");
 }
+
+#[tokio::test]
+async fn a_registration_sent_again_answers_the_version_as_it_was_pinned() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let same = version(&t, 1, linux("x86_64"));
+    let sent = async |n: u128| {
+        let mut body = same.clone();
+        body["artifact_id"] = json!(template_artifact(&t, n));
+        let answer = h.post(TEMPLATES, API, body).await;
+        assert!(answer.status.is_success(), "{:#}", answer.body);
+        let of = |field: &str| answer.body[field].clone();
+        (of("version"), of("created"), of("tools")["release"].clone())
+    };
+    let kernels = [kernel("x86_64", None)];
+    active(&h, "r1", &[image("linux", "x86_64", "plain")], &kernels).await;
+    let first = (json!(1), json!(true), json!("r1"));
+    assert_eq!(sent(1).await, first);
+    let mut other = image("linux", "x86_64", "plain");
+    other["digest"] = json!(digest("another drive"));
+    active(&h, "r2", &[other], &kernels).await;
+    assert_eq!(sent(1).await, (json!(1), json!(false), json!("r1")));
+    // The same content under a name of its own boots what is in use now.
+    assert_eq!(sent(2).await, (json!(2), json!(true), json!("r2")));
+    assert_eq!(sent(3).await, (json!(2), json!(false), json!("r2")));
+}

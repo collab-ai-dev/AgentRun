@@ -541,11 +541,12 @@ async fn failed_builds_do_not_pile_up() {
     let h = Harness::new();
     let long = "x".repeat(4_000);
     for n in 1..=20u128 {
-        let create = operation_of("toolkit_build", op(n), TENANT, &format!("k{n}"), "a");
-        h.post(OPERATIONS, API, create).await.expect(201);
-        let id = staged_id(op(n), TENANT, ArtifactPurpose::Toolkit);
-        let failure = json!({"operation_id": op(n).to_string(), "error": long});
-        h.post(&format!("/internal/v1/toolkits/{id}:fail"), ADMIN, failure)
+        toolkit_build(&h, n).await;
+        let failure = json!({"error": {
+            "code": "artifact_unavailable", "message": long, "retryable": false,
+            "request_id": op(n).to_string()
+        }});
+        h.post(&format!("{OPERATIONS}/{}/failure", op(n)), ADMIN, failure)
             .await
             .expect(200);
         h.clock.advance(1_000);

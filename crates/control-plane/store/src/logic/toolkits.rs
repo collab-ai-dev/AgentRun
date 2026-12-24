@@ -5,11 +5,11 @@ use agentrun_error::bounded;
 use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     ObjectCopyRef, PushedToolkit, PushedToolkits, StoreToolkit, StoreToolkitCatalog,
-    StoreToolkitState, ToolkitFailRequest, ToolkitHosts, ToolkitPushRequest, ToolkitReadyRequest,
-    ToolsImage, ToolsRelease, ToolsReleaseStage, ToolsReleaseState, ToolsReleases,
+    StoreToolkitState, ToolkitHosts, ToolkitPushRequest, ToolkitReadyRequest, ToolsImage,
+    ToolsRelease, ToolsReleaseStage, ToolsReleaseState, ToolsReleases,
 };
 
-use super::{Pushed, artifacts, copies, from_json, to_json};
+use super::{Pushed, artifacts, copies, from_json, operations, to_json};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, refuse, tell};
 use crate::schema::Table;
@@ -170,8 +170,11 @@ fn load(tx: &mut dyn Tx, id: &str) -> Result<artifacts::Artifact> {
     }
 }
 
-/// Settles a toolkit's build with its image.
+/// Settles a toolkit's build with its image and completes its operation: neither is ever there
+/// without the other. A repeat of the same answers as the first did.
 pub fn ready(tx: &mut dyn Tx, id: &str, request: &ToolkitReadyRequest) -> Result<StoreToolkit> {
+    // The operation before its artifact, as every end of an operation locks them.
+    let build = operations::lock(tx, &request.operation_id)?;
     let mut a = load(tx, id)?;
     if a.record.operation_id != Some(request.operation_id) {
         return refuse(
@@ -226,6 +229,7 @@ pub fn ready(tx: &mut dyn Tx, id: &str, request: &ToolkitReadyRequest) -> Result
         id,
     )?;
     artifacts::index_reach(tx, id, [request.digest.clone()])?;
+    operations::complete_build(tx, build, request)?;
     toolkit_of(&a)
 }
 
@@ -236,32 +240,8 @@ pub const FAILED_KEPT: usize = 5;
 /// What is kept of a failed build's error.
 pub const ERROR_MAX_BYTES: usize = 1_024;
 
-/// Settles a toolkit's build as failed; the toolkit leaves its tenant's count, and so does the
-/// oldest failed one the list no longer keeps.
-pub fn fail(tx: &mut dyn Tx, id: &str, request: &ToolkitFailRequest) -> Result<StoreToolkit> {
-    let mut a = load(tx, id)?;
-    if a.record.operation_id != Some(request.operation_id) {
-        return refuse(
-            Refusal::LifecycleConflict,
-            "the build names another operation",
-        );
-    }
-    match a.toolkit_state {
-        Some(StoreToolkitState::Failed) => return toolkit_of(&a),
-        Some(StoreToolkitState::Building) => {}
-        _ => {
-            return tell(
-                Refusal::LifecycleConflict,
-                "the toolkit's build has settled",
-            );
-        }
-    }
-    settle_failed(tx, &mut a, &request.error)?;
-    toolkit_of(&a)
-}
-
-/// Marks a toolkit whose build failed, and deletes its tenant's oldest failed one past
-/// [`FAILED_KEPT`].
+/// Marks a toolkit whose build failed: it leaves its tenant's count, and so does the oldest failed
+/// one past [`FAILED_KEPT`]. The end of its operation asks for it, in one transaction.
 pub fn settle_failed(tx: &mut dyn Tx, a: &mut artifacts::Artifact, error: &str) -> Result<()> {
     if let Some(body) = a.record.toolkit.as_mut() {
         body.error = Some(bounded(error, ERROR_MAX_BYTES).to_owned());

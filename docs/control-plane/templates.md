@@ -336,7 +336,8 @@ The API server checks each rule before it asks the store, and a refusal names th
 
 A tenant over a lowered budget may still lower a count. The policy snapshot delivers profiles and warm views to every replica, so a create
 finds them with no store read. `GET /v1/warm-profiles` answers each profile with `ready`, `creating`, `frozen_ready`, `frozen_creating` (as the
-replica last heard the nodes) and `last_failure`.
+replica last heard the nodes) and `last_failure`, with the time it was first told: the same reason and message again
+change nothing, so a profile that fails in every round moves the policies' revision once.
 
 ### Building and retiring stock
 

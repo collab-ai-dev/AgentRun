@@ -2178,9 +2178,18 @@ async fn a_toolkit_build_keeps_no_key_and_its_toolkit_mounts_and_exports() {
     store_admin(
         &cell.store,
         Method::POST,
+        &format!("/internal/v1/operations/{operation}/lease"),
+        json!({"holder": "w1", "ttl_secs": 60}),
+    )
+    .await;
+    store_admin(
+        &cell.store,
+        Method::POST,
         &format!("/internal/v1/toolkits/{toolkit}:ready"),
         json!({
             "operation_id": operation,
+            "holder": "w1",
+            "lease_fence": 1,
             "digest": format!("sha256:{}", "b".repeat(64)),
             "size_bytes": 4096,
             "origin_id": "o1",

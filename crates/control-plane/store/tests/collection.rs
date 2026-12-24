@@ -809,22 +809,10 @@ async fn a_toolkit_and_a_tools_release_bind_the_copies_they_name() {
     let c = record(&h, "enforce", 1, &taken).await;
     decide(&h, &c, &[], &[]).await.expect(200);
     purge(&h, &c, true).await.expect(200);
-    let id = template_artifact(TENANT, 1);
-    let staged = json!({
-        "artifact_id": id, "tenant_id": TENANT, "created_by": "api", "kind": "toolkit",
-        "parent_id": null, "operation_id": op(1).to_string(),
-        "toolkit": {"owner": {"uid": 0, "gid": 0}, "pushed": false}
-    });
-    h.post("/internal/v1/artifacts", ADMIN, staged)
-        .await
-        .expect(201);
+    let id = toolkit_build(&h, 1).await;
     let settle = async |copy: &str| {
-        let body = json!({
-            "operation_id": op(1).to_string(), "digest": kit, "size_bytes": 1,
-            "origin_id": "o1", "origin": format!("objects/{kit}.{copy}")
-        });
-        h.post(&format!("/internal/v1/toolkits/{id}:ready"), ADMIN, body)
-            .await
+        let path = format!("/internal/v1/toolkits/{id}:ready");
+        h.post(&path, ADMIN, toolkit_ready(1, &kit, copy)).await
     };
     settle(&copy(&kit)).await.refused(409, "lifecycle_conflict");
     assert_eq!(settle(&next_copy(&kit)).await.expect(200)["state"], "ready");

@@ -33,8 +33,8 @@ use agentrun_internal_api::models::{
     OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease, ReapLeaseClaim,
     SandboxAnchor, SandboxAnchorSnapshot, StoreDistributedTemplates, StoreTemplateRecord,
     StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord, StoreWarmProfile,
-    StoreWarmProfileSet, TenantPolicy, TenantPolicySnapshot, TenantRecord, ToolkitFailRequest,
-    ToolkitReadyRequest, ToolsReleases,
+    StoreWarmProfileSet, TenantPolicy, TenantPolicySnapshot, TenantRecord, ToolkitReadyRequest,
+    ToolsReleases,
 };
 use agentrun_scheduling::NodeKey;
 use parking_lot::Mutex;
@@ -571,16 +571,6 @@ impl StoreApi for SimStore {
     ) -> CallResult<StoreToolkit> {
         self.call("settle a toolkit ready", Access::Write, &|tx| {
             toolkits::ready(tx, artifact_id, request)
-        })
-    }
-
-    async fn toolkit_fail(
-        &self,
-        artifact_id: &str,
-        request: &ToolkitFailRequest,
-    ) -> CallResult<StoreToolkit> {
-        self.call("settle a toolkit failed", Access::Write, &|tx| {
-            toolkits::fail(tx, artifact_id, request)
         })
     }
 

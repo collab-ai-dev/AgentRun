@@ -2592,7 +2592,7 @@ paths:
   /internal/v1/toolkits/{artifact_id}:ready:
     post:
       operationId: postInternalToolkitsArtifactIdReady
-      summary: Settle a toolkit's build with its image
+      summary: Settle a toolkit's build with its image and complete its operation, in one write
       security:
         - {internalBearer: []}
       parameters:
@@ -2605,29 +2605,6 @@ paths:
         content:
           application/json:
             schema: {$ref: "#/components/schemas/ToolkitReadyRequest"}
-      responses:
-        "200":
-          description: Success.
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/StoreToolkit"}
-        default: {$ref: "#/components/responses/Error"}
-  /internal/v1/toolkits/{artifact_id}:fail:
-    post:
-      operationId: postInternalToolkitsArtifactIdFail
-      summary: Settle a toolkit's build as failed; the toolkit leaves its tenant's count
-      security:
-        - {internalBearer: []}
-      parameters:
-        - name: artifact_id
-          in: path
-          required: true
-          schema: {$ref: "#/components/schemas/ArtifactId"}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: "#/components/schemas/ToolkitFailRequest"}
       responses:
         "200":
           description: Success.
@@ -8407,13 +8384,6 @@ components:
         sealed_source:
           description: The whole source, sealed; absent where the API server holds no toolkit seal key. The store erases it when the operation ends.
           $ref: "#/components/schemas/SealedToolkitSource"
-    ToolkitFailRequest:
-      type: object
-      additionalProperties: false
-      required: [operation_id, error]
-      properties:
-        operation_id: {$ref: "#/components/schemas/OperationId"}
-        error: {type: string, maxLength: 4096}
     ToolkitHost: {type: string, minLength: 1, maxLength: 253, pattern: "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"}
     ToolkitHosts:
       type: object
@@ -8435,9 +8405,11 @@ components:
     ToolkitReadyRequest:
       type: object
       additionalProperties: false
-      required: [operation_id, digest, size_bytes, origin_id, origin]
+      required: [operation_id, holder, lease_fence, digest, size_bytes, origin_id, origin]
       properties:
         operation_id: {$ref: "#/components/schemas/OperationId"}
+        holder: {type: string, description: Who holds the operation's lease}
+        lease_fence: {type: integer, format: int64, minimum: 1}
         digest: {$ref: "#/components/schemas/NodeImageDigest"}
         size_bytes: {type: integer, format: int64, minimum: 1}
         origin_id: {$ref: "#/components/schemas/OriginId"}

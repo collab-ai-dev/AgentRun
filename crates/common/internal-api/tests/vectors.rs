@@ -215,7 +215,6 @@ models! {
     TenantPolicySnapshot
     TenantRecord
     TenantRegistration
-    ToolkitFailRequest
     ToolkitHosts
     ToolkitPushRequest
     ToolkitReadyRequest

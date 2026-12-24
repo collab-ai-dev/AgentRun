@@ -27,7 +27,7 @@
 //! contents to read and [`PolicyCatalog::insert_document`] takes each.
 
 use std::any::Any;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,6 +57,9 @@ pub const MAX_WAITERS: usize = 128;
 
 /// The changes one sync call asks for.
 pub const SYNC_LIMIT: u64 = 128;
+
+/// The most retired and revoked versions a tenant's scope keeps that its catalog no longer names.
+pub const MAX_TERMINAL: usize = 4_096;
 
 /// The hints one maintenance pass takes.
 pub const HINTS_PER_PASS: usize = 4;
@@ -254,7 +257,7 @@ impl Drop for Waiting<'_> {
 pub struct Applied {
     /// More changes wait: the caller calls again at once.
     pub has_more: bool,
-    /// The answer started a new baseline: what the node held of the scope was dropped.
+    /// The answer started a new baseline.
     pub reset: bool,
 }
 
@@ -266,6 +269,10 @@ struct Scope {
     /// Each version by `policy_id@version`.
     #[serde(default)]
     versions: BTreeMap<String, PolicyVersionView>,
+    /// While a baseline is read: the versions held from before it that it has not named yet.
+    /// They bind as they did until it ends.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unnamed: BTreeSet<String>,
     #[serde(default)]
     mandatory_epoch: u64,
     #[serde(default)]
@@ -279,20 +286,155 @@ fn version_key(policy_id: &str, version: &str) -> String {
 }
 
 impl Scope {
-    /// Takes a version at its revision: an older revision of a version held changes nothing.
+    /// Starts a baseline: the versions held stay until it ends. The catalog that begins again may
+    /// be one of an older backup, which knows nothing of a revocation this node saw.
+    fn restart(&mut self) {
+        self.unnamed = self.versions.keys().cloned().collect();
+    }
+
+    /// Checks a version against the one held: its content never changes within a catalog's
+    /// history. One held from another history may have been made again with other content.
+    fn check(&self, view: &PolicyVersionView, reset: bool) -> Result<()> {
+        let key = version_key(&view.policy_id, &view.version);
+        match self.versions.get(&key) {
+            Some(held) if reset || self.unnamed.contains(&key) => {
+                if held.content_digest != view.content_digest {
+                    tracing::warn!(version = %key, "a policy version of an earlier catalog has other content now");
+                }
+                Ok(())
+            }
+            Some(held) if held.content_digest != view.content_digest => Err(PolicyError::invalid(
+                format!("the version {key} has another content than before"),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Takes a version. Its state only rises, active, retired, revoked, whatever its revision
+    /// says, unless it is another content under the name.
     fn upsert(&mut self, view: PolicyVersionView) {
         let key = version_key(&view.policy_id, &view.version);
-        match self.versions.get_mut(&key) {
-            Some(held) => {
-                if view.revision >= held.revision {
-                    *held = view;
+        let earlier = self.unnamed.remove(&key);
+        let Some(held) = self.versions.get_mut(&key) else {
+            self.versions.insert(key, view);
+            return;
+        };
+        if held.content_digest != view.content_digest {
+            *held = view;
+            return;
+        }
+        if state_of(view.state) > state_of(held.state) {
+            held.state = view.state;
+        }
+        if earlier || view.revision > held.revision {
+            held.revision = view.revision;
+        }
+    }
+
+    /// Ends a baseline: an active version it did not name is gone. A retired or a revoked one is
+    /// kept as the evidence of it, the [`MAX_TERMINAL`] latest of them. How many went that way.
+    fn settle(&mut self) -> usize {
+        let mut kept: Vec<(u64, String)> = Vec::new();
+        for key in std::mem::take(&mut self.unnamed) {
+            match self.versions.get(&key) {
+                Some(view) if view.is_selectable() => {
+                    self.versions.remove(&key);
                 }
+                Some(view) => kept.push((view.revision, key)),
+                None => {}
             }
+        }
+        kept.sort_unstable();
+        let spare = kept.len().saturating_sub(MAX_TERMINAL);
+        for (_, key) in kept.drain(..spare) {
+            self.versions.remove(&key);
+        }
+        spare
+    }
+}
+
+/// The versions a sync answer names, each once and at its highest state, after a check of the
+/// whole answer against the call it answers.
+fn versions_of(
+    tenant: &TenantId,
+    request: &internal::NetworkPolicySyncRequest,
+    answer: &internal::NetworkPolicySyncResponse,
+) -> Result<Vec<PolicyVersionView>> {
+    let cursor = &answer.cursor;
+    if cursor.tenant_id != tenant.as_str() || request.tenant_id != tenant.as_str() {
+        return Err(PolicyError::invalid(format!(
+            "the cursor names tenant {}, not {tenant}",
+            cursor.tenant_id
+        )));
+    }
+    if answer.changes.len() > usize::try_from(request.limit).unwrap_or(usize::MAX) {
+        return Err(PolicyError::invalid("more changes than were asked for"));
+    }
+    let baseline = cursor.mode == internal::NetworkPolicySyncMode::Baseline;
+    if (answer.has_more && cursor.after >= cursor.watermark) || (baseline && !answer.has_more) {
+        return Err(PolicyError::invalid(
+            "the page's position does not agree with what is left",
+        ));
+    }
+    if !answer.reset {
+        let Some(from) = &request.cursor else {
+            return Err(PolicyError::invalid("a first page that starts nothing"));
+        };
+        if from.epoch != cursor.epoch || cursor.after < from.after {
+            return Err(PolicyError::invalid(
+                "the page goes back behind the call it answers",
+            ));
+        }
+    }
+    let mut asked = BTreeSet::new();
+    for record in &answer.required {
+        let named = &record.metadata.reference;
+        if !request.required.contains(named)
+            || !asked.insert(version_key(&named.policy_id, &named.version))
+        {
+            return Err(PolicyError::invalid(format!(
+                "the required version {}@{} was not asked for, or stands twice",
+                named.policy_id, named.version
+            )));
+        }
+    }
+    let mut views: BTreeMap<String, PolicyVersionView> = BTreeMap::new();
+    let required = answer.required.iter().map(|record| &record.metadata);
+    for metadata in answer.changes.iter().chain(required) {
+        if metadata.tenant_id != tenant.as_str() || metadata.catalog_epoch != cursor.epoch {
+            return Err(PolicyError::invalid(format!(
+                "a version of tenant {} or of another catalog in the answer of {tenant}",
+                metadata.tenant_id
+            )));
+        }
+        digest_of(&metadata.content_digest)?;
+        let view = view_of(metadata);
+        let key = version_key(&view.policy_id, &view.version);
+        match views.get_mut(&key) {
             None => {
-                self.versions.insert(key, view);
+                views.insert(key, view);
+            }
+            Some(other) if *other == view => {}
+            Some(other)
+                if other.content_digest != view.content_digest
+                    || other.revision == view.revision =>
+            {
+                return Err(PolicyError::invalid(format!(
+                    "the answer contradicts itself about the version {key}"
+                )));
+            }
+            Some(other) => {
+                let highest = if state_of(view.state) > state_of(other.state) {
+                    view.state
+                } else {
+                    other.state
+                };
+                other.revision = other.revision.max(view.revision);
+                other.state = highest;
             }
         }
     }
+    Ok(views.into_values().collect())
 }
 
 #[derive(Debug, Default)]
@@ -799,35 +941,22 @@ impl PolicyCatalog {
         }
     }
 
-    /// Applies a sync answer for `tenant`: a reset drops the versions held, each change and each
-    /// required version is taken at its revision, the cursor moves, the mandatory epoch never
-    /// moves backwards, and each required version's document becomes content once it matches
-    /// its digest (a document that does not is refused and its version kept without content).
+    /// Applies the answer of `request`, a call of [`PolicyCatalog::sync_request`] for `tenant`. It
+    /// is checked as a whole before anything is written, and one that is refused leaves the scope
+    /// as it was. The state of a version only rises, and no baseline undoes one; an active version
+    /// that a baseline does not name goes when the baseline ends. The mandatory epoch never moves
+    /// backwards. The cursor moves only from where `request` stood: an answer that comes late
+    /// adds states, and nothing else. Each required version's document becomes content once it
+    /// matches its digest (a document that does not is refused and its version kept without
+    /// content).
     pub fn apply_sync(
         &self,
         tenant: &TenantId,
+        request: &internal::NetworkPolicySyncRequest,
         answer: &internal::NodeNetworkPolicySyncResponse,
     ) -> Result<Applied> {
         let catalog = &answer.catalog;
-        if catalog.cursor.tenant_id != tenant.as_str() {
-            return Err(PolicyError::invalid(format!(
-                "the cursor names tenant {}, not {tenant}",
-                catalog.cursor.tenant_id
-            )));
-        }
-        for metadata in catalog
-            .changes
-            .iter()
-            .chain(catalog.required.iter().map(|record| &record.metadata))
-        {
-            if metadata.tenant_id != tenant.as_str() {
-                return Err(PolicyError::invalid(format!(
-                    "a version of tenant {} in the answer of {tenant}",
-                    metadata.tenant_id
-                )));
-            }
-            digest_of(&metadata.content_digest)?;
-        }
+        let views = versions_of(tenant, request, catalog)?;
         let mut documents = Vec::new();
         for record in &catalog.required {
             match canonical_of(&record.document, &record.metadata.content_digest) {
@@ -837,20 +966,40 @@ impl PolicyCatalog {
         }
         {
             let mut state = self.inner.state.lock();
+            let known = state.scopes.get(tenant);
+            let held = known.and_then(|scope| scope.cursor.as_ref());
+            let current = held == request.cursor.as_ref();
+            if !current && held.is_none_or(|held| held.epoch != catalog.cursor.epoch) {
+                return Err(PolicyError::invalid(
+                    "a late page of a catalog that began again",
+                ));
+            }
+            if let Some(known) = known {
+                for view in &views {
+                    known.check(view, current && catalog.reset)?;
+                }
+            }
             let scope = state.scopes.entry(*tenant).or_default();
-            if catalog.reset {
-                scope.versions.clear();
+            if current && catalog.reset {
+                scope.restart();
             }
-            for metadata in &catalog.changes {
-                scope.upsert(view_of(metadata));
+            for view in views {
+                scope.upsert(view);
             }
-            for record in &catalog.required {
-                scope.upsert(view_of(&record.metadata));
-            }
-            scope.cursor = Some(catalog.cursor.clone());
             scope.mandatory_epoch = scope.mandatory_epoch.max(answer.mandatory_epoch);
-            scope.revoked = answer.revoked;
-            scope.ceiling.clone_from(&answer.ceiling);
+            if current {
+                scope.cursor = Some(catalog.cursor.clone());
+                scope.revoked = answer.revoked;
+                scope.ceiling.clone_from(&answer.ceiling);
+                if catalog.cursor.mode == internal::NetworkPolicySyncMode::Changes {
+                    let dropped = scope.settle();
+                    if dropped > 0 {
+                        tracing::warn!(%tenant, dropped, "ended policy versions of an earlier catalog are forgotten");
+                    }
+                }
+            } else {
+                scope.revoked |= answer.revoked;
+            }
             if !state.dirty.contains(tenant) {
                 state.dirty.push_back(*tenant);
             }

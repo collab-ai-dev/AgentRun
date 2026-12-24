@@ -20,8 +20,9 @@ use crate::credentials::{Credentials, CredentialsProvider};
 use crate::error::{OriginError, RequestSnafu, Result, StatusSnafu, config, config_error, refused};
 use crate::metrics::{METRICS, RequestOutcome};
 use crate::origin::{
-    Addressing, CompleteOutcome, ConditionalCreate, DeleteOutcome, ListPage, ListedObject,
-    ObjectMeta, PartInfo, PutOutcome, RangeStream, ReadBounds, S3Config, UploadSettings,
+    Addressing, CompleteOutcome, ConditionalCreate, DeleteOutcome, ListFrom, ListPage,
+    ListedObject, ObjectMeta, PartInfo, PutOutcome, RangeStream, ReadBounds, S3Config,
+    UploadSettings,
 };
 use crate::sigv4::{self, AmzDate, EMPTY_PAYLOAD_SHA256, Scope, SigningInput, UNSIGNED_PAYLOAD};
 use crate::xml;
@@ -678,19 +679,23 @@ impl S3Origin {
     }
 
     /// One page of the keys under `prefix`, after `token`.
-    pub async fn list(&self, prefix: &str, token: Option<&str>) -> Result<ListPage> {
+    pub async fn list(&self, prefix: &str, from: Option<ListFrom<'_>>) -> Result<ListPage> {
         let full = format!("{}{prefix}", self.inner.prefix);
         let mut query = format!(
             "list-type=2&max-keys={LIST_PAGE}&prefix={}",
             sigv4::uri_encode(&full, true)
         );
-        if let Some(token) = token {
-            let _ = write!(
-                query,
-                "&continuation-token={}",
-                sigv4::uri_encode(token, true)
-            );
-        }
+        let _ = match from {
+            None => Ok(()),
+            Some(ListFrom::Page(token)) => {
+                let token = sigv4::uri_encode(token, true);
+                write!(query, "&continuation-token={token}")
+            }
+            Some(ListFrom::After(key)) => {
+                let key = sigv4::uri_encode(&format!("{}{key}", self.inner.prefix), true);
+                write!(query, "&start-after={key}")
+            }
+        };
         let uri = self.bucket_uri(&query)?;
         let answer = self
             .execute("a listing", || {

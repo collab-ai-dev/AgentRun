@@ -153,7 +153,6 @@ pub const ROUTES: &[Route] = routes! {
     GET "/internal/v1/toolkits/pushed" => get_pushed_toolkits [AdminWorker];
     DELETE "/internal/v1/toolkits/{artifact_id}" => delete_toolkit [ApiServer];
     POST "/internal/v1/toolkits/{artifact_id}" : "ready" => ready_toolkit [AdminWorker] Document;
-    POST "/internal/v1/toolkits/{artifact_id}" : "fail" => fail_toolkit [AdminWorker] Record;
     PUT "/internal/v1/toolkits/{artifact_id}/distribution" => put_toolkit_distribution [ApiServer] Record;
     GET "/internal/v1/tools-releases" => get_tools_releases [ApiServer AdminWorker];
     PUT "/internal/v1/tools-releases/{name}" => put_tools_release [AdminWorker] Document;

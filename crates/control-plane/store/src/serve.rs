@@ -3,7 +3,9 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
+use agentrun_http_server::{ServeBounds, Stop};
 use agentrun_tls::{
     HopIdentity, HopListener, HopStream, IdentityFiles, ListenerMode, ListenerSettings,
     PeerCertificates,
@@ -12,8 +14,18 @@ use axum::serve::{Listener, ListenerExt};
 use snafu::ResultExt;
 
 use crate::Store;
+use crate::connections;
 use crate::error::{ConfigSnafu, Result, TransportSnafu};
 use crate::metrics::{Hop, METRICS};
+
+/// What the connections of the probes' port may take: a probe opens one each time.
+const PROBES: ServeBounds = ServeBounds {
+    connections: 64,
+    head: connections::FIRST_HEAD,
+    head_bytes: 16 * 1024,
+    idle: Duration::from_secs(30),
+    stuck: Duration::from_secs(30),
+};
 
 /// The listener's flags, shared by the server and its check.
 #[derive(Clone, Debug, clap::Args)]
@@ -29,6 +41,9 @@ pub struct ListenFlags {
     /// for a probe that shows no certificate.
     #[arg(long)]
     pub health_listen: Option<SocketAddr>,
+    /// The connections the store API holds at once: the next one waits to be accepted.
+    #[arg(long, default_value_t = 4_096, value_parser = clap::value_parser!(u32).range(1..=65_536))]
+    pub max_connections: u32,
     /// This process's certificate chain (PEM).
     #[arg(long, requires_all = ["tls_key", "tls_ca"])]
     pub tls_cert: Option<PathBuf>,
@@ -98,6 +113,16 @@ impl ListenFlags {
         }))
     }
 
+    /// Serves the store API on what `listener` accepts, until `stop`.
+    pub async fn serve<L: Listener>(
+        &self,
+        listener: L,
+        router: axum::Router,
+        stop: impl Future<Output = ()>,
+    ) {
+        connections::serve(listener, router, self.max_connections as usize, stop).await;
+    }
+
     /// Serves the probes' port, where there is one, until the process ends.
     pub async fn serve_health(&self, store: &Store) -> Result<()> {
         let Some(listen) = self.health_listen else {
@@ -113,10 +138,9 @@ impl ListenFlags {
             })?;
         tracing::info!(%listen, transport = "cleartext", "serving the health probes");
         let probes = crate::http::probes(store);
+        let stop = Stop::default();
         tokio::spawn(async move {
-            if let Err(error) = axum::serve(listener, probes).await {
-                tracing::error!(%error, "the health listener ended");
-            }
+            agentrun_http_server::serve(listener, probes, PROBES, stop, |_, _| {}).await;
         });
         Ok(())
     }

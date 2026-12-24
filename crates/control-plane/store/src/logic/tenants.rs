@@ -5,8 +5,8 @@ use agentrun_identity::TenantId;
 use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     StoreWarmFailureRecord, StoreWarmProfile, StoreWarmProfileSet, TenantPolicy,
-    TenantPolicySnapshot, TenantRecord, TenantRegistration, WarmSource, WarmTemplateKind,
-    WarmTemplateView,
+    TenantPolicySnapshot, TenantRecord, TenantRegistration, WarmFailure, WarmSource,
+    WarmTemplateKind, WarmTemplateView,
 };
 use ahash::AHashSet;
 
@@ -328,7 +328,9 @@ pub fn delete_profile(
     Ok(profile)
 }
 
-/// Records why the controller could not add to a profile's stock, or clears it.
+/// Records why the controller could not add to a profile's stock, or clears it. The same failure
+/// again is no news and changes nothing, its time included: every reader of the policies reads the
+/// cell's again at each change.
 pub fn put_failure(
     tx: &mut dyn Tx,
     tenant_id: &str,
@@ -351,7 +353,8 @@ pub fn put_failure(
         }
         f.message.truncate(cut);
     }
-    if profile.last_failure == failure {
+    let told = |f: &Option<WarmFailure>| f.as_ref().map(|f| (f.reason, f.message.clone()));
+    if told(&profile.last_failure) == told(&failure) {
         return Ok(profile);
     }
     profile.last_failure = failure;

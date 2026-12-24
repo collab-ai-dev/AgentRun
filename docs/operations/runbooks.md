@@ -32,7 +32,20 @@ holds every image and level (or reports what it could not). Then start the units
 3. Check that no node counts a touch of a condemned copy (`agentrun_condemned_object_touches_total` stays 0) and that every
 admitted node answered every round.
 
-4. Set `enforce` ([artifacts/collection.md](../artifacts/collection.md#modes-and-rollout)). A collector refuses the mode at start for now, and says why.
+4. Set `enforce` ([artifacts/collection.md](../artifacts/collection.md#modes-and-rollout)). A collector refuses the mode at start until step 3 has been seen to hold in a cell under load, and says so.
+
+## Nothing is collected
+
+`agentrun_collector_condemnation_age_seconds` above 86400: a condemnation waits, and until it ends nothing is deleted from its origin.
+
+1. `agentrun_collector_unanswered_nodes` above 0: the collector's log names, each round, the admitted nodes that did not answer.
+
+2. A node that runs and does not answer: its `agentrun_condemnation_holders_unreadable` is 1 while a record of it does not read, and its log names the record.
+
+3. A node whose host is gone or powered off, and only that: [retire its incarnation](#replace-a-lost-host). The next round decides without it. Nothing retires a silent
+node by itself: one that comes back may still read what was condemned.
+
+4. No node is silent: the last outcome in `agentrun_collector_rounds_total{outcome}` says why the round did not end.
 
 ## Replace a lost host
 
@@ -66,6 +79,10 @@ PostgreSQL's own replication and point-in-time recovery are the store's durabili
 evacuate or end its sandboxes, and reopen admission only once every node's roster agrees with the anchors.
 
 Keep the collector in `dry_run` after a restore until the newest object the store knows is older than `min_object_age_secs`: an object uploaded after the copy has no record.
+
+A revocation of a network policy version that was made after the copy is known to the nodes only: each node keeps the highest state it ever saw of a version, and a sandbox
+starts under none that a node knows as revoked. Revoke the version again. A tenant policy that was written after the copy is lost with it: post it again,
+with an `auth_epoch` above the one it had.
 
 ## The store's feeds stand still
 

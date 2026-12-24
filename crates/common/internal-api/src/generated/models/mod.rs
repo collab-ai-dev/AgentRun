@@ -935,8 +935,6 @@ pub mod token_rate;
 pub use self::token_rate::TokenRate;
 pub mod toolkit_build_plan;
 pub use self::toolkit_build_plan::ToolkitBuildPlan;
-pub mod toolkit_fail_request;
-pub use self::toolkit_fail_request::ToolkitFailRequest;
 pub mod toolkit_hosts;
 pub use self::toolkit_hosts::ToolkitHosts;
 pub mod toolkit_push_request;

@@ -134,11 +134,12 @@ impl CollectionSettings {
             ));
         }
         if self.mode == CondemnationMode::Enforce {
-            // A device a guest reads from the origin is no claim yet: its node answers for the
-            // files it holds only, and the delete would take the bytes from under the guest.
+            // A node's claims name all that its running sandboxes read. A claim that is missing
+            // would show in `observe` as a read of a condemned object, and here as lost data.
             return refuse(
-                "collector.mode is \"dry_run\" or \"observe\": \"enforce\" is refused while a \
-                 node's claims leave out what its running sandboxes read from the origin"
+                "collector.mode is \"dry_run\" or \"observe\": \"enforce\" is refused until rounds \
+                 in \"observe\" under real load have ended with no read of a condemned object \
+                 (agentrun_condemned_object_touches_total stays 0 on every node)"
                     .to_owned(),
             );
         }

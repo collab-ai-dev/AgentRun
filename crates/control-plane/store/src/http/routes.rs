@@ -841,12 +841,6 @@ pub(super) fn ready_toolkit(c: &Call<'_>) -> Result<Reply> {
     write_toolkits(c, |tx| toolkits::ready(tx, artifact_id, &request))
 }
 
-pub(super) fn fail_toolkit(c: &Call<'_>) -> Result<Reply> {
-    let artifact_id = c.param("artifact_id")?;
-    let request: models::ToolkitFailRequest = c.body()?;
-    write_toolkits(c, |tx| toolkits::fail(tx, artifact_id, &request))
-}
-
 pub(super) fn put_toolkit_distribution(c: &Call<'_>) -> Result<Reply> {
     let artifact_id = c.param("artifact_id")?;
     let request: models::ToolkitPushRequest = c.body()?;

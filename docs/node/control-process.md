@@ -339,6 +339,11 @@ store lost ([control-plane/facts.md](../control-plane/facts.md#incarnation-fenci
 handoff commit, abandon, archive failure reports, handoff rounds, replica
 commits and releases.
 
+**The catalog of network policies** is taken page by page, and each answer is checked as a whole first. One that is refused changes nothing, and the node asks again:
+it is of another tenant, it names a version twice with two states, or a version it names has another content digest than the node holds. The state of a version only
+rises, from active over retired to revoked, whatever epoch or revision the answer has: a store that was loaded from an older copy undoes no revocation that a node
+knows. The cursor moves only with the answer to the request that was sent from it, so a late page adds states and nothing else.
+
 ## Invariants
 
 1. One connection writes each node-store database, under one lock; the summaries admission decides

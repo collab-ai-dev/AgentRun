@@ -21,6 +21,7 @@ agentrun-artifact-format.workspace = true
 agentrun-cp-rules.workspace = true
 agentrun-domain.workspace = true
 agentrun-error.workspace = true
+agentrun-http-server.workspace = true
 agentrun-identity.workspace = true
 agentrun-internal-api.workspace = true
 agentrun-metrics.workspace = true
@@ -35,6 +36,8 @@ bytes.workspace = true
 clap.workspace = true
 hex.workspace = true
 http-body-util.workspace = true
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["server-auto", "service", "tokio"] }
 jiff.workspace = true
 parking_lot.workspace = true
 postgres.workspace = true
@@ -46,6 +49,7 @@ sha2.workspace = true
 snafu.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true

@@ -220,7 +220,7 @@ The store checks each write of an operation itself, whoever asks: a coordinator 
 | Children keep their number, their order and what each was asked to be; a child that has ended stays as it ended | `409 lifecycle_conflict` |
 | An operation completes only when its work is there: an artifact that it says is ready is `ready` in the registry, and every child has ended | `409 lifecycle_conflict` |
 | A failure says why | `400` |
-| An operation that fails leaves no staged artifact: the record is released, but for a toolkit's, which stays in its tenant's list with the error | |
+| An operation that fails leaves no staged artifact: the record is released, but for a toolkit's, which stays in its tenant's list with the error. The call that makes a toolkit ready completes its operation, so the two never disagree | |
 
 ### Anchors and lifecycle records
 
@@ -338,6 +338,11 @@ probe has none, so `--health-listen` serves `/healthz` and `/readyz` by themselv
 the store is set to `permissive`, its callers to https URLs, and the store to `tls` once
 `agentrun_control_store_connections_total{transport="cleartext"}` stands still. On `SIGHUP` the store reads its certificate, key and CA
 again; open connections stay, and new ones take what it read.
+
+**No caller holds the listener.** It has `--max-connections` places (4,096), and a connection past them waits in the kernel's
+queue. A connection that has sent no whole head of a request 10 s after it was accepted is closed, as is one of HTTP/1 that sends none
+for 120 s; one of HTTP/2 carries 1,024 requests at once, is pinged every 30 s, and ends where its caller resets requests faster than they
+are dropped. The port for probes has 64 places of its own.
 
 `/healthz` answers while the process serves. `/readyz` answers `200` while the database answered within the last 5 s
 (the store asks it every 2 s, outside the call bounds) and `503` otherwise, so a replica that lost its database leaves the

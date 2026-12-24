@@ -469,7 +469,7 @@ async fn a_delete_that_fails_ends_the_condemnation_and_is_sent_again_by_the_next
 }
 
 #[tokio::test]
-async fn a_round_condemns_at_most_max_candidates_oldest_first() {
+async fn a_round_condemns_at_most_max_candidates_and_the_next_goes_on_from_there() {
     let cell = Cell::new();
     cell.add_node("node-a");
     let mut copies = Vec::new();
@@ -485,6 +485,43 @@ async fn a_round_condemns_at_most_max_candidates_oldest_first() {
     assert!(cell.exists(&copies[2]));
     cell.round(&collector).await;
     cell.round(&collector).await;
+    assert!(cell.stored().is_empty());
+}
+
+#[tokio::test]
+async fn objects_that_stay_claimed_keep_no_other_out() {
+    let cell = Cell::new();
+    let node = cell.add_node("node-a");
+    let mut claimed = Vec::new();
+    for n in 0..6u32 {
+        claimed.push(cell.upload(name(n), DAY * 9).await);
+        assert!(cell.nodes.claim(&node, &blob(n)));
+    }
+    let free = cell.upload(name(6), DAY * 2).await;
+    let mut capped = settings(Mode::Enforce);
+    capped.max_candidates = 2;
+    let collector = cell.collector("c1", capped);
+    // Three rounds take only what the node claims; the fourth comes to the free one.
+    for _ in 0..3 {
+        let report = cell.round(&collector).await;
+        assert_eq!(report.outcome, RoundOutcome::Purged { deleted: 0 });
+        assert!(cell.exists(&free));
+    }
+    let report = cell.round(&collector).await;
+    assert_eq!(report.outcome, RoundOutcome::Purged { deleted: 1 });
+    assert!(!cell.exists(&free));
+    // It came to the end: the next round starts again at the first key, whose claims have gone.
+    for (n, _) in (0u32..).zip(&claimed) {
+        cell.nodes.unclaim(&node, &blob(n));
+    }
+    let report = cell.round(&collector).await;
+    assert_eq!(report.outcome, RoundOutcome::Purged { deleted: 2 });
+    assert!(!cell.exists(&claimed[0]) && !cell.exists(&claimed[1]));
+    // A collector that starts anew knows of no walk and leaves nothing out either.
+    cell.clock.advance(MINUTE * 2);
+    let restarted = cell.collector("c2", capped);
+    cell.round(&restarted).await;
+    cell.round(&restarted).await;
     assert!(cell.stored().is_empty());
 }
 

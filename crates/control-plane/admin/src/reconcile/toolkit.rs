@@ -12,15 +12,14 @@
 
 use agentrun_error::{PUBLIC_DETAIL_MAX, bounded};
 use agentrun_internal_api::models::{
-    ArtifactProgress, ArtifactProgressState, InternalError, InternalErrorCode,
-    InternalOperationView, NodeToolkitBuild, NodeToolkitBuildState, OperationPhase,
-    OperationStatus, ToolkitBuildPlan, ToolkitReadyRequest,
+    InternalError, InternalErrorCode, InternalOperationView, NodeToolkitBuild,
+    NodeToolkitBuildState, ToolkitBuildPlan, ToolkitReadyRequest,
 };
 
 use crate::context::{Context, Ports};
 use crate::error::{CallError, MalformedSnafu, Result};
 use crate::nodes::{NodeApi, NodeTarget};
-use crate::reconcile::{Lease, Outcome, call, fail_with, milestone, untold_error};
+use crate::reconcile::{Lease, Outcome, call, fail_with, untold_error};
 use crate::registry::Registry;
 use crate::store::StoreApi;
 
@@ -201,7 +200,9 @@ pub async fn pass<P: Ports>(
         } => {
             let request = ToolkitReadyRequest {
                 operation_id: view.operation_id,
-                digest: digest.clone(),
+                holder: lease.holder().to_owned(),
+                lease_fence: lease.fence(),
+                digest,
                 size_bytes,
                 origin_id,
                 origin,
@@ -210,21 +211,10 @@ pub async fn pass<P: Ports>(
                 .toolkit_ready(&stage.artifact_id, &request)
                 .await
                 .map_err(call("settle a toolkit ready"))?;
-            milestone(&ctx.store, lease, &view, |u| {
-                u.status = OperationStatus::Completed;
-                u.phase = OperationPhase::Finalizing;
-                u.artifact_progress = Some(ArtifactProgress {
-                    state: ArtifactProgressState::Ready,
-                    manifest_digest: Some(digest),
-                    ready_revision: None,
-                    error: None,
-                });
-            })
-            .await
-            .map(|_| Outcome::Done)
+            Ok(Outcome::Done)
         }
         Verdict::Failed(message) => {
-            // The store fails the toolkit in the write that fails the build.
+            // The operation's end settles the toolkit as failed too.
             let code = InternalErrorCode::ArtifactUnavailable;
             let error = InternalError {
                 public_detail: Some(bounded(&message, PUBLIC_DETAIL_MAX).to_owned()),

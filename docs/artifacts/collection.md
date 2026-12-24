@@ -19,7 +19,7 @@ the copy rows in the control store.
 | `collector.interval_secs` | 600 | The round period |
 | `collector.lease_ttl_secs` | 60 | The origin tenure's lease; renewed every third of it |
 | `collector.min_object_age_secs` | 86400 | A backstop: a copy whose upload (the origin's last-modified time) is younger than this is never a candidate. The release of a record does not restart it: a copy older than this whose last record was released is a candidate in the next round |
-| `collector.max_candidates` | 10000 | Objects a round condemns at most, each with at most 256 of its copies, the oldest first |
+| `collector.max_candidates` | 10000 | Objects a round condemns at most, each with at most 256 of its copies, the oldest first. The next round goes on after the last of them |
 | `collector.call_timeout_secs` | 20 | Every store and node call. Above the 10 s after which the store sends no statement of a call, so a round that took long is answered and not guessed at |
 | `collector.delete_concurrency` | 16 | Deletes in flight |
 | `collector.node_concurrency` | 16 | Nodes asked at once |
@@ -79,9 +79,12 @@ lease of the one before. No collector gives its tenure back. As the admin worker
 remaining time at the claim's send differs from the asked TTL by more than 2 s, beside the time the
 answer took: that round collects nothing. The held lease ends no later than the TTL after the send.
 
-2. **Condemn.** Finish the origin's unfinished condemnation, or record a new one: list the origin's
-copies, keep those older than `min_object_age_secs` (measured from each copy's upload to the time the round lists the origin), drop what a store record reaches, and take at most
-`max_candidates` objects, each with the copies taken. The store records them in one transaction under the tenure fence. In `enforce` it moves the copies to `condemned`,
+2. **Condemn.** Finish the origin's unfinished condemnation, or record a new one: walk the origin's
+copies in the order of their keys, keep those older than `min_object_age_secs` (measured from each copy's upload to the time the walk began), drop what a store record reaches, and take at most
+`max_candidates` objects, each with the copies taken. The walk holds one page of the listing in memory and leaves 100 ms between two list
+calls, so its cost to the origin is a rate and not a burst. It begins **after the last object of the round before** and starts again
+at the first key when it came to the end: objects that nodes go on claiming keep no other out (test `objects_that_stay_claimed_keep_no_other_out`). The place is in the collector's memory; one that starts anew
+begins at the first key. The store records them in one transaction under the tenure fence. In `enforce` it moves the copies to `condemned`,
 drops every object a record reaches by then, and moves the origin's released records (at most 2,000, released more than an hour ago) to `purging`.
 In the other modes it writes the condemnation alone: a rehearsal refuses no publication.
 
@@ -198,8 +201,9 @@ A new origin is rolled out to destructive collection in three steps
 every admitted node answered every round.
 
 3. Switch to `enforce`. The mode is the operator's to set; the collector keeps no count of observe rounds and refuses nothing
-for the lack of one. **The configuration file refuses `enforce` for now**: a node's claims leave out what its running sandboxes read from
-the origin through a device, and a delete would take those bytes from under the guest.
+for the lack of one. **The configuration file refuses `enforce` for now**: a node's claims name all that its running sandboxes read, those read through a
+device among them, but no cell has yet shown it under load. Rounds in `observe` must have ended first with no read of a condemned object
+on any node; a claim that is missing shows there as a count, and in `enforce` as lost data.
 
 Every shipped configuration runs `dry_run`, as sandbox-lab's does: destructive collection is an operator's step for each
 origin, never a default.
