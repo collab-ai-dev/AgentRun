@@ -3,7 +3,8 @@
 //! What a node says of its sandboxes goes two ways. Its **roster** is kept as the node said it.
 //! The **directory** takes from it only what the node may say: an entry at tenancy 0 whose tag is
 //! the node's own, and a restored one after an anchor named this node at this tenancy. A roster is
-//! kept across a lost stream, so the next one shows what ended meanwhile.
+//! kept across a lost stream, so the next one shows what ended meanwhile. What a node says it can
+//! serve its peers goes to the provider index, and leaves it when the stream ends.
 //!
 //! Three tasks run it. The supervisor holds one stream to each node of the table. The checker reads
 //! the anchors of restored sandboxes that a roster claims. The keeper walks the directory in 256
@@ -32,14 +33,20 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 use tower::ServiceExt;
 
+use crate::clock::Clock;
 use crate::derived::Derived;
+use crate::discovery::ProviderIndex;
 use crate::metrics::{ClaimLabel, REPLICA_METRICS, RosterFrameLabel, StreamLabel};
 use crate::nodes::{NodeClient, NodeEntry, NodeTable, NodeView};
 use crate::owner::instance_text;
 use crate::store::StoreClient;
 
 /// The sections of a node's state that no other stream of this process carries.
-const SECTIONS: [StateSection; 2] = [StateSection::Host, StateSection::Mounts];
+const SECTIONS: [StateSection; 3] = [
+    StateSection::Host,
+    StateSection::Mounts,
+    StateSection::RangeProvider,
+];
 
 /// How often the supervisor compares its streams with the node table.
 const SUPERVISE: Duration = Duration::from_secs(1);
@@ -145,6 +152,9 @@ pub struct FactPlane {
     client: Arc<NodeClient>,
     store: Arc<StoreClient>,
     derived: Arc<Derived>,
+    clock: Arc<dyn Clock>,
+    /// Which nodes hold what their peers read.
+    providers: ProviderIndex,
     /// The followed nodes, by their IDs: one incarnation of each.
     nodes: Mutex<AHashMap<NodeId, Arc<Node>>>,
     dials: Arc<Semaphore>,
@@ -216,6 +226,7 @@ impl FactPlane {
         client: Arc<NodeClient>,
         store: Arc<StoreClient>,
         derived: Arc<Derived>,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         // The wire takes 64 bytes of a small alphabet.
         let name: String = replica
@@ -233,6 +244,8 @@ impl FactPlane {
             client,
             store,
             derived,
+            clock,
+            providers: ProviderIndex::default(),
             nodes: Mutex::default(),
             dials: Arc::new(Semaphore::new(DIALS)),
             claims: Mutex::default(),
@@ -255,6 +268,11 @@ impl FactPlane {
                 .as_ref()
                 .is_none_or(|roster| roster.set.holds_beyond_stock(tenant))
         })
+    }
+
+    /// Which nodes hold what their peers read.
+    pub fn providers(&self) -> &ProviderIndex {
+        &self.providers
     }
 
     /// Holds one stream to each node of the table that states a fact address, until dropped.
@@ -404,6 +422,7 @@ impl FactPlane {
             node,
             opened,
             dial: Some(permit),
+            stated: None,
         };
         follow(channel, &token, ask, &mut reader).await
     }
@@ -722,6 +741,31 @@ struct Reader<'a> {
     opened: &'a AtomicBool,
     /// Held while the node is dialled.
     dial: Option<OwnedSemaphorePermit>,
+    /// The number of the provider statement the index has, by the process that made it.
+    stated: Option<(u64, u64)>,
+}
+
+impl Reader<'_> {
+    /// Gives the index what the node states that it can serve its peers, where that is new.
+    fn index(&mut self, consumer: &FactConsumer) {
+        let stated = consumer
+            .state()
+            .range_provider()
+            .and_then(|section| section.inventory.as_ref());
+        let number = stated.map(|inventory| (inventory.generation, inventory.sequence));
+        if number != self.stated {
+            self.stated = number;
+            let now = i64::try_from(self.plane.clock.unix_ms()).unwrap_or(i64::MAX);
+            self.plane.providers.update(&self.node.entry, stated, now);
+        }
+    }
+}
+
+/// Nobody vouches for what a lost stream said, and a stream may also be cut with its task.
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        self.plane.providers.withdraw(&self.node.entry);
+    }
 }
 
 impl FactSink for Reader<'_> {
@@ -731,8 +775,10 @@ impl FactSink for Reader<'_> {
     }
 
     fn frame(&mut self, consumer: &FactConsumer, event: FactEvent, _: u64) {
-        let FactEvent::Roster(outcome) = event else {
-            return;
+        let outcome = match event {
+            FactEvent::Roster(outcome) => outcome,
+            FactEvent::State(_) => return self.index(consumer),
+            _ => return,
         };
         frame_seen(match &outcome {
             RosterOutcome::Reset { .. } => RosterFrameLabel::Reset,

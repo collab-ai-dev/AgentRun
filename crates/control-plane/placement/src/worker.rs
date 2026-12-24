@@ -24,7 +24,6 @@ use agentrun_scheduling::{
     StockKey, TenantTerms, Turn, UnixMs, WaitTicket, Wake, engine_ready,
 };
 use ahash::{AHashMap, AHashSet};
-use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use snafu::ResultExt;
 use tokio::sync::{mpsc, oneshot};
@@ -51,7 +50,7 @@ use crate::planner::{Children, Planner, PlannerSettings, Start, StartAnswer};
 use crate::redeem::{Redeem, Redemption};
 use crate::slot::{FactReader, Inbox, Read, Slot, Update};
 use crate::takes::{Reservation, StockCount, TakeAnswer, TakeBoard};
-use crate::view::{NodeView, Pulse, RangeInventory};
+use crate::view::{NodeView, Pulse};
 use crate::wait::{OfferWait, WaitEvent, WaitStep};
 use agentrun_fact_wire::Gap;
 use agentrun_placement_wire::convert::Offer;
@@ -229,7 +228,6 @@ struct Connection<S> {
 /// What handlers read: the state of the last round, and whether the engine turns.
 struct Published {
     nodes: LastList,
-    ranges: ArcSwap<Arc<[Arc<RangeInventory>]>>,
     live: AtomicUsize,
     last_turn: AtomicU64,
 }
@@ -297,7 +295,6 @@ impl<D: NodeDialer> Shared<D> {
             door: Door::new(),
             published: Published {
                 nodes: LastList::default(),
-                ranges: ArcSwap::from_pointee(Arc::from([])),
                 live: AtomicUsize::new(0),
                 last_turn: AtomicU64::new(now.0),
             },
@@ -517,11 +514,6 @@ impl<D: NodeDialer> PlacementWorker<D> {
     /// origins and holdings. In the order of the nodes' keys.
     pub fn node_facts(&self) -> NodeList {
         self.shared.published.nodes.get()
-    }
-
-    /// The provider inventory each opened node of the view had stated by the last round.
-    pub fn range_inventories(&self) -> Arc<[Arc<RangeInventory>]> {
-        Arc::clone(&self.shared.published.ranges.load())
     }
 
     /// The nodes the worker holds a channel to.
@@ -1161,10 +1153,6 @@ fn turn<D: NodeDialer>(
 /// Publishes what a round looked at, where it is not what was published before.
 fn publish(published: &Published, view: &mut NodeView) {
     published.nodes.put(&view.nodes());
-    let ranges = view.range_inventories();
-    if !Arc::ptr_eq(&ranges, &published.ranges.load()) {
-        published.ranges.store(Arc::new(ranges));
-    }
     published.live.store(view.live_nodes(), Ordering::Release);
 }
 

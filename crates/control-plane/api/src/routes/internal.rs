@@ -608,11 +608,11 @@ pub const MEMBERS_PER_PAGE: usize = 128;
 /// The turn that rotates equal providers across discovery answers.
 static HINT_TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// `artifacts/ranges:discover`: one page of the cluster's range members, each an admitted node
-/// incarnation that registered its peer endpoint, valid 120 s. The caller must be a member: its
-/// consumer endpoint is the one its incarnation registered. Each interest the caller posts is
-/// answered with the peers whose provider inventory, as this replica's facts last saw it, holds
-/// its digest.
+/// `artifacts/ranges:discover`: the cell's range members, each an admitted node incarnation that
+/// registered its peer endpoint, valid 120 s. A caller that names the generation it holds is
+/// answered no member while that is the cell's. The caller must be a member: its consumer endpoint
+/// is the one its incarnation registered. Each interest the caller posts is answered with the
+/// peers whose provider inventory, as this replica's facts last saw it, holds its digest.
 async fn ranges_discover(
     Axum(s): Axum<State>,
     Extension(node): Extension<NodeId>,
@@ -621,67 +621,42 @@ async fn ranges_discover(
     internal_respond((|| {
         let request: internal::RangeDiscoveryRequest = decode_internal("range discovery", body)?;
         let view = s.nodes.view();
-        let caller = view.get(&node).and_then(|entry| entry.peer.clone());
-        if caller.map(|peer| peer.endpoint_id) != Some(request.consumer_endpoint.clone()) {
+        let caller = view.get(&node).and_then(|entry| entry.peer.as_ref());
+        if caller.map(|peer| &peer.endpoint_id) != Some(&request.consumer_endpoint) {
             return Err(ApiError::refused(
                 PublicCode::Forbidden,
                 "the consumer endpoint is not the one this node registered",
             ));
         }
-        let mut entries: Vec<_> = view
-            .nodes()
-            .filter_map(|entry| entry.peer.as_ref().map(|peer| (entry, peer)))
-            .map(|(entry, peer)| {
-                (
-                    format!("{}/{}", entry.node_id, entry.instance),
-                    peer.endpoint_id.clone(),
-                )
-            })
-            .collect();
-        entries.sort();
-        let start = request.member_cursor.as_deref().map_or(0, |cursor| {
-            entries.partition_point(|(key, _)| key.as_str() <= cursor)
-        });
-        let page: Vec<_> = entries.iter().skip(start).take(MEMBERS_PER_PAGE).collect();
-        let next = (start + page.len() < entries.len())
-            .then(|| page.last().map(|(key, _)| key.clone()))
-            .flatten();
-        let expires = s.service.clock().unix_ms() / 1000 + MEMBER_VALID_SECS;
-        // Each interest is answered from this replica's index of the inventories its facts
-        // last saw; equal providers take turns.
-        let interests = if request.interests.is_empty() {
-            Vec::new()
+        let now_ms = s.service.clock().unix_ms();
+        let expires = now_ms / 1000 + MEMBER_VALID_SECS;
+        let members = view.members();
+        let (page, next) = if request.members_generation.as_deref() == Some(members.generation()) {
+            (&[][..], None)
         } else {
-            let nodes: Vec<crate::nodes::NodeEntry> =
-                view.nodes().map(|entry| entry.as_ref().clone()).collect();
-            let caller = view
-                .get(&node)
-                .map(|entry| crate::discovery::key_of(entry.as_ref()))
-                .ok_or_else(|| {
-                    ApiError::refused(PublicCode::Forbidden, "the caller is not an admitted node")
-                })?;
-            crate::discovery::hints(
-                &request.interests,
-                &s.service.creator().placer().range_inventories(),
-                &nodes,
-                &caller,
-                i64::try_from(s.service.clock().unix_ms()).unwrap_or(i64::MAX),
-                HINT_TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            )
+            members.page(request.member_cursor.as_deref(), MEMBERS_PER_PAGE)
         };
         Answer::ok(&internal::RangeDiscoveryResponse {
             members: page
-                .into_iter()
-                .map(|(key, endpoint)| internal::RangePeerMember {
+                .iter()
+                .map(|member| internal::RangePeerMember {
                     identity: internal::ArtifactProviderIdentity {
-                        node_instance_key: key.clone(),
-                        endpoint_id: endpoint.clone(),
+                        node_instance_key: member.node_instance.clone(),
+                        endpoint_id: member.endpoint_id.clone(),
                     },
                     expires_at_unix_seconds: expires,
                 })
                 .collect(),
-            next_member_cursor: next,
-            interests,
+            members_generation: members.generation().to_owned(),
+            members_expire_at_unix_seconds: expires,
+            next_member_cursor: next.map(str::to_owned),
+            // Equal providers take turns.
+            interests: s.facts.providers().hints(
+                &request.interests,
+                &node,
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+                HINT_TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ),
         })
     })())
 }

@@ -110,7 +110,7 @@ async fn a_channel_opens_with_the_hello_and_the_node_control_token() {
     assert_eq!(hello.scheduler_instance_id, scheduler().to_string());
     assert_eq!(hello.version.unwrap().major, 1);
     assert!(hello.stream_epoch > 0);
-    assert_eq!(hello.sections.len(), 10);
+    assert_eq!(hello.sections.len(), 9);
     assert_eq!(
         node.seen(|seen| seen.tokens[0].clone()),
         Some(format!("Bearer {}", token_of(&node.key())))

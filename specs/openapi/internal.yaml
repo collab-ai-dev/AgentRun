@@ -6817,6 +6817,10 @@ components:
       properties:
         consumer_endpoint: {type: string, minLength: 1, maxLength: 256}
         member_cursor: {type: [string, "null"], maxLength: 256}
+        members_generation:
+          description: The generation of the members that the node holds whole. While it is the cell's, the answer lists no member.
+          type: [string, "null"]
+          maxLength: 64
         interests:
           type: array
           maxItems: 64
@@ -6824,8 +6828,18 @@ components:
     RangeDiscoveryResponse:
       type: object
       additionalProperties: false
-      required: [interests, members, next_member_cursor]
+      required: [interests, members, members_generation, members_expire_at_unix_seconds, next_member_cursor]
       properties:
+        members_generation:
+          description: What names the cell's members. Every API server that holds the same members names them alike.
+          type: string
+          minLength: 1
+          maxLength: 64
+        members_expire_at_unix_seconds:
+          description: Until when the members of this generation hold, those of an earlier answer as well.
+          type: integer
+          format: int64
+          minimum: 0
         members:
           type: array
           maxItems: 256

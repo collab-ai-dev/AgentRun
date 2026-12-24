@@ -1190,6 +1190,40 @@ async fn node_registration_checks_the_identity() {
 }
 
 #[tokio::test]
+async fn a_node_that_holds_the_cell_s_members_is_not_told_them_again() {
+    let cell = Cell::new().await;
+    let a = &cell.nodes[0];
+    let ask = async |endpoint: &str, held: Option<&str>| {
+        let body = json!({
+            "consumer_endpoint": endpoint, "member_cursor": null,
+            "members_generation": held, "interests": [],
+        });
+        let path = "/internal/v1/artifacts/ranges:discover";
+        cell.call(Method::POST, path, Some(&a.identity_token), Some(body))
+            .await
+    };
+    let own = "ab".repeat(32);
+    let whole = ask(&own, None).await;
+    assert_eq!(whole.status, StatusCode::OK, "{}", whole.body);
+    let members = whole.body["members"].as_array().unwrap();
+    assert_eq!(members.len(), cell.nodes.len());
+    let generation = whole.body["members_generation"].as_str().unwrap();
+
+    let same = ask(&own, Some(generation)).await;
+    assert_eq!(same.body["members"], json!([]));
+    assert_eq!(same.body["members_generation"], generation);
+    assert!(
+        same.body["members_expire_at_unix_seconds"].as_u64()
+            >= whole.body["members_expire_at_unix_seconds"].as_u64()
+    );
+    let other = ask(&own, Some("0123")).await;
+    assert_eq!(other.body["members"], whole.body["members"]);
+    // Only a member asks, by the endpoint it registered.
+    let stranger = ask(&"cd".repeat(32), None).await;
+    assert_eq!(stranger.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn node_commits_are_relayed_to_the_store_with_their_caller() {
     let cell = Cell::new().await;
     let a = &cell.nodes[0];

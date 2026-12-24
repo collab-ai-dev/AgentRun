@@ -604,6 +604,7 @@ impl ApiServer {
             Arc::clone(&client),
             Arc::clone(&store),
             Arc::clone(&derived),
+            Arc::clone(&parts.clock),
         ));
         let placer = (parts.placer)(&nodes, &client)?;
         placer.set_terms(&all_terms(&config, &ids)?)?;
@@ -682,6 +683,7 @@ impl ApiServer {
             service,
             auth: Arc::clone(&auth),
             nodes,
+            facts: Arc::clone(&facts),
             client,
             store,
             placer,

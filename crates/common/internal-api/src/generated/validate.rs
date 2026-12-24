@@ -18286,6 +18286,14 @@ fn check_range_discovery_request(v: &Value, at: &At<'_>) -> R {
                     "longer than 256 characters",
                 )?;
             }
+            "members_generation" => {
+                refuse(
+                    !(x1008.is_string() || x1008.is_null()),
+                    at1009,
+                    "not string or null",
+                )?;
+                refuse(chars_above(x1008, 64), at1009, "longer than 64 characters")?;
+            }
             "interests" => {
                 refuse(!(x1008.is_array()), at1009, "not array")?;
                 refuse(items_above(x1008, 64), at1009, "more than 64 items")?;
@@ -18307,6 +18315,16 @@ fn check_range_discovery_response(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "interests"), at, "missing field interests")?;
     refuse(missing(v, "members"), at, "missing field members")?;
     refuse(
+        missing(v, "members_generation"),
+        at,
+        "missing field members_generation",
+    )?;
+    refuse(
+        missing(v, "members_expire_at_unix_seconds"),
+        at,
+        "missing field members_expire_at_unix_seconds",
+    )?;
+    refuse(
         missing(v, "next_member_cursor"),
         at,
         "missing field next_member_cursor",
@@ -18314,6 +18332,15 @@ fn check_range_discovery_response(v: &Value, at: &At<'_>) -> R {
     for (k1012, x1013) in v.as_object().into_iter().flatten() {
         let at1014 = &At::Key(at, k1012);
         match k1012.as_str() {
+            "members_generation" => {
+                refuse(!(x1013.is_string()), at1014, "not string")?;
+                refuse(chars_below(x1013, 1), at1014, "shorter than 1 characters")?;
+                refuse(chars_above(x1013, 64), at1014, "longer than 64 characters")?;
+            }
+            "members_expire_at_unix_seconds" => {
+                refuse(!(is_integer(x1013)), at1014, "not integer")?;
+                refuse(below(x1013, 0), at1014, "below 0")?;
+            }
             "members" => {
                 refuse(!(x1013.is_array()), at1014, "not array")?;
                 refuse(items_above(x1013, 256), at1014, "more than 256 items")?;

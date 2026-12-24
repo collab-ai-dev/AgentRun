@@ -22,6 +22,7 @@ use crate::answer::{
 use crate::auth::Auth;
 use crate::body::BodyMemory;
 use crate::error::{ApiError, Result};
+use crate::facts::FactPlane;
 use crate::nodes::{NodeClient, NodeTable};
 use crate::placement::Placer;
 use crate::policy::TenantCaller;
@@ -48,6 +49,8 @@ pub struct Shared {
     pub auth: Arc<Auth>,
     /// The node table.
     pub nodes: Arc<NodeTable>,
+    /// What the nodes say of themselves on their fact streams.
+    pub facts: Arc<FactPlane>,
     /// The node client.
     pub client: Arc<NodeClient>,
     /// The store client.

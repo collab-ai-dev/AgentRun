@@ -8,6 +8,7 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::clock::SystemClock;
 use crate::derived::{AnyBackend, Derived};
 use crate::nodes::NodeAdmissions;
 use crate::policy::TenantCaller;
@@ -234,6 +235,7 @@ fn fixture(nodes: usize) -> Fixture {
         Arc::clone(&client),
         Arc::clone(&store),
         Arc::new(derived),
+        Arc::new(SystemClock::new()),
     ));
     let settings = ListSettings {
         concurrency: 64,

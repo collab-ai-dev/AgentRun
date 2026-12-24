@@ -559,6 +559,7 @@ dependencies = [
  "agentrun-domain",
  "agentrun-egress",
  "agentrun-error",
+ "agentrun-fact-wire",
  "agentrun-identity",
  "agentrun-image-builder",
  "agentrun-internal-api",

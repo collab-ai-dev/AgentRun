@@ -15,7 +15,6 @@ use agentrun_cp_placement::engine::{PlaceRequest, Reason, Unplaceable};
 use agentrun_cp_placement::nodes::NodeList;
 use agentrun_cp_placement::planner::{Children, Start, StartAnswer};
 use agentrun_cp_placement::takes::{Reservation, StockCount, TakeAnswer};
-use agentrun_cp_placement::view::RangeInventory;
 use agentrun_cp_placement::worker::{Membership, PlacementWorker, Strays};
 use agentrun_error::PublicCode;
 use agentrun_identity::{InstanceId, OperationId, SandboxId, TenantId};
@@ -131,12 +130,6 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
     fn node_facts(&self) -> NodeList {
         NodeList::default()
     }
-
-    /// The provider inventory each node the step's view holds last stated; none where the step
-    /// reads no facts.
-    fn range_inventories(&self) -> Arc<[Arc<RangeInventory>]> {
-        Arc::from([])
-    }
 }
 
 /// The placement worker as the placement step.
@@ -221,10 +214,6 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
 
     fn node_facts(&self) -> NodeList {
         self.worker.node_facts()
-    }
-
-    fn range_inventories(&self) -> Arc<[Arc<RangeInventory>]> {
-        self.worker.range_inventories()
     }
 
     fn set_terms(&self, terms: &[(TenantId, TenantTerms)]) -> Result<()> {

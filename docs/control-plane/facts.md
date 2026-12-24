@@ -21,8 +21,8 @@ token, read from its keyring at each dial.
 
 | Consumer | Process | Service | Per node | Uses | Reads sections |
 |---|---|---|---|---|---|
-| API server | Every replica | `NodeFacts.Subscribe` | 1 per replica | Owner directory, the nodes a list asks, obsolete-run checks, mounts | host, mounts |
-| Scheduler | Every replica | The placement channel | 1 per replica | Candidates, fairness usage and capacity, warm stock for takes, the planner's starts under way and free disk | totals, tenants, host, counts, holdings, images, warm, disk, range provider, mounts |
+| API server | Every replica | `NodeFacts.Subscribe` | 1 per replica | Owner directory, the nodes a list asks, peer discovery, obsolete-run checks, mounts | host, mounts, range provider |
+| Scheduler | Every replica | The placement channel | 1 per replica | Candidates, fairness usage and capacity, warm stock for takes, the planner's starts under way and free disk | totals, tenants, host, counts, holdings, images, warm, disk, mounts |
 | Reap master | The admin worker's tenure holder only | `NodeFacts.Subscribe` | 1 | Contact evidence, deadline mirror, quota roster, warm controller | host, warm |
 
 A node admits at most `2 × (M + 2 × ceil(M / 4)) + 4` streams of both kinds, where `M` is `node.consumer_replicas` (3): two per replica that can be up at once
@@ -83,15 +83,21 @@ any tenant.
 
 API servers serve the discovery that lets remote processes find holders ([artifacts/remote-reads.md](../artifacts/remote-reads.md#peer-discovery)):
 
-1. A node's facts carry its provider inventory; each replica keeps a bounded, replica-local index of the inventories it sees (at most 2,048 providers).
+1. A node's facts carry its provider inventory. Each replica keeps an index of them all, from a digest to the nodes that state it, fed by its own fact streams. A new
+statement of a node writes only the digests that changed. The end of a stream withdraws what the node stated, and so does a statement sampled more than 5 s ahead of the
+replica's clock. The index has no limit on the number of nodes, takes no lock of placement, and holds at most 1,024 digests of each kind for a node.
 
-2. A node posts its interests to `POST /internal/v1/artifacts/ranges:discover` with its node identity, every 2 s and when they change (at most 64 a request). The
-replica checks that the caller's peer key is the one its own facts reported.
+2. A node posts its interests to `POST /internal/v1/artifacts/ranges:discover` with its node identity, every 2 s give or take a tenth (at most 64 a request). While the
+cell does not answer, the pause doubles up to 30 s. The replica checks that the caller's peer key is the one its incarnation registered.
 
-3. The replica answers hints per interest (at most 8, rotated across equal providers; excluding the caller, a draining node, a node with no read permits or buffer, and
-a node whose artifact binding for the digest differs) and one page of members (128 nodes, up to 256 keys; a member requires a current observation).
+3. The replica answers hints per interest: at most 8, rotated across equal providers. It leaves out the caller, a draining node, a node with no read permits or buffer, a
+statement past its validity, and a node whose artifact binding for the digest differs.
 
-4. A draining node stops being hinted at once and stays a member until it holds no live sandbox and keeps no checkpoint.
+4. The answer also carries the cell's members, 128 a page: the admitted incarnations that registered a peer endpoint. The members have a generation, a digest of the list,
+so every replica that holds the same members names them alike. A node sends the generation it holds, and while it is the cell's, the answer lists nobody and only renews
+the 120 s for which the members hold.
+
+5. A draining node stops being hinted at once and stays a member until it holds no live sandbox and keeps no checkpoint.
 
 **No read waits for discovery**: when it fails, origins and unexpired hints stay usable, and members expire within 125 s.
 

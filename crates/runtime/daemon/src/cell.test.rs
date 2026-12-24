@@ -12,7 +12,10 @@ use axum::Json;
 use axum::routing::post;
 use parking_lot::Mutex;
 
-use crate::cell::{MEMBERS_EVERY, MEMBERS_REWRITE, members_due};
+use crate::cell::{
+    MEMBERS_BACKOFF, MEMBERS_EVERY, MEMBERS_REWRITE, MembersRead, RangeMembers, members_due,
+    members_pause,
+};
 
 use super::{AttemptNames, CellArchives, CellClient};
 
@@ -552,6 +555,98 @@ fn the_members_are_read_every_two_seconds_and_written_when_they_change() {
     // The wall clock stepped past the written entries (a host that slept): written at once,
     // not a minute of monotonic time later.
     assert!(members_due(Some((one.as_slice(), expiry)), &one, now + 600));
+}
+
+fn members_page(
+    generation: &str,
+    names: &[&str],
+    expire_at: u64,
+) -> internal::RangeDiscoveryResponse {
+    internal::RangeDiscoveryResponse {
+        members: names
+            .iter()
+            .map(|name| internal::RangePeerMember {
+                identity: internal::ArtifactProviderIdentity {
+                    node_instance_key: format!("{name}/1"),
+                    endpoint_id: format!("endpoint-{name}"),
+                },
+                expires_at_unix_seconds: expire_at,
+            })
+            .collect(),
+        members_generation: generation.to_owned(),
+        members_expire_at_unix_seconds: expire_at,
+        next_member_cursor: None,
+        interests: Vec::new(),
+    }
+}
+
+fn read_of(held: &RangeMembers, pages: &[internal::RangeDiscoveryResponse]) -> MembersRead {
+    let mut read = MembersRead::default();
+    for page in pages {
+        read.page(held.generation(), page);
+    }
+    read
+}
+
+#[test]
+fn members_that_did_not_change_are_renewed_without_being_listed_again() {
+    let mut held = RangeMembers::default();
+    let read = read_of(
+        &held,
+        &[
+            members_page("g1", &["b"], 1_120),
+            members_page("g1", &["a"], 1_121),
+        ],
+    );
+    let record = held.take(read, 1_000).unwrap();
+    assert_eq!(record["members"][0]["node_instance"], "a/1");
+    assert_eq!(record["members"][1]["endpoint"], "endpoint-b");
+    // The page that expires first decides.
+    assert_eq!(record["members"][1]["expires_at"], 1_120);
+    assert_eq!(held.generation(), Some("g1"));
+
+    // The same generation lists nobody, and nothing is written until the record comes near its end.
+    let read = read_of(&held, &[members_page("g1", &[], 1_122)]);
+    assert!(held.take(read, 1_002).is_none());
+    let read = read_of(&held, &[members_page("g1", &[], 1_185)]);
+    let renewed = held.take(read, 1_065).unwrap();
+    assert_eq!(renewed["members"].as_array().unwrap().len(), 2);
+    assert_eq!(renewed["members"][0]["expires_at"], 1_185);
+
+    // A record that was not written is written by the next read.
+    held.not_written();
+    let read = read_of(&held, &[members_page("g1", &[], 1_190)]);
+    assert!(held.take(read, 1_070).is_some());
+
+    // A cell with no member left lists nobody either, under another name.
+    let read = read_of(&held, &[members_page("g2", &[], 1_200)]);
+    let emptied = held.take(read, 1_080).unwrap();
+    assert_eq!(emptied["members"], serde_json::json!([]));
+}
+
+#[test]
+fn pages_of_two_generations_are_used_and_the_next_read_is_whole() {
+    let mut held = RangeMembers::default();
+    let read = read_of(
+        &held,
+        &[
+            members_page("g1", &["a"], 1_120),
+            members_page("g2", &["b"], 1_120),
+        ],
+    );
+    assert!(held.take(read, 1_000).is_some());
+    assert_eq!(held.generation(), None);
+}
+
+#[test]
+fn a_cell_that_does_not_answer_is_asked_less_often() {
+    let within = |pause: std::time::Duration, around: std::time::Duration| {
+        pause >= around.mul_f64(0.9) && pause <= around.mul_f64(1.1)
+    };
+    assert!(within(members_pause(0), MEMBERS_EVERY));
+    assert!(within(members_pause(2), MEMBERS_EVERY * 4));
+    assert!(within(members_pause(9), MEMBERS_BACKOFF));
+    assert!(within(members_pause(u32::MAX), MEMBERS_BACKOFF));
 }
 
 #[test]

@@ -168,7 +168,6 @@ async fn callers_and_handlers_wait_for_nobody_who_holds_the_view() {
                 .unwrap();
             assert!(worker.submit(create(SystemClock.now())).is_ok());
             assert!(worker.node_facts().is_empty());
-            assert!(worker.range_inventories().is_empty());
             assert!(worker.operator_drain(&node).is_none());
             assert!(!worker.is_ready());
             done.send(()).unwrap();

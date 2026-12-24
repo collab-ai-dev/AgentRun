@@ -22,6 +22,7 @@ use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
 use crate::clock::Clock;
+use crate::discovery::Members;
 use crate::metrics::{API_METRICS, REPLICA_METRICS, RegistryReadLabel, UnknownTagLabel};
 use crate::nodes::{NodeAdmissions, NodeEntry};
 use crate::store::StoreClient;
@@ -67,6 +68,7 @@ pub struct NodeView {
     by_id: AHashMap<NodeId, Arc<NodeEntry>>,
     by_tag: AHashMap<NodeTag, NodeId>,
     unadmitted: AHashMap<NodeTag, NodeId>,
+    members: Arc<Members>,
 }
 
 impl NodeView {
@@ -107,6 +109,11 @@ impl NodeView {
     /// The registered nodes whose incarnation the configuration does not admit.
     pub fn unadmitted(&self) -> impl Iterator<Item = &NodeId> {
         self.unadmitted.values()
+    }
+
+    /// The cell's range members: the nodes that registered a peer endpoint.
+    pub fn members(&self) -> &Members {
+        &self.members
     }
 
     /// The number of nodes this replica may call.
@@ -240,6 +247,7 @@ impl Held {
                 view.unadmitted.insert(entry.tag, entry.node_id.clone());
             }
         }
+        view.members = Arc::new(Members::of(view.by_id.values()));
         view
     }
 }

@@ -157,8 +157,8 @@ its row. The encoder is the caller's: no capture of this build writes a pending 
 [control-plane/facts.md](../control-plane/facts.md#peer-discovery) builds members from each node's provider inventory in its facts.
 **Reading taken**: a node states its peer endpoint (ID and the address its provider is bound at, the advertised data-plane host where
 it is bound to every address) in its registration, as the remote process records it in `remote.peer-endpoint.json`; the API servers
-answer `ranges:discover` with members drawn from the admitted incarnations that stated one (128 a page, valid 120 s) and no hints; a
-managed node reads every page each minute into `remote.range-members.json`. A handoff's holder is named by the endpoint its incarnation
+answer `ranges:discover` with members drawn from the admitted incarnations that stated one (128 a page, valid 120 s); a managed node
+keeps them in `remote.range-members.json`. A handoff's holder is named by the endpoint its incarnation
 registered, and the target's hold imports the closure from it into the publication store, falling back to the origin where no holder
 states one or every import fails. **Meanwhile**: an endpoint bound after the node registered is stated at its next registration.
 

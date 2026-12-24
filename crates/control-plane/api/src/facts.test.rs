@@ -9,6 +9,7 @@ use agentrun_internal_api::models::NodeRegistrySnapshot;
 use serde_json::json;
 
 use super::*;
+use crate::clock::SystemClock;
 use crate::derived::AnyBackend;
 use crate::nodes::NodeAdmissions;
 use crate::testkit::{Scripted, node_record, read_at, record};
@@ -73,6 +74,10 @@ fn registered(n: u8, incarnation: u8) -> agentrun_internal_api::models::NodeReco
         &format!("http://node{n}"),
     );
     node.fact_address = Some(format!("node{n}:2674"));
+    node.peer = Some(agentrun_internal_api::models::NodePeerEndpoint {
+        endpoint_id: format!("{n:064x}"),
+        direct_addresses: vec![format!("10.0.0.{n}:7000")],
+    });
     node
 }
 
@@ -108,6 +113,7 @@ fn fixture() -> Fixture {
         client,
         store,
         Arc::clone(&derived),
+        Arc::new(SystemClock::new()),
     ));
     let mut fixture = Fixture {
         plane,
@@ -282,6 +288,46 @@ async fn what_ended_while_the_stream_was_down_leaves_with_the_next_roster() {
     f.open(1, 1).await;
     assert!(f.owner(&a).is_some());
     assert_eq!(f.owner(&b), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_node_serves_its_peers_is_known_while_its_stream_is_open() {
+    let mut f = fixture();
+    f.open(1, 1).await;
+    f.open(2, 1).await;
+    let hinted = |f: &Fixture| {
+        let interest = agentrun_internal_api::models::RangeDiscoveryInterest {
+            publication_root: false,
+            blob_document: false,
+            artifact_id: None,
+            manifest_digest: "07".repeat(32),
+            tenant_id: None,
+            blob: "blob".to_owned(),
+            operation_id: None,
+        };
+        let now = i64::try_from(SystemClock::new().unix_ms()).unwrap();
+        let caller = NodeId::parse("node2").unwrap();
+        let answer = f.plane.providers().hints(&[interest], &caller, now, 0);
+        answer[0].providers.len()
+    };
+    let mut report = test_support::full_report(1, 2, &[], &[]);
+    report.range_provider = Some(agentrun_fact_wire::node::v1::RangeProviderSection {
+        inventory: Some(agentrun_fact_wire::node::v1::RangeProviderInventory {
+            generation: 1,
+            sequence: 1,
+            manifest_digests: vec![vec![7; 32]],
+            available_read_permits: 1,
+            available_buffer_bytes: 1,
+            sampled_at_ms: i64::try_from(SystemClock::new().unix_ms()).unwrap(),
+            valid_for_secs: 60,
+            ..Default::default()
+        }),
+    });
+    f.put(1, Payload::State(report)).await;
+    assert_eq!(hinted(&f), 1);
+    f.nodes[0].cut();
+    settle().await;
+    assert_eq!(hinted(&f), 0, "nobody vouches for a lost stream");
 }
 
 #[tokio::test(start_paused = true)]
