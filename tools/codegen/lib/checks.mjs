@@ -1,6 +1,8 @@
 // The checks that fail generation, run over each canonical 3.1 document before anything is generated.
 
 import {
+  CALLERS,
+  ROLES,
   SCHEMA_PREFIX,
   SECRET_MARK,
   operations,
@@ -23,6 +25,7 @@ export function checkDocument(doc, target) {
   checkRouteVersion(doc, target, at);
   checkReferences(doc, at);
   checkPathParameters(doc, at);
+  checkCallers(doc, at);
   checkBodies(doc, at);
   checkReachability(doc, at);
   checkDiscriminators(doc, at);
@@ -93,6 +96,33 @@ function checkPathParameters(doc, at) {
       if (!named.includes(p.name)) at(`${where}: the path parameter ${p.name} is not in the path`);
       if (p.required !== true) at(`${where}: the path parameter ${p.name} is not required`);
     }
+  }
+}
+
+// An operation says who may call it, each a role that a token of its credential schemes stands for; one that takes the
+// document's credentials takes its callers too. The tests of each server hold its routes to that.
+function checkCallers(doc, at) {
+  const names = (value) => (Array.isArray(value) && value.length && value.every((v) => typeof v === 'string') && new Set(value).size === value.length ? value : undefined);
+  const roles = new Map();
+  for (const [name, scheme] of Object.entries(doc.components?.securitySchemes ?? {})) {
+    const held = names(scheme[ROLES]);
+    if (!held) at(`the credential scheme ${name} names no roles (${ROLES})`);
+    roles.set(name, held ?? []);
+  }
+  for (const { path, method, op } of operations(doc)) {
+    const where = `${method.toUpperCase()} ${path}`;
+    const from = op.security ? op : doc;
+    const schemes = [...new Set((from.security ?? []).flatMap((s) => Object.keys(s)))];
+    if (!schemes.length) at(`${where}: no credential scheme`);
+    for (const s of schemes) if (!roles.has(s)) at(`${where}: the credential scheme ${s} is not declared`);
+    const callers = names(from[CALLERS]);
+    if (!callers) {
+      at(`${where}: names no callers (${CALLERS})`);
+      continue;
+    }
+    const held = schemes.map((s) => [s, roles.get(s) ?? []]);
+    for (const c of callers) if (!held.some(([, r]) => r.includes(c))) at(`${where}: no token of its credential schemes stands for the caller ${c}`);
+    for (const [s, r] of held) if (r.length && !r.some((role) => callers.includes(role))) at(`${where}: no caller holds a token of ${s}`);
   }
 }
 

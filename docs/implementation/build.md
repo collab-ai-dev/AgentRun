@@ -123,7 +123,9 @@ format gets `int64`, so the Rust widths do not depend on the generator's guess.
 it and at least one route does; every local reference resolves and none is external; each operation's path parameters equal the
 `{}` names of its path exactly and each is required; no model is unreachable from a path; YAML is read with unique keys, no merge
 keys and no aliases; a member whose name sounds like a secret (a token, a key, a password, a ticket, an environment) states
-`x-agentrun-secret: true` or `false`. The internal error code enumeration names a non-empty internal-only subset, and generation fails where one of
+`x-agentrun-secret: true` or `false`; each operation names who may call it in `x-agentrun-callers` (or takes the document's list, with the document's `security`), of
+the roles that its credential schemes list in `x-agentrun-roles`. The API server's and the control store's route tests walk that list: each route admits
+the callers it names and refuses each other one. The internal error code enumeration names a non-empty internal-only subset, and generation fails where one of
 those codes appears as a value or a key anywhere in the public document: the mechanical half of "an internal code never reaches
 the public contract".
 

@@ -14,6 +14,7 @@ info:
     answer 404.
 security:
   - {e2bApiKey: []}
+x-agentrun-callers: [tenant]
 paths:
   /sandboxes:
     post:
@@ -284,6 +285,7 @@ components:
       type: apiKey
       in: header
       name: X-API-Key
+      x-agentrun-roles: [tenant]
       description: |
         `e2b_` followed by 64 lower-case hexadecimal digits: one key per tenant, which authorizes exactly what the
         tenant's bearer token authorizes, under the same credential epoch. A missing or unknown key answers 401; a

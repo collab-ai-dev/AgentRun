@@ -2,7 +2,7 @@ a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../../..
 90db97c8496bc3d2360541451ff027b1f77485cba0c0ab2aeabb98dd0fe179b1  ../../../../../specs/json/agent-operations.schema.json
 be17d29c0ebc8c180412c93d047911d1762dd8af156b9aabdf474640951529a1  ../../../../../tools/codegen/agent-operations.config.json
 8d80175250941b00f141c81752e6e7ad00b5c039d36d427f31d302ba5c177078  ../../../../../tools/codegen/agent-operations.mjs
-432aa99afb4734daf31c08bfd8cd73569530749e153c16141e61d3e52e71b1c0  ../../../../../tools/codegen/lib/document.mjs
+8c7bcdffdf2b9d7e766b4d9b3780b530538642d4f41efea8c9a86cb1c2a4a9fb  ../../../../../tools/codegen/lib/document.mjs
 37f6a50a2b2a08554cbd5962e0334a38c2d815c7a9e2c77d6da591c6fcd4228b  ../../../../../tools/codegen/lib/manifest.mjs
 138b6a048273f3658e93065d118bbaf671b5d698c7a87285b39d883cadd32878  ../../../../../tools/codegen/lib/postpass.mjs
 9558e60766b27762ce7177dd7db389ba7b17ff7e78734150ae75916fea5b769c  ../../../../../tools/codegen/lib/validator.mjs

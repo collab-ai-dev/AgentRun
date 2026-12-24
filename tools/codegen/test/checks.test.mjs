@@ -23,12 +23,15 @@ function base() {
       '/v1/things/{id}': {
         get: {
           operationId: 'getThing',
+          security: [{ bearer: [] }],
+          'x-agentrun-callers': ['reader'],
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           responses: { 200: { description: 'ok', content: { 'application/json': { schema: { $ref: '#/components/schemas/Thing' } } } } },
         },
       },
     },
     components: {
+      securitySchemes: { bearer: { type: 'http', scheme: 'bearer', 'x-agentrun-roles': ['reader', 'writer'] } },
       schemas: {
         Thing: { type: 'object', additionalProperties: false, required: ['code'], properties: { code: { $ref: '#/components/schemas/ErrorCode' } } },
         ErrorCode: { type: 'string', enum: ['not_found', 'internal'] },
@@ -67,6 +70,34 @@ test('every versioned path uses the route version, and one route does', () => {
   none.paths['/things'].get.parameters = [];
   has(problems(none), 'no route uses the route version v1');
   has(checkDocument(base(), { ...TARGET, routeVersion: 'version1' }), 'does not match');
+});
+
+test('an operation names its callers, of the roles of its credentials', () => {
+  const found = (change) => {
+    const d = base();
+    change(d.paths['/v1/things/{id}'].get, d.components.securitySchemes);
+    return problems(d);
+  };
+  for (const callers of [undefined, [], 'reader', ['reader', 'reader']]) {
+    has(found((op) => { op['x-agentrun-callers'] = callers; }), 'names no callers');
+  }
+  has(found((op) => { op['x-agentrun-callers'] = ['reader', 'stranger']; }), 'stands for the caller stranger');
+  has(found((op) => { delete op.security; }), 'no credential scheme');
+  has(found((op) => { op.security = [{ other: [] }]; }), 'the credential scheme other is not declared');
+  has(found((op, schemes) => { delete schemes.bearer['x-agentrun-roles']; }), 'names no roles');
+  // The document speaks for an operation that names no credential.
+  const whole = base();
+  const { get } = whole.paths['/v1/things/{id}'];
+  for (const member of ['security', 'x-agentrun-callers']) {
+    whole[member] = get[member];
+    delete get[member];
+  }
+  assert.deepEqual(problems(whole), []);
+  // A credential that no caller holds stands there for nobody.
+  has(found((op, schemes) => {
+    schemes.admin = { type: 'http', scheme: 'bearer', 'x-agentrun-roles': ['admin'] };
+    op.security.push({ admin: [] });
+  }), 'no caller holds a token of admin');
 });
 
 test('a reference must be local and resolve', () => {

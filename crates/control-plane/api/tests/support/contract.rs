@@ -1,5 +1,5 @@
 //! The HTTP contracts, read from their text: the operations, their path parameters and the
-//! credential each names.
+//! callers each names.
 
 use axum::http::Method;
 use serde_json::{Value, json};
@@ -12,8 +12,8 @@ pub struct Operation {
     pub path: String,
     /// Each path parameter with the schema it names.
     pub parameters: Vec<(String, String)>,
-    /// The credential it names, where it names its own.
-    pub credential: Option<String>,
+    /// The roles that may call it.
+    pub callers: Vec<String>,
     /// The schema of the body it takes.
     pub body: Option<String>,
     /// The statuses it declares.
@@ -110,10 +110,10 @@ pub fn operations(contract: &str) -> Vec<Operation> {
                     continue;
                 };
                 if let Some(named) = line
-                    .strip_prefix("        - {")
-                    .and_then(|l| l.strip_suffix(": []}"))
+                    .strip_prefix("      x-agentrun-callers: [")
+                    .and_then(|l| l.strip_suffix(']'))
                 {
-                    operation.credential = Some(named.to_owned());
+                    operation.callers = named.split(", ").map(str::to_owned).collect();
                 } else if let Some(status) = line
                     .strip_prefix("        \"")
                     .and_then(|l| l.split_once("\":"))
@@ -140,7 +140,7 @@ pub fn operations(contract: &str) -> Vec<Operation> {
             method,
             path: path.clone(),
             parameters: Vec::new(),
-            credential: None,
+            callers: Vec::new(),
             body: None,
             statuses: Vec::new(),
         });

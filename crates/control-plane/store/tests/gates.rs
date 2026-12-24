@@ -5,7 +5,7 @@
 
 mod support;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use agentrun_cp_store::CallBounds;
 use agentrun_cp_store::http::{AccessRole, ROUTES, Route, Size};
@@ -43,30 +43,45 @@ fn admitted(route: &Route) -> &'static str {
     role.unwrap().1
 }
 
-/// The operations of the internal contract: a method and a path with its verb.
-fn contract() -> BTreeSet<(String, String)> {
+/// The operations of the internal contract, a method and a path with its verb, and their callers.
+fn contract() -> BTreeMap<(String, String), BTreeSet<String>> {
     let file = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../specs/openapi/internal.yaml"
     );
     let text = std::fs::read_to_string(file).unwrap();
-    let mut found = BTreeSet::new();
-    let mut path = "";
+    let mut found = BTreeMap::new();
+    let (mut path, mut last) = ("", None);
     for line in text.lines().take_while(|line| *line != "components:") {
         if let Some(at) = line.strip_prefix("  /") {
             path = at.trim_end_matches(':');
         }
         for method in ["get", "put", "post", "patch", "delete"] {
             if line == format!("    {method}:") {
-                found.insert((method.to_uppercase(), format!("/{path}")));
+                last = Some((method.to_uppercase(), format!("/{path}")));
             }
+        }
+        if let Some(callers) = line.strip_prefix("      x-agentrun-callers: [") {
+            let callers = callers.trim_end_matches(']').split(", ");
+            let callers = callers.map(str::to_owned).collect();
+            found.insert(last.take().unwrap(), callers);
         }
     }
     found
 }
 
+/// The contract's name of a role.
+fn named(role: AccessRole) -> &'static str {
+    match role {
+        AccessRole::ApiServer => "api_server",
+        AccessRole::AdminWorker => "admin_worker",
+        AccessRole::Collector => "collector",
+        AccessRole::Scraper => "scraper",
+    }
+}
+
 #[test]
-fn every_route_is_an_operation_of_the_contract() {
+fn every_route_is_an_operation_of_the_contract_and_admits_the_callers_it_names() {
     let contract = contract();
     assert!(contract.len() > 100, "{}", contract.len());
     for route in ROUTES {
@@ -75,7 +90,10 @@ fn every_route_is_an_operation_of_the_contract() {
             None => route.path.to_owned(),
         };
         let operation = (route.method.to_owned(), path);
-        assert!(contract.contains(&operation), "{operation:?}");
+        let stated = contract.get(&operation);
+        let stated = stated.unwrap_or_else(|| panic!("{operation:?} is no operation"));
+        let admitted: BTreeSet<String> = route.roles.iter().map(|r| named(*r).into()).collect();
+        assert_eq!(&admitted, stated, "{operation:?}");
     }
     let names: BTreeSet<&str> = ROUTES.iter().map(|route| route.name).collect();
     assert_eq!(names.len(), ROUTES.len(), "two routes share a name");

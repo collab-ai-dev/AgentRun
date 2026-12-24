@@ -25,25 +25,26 @@ use tower::ServiceExt;
 const WARM_TOKEN: &str = "warm-token-0123456789";
 const NODE_TOKEN: &str = "nodea-identity-0123456789";
 
-/// The credentials of the services the internal contract names.
-const SERVICES: [(&str, &str); 5] = [
-    ("dataPlaneService", DP_TOKEN),
-    ("metricsScraper", SCRAPER_TOKEN),
+/// The tokens of the callers that the internal contract names, by its names of them.
+const CALLERS: [(&str, &str); 6] = [
+    ("data_plane", DP_TOKEN),
+    ("scraper", SCRAPER_TOKEN),
     ("migrator", MIGRATOR_TOKEN),
-    ("warmController", WARM_TOKEN),
-    ("nodeIdentity", NODE_TOKEN),
+    ("warm_controller", WARM_TOKEN),
+    ("node", NODE_TOKEN),
+    ("operator", OPERATOR_TOKEN),
 ];
 
-/// The metrics route, which no contract names.
+/// The metrics route.
 const METRICS: &str = "/internal/v1/metrics";
 
 /// The internal operations an API server serves: the others are the store's and the nodes'.
 fn own_internal() -> Vec<Operation> {
     let mut own = operations("internal");
     own.retain(|o| {
-        o.credential
-            .as_deref()
-            .is_some_and(|c| SERVICES.iter().any(|(name, _)| *name == c))
+        assert!(!o.callers.is_empty(), "{} names no callers", o.id);
+        let known = |caller: &String| CALLERS.iter().any(|(name, _)| name == caller);
+        o.callers.iter().all(known)
     });
     assert!(own.len() > 20, "{} operations", own.len());
     own
@@ -118,23 +119,14 @@ async fn an_internal_route_lets_in_its_own_caller_and_no_other() {
     let tenant = cell.tenant().to_string();
     for operation in own_internal() {
         let path = filled(&operation, &tenant, None);
-        let own = operation.credential.as_deref().unwrap();
-        let mut tokens: Vec<(&str, &str)> = SERVICES.to_vec();
+        let mut tokens: Vec<(&str, &str)> = CALLERS.to_vec();
         tokens.push(("tenant", TENANT_TOKEN));
-        tokens.push(("operator", OPERATOR_TOKEN));
         for (name, token) in tokens {
             let read = Arc::new(AtomicUsize::new(0));
             let (response, body) =
                 answered(&cell, counted(&operation.method, &path, Some(token), &read)).await;
             let what = format!("{} as {name}: {} {body}", operation.id, response.status());
-            // The operator drives migrations and evacuations beside the migrator.
-            let let_in = name == own
-                || (name == "operator"
-                    && own == "migrator"
-                    && !operation.id.contains("Recover")
-                    && operation.id != "postInternalNodesHeard"
-                    && operation.id != "postInternalMigrations");
-            if let_in {
+            if operation.callers.iter().any(|caller| caller == name) {
                 assert!(!matches!(response.status().as_u16(), 401 | 403), "{what}");
             } else {
                 assert_eq!(response.status(), StatusCode::FORBIDDEN, "{what}");
@@ -148,18 +140,17 @@ async fn an_internal_route_lets_in_its_own_caller_and_no_other() {
 #[tokio::test]
 async fn the_metrics_are_the_scraper_s_alone() {
     let cell = cell().await;
-    let mut tokens: Vec<(&str, &str, StatusCode)> = SERVICES
+    let mut tokens: Vec<(&str, &str, StatusCode)> = CALLERS
         .iter()
         .map(|(name, token)| (*name, *token, StatusCode::FORBIDDEN))
         .collect();
     tokens.push(("tenant", TENANT_TOKEN, StatusCode::FORBIDDEN));
-    tokens.push(("operator", OPERATOR_TOKEN, StatusCode::FORBIDDEN));
     let near = format!("{}0", &SCRAPER_TOKEN[..SCRAPER_TOKEN.len() - 1]);
     tokens.push(("nearly the scraper", &near, StatusCode::UNAUTHORIZED));
     for (name, token, refused) in tokens {
         let reply = cell.call(Method::GET, METRICS, Some(token), None).await;
         let expected = match name {
-            "metricsScraper" => StatusCode::OK,
+            "scraper" => StatusCode::OK,
             _ => refused,
         };
         assert_eq!(reply.status, expected, "{name}");
@@ -177,8 +168,7 @@ async fn a_public_route_lets_in_a_tenant_and_nobody_else() {
     )
     .await;
     let tenant = cell.tenant().to_string();
-    let mut foreign: Vec<(&str, &str)> = SERVICES.to_vec();
-    foreign.push(("operator", OPERATOR_TOKEN));
+    let mut foreign: Vec<(&str, &str)> = CALLERS.to_vec();
     foreign.push(("revoked", OTHER_TOKEN));
     let all = operations("public");
     assert!(all.len() > 50, "{} operations", all.len());

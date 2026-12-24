@@ -4,9 +4,10 @@ info:
   version: 1.0.0
   description: |
     The node control routes a node serves to the cell, the calls a node makes to the cell, and the control store API.
-    Each route names its credential scheme, its request body and its success answers; every other answer is an
-    internal error body. JSON: every request object refuses unknown fields, numbers are integers, and times are
-    Unix milliseconds unless the name ends in `_secs`.
+    Each route names its credential scheme, the roles that may call it (`x-agentrun-callers`, of the roles that the
+    scheme's tokens stand for), its request body and its success answers; every other answer is an internal error body.
+    JSON: every request object refuses unknown fields, numbers are integers, and times are Unix milliseconds unless the
+    name ends in `_secs`.
 paths:
   /internal/v1/sandboxes/{sandbox_id}/application:
     get:
@@ -14,6 +15,7 @@ paths:
       summary: Read application generation and its last restart outcome
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -36,6 +38,7 @@ paths:
       summary: Restart the fixed application with the acknowledged environment
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -59,6 +62,7 @@ paths:
       summary: Read environment delivery status without secret values
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -80,6 +84,7 @@ paths:
       summary: Replace or patch a running sandbox's environment
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -108,6 +113,7 @@ paths:
       summary: Export node-local runtime metrics
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       responses:
         "200":
           description: The metrics in the Prometheus text format.
@@ -121,6 +127,7 @@ paths:
       summary: Export a control-plane process's metrics
       security:
         - {metricsScraper: []}
+      x-agentrun-callers: [scraper]
       responses:
         "200":
           description: The metrics in the Prometheus text format.
@@ -134,6 +141,7 @@ paths:
       summary: Read scoped ephemeral range-provider hints from this replica
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -152,6 +160,7 @@ paths:
       summary: Register one node incarnation and publish a full roster
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -170,6 +179,7 @@ paths:
       summary: Read the authoritative admitted-node snapshot
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       responses:
         "200":
           description: Success.
@@ -183,6 +193,7 @@ paths:
       summary: Persist an API-server-verified node incarnation
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -201,6 +212,7 @@ paths:
       summary: Persistently retire one exact node incarnation
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: node_id
           in: path
@@ -230,6 +242,7 @@ paths:
         under the cell's tenure
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: node_id
           in: path
@@ -257,6 +270,7 @@ paths:
       summary: Read the retired incarnations that may still have an active anchor
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       responses:
         "200":
           description: Success.
@@ -272,6 +286,7 @@ paths:
         node in the node watch
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       requestBody:
         required: true
         content:
@@ -290,6 +305,7 @@ paths:
       summary: Read when these node incarnations were last heard of
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       requestBody:
         required: true
         content:
@@ -308,6 +324,7 @@ paths:
       summary: Win or renew a cell reap tenure
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker, collector]
       parameters:
         - name: cell_id
           in: path
@@ -331,6 +348,7 @@ paths:
       summary: Read the node rows written after a revision, in revision order
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker, collector]
       responses:
         "200":
           description: Success.
@@ -344,6 +362,7 @@ paths:
       summary: Take one idle warm sandbox of a key
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -362,6 +381,7 @@ paths:
       summary: Kill one idle warm sandbox, only while it is idle stock nobody has a claim on
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -380,6 +400,7 @@ paths:
       summary: List the idle warm sandboxes of one tenant's key
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -398,6 +419,7 @@ paths:
       summary: Tell one node the complete set of registered templates it should hold
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -416,6 +438,7 @@ paths:
       summary: Register a template's next version, or answer the version already holding its content
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       requestBody:
         required: true
         content:
@@ -443,6 +466,7 @@ paths:
       summary: One page of an owner's templates, by name, each at its latest version
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       responses:
         "200":
           description: Success.
@@ -456,6 +480,7 @@ paths:
       summary: One page of the template catalog every API server holds
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       responses:
         "200":
           description: Success.
@@ -469,6 +494,7 @@ paths:
       summary: The catalog entries that changed after a template generation
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       responses:
         "200":
           description: Success.
@@ -482,6 +508,7 @@ paths:
       summary: Every template nodes are asked to hold
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       responses:
         "200":
           description: Success.
@@ -495,6 +522,7 @@ paths:
       summary: One version of a template, as a reader may see it
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: owner
           in: path
@@ -516,6 +544,7 @@ paths:
       summary: Delete one version of an owner's template
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: owner
           in: path
@@ -538,6 +567,7 @@ paths:
       summary: One page of a template's versions a reader may read, oldest first
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: owner
           in: path
@@ -560,6 +590,7 @@ paths:
       summary: The template version that an artifact is, as a reader may read it
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: artifact_id
           in: path
@@ -578,6 +609,7 @@ paths:
       summary: Record a template's startup snapshot
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       requestBody:
         required: true
         content:
@@ -596,6 +628,7 @@ paths:
       summary: Build a template's startup snapshot on this node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -614,6 +647,7 @@ paths:
       summary: Ask nodes to hold a name's latest version, or stop asking
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: owner
           in: path
@@ -641,6 +675,7 @@ paths:
       summary: Execute a synchronous node-local create without cluster allocation
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -659,6 +694,7 @@ paths:
       summary: Read one bounded tenant roster page
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -677,6 +713,7 @@ paths:
       summary: Materialize one fork or batch child from an authorized artifact
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -695,6 +732,7 @@ paths:
       summary: Read one owner-authoritative sandbox
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -716,6 +754,7 @@ paths:
       summary: Apply an operation-fenced mutable patch
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -738,6 +777,7 @@ paths:
       summary: Remove a sandbox's row, or only the exact run the fence names
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -762,6 +802,7 @@ paths:
       summary: End a create attempt, or refuse it before it arrives
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -785,6 +826,7 @@ paths:
       summary: Read the live owner's network binding observation
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -806,6 +848,7 @@ paths:
       summary: Activate a replacement policy under a run and revision fence
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -829,6 +872,7 @@ paths:
       summary: Export a toolkit into a running sandbox on its owner node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -851,6 +895,7 @@ paths:
       summary: Read a sandbox's export path and exports on its owner node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -873,6 +918,7 @@ paths:
       summary: Read a running sandbox's counters on its owner node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -895,6 +941,7 @@ paths:
       summary: Read the samples this node stored for a sandbox, also one that has ended
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -931,6 +978,7 @@ paths:
       summary: Read the stacks of every sentry of a sandbox's guest that runs on this node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -958,6 +1006,7 @@ paths:
       summary: Reset the local idle timer
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -981,6 +1030,7 @@ paths:
       summary: Change a running sandbox's vCPUs or memory
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1004,6 +1054,7 @@ paths:
       summary: Commit owner-local terminal state
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1027,6 +1078,7 @@ paths:
       summary: Pause a sandbox into a checkpoint on this node, and archive it when asked
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1055,6 +1107,7 @@ paths:
       summary: Publish a running sandbox's disk as a template version's images
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1078,6 +1131,7 @@ paths:
       summary: Cut the rootfs of a running sandbox without stopping its guest
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1101,6 +1155,7 @@ paths:
       summary: Resume a paused-local sandbox on the same owner
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1124,6 +1179,7 @@ paths:
       summary: Replace the current lifecycle from one authorized ready snapshot
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1147,6 +1203,7 @@ paths:
       summary: Checkpoint one parent exactly once and seal the fork source
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1170,6 +1227,7 @@ paths:
       summary: Hold room for a running sandbox a migration brings to this node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1193,6 +1251,7 @@ paths:
       summary: Give back the room a migration held for a sandbox on this node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1216,6 +1275,7 @@ paths:
       summary: Restore an archived sandbox at the tenancy its anchor's resume assigned this node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1239,6 +1299,7 @@ paths:
       summary: Read what this node holds of one restore attempt, writing nothing
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1262,6 +1323,7 @@ paths:
       summary: Settle one restore attempt on this node, refusing it if it has not begun
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1285,6 +1347,7 @@ paths:
       summary: End one exact run whose tenancy the anchor has moved past
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: sandbox_id
           in: path
@@ -1308,6 +1371,7 @@ paths:
       summary: Build a toolkit's image from its source on this node
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -1326,6 +1390,7 @@ paths:
       summary: Read a toolkit build's outcome on the node that runs it
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: operation_id
           in: path
@@ -1344,6 +1409,7 @@ paths:
       summary: Read one durable node execution disposition
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: operation_id
           in: path
@@ -1362,6 +1428,7 @@ paths:
       summary: Commit a node's published archive of a paused sandbox
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -1380,6 +1447,7 @@ paths:
       summary: Commit the checkpoint a node keeps of a sandbox it hands to another node
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -1398,6 +1466,7 @@ paths:
       summary: Have a running handoff's target fetch a round of its guest's memory before the stop
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -1416,6 +1485,7 @@ paths:
       summary: Start one migration of a sandbox to another node
       security:
         - {migrator: []}
+      x-agentrun-callers: [migrator]
       requestBody:
         required: true
         content:
@@ -1434,6 +1504,8 @@ paths:
       summary: Read one migration
       security:
         - {migrator: []}
+        - {operator: []}
+      x-agentrun-callers: [migrator, operator]
       parameters:
         - name: migration_id
           in: path
@@ -1452,6 +1524,8 @@ paths:
       summary: End a migration that has not committed and leave the sandbox where it is
       security:
         - {migrator: []}
+        - {operator: []}
+      x-agentrun-callers: [migrator, operator]
       parameters:
         - name: migration_id
           in: path
@@ -1470,6 +1544,8 @@ paths:
       summary: Do the next step of a committed handoff now
       security:
         - {migrator: []}
+        - {operator: []}
+      x-agentrun-callers: [migrator, operator]
       parameters:
         - name: migration_id
           in: path
@@ -1488,6 +1564,7 @@ paths:
       summary: Restore a sandbox from its replica after its owner's incarnation was withdrawn
       security:
         - {migrator: []}
+      x-agentrun-callers: [migrator]
       parameters:
         - name: sandbox_id
           in: path
@@ -1503,6 +1580,7 @@ paths:
       description: Answered from memory. The admin worker asks every API server before it takes a node it cannot reach for lost.
       security:
         - {migrator: []}
+      x-agentrun-callers: [migrator]
       requestBody:
         required: true
         content:
@@ -1521,6 +1599,8 @@ paths:
       summary: Start moving every running sandbox off a node
       security:
         - {migrator: []}
+        - {operator: []}
+      x-agentrun-callers: [migrator, operator]
       requestBody:
         required: true
         content:
@@ -1539,6 +1619,8 @@ paths:
       summary: Read a node's evacuation
       security:
         - {migrator: []}
+        - {operator: []}
+      x-agentrun-callers: [migrator, operator]
       parameters:
         - name: node_id
           in: path
@@ -1557,6 +1639,8 @@ paths:
       summary: Stop starting migrations for a node
       security:
         - {migrator: []}
+        - {operator: []}
+      x-agentrun-callers: [migrator, operator]
       parameters:
         - name: node_id
           in: path
@@ -1575,6 +1659,7 @@ paths:
       summary: Record a node's published replica of a sandbox it runs
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -1593,6 +1678,7 @@ paths:
       summary: Drop the replica of a run its node ended on its own
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -1615,6 +1701,7 @@ paths:
         run, or of another node, stays.
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -1636,6 +1723,7 @@ paths:
         there. It asks after a while in which it heard nothing. No answer is not a no.
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -1654,6 +1742,7 @@ paths:
       summary: Settle an archive attempt whose commit is in doubt, before a local resume
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -1672,6 +1761,7 @@ paths:
       summary: End an archived pause's operation with the reason its archive did not commit
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -1686,6 +1776,7 @@ paths:
       summary: Apply one node's archive commit in one transaction
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -1704,6 +1795,7 @@ paths:
       summary: Apply one node's replica commit in one transaction
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -1722,6 +1814,7 @@ paths:
       summary: Apply one node's replica release in one transaction
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -1740,6 +1833,7 @@ paths:
       summary: Apply one node's handoff commit in one transaction
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -1758,6 +1852,7 @@ paths:
       summary: Read the handoffs whose recovery is unfinished, and no others
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       responses:
         "200":
           description: Success.
@@ -1771,6 +1866,7 @@ paths:
       summary: Read one sandbox's unfinished handoff recovery with the anchor it was read with
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: sandbox_id
           in: path
@@ -1789,6 +1885,7 @@ paths:
       summary: Give an archived handoff its next target, consuming one attempt
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: sandbox_id
           in: path
@@ -1812,6 +1909,7 @@ paths:
       summary: Settle a handoff on the run its target proved
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: sandbox_id
           in: path
@@ -1835,6 +1933,7 @@ paths:
       summary: End a handoff whose attempts or window are spent, leaving its checkpoint archived
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: sandbox_id
           in: path
@@ -1853,6 +1952,7 @@ paths:
       summary: Read the evacuations that are still running, in node ID order
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       responses:
         "200":
           description: Success.
@@ -1865,6 +1965,7 @@ paths:
       summary: Start an evacuation, or take over the running one of the same incarnation
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -1883,6 +1984,7 @@ paths:
       summary: Read one node's evacuation
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: node_id
           in: path
@@ -1901,6 +2003,7 @@ paths:
       summary: End a running evacuation as cancelled
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: node_id
           in: path
@@ -1919,6 +2022,7 @@ paths:
       summary: Record what a sweep did, and end the evacuation when the sweep says so
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: node_id
           in: path
@@ -1942,6 +2046,7 @@ paths:
       summary: Read the notices still owed to nodes, in the order of their numbers
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: after
           in: query
@@ -1964,6 +2069,7 @@ paths:
       summary: Owe nodes notices
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       requestBody:
         required: true
         content:
@@ -1978,6 +2084,7 @@ paths:
       summary: Record that a node answered a notice
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: notice_id
           in: path
@@ -2005,6 +2112,7 @@ paths:
       summary: Settle one archive attempt, exclusive with its commit
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -2023,6 +2131,7 @@ paths:
       summary: Register a tenant by name, or answer the tenant the name already has
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -2046,6 +2155,7 @@ paths:
       summary: Upsert an authoritative tenant policy and bump the tenant revision
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -2064,6 +2174,7 @@ paths:
       summary: Read all tenant policies and their revision
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       responses:
         "200":
           description: Success.
@@ -2078,6 +2189,7 @@ paths:
       summary: Set one of a tenant's warm profiles
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: tenant_id
           in: path
@@ -2104,6 +2216,7 @@ paths:
       summary: Remove one of a tenant's warm profiles
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: tenant_id
           in: path
@@ -2126,6 +2239,7 @@ paths:
       summary: Record why the controller could not add to a profile's stock, or clear it
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: tenant_id
           in: path
@@ -2153,6 +2267,7 @@ paths:
       summary: Create or replay a canonical durable operation
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -2176,6 +2291,7 @@ paths:
       summary: Read the operations that have changed since the revisions a reader holds
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -2194,6 +2310,7 @@ paths:
       summary: Read one operation without actor filtering
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       parameters:
         - name: operation_id
           in: path
@@ -2211,6 +2328,7 @@ paths:
       summary: Apply a generation- and lease-fenced operation milestone
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: operation_id
           in: path
@@ -2234,6 +2352,7 @@ paths:
       summary: End a migration that did not move its sandbox, with why and where the sandbox is
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: operation_id
           in: path
@@ -2257,6 +2376,7 @@ paths:
       summary: End an operation nothing coordinates, with the error it ended on
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       parameters:
         - name: operation_id
           in: path
@@ -2280,6 +2400,7 @@ paths:
       summary: Acquire or renew a fenced coordinator lease
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: operation_id
           in: path
@@ -2303,6 +2424,7 @@ paths:
       summary: Read a page of the non-terminal operations, oldest last write first, for stateless coordinators
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: after
           in: query
@@ -2331,6 +2453,7 @@ paths:
       summary: Read a page of the non-terminal operations whose deadline is before a time, earliest deadline first
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: before
           in: query
@@ -2364,6 +2487,7 @@ paths:
       summary: Read one authoritative sandbox anchor or tombstone
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       parameters:
         - name: sandbox_id
           in: path
@@ -2381,6 +2505,7 @@ paths:
       summary: Apply one anchor command, conditional on the anchor it expects
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       parameters:
         - name: sandbox_id
           in: path
@@ -2404,6 +2529,7 @@ paths:
       summary: Read the anchors whose archived resume is still pending, and no others
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       responses:
         "200":
           description: Success.
@@ -2417,6 +2543,7 @@ paths:
       summary: Read the anchors that hold a replica of one incarnation's runs
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       responses:
         "200":
           description: Success.
@@ -2430,6 +2557,7 @@ paths:
       summary: Read one tenant's archived anchors, in sandbox ID order
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       responses:
         "200":
           description: Success.
@@ -2443,6 +2571,7 @@ paths:
       summary: Count each tenant's archived anchors
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       responses:
         "200":
           description: Success.
@@ -2456,6 +2585,7 @@ paths:
       summary: Say which of the named sandboxes are archived and which have ended
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       requestBody:
         required: true
         content:
@@ -2474,6 +2604,7 @@ paths:
       summary: Drop the rows kept longer than their retention, one bounded step of each kind
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       requestBody:
         required: true
         content:
@@ -2492,6 +2623,7 @@ paths:
       summary: Create one operation-scoped staging artifact
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       requestBody:
         required: true
         content:
@@ -2510,6 +2642,7 @@ paths:
       summary: Read one artifact with actor authorization
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       parameters:
         - name: artifact_id
           in: path
@@ -2527,6 +2660,7 @@ paths:
       summary: Mark an unreferenced artifact deleting
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: artifact_id
           in: path
@@ -2545,6 +2679,7 @@ paths:
       summary: Read every toolkit and the hosts a publication may fetch from; 304 where If-None-Match names its revision
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       responses:
         "200":
           description: Success.
@@ -2558,6 +2693,7 @@ paths:
       summary: Read every tools release
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, admin_worker]
       responses:
         "200":
           description: Success.
@@ -2571,6 +2707,7 @@ paths:
       summary: Stage a tools release
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: name
           in: path
@@ -2594,6 +2731,7 @@ paths:
       summary: Make a tools release the latest active one
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: name
           in: path
@@ -2612,6 +2750,7 @@ paths:
       summary: Retire a tools release
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: name
           in: path
@@ -2630,6 +2769,7 @@ paths:
       summary: Replace the hosts a toolkit publication may fetch from
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       requestBody:
         required: true
         content:
@@ -2648,6 +2788,7 @@ paths:
       summary: Read the images every node of the cell holds
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       responses:
         "200":
           description: Success.
@@ -2661,6 +2802,7 @@ paths:
       summary: Delete a tenant's ready or failed toolkit
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: artifact_id
           in: path
@@ -2679,6 +2821,7 @@ paths:
       summary: Settle a toolkit's build with its image and complete its operation, in one write
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: artifact_id
           in: path
@@ -2702,6 +2845,7 @@ paths:
       summary: Set whether every node holds a toolkit's image, within the cell's budget
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: artifact_id
           in: path
@@ -2725,6 +2869,7 @@ paths:
       summary: Ensure this node is publishing a sealed artifact into the durable object store
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: artifact_id
           in: path
@@ -2747,6 +2892,7 @@ paths:
       summary: Read a publication this node is carrying, without asking for one
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: artifact_id
           in: path
@@ -2764,6 +2910,7 @@ paths:
       summary: Stop a publication this node has not finished
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: artifact_id
           in: path
@@ -2787,6 +2934,7 @@ paths:
       summary: CAS staging to operation-scoped sealed
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: artifact_id
           in: path
@@ -2810,6 +2958,7 @@ paths:
       summary: Move a sealed artifact to ready once its origin holds every object
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
       parameters:
         - name: artifact_id
           in: path
@@ -2833,6 +2982,7 @@ paths:
       summary: Drop this node's local copy of an artifact nothing will consume here again
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: artifact_id
           in: path
@@ -2856,6 +3006,7 @@ paths:
       summary: Hold a peer-held checkpoint on this node before its handoff commits
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: artifact_id
           in: path
@@ -2879,6 +3030,7 @@ paths:
       summary: Fetch the rounds of a running handoff's memory before its stop
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: artifact_id
           in: path
@@ -2902,6 +3054,7 @@ paths:
       summary: List authorized artifacts
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -2920,6 +3073,7 @@ paths:
       summary: Say which of these origin objects a record still reaches
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [collector]
       parameters:
         - name: origin_id
           in: path
@@ -2943,6 +3097,7 @@ paths:
       summary: Answer, for each object name, its present copy on the origin, or none (the API server's read for a publishing node)
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       x-agentrun-extension: true
       parameters:
         - name: origin_id
@@ -2967,6 +3122,7 @@ paths:
       summary: Record that the origin was found without these copies; no lookup answers them again
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server, collector]
       x-agentrun-extension: true
       parameters:
         - name: origin_id
@@ -2991,6 +3147,7 @@ paths:
       summary: Read the copies the origin must hold, in key order (the collector's comparison with its listing)
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [collector]
       x-agentrun-extension: true
       parameters:
         - name: origin_id
@@ -3013,6 +3170,7 @@ paths:
       summary: Read the ready artifacts that name an object of which a copy is lost and none is present
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [collector, admin_worker]
       x-agentrun-extension: true
       parameters:
         - name: origin_id
@@ -3034,6 +3192,7 @@ paths:
       summary: Read an origin's unfinished condemnations and its latest purged one
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [collector]
       parameters:
         - name: origin_id
           in: path
@@ -3051,6 +3210,7 @@ paths:
       summary: Record a condemnation under the origin's collection tenure
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [collector]
       parameters:
         - name: origin_id
           in: path
@@ -3074,6 +3234,7 @@ paths:
       summary: Decide what a condemnation deletes, from every admitted node's acknowledgement
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [collector]
       parameters:
         - name: origin_id
           in: path
@@ -3101,6 +3262,7 @@ paths:
       summary: Finish a condemnation
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [collector]
       parameters:
         - name: origin_id
           in: path
@@ -3128,6 +3290,7 @@ paths:
       summary: Read every decided, unpurged condemnation a node must hold
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       responses:
         "200":
           description: Success.
@@ -3141,6 +3304,7 @@ paths:
       summary: Hold a condemnation, and acknowledge it with what this node claims of it
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: origin_id
           in: path
@@ -3167,6 +3331,7 @@ paths:
       summary: Drop a purged condemnation and every earlier one of its origin
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       parameters:
         - name: origin_id
           in: path
@@ -3185,6 +3350,7 @@ paths:
       summary: Read the node route table the data plane forwards by
       security:
         - {dataPlaneService: []}
+      x-agentrun-callers: [data_plane]
       responses:
         "200":
           description: Success.
@@ -3198,6 +3364,7 @@ paths:
       summary: Resolve the node that owns a sandbox, read-only
       security:
         - {dataPlaneService: []}
+      x-agentrun-callers: [data_plane]
       parameters:
         - name: sandbox_id
           in: path
@@ -3229,6 +3396,7 @@ paths:
       summary: Resolve a warm profile's source to the key its stock is built for
       security:
         - {warmController: []}
+      x-agentrun-callers: [warm_controller]
       requestBody:
         required: true
         content:
@@ -3247,6 +3415,7 @@ paths:
       summary: Create one warm sandbox of a tenant's key
       security:
         - {warmController: []}
+      x-agentrun-callers: [warm_controller]
       requestBody:
         required: true
         content:
@@ -3265,6 +3434,7 @@ paths:
       summary: List a tenant's idle warm sandboxes of a key, across the nodes that hold them
       security:
         - {warmController: []}
+      x-agentrun-callers: [warm_controller]
       requestBody:
         required: true
         content:
@@ -3283,6 +3453,7 @@ paths:
       summary: Kill named idle warm sandboxes of a tenant
       security:
         - {warmController: []}
+      x-agentrun-callers: [warm_controller]
       requestBody:
         required: true
         content:
@@ -3301,6 +3472,7 @@ paths:
       summary: Revoke a version and close or replace every affected binding
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: tenant_id
           in: path
@@ -3323,6 +3495,7 @@ paths:
       summary: Publish an immutable tenant policy version
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: tenant_id
           in: path
@@ -3344,6 +3517,7 @@ paths:
       summary: Read an exact tenant policy version
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: tenant_id
           in: path
@@ -3365,6 +3539,7 @@ paths:
       summary: Retire a version without changing existing bindings
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: tenant_id
           in: path
@@ -3387,6 +3562,7 @@ paths:
       summary: Synchronize one tenant scope and retrieve required exact versions
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       requestBody:
         required: true
         content:
@@ -3405,6 +3581,7 @@ paths:
       summary: Fetch tenant-scoped immutable content needed by a published binding
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -3424,6 +3601,7 @@ paths:
       summary: Read immutable policy content retained by a tenant publication
       security:
         - {internalBearer: []}
+      x-agentrun-callers: [api_server]
       parameters:
         - name: tenant_id
           in: path
@@ -3442,6 +3620,7 @@ paths:
       summary: Read copies at the node's durable origin whole and answer which hold the bytes their names state
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -3460,6 +3639,7 @@ paths:
       summary: Queue bounded node policy preparation without granting any binding
       security:
         - {nodeControl: []}
+      x-agentrun-callers: [control]
       requestBody:
         required: true
         content:
@@ -3475,6 +3655,7 @@ paths:
       summary: Prepare policy versions for a node's tenant scopes
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       requestBody:
         required: true
         content:
@@ -3493,6 +3674,7 @@ paths:
       summary: Say that the origin answered "not there" for these copies, asked by their exact keys
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       x-agentrun-extension: true
       parameters:
         - name: origin_id
@@ -3517,6 +3699,7 @@ paths:
       summary: Answer, for each object name, the present copy of it on the origin, or none
       security:
         - {nodeIdentity: []}
+      x-agentrun-callers: [node]
       x-agentrun-extension: true
       parameters:
         - name: origin_id
@@ -3537,13 +3720,22 @@ paths:
         default: {$ref: "#/components/responses/Error"}
 components:
   securitySchemes:
-    dataPlaneService: {type: http, scheme: bearer, description: The data plane role's token.}
-    internalBearer: {type: http, scheme: bearer, description: A service token whose role the control store checks.}
-    metricsScraper: {type: http, scheme: bearer, description: The metrics scraper role's token.}
-    migrator: {type: http, scheme: bearer, description: The migrator role's token.}
-    nodeControl: {type: http, scheme: bearer, description: The cell's control token for this node.}
-    nodeIdentity: {type: http, scheme: bearer, description: "A node's identity token, which proves its node ID."}
-    warmController: {type: http, scheme: bearer, description: The warm controller role's token.}
+    dataPlaneService: {type: http, scheme: bearer, description: The data plane role's token., x-agentrun-roles: [data_plane]}
+    internalBearer:
+      type: http
+      scheme: bearer
+      description: A service token whose role the control store checks.
+      x-agentrun-roles: [api_server, admin_worker, collector, scraper]
+    metricsScraper: {type: http, scheme: bearer, description: The metrics scraper role's token., x-agentrun-roles: [scraper]}
+    migrator: {type: http, scheme: bearer, description: The migrator role's token., x-agentrun-roles: [migrator]}
+    nodeControl: {type: http, scheme: bearer, description: The cell's control token for this node., x-agentrun-roles: [control]}
+    nodeIdentity:
+      type: http
+      scheme: bearer
+      description: "A node's identity token, which proves its node ID."
+      x-agentrun-roles: [node]
+    operator: {type: http, scheme: bearer, description: An operator's token., x-agentrun-roles: [operator]}
+    warmController: {type: http, scheme: bearer, description: The warm controller role's token., x-agentrun-roles: [warm_controller]}
   responses:
     Error:
       description: "A refusal or a failure: an internal error code, with `Retry-After` in whole seconds on a retryable one."

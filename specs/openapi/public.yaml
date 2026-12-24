@@ -16,6 +16,7 @@ paths:
       summary: Create a sandbox and answer once the guest is ready
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/RequestId"}
       requestBody:
@@ -46,6 +47,7 @@ paths:
       summary: List sandboxes by state and label
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/Cursor"}
         - {$ref: "#/components/parameters/Limit"}
@@ -94,6 +96,7 @@ paths:
       summary: Read a sandbox from its owner node, or from its anchor when archived
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -119,6 +122,7 @@ paths:
       summary: Change labels and lifecycle
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -151,6 +155,7 @@ paths:
       summary: Kill a running sandbox or delete a paused one, and answer the final record
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -179,6 +184,7 @@ paths:
       summary: Pause locally or to the archive
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -221,6 +227,7 @@ paths:
       summary: Resume a paused sandbox
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -254,6 +261,7 @@ paths:
       summary: Capture a checkpoint of a running sandbox
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -296,6 +304,7 @@ paths:
       summary: Fork a running sandbox into children
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -338,6 +347,7 @@ paths:
       summary: Replace the VM with a restore of one of its own checkpoints
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -371,6 +381,7 @@ paths:
       summary: Grow or shrink vCPUs and memory
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -404,6 +415,7 @@ paths:
       summary: Set the deadline to now plus the TTL and restart the idle timer
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -432,6 +444,7 @@ paths:
       summary: Register the next version of a template from this sandbox
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -466,6 +479,7 @@ paths:
       summary: Read environment names, epoch, revision and delivery; no values
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -491,6 +505,7 @@ paths:
       summary: Replace or patch a running sandbox's environment
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -524,6 +539,7 @@ paths:
       summary: Read the application's generation and its last launch or replacement
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -550,6 +566,7 @@ paths:
       summary: Restart the application with the acknowledged environment
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -583,6 +600,7 @@ paths:
       summary: Read the desired, prepared, active and last-applied revisions
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -608,6 +626,7 @@ paths:
       summary: Change the policy selection live
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -641,6 +660,7 @@ paths:
       summary: Read the guest's counters since the run started
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -667,6 +687,7 @@ paths:
       summary: Read the diagnostic samples the sandbox's node stored
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - name: from_ms
@@ -704,6 +725,7 @@ paths:
       summary: Read a dump of each sentry of a running sandbox
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -735,6 +757,7 @@ paths:
       summary: Export a toolkit into the sandbox's export path
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/SandboxId"}
@@ -767,6 +790,7 @@ paths:
       summary: Read the sandbox's exports
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -792,6 +816,7 @@ paths:
       summary: Issue a renewed connect ticket
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -816,6 +841,7 @@ paths:
       summary: Issue an ingress ticket for one port
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -846,6 +872,7 @@ paths:
       description: What leaves the caller's hands, a browser's desktop link or a forwarded port, carries this ticket and not a connect ticket, which also opens the agent.
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
         - name: port
@@ -879,6 +906,7 @@ paths:
       summary: Read an operation's latest snapshot
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: id
           in: path
@@ -907,6 +935,7 @@ paths:
       description: "Sends `event: operation` with the newest snapshot, and `id` its revision, whenever a newer one was read, and a keep-alive comment after 15 s of silence. The stream ends after an end state, 30 minutes after its open, when the server stops, and when the credential is no longer admitted. A client that has seen no end state opens it again with `Last-Event-ID`."
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: id
           in: path
@@ -944,6 +973,7 @@ paths:
       summary: List the ready checkpoints the tenant may read
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/Cursor"}
         - {$ref: "#/components/parameters/Limit"}
@@ -969,6 +999,7 @@ paths:
       summary: Read a snapshot
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: artifact_id
           in: path
@@ -995,6 +1026,7 @@ paths:
       summary: Delete a snapshot
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: artifact_id
@@ -1025,6 +1057,7 @@ paths:
       summary: List the caller's own template names, each at its latest version
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/Cursor"}
         - {$ref: "#/components/parameters/Limit"}
@@ -1050,6 +1083,7 @@ paths:
       summary: Register a template version (content-idempotent)
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: owner
           in: path
@@ -1094,6 +1128,7 @@ paths:
       summary: Read one version, else the latest
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: owner
           in: path
@@ -1128,6 +1163,7 @@ paths:
       summary: Delete one template version
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: owner
@@ -1166,6 +1202,7 @@ paths:
       summary: List the versions the caller may read, oldest first
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: owner
           in: path
@@ -1199,6 +1236,7 @@ paths:
       summary: Build a startup checkpoint of a template version
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: owner
@@ -1239,6 +1277,7 @@ paths:
       summary: Ask nodes to hold the template ahead of starts
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: owner
@@ -1276,6 +1315,7 @@ paths:
       summary: Read the level asked and the nodes that hold each level and settled form
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: owner
           in: path
@@ -1306,6 +1346,7 @@ paths:
       summary: Stop asking nodes to hold the name ahead of starts
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: owner
@@ -1339,6 +1380,7 @@ paths:
       summary: List the tenant's warm profiles
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/Cursor"}
         - {$ref: "#/components/parameters/Limit"}
@@ -1364,6 +1406,7 @@ paths:
       summary: Create or change a warm profile
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: profile_id
@@ -1398,6 +1441,7 @@ paths:
       summary: Read a warm profile
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: profile_id
           in: path
@@ -1424,6 +1468,7 @@ paths:
       summary: Delete a warm profile; the controller retires its stock
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: profile_id
@@ -1453,6 +1498,7 @@ paths:
       summary: List the tenant's policy versions
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/Cursor"}
         - {$ref: "#/components/parameters/Limit"}
@@ -1482,6 +1528,7 @@ paths:
       summary: Publish a policy version (content-idempotent)
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: policy_id
           in: path
@@ -1526,6 +1573,7 @@ paths:
       summary: Read an exact policy version, its digest and its state
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: policy_id
           in: path
@@ -1556,6 +1604,7 @@ paths:
       summary: "Retire a version: no new selection may reference it"
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: policy_id
@@ -1590,6 +1639,7 @@ paths:
       summary: Revoke a version irreversibly and close or replace every binding that pins it
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: policy_id
@@ -1624,6 +1674,7 @@ paths:
       summary: Publish a toolkit image
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - {$ref: "#/components/parameters/RequestId"}
@@ -1655,6 +1706,7 @@ paths:
       summary: List the caller's toolkits
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/Cursor"}
         - {$ref: "#/components/parameters/Limit"}
@@ -1680,6 +1732,7 @@ paths:
       summary: Read a toolkit
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - name: toolkit_id
           in: path
@@ -1706,6 +1759,7 @@ paths:
       summary: Delete a toolkit; running sandboxes keep the image they hold
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: toolkit_id
@@ -1736,6 +1790,7 @@ paths:
       summary: Set whether nodes hold the image ahead of starts
       security:
         - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
       parameters:
         - {$ref: "#/components/parameters/IdempotencyKey"}
         - name: toolkit_id
@@ -1770,6 +1825,7 @@ components:
       type: http
       scheme: bearer
       description: The tenant's bearer token, checked against the tenant's credential epoch on every route.
+      x-agentrun-roles: [tenant]
   parameters:
     IdempotencyKey:
       name: Idempotency-Key
