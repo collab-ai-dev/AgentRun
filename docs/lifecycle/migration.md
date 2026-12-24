@@ -201,10 +201,13 @@ store settles the recovery, completes the operation `running_on_target`, and owe
 the recovery checkpoint to every other node that keeps a copy, as a node notice. The source then
 ends its held VM and commits locally: `ended` with a kept copy until its release.
 
-4. A target that fails after the commit is reverted and the next candidate gets the same plan. One
+4. A target that fails after the commit is reverted and the next candidate gets the same plan. So is one that falls silent, by
+the rule of a resume ([archive.md](archive.md#settling-a-pending-restore)), and one that the registry withdrew: the next candidate
+imports the closure from the nodes that hold it. The handoff goes on only at nodes that the registry knows; while it cannot be
+asked, `advance` answers `503` and decides nothing. One
 `advance` tries at most `top_n` (3) candidates. The last attempt is the source's own, which kept the
-checkpoint. When attempts or the window are spent, the checkpoint stays `Archived` and the
-operation ends `archived`.
+checkpoint and keeps it until the sandbox runs ([archive.md](archive.md#kept-copy)). When attempts or the window are spent, the
+checkpoint stays `Archived` and the operation ends `archived`; a resume then reads it from the nodes that hold it.
 
 Any replica, the admin worker (after 10 s) and the migrator may call `advance`. No read path does.
 While the restore is pending, a tenant request gets `503 restoring`.
@@ -282,7 +285,9 @@ paused plan on a sandbox that is neither `paused` nor `archiving`.
 | The node crashes between the end of an archive and the guest's restart | The sandbox is left paused with no journal; a tenant's resume starts it |
 | The target's restore answer is lost | `advance` reads the target's status; a run it proves is confirmed |
 | A late restore reaches a target after a revert | The target's fence refuses every restore at that tenancy or below ([archive.md](archive.md#the-target-node)); a restore names its target instance, so a request for an old instance is refused |
-| The source dies after the commit | The target holds the closure; the recovery continues. If the target's first restore fails, the source died, and the next attempt comes after the target's copy aged out, the checkpoint is lost: three failures together. This is a stated limit. |
+| The source dies after the commit | The target holds the closure; the recovery continues |
+| The target dies after the commit | The source keeps its copy until the sandbox runs, however long that takes; the next candidate imports it |
+| The source and the target die before the sandbox runs | The checkpoint is lost with them: a handoff publishes to no origin. This is a stated limit |
 
 ## Evacuation
 

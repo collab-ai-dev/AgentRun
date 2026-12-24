@@ -333,6 +333,12 @@ impl Scripted {
             .count()
     }
 
+    /// The calls at `origin` so far.
+    pub(crate) fn calls_to(&self, origin: &str) -> usize {
+        let calls = self.calls.lock();
+        calls.iter().filter(|(o, ..)| o == origin).count()
+    }
+
     /// The bodies of the calls of `method path` at `origin`, in order.
     pub(crate) fn bodies(&self, origin: &str, method: &str, path: &str) -> Vec<serde_json::Value> {
         self.calls

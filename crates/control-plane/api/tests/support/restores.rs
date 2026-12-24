@@ -3,6 +3,8 @@
 //! is granted only where nothing is recorded.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_internal_api::models as internal;
 use axum::Json;
@@ -26,8 +28,14 @@ pub enum Stands {
 pub enum Next {
     /// Refuses it, before or after it is on record.
     Refuse { code: &'static str, on_record: bool },
-    /// Takes it on and does not end it.
+    /// Takes it on, says that it does not know the end of it, and does not end it.
     Hold,
+    /// Takes it on, and neither ends nor answers it.
+    Mute,
+    /// Ends it after this time, and answers then.
+    Slow(Duration),
+    /// Breaks the call off at once, and runs the restore after this time.
+    Broken(Duration),
 }
 
 #[derive(Default)]
@@ -39,6 +47,8 @@ pub struct Restores {
     /// The creates that must not start.
     pub cancelled: Mutex<HashSet<String>>,
     pub next: Mutex<VecDeque<Next>>,
+    /// The restores it was sent.
+    pub sent: Mutex<Vec<internal::NodeRestoreRequest>>,
 }
 
 impl Restores {
@@ -80,12 +90,12 @@ impl Restores {
 }
 
 /// The verbs of a sandbox that are about its restores and its creates.
-pub fn verb(node: &FakeNode, id: &str, verb: &str, body: &[u8]) -> Response {
+pub async fn verb(node: &Arc<FakeNode>, id: &str, verb: &str, body: &[u8]) -> Response {
     let restores = &node.restores;
     match verb {
         "restore" => {
             let request: internal::NodeRestoreRequest = serde_json::from_slice(body).unwrap();
-            restore(node, id, &request)
+            restore(node, id, &request).await
         }
         "restore-status" => {
             let asked: internal::NodeRestoreAttempt = serde_json::from_slice(body).unwrap();
@@ -126,32 +136,76 @@ pub fn verb(node: &FakeNode, id: &str, verb: &str, body: &[u8]) -> Response {
     }
 }
 
-fn restore(node: &FakeNode, id: &str, request: &internal::NodeRestoreRequest) -> Response {
+async fn restore(
+    node: &Arc<FakeNode>,
+    id: &str,
+    request: &internal::NodeRestoreRequest,
+) -> Response {
     let tenancy: u64 = request.tenancy.parse().unwrap();
     let restores = &node.restores;
-    if restores.stands(id, tenancy) == Some(Stands::Failed) {
-        return refusing(StatusCode::CONFLICT, "attempt_cancelled", false);
+    restores.sent.lock().push(request.clone());
+    match restores.stands(id, tenancy) {
+        Some(Stands::Failed) => return refusing(StatusCode::CONFLICT, "attempt_cancelled", false),
+        Some(Stands::Running) => {
+            return Json(node.ready(&node.records.lock()[id])).into_response();
+        }
+        _ => {}
     }
-    let stands = match restores.next.lock().pop_front() {
+    let next = restores.next.lock().pop_front();
+    let taken = |stands| restores.put(id, tenancy, request.operation_id, stands);
+    match next {
         Some(Next::Refuse { code, on_record }) => {
             if on_record {
-                restores.put(id, tenancy, request.operation_id, Stands::Failed);
+                taken(Stands::Failed);
             }
-            return refusing(StatusCode::SERVICE_UNAVAILABLE, code, true);
+            refusing(StatusCode::SERVICE_UNAVAILABLE, code, true)
         }
-        Some(Next::Hold) => Stands::Restoring,
-        None => Stands::Running,
-    };
-    restores.put(id, tenancy, request.operation_id, stands);
-    if stands == Stands::Restoring {
-        return refusing(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "operation_outcome_ambiguous",
-            true,
-        );
+        Some(Next::Hold) => {
+            taken(Stands::Restoring);
+            unknown_end()
+        }
+        Some(Next::Mute) => {
+            taken(Stands::Restoring);
+            std::future::pending().await
+        }
+        Some(Next::Slow(time)) => {
+            taken(Stands::Restoring);
+            tokio::time::sleep(time).await;
+            finish(node, id, request)
+        }
+        Some(Next::Broken(time)) => {
+            taken(Stands::Restoring);
+            let (node, id, request) = (Arc::clone(node), id.to_owned(), request.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(time).await;
+                finish(&node, &id, &request);
+            });
+            unknown_end()
+        }
+        None => {
+            taken(Stands::Restoring);
+            finish(node, id, request)
+        }
+    }
+}
+
+fn unknown_end() -> Response {
+    refusing(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "operation_outcome_ambiguous",
+        true,
+    )
+}
+
+/// The restore ends in a run, unless it was refused or killed meanwhile.
+fn finish(node: &FakeNode, id: &str, request: &internal::NodeRestoreRequest) -> Response {
+    let tenancy: u64 = request.tenancy.parse().unwrap();
+    if node.restores.stands(id, tenancy) != Some(Stands::Restoring) {
+        return refusing(StatusCode::CONFLICT, "attempt_cancelled", false);
     }
     let record = restored(node, id, request);
     node.hold(record.clone());
+    (node.restores).put(id, tenancy, request.operation_id, Stands::Running);
     Json(node.ready(&record)).into_response()
 }
 
@@ -166,5 +220,6 @@ fn restored(
     record.execution_id = Some(request.execution_id);
     record.resources = request.restore_spec.resources.clone();
     record.expires_at = request.expires_at;
+    record.replica_period_secs = request.replica_period_secs;
     record
 }

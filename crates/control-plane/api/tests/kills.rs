@@ -375,18 +375,6 @@ async fn a_birth_node_that_does_not_answer_is_no_proof() {
 }
 
 #[tokio::test]
-async fn an_attempt_too_old_to_be_on_its_way_costs_its_node_no_record() {
-    let cell = Cell::new().await;
-    let young = attempt(&cell);
-    let mut old = young.id_bytes();
-    old[..6].copy_from_slice(&1_700_000_000_000_u64.to_be_bytes()[2..]);
-    let old = SandboxId::from_uuid(young.tenant(), Uuid::from_bytes(old), young.tag());
-    let answer = kill(&cell, &old, "k-1").await;
-    assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.body);
-    assert!(cell.nodes[0].restores.cancelled.lock().is_empty());
-}
-
-#[tokio::test]
 async fn a_node_s_word_ends_the_anchor_of_the_run_that_ended_there() {
     let kill = Uuid::from_bytes(u128::to_be_bytes(0x99));
     for (there, node, tenancy, killed, outcome, left) in [

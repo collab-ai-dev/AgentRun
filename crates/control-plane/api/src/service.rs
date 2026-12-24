@@ -13,12 +13,14 @@ use agentrun_api::models as public;
 use agentrun_cp_placement::planner::Children;
 use agentrun_domain::IdempotencyKey;
 use agentrun_error::PublicCode;
-use agentrun_identity::{DigestRoute, NodeId, NodeTag, OperationId, SandboxId, TenantId};
-use agentrun_internal_api::models as internal;
+use agentrun_fact_wire::follow::spread;
+use agentrun_identity::{DigestRoute, NodeTag, OperationId, SandboxId, TenantId};
+use agentrun_internal_api::models::{self as internal, SandboxAnchor};
 use agentrun_internal_api::path::InternalPath;
 use agentrun_internal_api::seal::SealKeys;
 use agentrun_internal_api::validate::Validated;
 use agentrun_scheduling::NodeKey;
+use agentrun_singleflight::FlightGroup;
 use arc_swap::ArcSwap;
 use http::{Method, StatusCode};
 use serde::Serialize;
@@ -36,6 +38,7 @@ use crate::nodes::{self, NodeAnswer, NodeClient, NodeEntry, NodeTable};
 use crate::owner::{OwnerResolution, Resolved, Tried, restoring};
 use crate::policy::{PolicyHolder, TenantCaller};
 use crate::quota::{Charge, QuotaGate};
+use crate::resume::{Driven, Resume};
 use crate::store::{StoreClient, encode};
 use crate::targets::{self, Memory, Restore, Room};
 use crate::tickets::TicketIssue;
@@ -99,8 +102,16 @@ pub struct ForkPlan {
     pub drop_page_cache: Option<bool>,
 }
 
-/// An archived restore's lease, in milliseconds.
-const RESTORE_LEASE_MS: i64 = 900_000;
+/// How often a write of an anchor is sent at most, and in what time: a store whose primary moves
+/// takes seconds to answer again.
+const ANCHOR_SENDS: usize = 5;
+const ANCHOR_SENDS_WITHIN: Duration = Duration::from_secs(2);
+
+/// The pause before an anchor write is sent again: it doubles.
+const ANCHOR_SEND_PAUSE: Duration = Duration::from_millis(50);
+
+/// The pause between two looks at a sandbox that is on its way without an anchor.
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
 /// What an owner answered: its entry, the record the call's body was built from, and the answer.
 type OwnerAnswer<T> = (
@@ -162,6 +173,8 @@ pub struct ApiService {
     list: Lister,
     migration: Option<crate::config::MigrationSettings>,
     archive: crate::config::ArchiveSettings,
+    /// The archived sandboxes this replica restores now, each for all who asked for it.
+    resumes: FlightGroup<SandboxId, Driven>,
     toolkit_seal: ArcSwap<SealKeys>,
 }
 
@@ -185,7 +198,7 @@ pub(crate) fn uuid_of(operation: OperationId) -> agentrun_identity::Uuid {
     operation.uuid()
 }
 
-fn request_uuid() -> agentrun_identity::Uuid {
+pub(crate) fn request_uuid() -> agentrun_identity::Uuid {
     agentrun_telemetry::request_id_or_new().uuid()
 }
 
@@ -402,6 +415,7 @@ impl ApiService {
             list,
             migration: None,
             archive: crate::config::ArchiveSettings::default(),
+            resumes: FlightGroup::new(),
             toolkit_seal: ArcSwap::from_pointee(SealKeys::default()),
         }
     }
@@ -455,6 +469,11 @@ impl ApiService {
     /// The bounds of archived pauses and resumes.
     pub fn archive_settings(&self) -> crate::config::ArchiveSettings {
         self.archive
+    }
+
+    /// The archived sandboxes under way.
+    pub(crate) fn resumes(&self) -> &FlightGroup<SandboxId, Driven> {
+        &self.resumes
     }
 
     /// The node table.
@@ -736,8 +755,7 @@ impl ApiService {
     /// sandbox is restored on a placed node, and one whose restore is pending is waited for: the
     /// caller hears what became of it, whoever began it.
     ///
-    /// The resume goes on where its caller leaves: a restore whose anchor is written is confirmed
-    /// or reverted by whoever sent it, and by the admin worker's settler only where that one died.
+    /// The resume goes on where its caller leaves, with the resize that belongs to it.
     pub async fn resume(
         self: &Arc<Self>,
         caller: &TenantCaller,
@@ -762,7 +780,7 @@ impl ApiService {
     }
 
     async fn resume_to_the_end(
-        &self,
+        self: &Arc<Self>,
         caller: &TenantCaller,
         sandbox: SandboxId,
         request: public::ResumeRequest,
@@ -808,30 +826,44 @@ impl ApiService {
         } else {
             nodes::VM_WORK
         };
-        let until = tokio::time::Instant::now() + deadline;
+        let resume = Resume {
+            caller,
+            sandbox,
+            operation,
+            request: &request,
+            body: &body,
+            until: tokio::time::Instant::now()
+                + if request.restart_application == Some(true) {
+                    deadline.max(self.archive.resume_timeout)
+                } else {
+                    self.archive.resume_timeout
+                },
+        };
         let owner = loop {
-            let left = until.saturating_duration_since(tokio::time::Instant::now());
             let resolved = (self.owner)
-                .settled(caller.tenant, sandbox, nodes::FAST, left)
+                .resolve(caller.tenant, sandbox, nodes::FAST)
                 .await?;
-            if resolved.is_restoring() {
+            let found = match resolved {
+                Resolved::Archived(anchor) => {
+                    Some(SandboxAnchor::ArchivedAnchor(anchor.as_ref().clone()))
+                }
+                Resolved::Restoring(anchor) => {
+                    Some(SandboxAnchor::ActiveAnchor(anchor.as_ref().clone()))
+                }
+                Resolved::Node { .. } if resolved.is_restoring() => {
+                    self.store.anchor(&sandbox).await?
+                }
+                Resolved::Node { node, record } => break (node, record),
+            };
+            if let Some(found) = found
+                && let Some(reply) = self.restore_archived(&resume, found).await?
+            {
+                return Ok(reply);
+            }
+            if tokio::time::Instant::now() >= resume.until {
                 return Err(restoring());
             }
-            let anchor = match resolved {
-                Resolved::Node { node, record } => break (node, record),
-                Resolved::Archived(anchor) => anchor,
-                Resolved::Restoring(_) => return Err(restoring()),
-            };
-            match self
-                .resume_archived(caller, sandbox, &anchor, &request, &body)
-                .await
-            {
-                // Another resume of the sandbox wrote the anchor first: this one joins it.
-                Err(error)
-                    if error.peer_code() == Some(internal::InternalErrorCode::AnchorSuperseded)
-                        && !left.is_zero() => {}
-                answered => return answered,
-            }
+            tokio::time::sleep(LOOK_AGAIN).await;
         };
         let path = InternalPath::new("/internal/v1/sandboxes")
             .segment(sandbox)
@@ -900,7 +932,7 @@ impl ApiService {
     /// once the resume answered ready, does not have it (a cold boot always has it): through the
     /// ordinary resize, under the operation derived from the resume's, so a retried resume
     /// resizes once. Answers the record the sandbox runs at.
-    async fn resize_after_resume(
+    pub(crate) async fn resize_after_resume(
         &self,
         caller: &TenantCaller,
         sandbox: SandboxId,
@@ -1243,284 +1275,37 @@ impl ApiService {
         })
     }
 
-    /// An archived resume: the anchor's resume is written before any node restores. The targets
-    /// are the planner's, with room for the start, a memory restore's for the larger of its
-    /// paused size and the size it is resized to. Each attempt
-    /// writes `Resume` on the anchor at the archived tenancy plus one, under an attempt operation
-    /// derived from the request's and the tenancy, then sends the restore. On ready the anchor is
-    /// confirmed (best effort; the admin worker settles a pending one); a target that refuses
-    /// before any effect is reverted and the next one tried at a higher tenancy; a target whose
-    /// outcome is unknown leaves the anchor pending, which the settler resolves, and the caller
-    /// is answered `503 restoring`.
-    async fn resume_archived(
-        &self,
-        caller: &TenantCaller,
-        sandbox: SandboxId,
-        anchor: &internal::ArchivedAnchor,
-        request: &public::ResumeRequest,
-        resume: &internal::NodeResumeRequest,
-    ) -> Result<Reply<public::Sandbox>> {
-        // The size applies to the archived start: a cold boot boots at it, with the limits its
-        // class gives its vCPUs; a memory restore restores at the paused size and is resized
-        // after.
-        let mut restore_spec = anchor.restore_spec.clone();
-        let sized = check_archived_size(
-            &restore_spec,
-            anchor.resume_mode,
-            request.vcpus,
-            request.mem_mib,
-        )?;
-        if sized && anchor.resume_mode == internal::ResumeMode::ColdBoot {
-            if let Some(vcpus) = request.vcpus {
-                restore_spec.limits = self.create.resized_limits(
-                    &restore_spec.class,
-                    &restore_spec.limits,
-                    restore_spec.resources.vcpus,
-                    vcpus,
-                )?;
-                restore_spec.resources.vcpus = vcpus;
-            }
-            if let Some(mem_mib) = request.mem_mib {
-                restore_spec.resources.mem_mib = mem_mib;
-            }
-        }
-        // A restore that replaces the application waits for its readiness too.
-        let deadline = if request.restart_application == Some(true) {
-            nodes::RESUME_RESTARTING
-        } else {
-            nodes::VM_WORK
-        };
-        let artifact: internal::InternalArtifactRecord = self
-            .store
-            .find(
-                &InternalPath::new("/internal/v1/artifacts")
-                    .segment(&anchor.artifact_id)
-                    .query("reader", caller.tenant),
-            )
-            .await?
-            .ok_or_else(|| {
-                ApiError::refused(
-                    PublicCode::ArtifactUnavailable,
-                    "the sandbox's archive is not held by the cell",
-                )
-            })?;
-        if artifact.manifest_digest.as_deref() != Some(anchor.manifest_digest.as_str()) {
-            return Err(ApiError::refused(
-                PublicCode::LifecycleConflict,
-                "the archive's checkpoint is not the one the anchor names",
-            ));
-        }
-        let ready = convert::ready_descriptor(&artifact).ok_or_else(|| {
-            ApiError::refused(
-                PublicCode::ArtifactUnavailable,
-                "the sandbox's archive is not ready",
-            )
-        })?;
-        let request_operation = OperationId::from_uuid(resume.operation_id);
-        let mut tenancy: u64 = anchor.tenancy.parse().map_err(|_| {
-            ApiError::refused(PublicCode::Internal, "the anchor's tenancy is not a number")
-        })?;
-        let view = self.nodes.view();
-        let reverted: Vec<agentrun_identity::Uuid> = anchor
-            .reverted_owner
-            .iter()
-            .map(|reverted| reverted.instance_uid)
-            .collect();
-        let (vcpus, mem_mib) = archived_room(
-            &anchor.restore_spec.resources,
-            anchor.resume_mode,
-            request.vcpus,
-            request.mem_mib,
-        );
-        let virt = crate::policy::virt_of(&caller.policy);
-        let mut start = Restore {
-            operation: request_operation,
-            room: Room {
-                vcpus,
-                mem_mib,
-                disk_mib: anchor.restore_spec.resources.disk_mib,
-            },
-            virt,
-            template_ref: &anchor.restore_spec.template_ref,
-            mounts: anchor.restore_spec.mounts.as_deref().unwrap_or_default(),
-            network: &anchor.restore_spec.effective_network.required_capabilities,
-            rootfs: &resume.rootfs,
-            remote_memory: &resume.remote_memory,
-            // A start from the disk alone takes a node of any class.
-            memory: (anchor.resume_mode == internal::ResumeMode::MemoryRestore)
-                .then(|| Memory::of_checkpoint(&anchor.restore_spec.cpu_template, &artifact)),
-        }
-        .start()?;
-        if let Ok(source) = NodeId::parse(&anchor.source.node_id) {
-            start = start.from_node(source);
-        }
-        let placer = self.create.placer().as_ref();
-        let targets = targets::targets(placer, &view, &start, |node| {
-            !reverted.contains(&node.instance)
-        });
-        if targets.is_empty() {
-            return Err(targets::no_target(&placer.node_facts(), virt));
-        }
-        let mut expect_artifact = anchor.artifact_id.clone();
-        let mut last = None;
-        for target in targets {
-            let expect_tenancy = tenancy;
-            tenancy = tenancy.saturating_add(1);
-            let attempt = OperationId::resume_attempt(request_operation, tenancy);
-            let target_key = internal::NodeInstanceKey {
-                node_id: target.node_id.to_string(),
-                instance_uid: target.instance,
-            };
-            let now = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
-            let lease_until = now.saturating_add(RESTORE_LEASE_MS);
-            let command =
-                internal::AnchorCommand::ResumeAnchorCommand(internal::ResumeAnchorCommand {
-                    command: internal::resume_anchor_command::Command::Resume,
-                    expect_artifact_id: expect_artifact.clone(),
-                    expect_tenancy: expect_tenancy.to_string(),
-                    target: target_key.clone(),
-                    operation_id: uuid_of(attempt),
-                    lease_until,
-                    replica_of: None,
-                });
-            self.anchor_write(sandbox, &command).await?;
-            let node = targets::key_of(&target);
-            placer.start_sent(&start, &node);
-            let restore = internal::NodeRestoreRequest {
-                restart_application: request.restart_application,
-                request_id: request_uuid(),
-                operation_id: uuid_of(attempt),
-                operation_digest: resume.operation_digest.clone(),
-                tenant_id: caller.tenant.to_string(),
-                tenancy: tenancy.to_string(),
-                instance_uid: target.instance,
-                execution_id: agentrun_identity::ExecutionId::resume_execution(attempt).uuid(),
-                resume_mode: anchor.resume_mode,
-                source: internal::AuthorizedArtifactDescriptor {
-                    kind: internal::AuthorizedArtifactKind::Ready,
-                    sealed: None,
-                    committed: None,
-                    ready: Some(ready.clone()),
-                    held: None,
-                },
-                restore_spec: restore_spec.clone(),
-                remote_memory: resume.remote_memory.clone(),
-                rootfs: resume.rootfs.clone(),
-                lease_expires_at: lease_until,
-                expires_at: anchor.expires_at,
-                archive_after_secs: None,
-                network_authority: resume.network_authority.clone(),
-                archive_target: caller.policy.archive_target,
-                replica_period_secs: None,
-                diagnostics: None,
-                expiry: None,
-                activation: None,
-            };
-            let path = InternalPath::new("/internal/v1/sandboxes")
-                .segment(sandbox)
-                .verb("restore");
-            let answered = self
-                .client
-                .verb::<internal::NodeResumeReady>(
-                    &target,
-                    Method::POST,
-                    &path,
-                    Some(encode("restore", &restore)?),
-                    deadline,
-                )
-                .await;
-            placer.start_answered(&start, &node, targets::said(&answered));
-            match answered {
-                Ok(ready) => {
-                    let confirm = internal::AnchorCommand::ConfirmAnchorCommand(
-                        internal::ConfirmAnchorCommand {
-                            command: internal::confirm_anchor_command::Command::Confirm,
-                            owner: target_key,
-                            tenancy: tenancy.to_string(),
-                            operation_id: uuid_of(attempt),
-                        },
-                    );
-                    if let Err(error) = self.anchor_write(sandbox, &confirm).await {
-                        tracing::warn!(%sandbox, error = %error, "an archived resume's confirm was not written; the settler confirms it");
-                    }
-                    let record = match self.locate(caller, sandbox).await? {
-                        Resolved::Node { record, .. } => record,
-                        Resolved::Archived(_) | Resolved::Restoring(_) => return Err(restoring()),
-                    };
-                    let record = self
-                        .resize_after_resume(
-                            caller,
-                            sandbox,
-                            request_operation,
-                            request,
-                            std::sync::Arc::unwrap_or_clone(record),
-                        )
-                        .await?;
-                    return Ok(Reply {
-                        status: StatusCode::OK,
-                        body: convert::record(&record, Some(&ready.body.data_plane.endpoint))?,
-                        replayed: ready.replayed,
-                    });
-                }
-                Err(error)
-                    if error.peer_code().is_some_and(|code| {
-                        !matches!(
-                            code,
-                            internal::InternalErrorCode::OperationOutcomeAmbiguous
-                                | internal::InternalErrorCode::CreateOutcomeAmbiguous
-                                | internal::InternalErrorCode::Internal
-                        )
-                    }) =>
-                {
-                    let revert = internal::AnchorCommand::RevertAnchorCommand(
-                        internal::RevertAnchorCommand {
-                            command: internal::revert_anchor_command::Command::Revert,
-                            owner: target_key,
-                            tenancy: tenancy.to_string(),
-                            operation_id: uuid_of(attempt),
-                        },
-                    );
-                    let reverted = self.anchor_write(sandbox, &revert).await?;
-                    if let internal::SandboxAnchor::ArchivedAnchor(archived) = &reverted.anchor {
-                        expect_artifact.clone_from(&archived.artifact_id);
-                        tenancy = archived.tenancy.parse().unwrap_or(tenancy);
-                    }
-                    last = Some(error);
-                }
-                Err(_) => {
-                    return Err(restoring());
-                }
-            }
-        }
-        Err(last.unwrap_or_else(|| {
-            ApiError::refused(
-                PublicCode::CapacityUnavailable,
-                "no node restored the sandbox",
-            )
-        }))
-    }
-
-    /// Writes one anchor command; answers what it did.
-    async fn anchor_write(
+    /// Writes one anchor command; answers what it did. A write whose answer is lost is sent again:
+    /// the store knows the exact command.
+    pub(crate) async fn anchor_write(
         &self,
         sandbox: SandboxId,
         command: &internal::AnchorCommand,
     ) -> Result<internal::AnchorWrite> {
         let body = encode("anchor command", command)?;
-        let mut tries = 0;
+        let path = InternalPath::new("/internal/v1/anchors").segment(sandbox);
+        let began = tokio::time::Instant::now();
+        let mut pause = ANCHOR_SEND_PAUSE;
+        let mut sends = 1;
         loop {
-            match self
+            let written = self
                 .store
-                .call::<internal::AnchorWrite>(
-                    Method::PUT,
-                    &InternalPath::new("/internal/v1/anchors").segment(sandbox),
-                    Some(body.clone()),
-                )
-                .await
-            {
+                .call::<internal::AnchorWrite>(Method::PUT, &path, Some(body.clone()))
+                .await;
+            match written {
                 Ok((_, write)) => return Ok(write),
-                Err(error) if error.is_unreachable() && tries < 2 => tries += 1,
-                Err(error) => return Err(error),
+                Err(error)
+                    if error.is_final()
+                        || sends == ANCHOR_SENDS
+                        || began.elapsed() + pause > ANCHOR_SENDS_WITHIN =>
+                {
+                    return Err(error);
+                }
+                Err(_) => {
+                    tokio::time::sleep(spread(pause, 0.25)).await;
+                    pause *= 2;
+                    sends += 1;
+                }
             }
         }
     }

@@ -32,10 +32,6 @@ use crate::restores::RestoreAt;
 use crate::service::{ApiService, Reply, mutation, uuid_of};
 use crate::store::{decode_reply, encode, refusal_of};
 
-/// How long after its ID was minted a create may still reach a node. An older sandbox that nobody
-/// knows is not on its way: its node is not asked to refuse it.
-const CREATE_ON_ITS_WAY: Duration = Duration::from_secs(3_600);
-
 /// How long the node that kept a deleted archive's checkpoint has to let go of it.
 const RELEASE: Duration = Duration::from_secs(5);
 
@@ -409,7 +405,8 @@ impl Kill<'_> {
             tenancy: &assignment.tenancy,
             operation_id: assignment.operation_id,
         };
-        match on_fence(restore.fence(assignment.lease_until).await?) {
+        let answer = restore.fence(assignment.lease_until).await?;
+        match on_fence(answer.outcome) {
             FenceStep::Bury => Ok(None),
             FenceStep::End => self.at_node(&node, None).await.map(Some),
         }
@@ -427,14 +424,9 @@ impl Kill<'_> {
     }
 
     /// Has the sandbox's birth node refuse the create that may still be on its way; answers the
-    /// run where the create was faster.
+    /// run where the create was faster. The node forgets the refusal once no such create can come.
     async fn cancel_create(&self, birth: Option<Arc<NodeEntry>>) -> Result<Option<Box<Over>>> {
         let service = self.service;
-        let minted = self.sandbox.time_hint_ms().unwrap_or(0);
-        let age = service.clock().unix_ms().saturating_sub(minted);
-        if u128::from(age) > CREATE_ON_ITS_WAY.as_millis() {
-            return Ok(None);
-        }
         let node = match birth {
             Some(node) => node,
             None => match service.owner().registry().tag_node(&self.sandbox).await {
@@ -461,6 +453,9 @@ impl Kill<'_> {
         let answer: internal::NodeCancelCreateAnswer = decode_reply(node.peer(), &reply)?;
         match answer.outcome {
             internal::NodeCancelCreateOutcome::Ended => Ok(None),
+            // Stock that no create took is no sandbox of its tenant's: the tenant finds nothing
+            // under its ID, and cannot end it.
+            internal::NodeCancelCreateOutcome::Ready if is_stock(&answer) => Ok(None),
             internal::NodeCancelCreateOutcome::Ready => match self.at_node(&node, None).await? {
                 AtNode::Over(run) => Ok(Some(run)),
                 AtNode::NotHeld => Err(doubt(Doubt::Moving)),
@@ -532,4 +527,10 @@ fn gone() -> ApiError {
 
 fn doubt(doubt: Doubt) -> ApiError {
     unresolved(Unresolved::OwnerUnavailable(doubt))
+}
+
+/// Whether a cancelled create's sandbox is idle stock.
+fn is_stock(answer: &internal::NodeCancelCreateAnswer) -> bool {
+    let state = answer.sandbox.as_ref().map(|record| record.state);
+    state == Some(internal::NodeSandboxLifecycle::Warm)
 }

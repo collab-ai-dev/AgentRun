@@ -48,6 +48,14 @@ boot_store_deadline_ms = 10000
 boot_snapshot_max_age_secs = 86400
 tag_question_timeout_ms = 200
 pause_operation_ttl_secs = 3600
+# The resume of an archived sandbox: how long a caller waits for it, how long a node may take a
+# restore on, the age at which a restore that its node does not know is refused there, and how long a
+# node that this server hears nothing of may leave its questions unanswered before the sandbox goes
+# back to its archive.
+archived_resume_timeout_secs = 180
+restore_lease_secs = 900
+restore_fence_after_ms = 2000
+silent_target_after_ms = 10000
 ticket_ttl_secs = 300
 lost_declare_after_secs = 600
 evict_after_secs = 3600

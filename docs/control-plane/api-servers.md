@@ -271,8 +271,8 @@ Lower the bound of an address where clients reach the replica directly: the defa
 - Timing and queues: `list_concurrency` 64 (1 to 1,024) and `list_deadline_ms` 2,000 (1 to 60,000), so a list answers in about a
 slow node's time and never waits out a hung one; `warm_refill_max_in_flight` 64 (1 to 65,536); `warm_refill_timeout_secs` 120
 (1 to 3,600); `boot_snapshot_interval_secs` 60 (1 to 86,400); `boot_store_deadline_ms` (1 to 600,000); `boot_snapshot_max_age_secs` 86,400 (60 to 31,536,000); `publication_deadline_secs`
-6 hours and `pause_operation_ttl_secs` (each 1 to 86,400); `restore_lease_secs` (1 to 3,600) with `restore_fence_after_ms` below
-it; `archived_resume_timeout_secs` (1 to 3,600); `tag_question_timeout_ms` (1 to below the 15 s fast deadline);
+6 hours and `pause_operation_ttl_secs` (each 1 to 86,400); `restore_lease_secs` 900 (1 to 3,600) with `restore_fence_after_ms` 2,000 below
+it, and at most 60,000; `silent_target_after_ms` 10,000 (1,000 to 600,000); `archived_resume_timeout_secs` 180 (1 to 3,600); `tag_question_timeout_ms` (1 to below the 15 s fast deadline);
 `directory_batch_max` (1 to 65,536) and `directory_pending_max` (1 to 1,048,576); `event_streams_per_tenant` 64 and
 `event_streams_max` 4,096 (each 1 to 65,536); `ticket_ttl_secs` 300; `resizable_vcpus_max`
 (1 to 32).

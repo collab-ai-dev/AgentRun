@@ -261,12 +261,24 @@ impl ClassLimits {
 pub struct ArchiveSettings {
     /// How long the operation of an archived pause stays open.
     pub pause_operation_ttl: Duration,
+    /// How long a caller waits for an archived resume, which goes on without it.
+    pub resume_timeout: Duration,
+    /// How long the target of an archived resume may still start it.
+    pub restore_lease: Duration,
+    /// How old a restore is that its target must refuse, where it never heard of it.
+    pub fence_after: Duration,
+    /// How long a target that nobody hears from may leave every question unanswered.
+    pub silent_target_after: Duration,
 }
 
 impl Default for ArchiveSettings {
     fn default() -> Self {
         ArchiveSettings {
             pause_operation_ttl: Duration::from_secs(d_pause_operation_ttl_secs()),
+            resume_timeout: Duration::from_secs(d_archived_resume_timeout_secs()),
+            restore_lease: Duration::from_secs(d_restore_lease_secs()),
+            fence_after: Duration::from_millis(d_restore_fence_after_ms()),
+            silent_target_after: Duration::from_millis(d_silent_target_after_ms()),
         }
     }
 }
@@ -276,6 +288,10 @@ impl ApiServerSection {
     pub fn archive(&self) -> ArchiveSettings {
         ArchiveSettings {
             pause_operation_ttl: Duration::from_secs(self.pause_operation_ttl_secs),
+            resume_timeout: Duration::from_secs(self.archived_resume_timeout_secs),
+            restore_lease: Duration::from_secs(self.restore_lease_secs),
+            fence_after: Duration::from_millis(self.restore_fence_after_ms),
+            silent_target_after: Duration::from_millis(self.silent_target_after_ms),
         }
     }
 }
@@ -338,6 +354,21 @@ pub struct ApiServerSection {
     /// node archived.
     #[serde(default = "d_pause_operation_ttl_secs")]
     pub pause_operation_ttl_secs: u64,
+    /// How long the caller of an archived resume waits: past it the resume goes on, and the
+    /// caller hears that the sandbox is on its way.
+    #[serde(default = "d_archived_resume_timeout_secs")]
+    pub archived_resume_timeout_secs: u64,
+    /// How long after its assignment the target of an archived resume may start it.
+    #[serde(default = "d_restore_lease_secs")]
+    pub restore_lease_secs: u64,
+    /// How old a pending restore is that a resume has its target refuse, where the target never
+    /// heard of it: whoever wrote it sends it within milliseconds.
+    #[serde(default = "d_restore_fence_after_ms")]
+    pub restore_fence_after_ms: u64,
+    /// How long a target from which this replica has no frame may leave every question about its
+    /// restore unanswered before the sandbox goes to another node.
+    #[serde(default = "d_silent_target_after_ms")]
+    pub silent_target_after_ms: u64,
     /// The lifetime of a `connect` ticket.
     #[serde(default = "d_ticket_ttl_secs")]
     pub ticket_ttl_secs: u32,
@@ -406,6 +437,18 @@ fn d_tag_question_timeout_ms() -> u64 {
 }
 fn d_pause_operation_ttl_secs() -> u64 {
     3_600
+}
+fn d_archived_resume_timeout_secs() -> u64 {
+    180
+}
+fn d_restore_lease_secs() -> u64 {
+    900
+}
+fn d_restore_fence_after_ms() -> u64 {
+    2_000
+}
+fn d_silent_target_after_ms() -> u64 {
+    10_000
 }
 fn d_ticket_ttl_secs() -> u32 {
     300
@@ -1214,6 +1257,31 @@ impl ServerConfig {
             s.pause_operation_ttl_secs,
             1,
             86_400,
+        )?;
+        bounded(
+            "api_server.archived_resume_timeout_secs",
+            s.archived_resume_timeout_secs,
+            1,
+            3_600,
+        )?;
+        // A node takes no restore whose lease is longer than this.
+        bounded(
+            "api_server.restore_lease_secs",
+            s.restore_lease_secs,
+            1,
+            3_600,
+        )?;
+        bounded(
+            "api_server.restore_fence_after_ms",
+            s.restore_fence_after_ms,
+            500,
+            (s.restore_lease_secs * 1_000 - 1).min(60_000),
+        )?;
+        bounded(
+            "api_server.silent_target_after_ms",
+            s.silent_target_after_ms,
+            1_000,
+            600_000,
         )?;
         bounded(
             "api_server.ticket_ttl_secs",

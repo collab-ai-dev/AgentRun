@@ -79,10 +79,6 @@ pub fn restoring() -> ApiError {
     )
 }
 
-/// The first pause and the longest one between two looks at a pending restore.
-const LOOK_FIRST: Duration = Duration::from_millis(50);
-const LOOK_AT_MOST: Duration = Duration::from_millis(250);
-
 /// What stands past the hints: the word of the node that a sandbox's tag names, then its anchor.
 #[derive(Clone, Debug)]
 pub enum Found {
@@ -320,8 +316,6 @@ pub struct OwnerResolution {
     tag_timeout: Duration,
     /// One lookup past the hints for each sandbox and node left out of it.
     flights: FlightGroup<(SandboxId, Option<Tried>), std::result::Result<Resolved, Unresolved>>,
-    /// The next look at a pending restore: one for all who wait for it.
-    looks: FlightGroup<SandboxId, std::result::Result<Resolved, Unresolved>>,
     absent: Absent,
 }
 
@@ -343,7 +337,6 @@ impl OwnerResolution {
             clock,
             tag_timeout,
             flights: FlightGroup::new(),
-            looks: FlightGroup::new(),
             absent: Absent::default(),
         }
     }
@@ -389,35 +382,20 @@ impl OwnerResolution {
         self.hint_of(caller, sandbox).await.map_err(unresolved)
     }
 
-    /// [`Self::resolve`], and for a sandbox whose restore is pending what became of it: held by a
-    /// node, or archived again. After `wait` it answers that the restore is still pending. An owner
-    /// that does not answer meanwhile is asked again.
-    pub async fn settled(
-        &self,
-        caller: TenantId,
-        sandbox: SandboxId,
-        patience: Duration,
-        wait: Duration,
-    ) -> Result<Resolved> {
-        let resolved = self.resolve(caller, sandbox, patience).await?;
-        if !resolved.is_restoring() {
-            return Ok(resolved);
-        }
-        let until = tokio::time::Instant::now() + wait;
-        let mut pause = LOOK_FIRST;
-        loop {
-            let look = self.looks.run(sandbox, || async {
-                tokio::time::sleep(pause).await;
-                // Not at the hints: one of them led to the restore under way.
-                self.tag_and_anchor(sandbox, None).await
-            });
-            match tokio::time::timeout_at(until, look).await {
-                Err(_) => return Ok(resolved),
-                Ok(Ok(looked)) if !looked.is_restoring() => return Ok(looked),
-                Ok(Ok(_) | Err(Unresolved::OwnerUnavailable(_))) => {}
-                Ok(Err(ended)) => return Err(unresolved(ended)),
+    /// Whether callers were led to the run that the pending restore of `active` makes: the directory
+    /// names it, as one that serves. It may have done work since that only its node knows of.
+    pub(crate) async fn was_handed_out(&self, sandbox: &SandboxId, active: &ActiveAnchor) -> bool {
+        let is_the_run = |owner: &Owner| {
+            owner.node_id == active.owner.node_id
+                && owner.instance == instance_text(&active.owner.instance_uid)
+        };
+        match self.derived.lookup(sandbox, is_the_run).await {
+            Hint::Local(entry) | Hint::Shared(entry) => {
+                is_the_run(&entry.version.owner)
+                    && active.tenancy.parse() == Ok(entry.version.tenancy)
+                    && entry.state != HintState::Restoring
             }
-            pause = (pause * 2).min(LOOK_AT_MOST);
+            Hint::None => false,
         }
     }
 

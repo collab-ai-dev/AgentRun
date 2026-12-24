@@ -83,6 +83,18 @@ enum Outcome<V> {
     Abandoned,
 }
 
+/// A follower of a flight that is in its group, whose lock the caller holds: its leader has not
+/// settled it, and reads the count when it does, under the same order of locks (group, then
+/// flight).
+fn follow<V>(shared: &Arc<Shared<V>>) -> Follower<V> {
+    shared.state.lock().followers += 1;
+    Follower {
+        shared: Arc::clone(shared),
+        slot: None,
+        done: false,
+    }
+}
+
 impl<K, V> FlightGroup<K, V>
 where
     K: Hash + Eq + Clone,
@@ -100,16 +112,26 @@ where
     /// leader otherwise.
     pub fn join(&self, key: K) -> Flight<K, V> {
         let mut flights = self.inner.flights.lock();
-        if let Some(shared) = flights.get(&key) {
-            // The flight is still in the group, so its leader has not settled it: the count is
-            // read when it does, under the same order of locks (group, then flight).
-            shared.state.lock().followers += 1;
-            return Flight::Follower(Follower {
-                shared: Arc::clone(shared),
-                slot: None,
-                done: false,
-            });
+        match flights.get(&key) {
+            Some(shared) => Flight::Follower(follow(shared)),
+            None => Flight::Leader(self.lead(&mut flights, key)),
         }
+    }
+
+    /// Follows the flight of `key`. Where nobody is asking, the caller gets the leader of a new
+    /// flight too, to hand to whoever asks: work that outlives its callers is led by a task of its
+    /// own, and all who wait for it, the first one too, are followers.
+    pub fn attend(&self, key: K) -> (Follower<V>, Option<Leader<K, V>>) {
+        let mut flights = self.inner.flights.lock();
+        if let Some(shared) = flights.get(&key) {
+            return (follow(shared), None);
+        }
+        let leader = self.lead(&mut flights, key);
+        (follow(&leader.shared), Some(leader))
+    }
+
+    /// The leader of a new flight of `key`, which no flight of `flights` has.
+    fn lead(&self, flights: &mut AHashMap<K, Arc<Shared<V>>>, key: K) -> Leader<K, V> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 outcome: Outcome::Pending,
@@ -120,11 +142,11 @@ where
             settled: Condvar::new(),
         });
         flights.insert(key.clone(), Arc::clone(&shared));
-        Flight::Leader(Leader {
+        Leader {
             group: Arc::clone(&self.inner),
             key: Some(key),
             shared,
-        })
+        }
     }
 
     /// The number of keys in flight.

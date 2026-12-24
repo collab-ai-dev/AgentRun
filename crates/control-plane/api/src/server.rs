@@ -893,7 +893,11 @@ impl ApiServer {
     /// came in time; what is left lives until its TTL.
     pub async fn settles(&self, most: Duration) -> bool {
         let settled = async {
-            while self.state.placer.unsettled() + self.strays.waiting() > 0 {
+            let waiting = || {
+                let creates = self.state.placer.unsettled() + self.strays.waiting();
+                creates + self.state.service.resumes_under_way()
+            };
+            while waiting() > 0 {
                 tokio::time::sleep(SETTLE_LOOK).await;
             }
         };
@@ -1247,6 +1251,10 @@ impl ApiServer {
         tasks.restarted("fact streams", move || Arc::clone(&facts).supervise());
         let facts = Arc::clone(&self.facts);
         tasks.restarted("roster claims", move || Arc::clone(&facts).check_claims());
+        let facts = Arc::clone(&self.facts);
+        tasks.restarted("obsolete runs", move || {
+            Arc::clone(&facts).end_obsolete_runs()
+        });
         let facts = Arc::clone(&self.facts);
         // An entry of the shared directory is renewed three times in its life.
         let every = Duration::from_secs(self.derived.config().directory_ttl_secs) / 3;

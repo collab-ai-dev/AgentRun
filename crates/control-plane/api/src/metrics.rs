@@ -107,6 +107,56 @@ impl Tombstone {
     }
 }
 
+/// What a resume did with a pending restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "action")]
+pub enum SettleLabel {
+    /// Its run exists.
+    Confirm,
+    /// Nothing runs and nothing can start.
+    Revert,
+    /// Its target is lost.
+    PassOver,
+    /// Its target was told to refuse it.
+    Fence,
+    /// It is asked about again.
+    Wait,
+}
+
+impl SettleLabel {
+    /// The label of `action`.
+    pub fn of(action: agentrun_cp_rules::settle::SettleAction) -> Self {
+        use agentrun_cp_rules::settle::SettleAction;
+        match action {
+            SettleAction::Confirm => SettleLabel::Confirm,
+            SettleAction::Revert => SettleLabel::Revert,
+            SettleAction::PassOver => SettleLabel::PassOver,
+            SettleAction::Fence => SettleLabel::Fence,
+            SettleAction::Wait => SettleLabel::Wait,
+        }
+    }
+}
+
+/// Why a restore's target counts as lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "evidence")]
+pub enum LostTarget {
+    /// The registry withdrew its incarnation.
+    Withdrawn,
+    /// Nobody hears from it.
+    Silent,
+}
+
+impl LostTarget {
+    /// The label of a target that was passed over on `evidence`.
+    pub fn of(evidence: agentrun_cp_rules::settle::Evidence) -> Self {
+        match evidence {
+            agentrun_cp_rules::settle::Evidence::Withdrawn => LostTarget::Withdrawn,
+            _ => LostTarget::Silent,
+        }
+    }
+}
+
 /// How many anchors a kill that wrote a tombstone acted on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "rounds")]
@@ -208,6 +258,12 @@ pub struct ApiMetrics {
     pub not_here_disagreements_total: Counter,
     /// Requests answered that their sandbox's owner is unavailable, by why.
     pub owner_unavailable_total: Counter<Doubt, { Doubt::CARDINALITY }>,
+    /// Resumes of an archived sandbox that waited for one that was under way.
+    pub resumes_joined_total: Counter,
+    /// What resumes did with pending restores, each time they looked at one.
+    pub resume_settle_total: Counter<SettleLabel, { SettleLabel::CARDINALITY }>,
+    /// Targets of a restore that a resume gave up as lost, by why.
+    pub restore_targets_passed_over_total: Counter<LostTarget, { LostTarget::CARDINALITY }>,
     /// Tombstones that kills wrote over an anchor, by the anchor.
     pub kill_tombstones_total: Counter<Tombstone, { Tombstone::CARDINALITY }>,
     /// Kills of sandboxes with an anchor, by the anchors they had to act on.
@@ -290,8 +346,26 @@ pub enum RosterFrameLabel {
 pub enum ClaimLabel {
     /// It names the node at that tenancy.
     Vouched,
-    /// It names another run, or none.
+    /// It says nothing of the run.
     Refused,
+    /// The sandbox has left the run.
+    Obsolete,
+    /// It names another node at that tenancy: a defect.
+    Conflict,
+}
+
+/// How a call to end an obsolete run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum ObsoleteEnd {
+    /// The node ended it.
+    Discarded,
+    /// It was over.
+    AlreadyEnded,
+    /// The node holds another run, or its handoff ends this one.
+    Stale,
+    /// The node did not answer, or could not do it. Its roster is read again.
+    Failed,
 }
 
 const LIST_EDGES: [f64; 7] = [1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0];
@@ -320,6 +394,10 @@ pub struct ReplicaMetrics {
     pub directory_foreign_tag_total: Counter,
     /// Restored sandboxes a roster claimed, by what their anchors said.
     pub roster_claims_total: Counter<ClaimLabel, { ClaimLabel::CARDINALITY }>,
+    /// Runs that their sandboxes have left and a node was told to end.
+    pub obsolete_runs_total: Counter<ObsoleteEnd, { ObsoleteEnd::CARDINALITY }>,
+    /// Such runs that wait for their nodes, and those under way.
+    pub obsolete_runs: Gauge,
     /// Nodes a page of a list asked.
     #[metric(buckets = LIST_EDGES)]
     pub list_nodes_asked: Histogram<7>,

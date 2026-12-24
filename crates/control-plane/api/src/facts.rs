@@ -6,9 +6,13 @@
 //! kept across a lost stream, so the next one shows what ended meanwhile. What a node says it can
 //! serve its peers goes to the provider index, and leaves it when the stream ends.
 //!
-//! Three tasks run it. The supervisor holds one stream to each node of the table. The checker reads
+//! A node that was cut off may come back with runs that their sandboxes have left. The anchors tell
+//! them apart, and such a run is ended.
+//!
+//! Four tasks run it. The supervisor holds one stream to each node of the table. The checker reads
 //! the anchors of restored sandboxes that a roster claims. The keeper walks the directory in 256
-//! steps: it renews what the rosters hold in the shared directory, and drops what they do not.
+//! steps: it renews what the rosters hold in the shared directory, and drops what they do not. The
+//! last tells the nodes to end the runs that are nobody's any more.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -17,13 +21,14 @@ use std::time::Duration;
 
 use agentrun_cp_derived::local_view::{Held, Put, Write};
 use agentrun_cp_derived::{Answer, HintState, Owner, Warm};
+use agentrun_cp_rules::runs::{Run, Verdict, judge};
 use agentrun_fact_wire::follow::{Ask, FactSink, Outbound, Redial, StreamEnd, follow, spread};
 use agentrun_fact_wire::node::v1::StateSection;
 use agentrun_fact_wire::{
     FactConsumer, FactEvent, RosterEntry, RosterOutcome, RosterSnapshot, gone,
 };
 use agentrun_identity::{InstanceId, NodeId, SandboxId, TenantId, Uuid};
-use agentrun_internal_api::models::SandboxAnchor;
+use agentrun_internal_api::models::NodeInstanceKey;
 use agentrun_scheduling::NodeKey;
 use agentrun_tls::PooledConnector;
 use ahash::{AHashMap, AHashSet};
@@ -31,6 +36,7 @@ use futures_util::future::join_all;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
+use tokio::time::Instant;
 use tower::ServiceExt;
 
 use crate::clock::Clock;
@@ -38,6 +44,7 @@ use crate::derived::Derived;
 use crate::discovery::ProviderIndex;
 use crate::metrics::{ClaimLabel, REPLICA_METRICS, RosterFrameLabel, StreamLabel};
 use crate::nodes::{NodeClient, NodeEntry, NodeTable, NodeView};
+use crate::obsolete::{ObsoleteRun, ObsoleteRuns};
 use crate::owner::instance_text;
 use crate::store::StoreClient;
 
@@ -66,6 +73,10 @@ const CLAIMS_AT_ONCE: usize = 8;
 
 /// The first and the longest pause while the store reads no anchor.
 const CLAIM_PAUSES: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
+
+/// A node that nothing was heard of for so long may have been given up, and its sandboxes with it,
+/// those that no restore ever moved too: as it comes back, the anchor of each is read once.
+const GIVEN_UP: Duration = Duration::from_secs(600);
 
 /// The way to a node's fact service.
 pub type FactChannel = tower::util::BoxCloneSyncService<
@@ -107,10 +118,32 @@ impl FactDialer for TlsFactDialer {
 }
 
 /// What a node's stream has said, and whether it is still open.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Said {
     roster: Option<Roster>,
     live: bool,
+    /// Since when nothing is heard of it, where `live` is not set.
+    lost: Instant,
+    /// The sandboxes it came back with whose anchors are still to be read.
+    unproven: AHashSet<SandboxId>,
+}
+
+impl Said {
+    /// Of a node of which nothing was heard, as far back as this replica knows.
+    fn unheard(since: Instant) -> Self {
+        Said {
+            roster: None,
+            live: false,
+            lost: since,
+            unproven: AHashSet::new(),
+        }
+    }
+
+    fn stop(&mut self) {
+        if std::mem::take(&mut self.live) {
+            self.lost = Instant::now();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +193,8 @@ pub struct FactPlane {
     dials: Arc<Semaphore>,
     claims: Mutex<Claims>,
     claimed: Notify,
+    obsolete: ObsoleteRuns,
+    started: Instant,
 }
 
 impl std::fmt::Debug for FactPlane {
@@ -238,6 +273,8 @@ impl FactPlane {
             .take(60)
             .collect();
         FactPlane {
+            obsolete: ObsoleteRuns::new(Arc::clone(&client), Arc::clone(&table)),
+            started: Instant::now(),
             dialer,
             consumer_id: format!("api-{name}"),
             table,
@@ -303,7 +340,7 @@ impl FactPlane {
         let starting = streams.is_empty() && view.len() > SPREAD_ABOVE;
         let mut left = Vec::new();
         // What a node said stays when only its registry row changed.
-        let mut kept: AHashMap<NodeId, Option<Roster>> = AHashMap::new();
+        let mut kept: AHashMap<NodeId, Said> = AHashMap::new();
         {
             let mut nodes = self.nodes.lock();
             nodes.retain(|id, node| {
@@ -318,7 +355,10 @@ impl FactPlane {
                 if now.is_none_or(|now| now.instance != node.entry.instance) {
                     left.push(node.owner.clone());
                 } else {
-                    kept.insert(id.clone(), node.said.lock().roster.take());
+                    let mut said = node.said.lock();
+                    said.stop();
+                    let said = std::mem::replace(&mut *said, Said::unheard(self.started));
+                    kept.insert(id.clone(), said);
                 }
                 false
             });
@@ -337,10 +377,10 @@ impl FactPlane {
                             node_id: entry.node_id.to_string(),
                             instance: instance_text(&entry.instance),
                         },
-                        said: Mutex::new(Said {
-                            roster: kept.remove(&entry.node_id).flatten(),
-                            live: false,
-                        }),
+                        said: Mutex::new(
+                            kept.remove(&entry.node_id)
+                                .unwrap_or_else(|| Said::unheard(self.started)),
+                        ),
                     })
                 });
                 let wait = if starting {
@@ -379,7 +419,7 @@ impl FactPlane {
         loop {
             let opened = AtomicBool::new(false);
             let end = self.stream(&node, &opened).await;
-            node.said.lock().live = false;
+            node.said.lock().stop();
             tracing::debug!(node = %node.entry.node_id, reason = %end, "a fact stream ended");
             match end {
                 StreamEnd::DigestMismatch => frame_seen(RosterFrameLabel::DigestMismatch),
@@ -438,6 +478,17 @@ impl FactPlane {
         };
         let before = {
             let mut said = node.said.lock();
+            if !said.live && said.lost.elapsed() >= GIVEN_UP {
+                let own = |entry: &&RosterEntry| {
+                    entry.own_tag && entry.canonical.tenancy == 0 && !entry.is_stock()
+                };
+                said.unproven = now
+                    .set
+                    .iter()
+                    .filter(own)
+                    .map(RosterEntry::sandbox)
+                    .collect();
+            }
             said.live = true;
             said.roster.replace(now.clone())
         };
@@ -478,6 +529,7 @@ impl FactPlane {
                 .map(|entry| removal(&node.owner, entry)),
         );
         let directory = self.derived.view().snapshot();
+        let unproven = node.said.lock().unproven.clone();
         let mut claims = Vec::new();
         let mut foreign = 0;
         for entry in upserted {
@@ -492,8 +544,17 @@ impl FactPlane {
                     tenancy,
                 });
             } else {
+                let sandbox = entry.sandbox();
+                let moved = || {
+                    directory
+                        .find(&sandbox)
+                        .is_some_and(|held| held.tenancy() > 0)
+                };
+                if tenancy == 0 && (unproven.contains(&sandbox) || moved()) {
+                    claims.push(Claim { sandbox, tenancy });
+                }
                 let taken = before
-                    .and_then(|before| before.set.get(&entry.sandbox()))
+                    .and_then(|before| before.set.get(&sandbox))
                     .is_some_and(RosterEntry::is_stock);
                 writes.push(node.publication(entry, taken));
             }
@@ -597,19 +658,28 @@ impl FactPlane {
                 .as_ref()
                 .and_then(|node| node.said.lock().roster.clone());
             if let (Some(node), Some(roster)) = (node, roster) {
-                let restored: Vec<RosterEntry> = roster
-                    .set
-                    .iter()
-                    .filter(|entry| entry.canonical.tenancy > 0)
-                    .copied()
-                    .collect();
+                let unproven = node.said.lock().unproven.clone();
+                let open = |entry: &&RosterEntry| {
+                    entry.canonical.tenancy > 0 || unproven.contains(&entry.sandbox())
+                };
+                let restored: Vec<RosterEntry> = roster.set.iter().filter(open).copied().collect();
                 self.publish(&node, None, &restored, &[], true);
             }
         }
         self.next_claims()
     }
 
-    /// Publishes the run of `claim` if its anchor names `node` as its owner.
+    /// Has the nodes end the runs that their sandboxes have left, until dropped.
+    pub async fn end_obsolete_runs(self: Arc<Self>) {
+        let read_again = |node| {
+            self.claims.lock().rescan.insert(node);
+            self.claimed.notify_one();
+        };
+        self.obsolete.end_them(read_again).await;
+    }
+
+    /// Publishes the run of `claim` if its anchor names `node` as its owner, and has the node end it
+    /// if its sandbox has left it.
     async fn check(&self, node: &Arc<Node>, claim: Claim) -> crate::error::Result<()> {
         let still = || {
             let said = node.said.lock();
@@ -620,30 +690,81 @@ impl FactPlane {
                 .filter(|entry| entry.canonical.tenancy == claim.tenancy)
                 .copied()
         };
+        let proven = || {
+            node.said.lock().unproven.remove(&claim.sandbox);
+        };
         if still().is_none() {
+            proven();
             return Ok(());
         }
         let anchor = self.store.anchor(&claim.sandbox).await?;
-        let owned = matches!(
-            &anchor,
-            Some(SandboxAnchor::ActiveAnchor(active))
-                if active.owner.node_id == node.owner.node_id
-                    && active.owner.instance_uid == node.entry.instance
-                    && active.tenancy.parse() == Ok(claim.tenancy)
-        );
+        let run = Run {
+            owner: NodeInstanceKey {
+                node_id: node.owner.node_id.clone(),
+                instance_uid: node.entry.instance,
+            },
+            tenancy: claim.tenancy,
+        };
+        let verdict = judge(anchor.as_ref(), &run);
         REPLICA_METRICS
             .roster_claims_total
-            .with(if owned {
-                ClaimLabel::Vouched
-            } else {
-                ClaimLabel::Refused
+            .with(match verdict {
+                Verdict::Current => ClaimLabel::Vouched,
+                Verdict::Unknown => ClaimLabel::Refused,
+                Verdict::Obsolete(_) => ClaimLabel::Obsolete,
+                Verdict::Conflict => ClaimLabel::Conflict,
             })
             .inc();
+        // What is obsolete stays unproven until the roster no longer shows it.
+        if !matches!(verdict, Verdict::Obsolete(_)) {
+            proven();
+        }
         // The roster may have moved on while the anchor was read.
-        if let (true, Some(entry)) = (owned, still()) {
-            self.write(node, &[node.publication(&entry, false)], true);
+        let Some(entry) = still() else {
+            return Ok(());
+        };
+        match verdict {
+            Verdict::Current => {
+                self.claim_displaced(node, claim.sandbox);
+                self.write(node, &[node.publication(&entry, false)], true);
+            }
+            // A restore under way ends by its own rules, and a run without an execution has not
+            // begun: the change that says more of it is checked again.
+            Verdict::Obsolete(_)
+                if hint_of(entry.canonical.state) == HintState::Restoring
+                    || entry.canonical.execution == [0; 16] => {}
+            Verdict::Obsolete(why) => self.obsolete.offer(ObsoleteRun {
+                node: Arc::clone(&node.entry),
+                sandbox: claim.sandbox,
+                tenancy: claim.tenancy,
+                execution: Uuid::from_bytes(entry.canonical.execution),
+                why,
+            }),
+            Verdict::Conflict => tracing::error!(
+                sandbox = %claim.sandbox, node = %node.owner.node_id, tenancy = claim.tenancy,
+                "a node runs a sandbox at the tenancy that its anchor gave another node"
+            ),
+            Verdict::Unknown => {}
         }
         Ok(())
+    }
+
+    /// Has the run checked that the directory holds of `sandbox` at another node than `now`, which
+    /// was just found to be its owner.
+    fn claim_displaced(&self, now: &Node, sandbox: SandboxId) {
+        let directory = self.derived.view().snapshot();
+        let Some(held) = (directory.find(&sandbox)).filter(|held| *held.owner() != now.owner)
+        else {
+            return;
+        };
+        let nodes = self.nodes.lock();
+        let before = nodes.values().find(|node| node.owner == *held.owner());
+        let before = before.map(Arc::clone);
+        drop(nodes);
+        if let Some(before) = before {
+            let tenancy = held.tenancy();
+            self.claim(&before, vec![Claim { sandbox, tenancy }]);
+        }
     }
 
     /// Walks the directory in 256 steps, each `every / 256` after the last, until dropped.
@@ -715,6 +836,7 @@ impl FactPlane {
             Some(Said {
                 roster: Some(roster),
                 live: true,
+                ..
             }) => Judge::Holds(roster.clone()),
             _ => Judge::Unknown,
         }

@@ -210,6 +210,58 @@ pub fn ready_record(
     record
 }
 
+/// The record of an archived sandbox that the restore of `anchor` made ready at `spec`: what the
+/// node's ready answer names, and what the anchor knows of the sandbox.
+pub fn restored(
+    anchor: &internal::ActiveAnchor,
+    spec: internal::SandboxRestoreSpec,
+    ready: &internal::NodeResumeReady,
+    replica_period_secs: Option<u64>,
+    now_ms: i64,
+) -> internal::NodeSandboxRecord {
+    internal::NodeSandboxRecord {
+        sandbox_id: anchor.sandbox_id.clone(),
+        execution_id: Some(ready.execution_id),
+        tenant_id: anchor.tenant_id.clone(),
+        template_ref: spec.template_ref,
+        tools_image: spec.tools_image,
+        backend: spec.backend,
+        cpu_template: spec.cpu_template,
+        state: Node::Running,
+        tenancy: ready.tenancy.clone(),
+        owner: anchor.owner.clone(),
+        seq: ready.seq.clone(),
+        resources: ready.resources.clone().unwrap_or(spec.resources),
+        vcpus_max: spec.vcpus_max,
+        mem_resize: spec.mem_resize,
+        class: spec.class,
+        limits: spec.limits,
+        diagnostics: spec.diagnostics,
+        memory_guard: None,
+        labels: spec.labels,
+        effective_lifecycle: ready.effective_lifecycle.clone(),
+        effective_network: ready.effective_network.clone(),
+        pause_kind: None,
+        resume_mode: None,
+        checkpoint_artifact_id: None,
+        memory_base: None,
+        application_start: Some(ready.application_start),
+        warm_key: None,
+        end_reason: None,
+        ended_here: None,
+        archive_in_flight: None,
+        mounts: spec.mounts,
+        live_fs: spec.live_fs,
+        toolkit_mounts: spec.toolkit_mounts,
+        export_path: spec.export_path,
+        exports: spec.exports,
+        replica_period_secs,
+        created_at: spec.created_at,
+        updated_at: now_ms,
+        expires_at: ready.expires_at,
+    }
+}
+
 /// The public record of an archived sandbox, from its anchor: paused, archived, no owner node
 /// and no data plane.
 pub fn archived(anchor: &internal::ArchivedAnchor) -> Result<public::Sandbox> {

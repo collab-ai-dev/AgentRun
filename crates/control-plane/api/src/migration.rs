@@ -20,7 +20,8 @@
 //!   is asked its status; a target with no record of it is sent the restore (the deadline
 //!   inherited, activated as the handoff's mode); a run it proves is confirmed; a refusal or a
 //!   failure reverts the attempt and the next candidate gets the same plan, the source's own
-//!   last. The source's own attempt refused retryably as `artifact_unavailable` is asked again
+//!   last. A target that is lost is passed over: its run, if it has one, is ended when it is back.
+//!   One that is only unknown to this replica is waited for. The source's own attempt refused retryably as `artifact_unavailable` is asked again
 //!   until its lease ends. Spent attempts or window leave the checkpoint archived (`exhaust`).
 //! - **A replica restore** (`:recover`): an archived resume whose source is the replica,
 //!   admitted by the store only while the owner's incarnation is withdrawn; a refused target is
@@ -30,6 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_cp_placement::planner::{Start, TARGETS};
+use agentrun_cp_rules::settle::{Contact, Evidence};
 use agentrun_error::PublicCode;
 use agentrun_identity::{ExecutionId, OperationId, SandboxId, SemanticDigest, TenantId};
 use agentrun_internal_api::models as internal;
@@ -37,13 +39,15 @@ use agentrun_internal_api::path::InternalPath;
 use axum::http::Method;
 
 use crate::config::MigrationSettings;
-use crate::convert;
 use crate::error::{ApiError, Result};
+use crate::metrics::{API_METRICS, Doubt, LostTarget};
 use crate::nodes::{self, NodeEntry};
-use crate::owner::Resolved;
+use crate::owner::{Resolved, Unresolved, unresolved};
 use crate::policy::TenantCaller;
-use crate::restores::RestoreAt;
+use crate::registry::Incarnation;
+use crate::restores::{Awaited, RestoreAt, RestorePolicy, Silence, Word, contact};
 use crate::service::ApiService;
+use crate::sources::{self, HeldFor, key_of, peer_holder};
 use crate::store::encode;
 use crate::targets::{self, Memory, Restore, Room};
 
@@ -63,18 +67,14 @@ const SOURCE_RETURNS: Duration = Duration::from_secs(30);
 /// The wait before a source that began nothing is sent its handoff again.
 const SOURCE_RETRY_EVERY: Duration = Duration::from_millis(500);
 
+/// The wait before a target that never spoke to this replica is asked again how a restore stands.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
+
 /// The longest a round's fetch on the target runs.
 pub const ROUND_FETCH: Duration = Duration::from_secs(20);
 
 fn now_ms(service: &ApiService) -> i64 {
     i64::try_from(service.clock().unix_ms()).unwrap_or(i64::MAX)
-}
-
-fn key_of(node: &NodeEntry) -> internal::NodeInstanceKey {
-    internal::NodeInstanceKey {
-        node_id: node.node_id.to_string(),
-        instance_uid: node.instance,
-    }
 }
 
 fn no_settings() -> ApiError {
@@ -446,6 +446,7 @@ impl ApiService {
                 kind: internal::handoff_paused_mode::Kind::Paused,
             })
         };
+        let restore = RestorePolicy::of(policy);
         let plan = internal::HandoffPlan {
             migration_id: p.operation.uuid(),
             target: key_of(&p.target),
@@ -459,9 +460,9 @@ impl ApiService {
                 remote_memory: policy.remote_memory.clone(),
                 rootfs: policy.rootfs.clone(),
                 network_authority,
-                archive_after_secs: crate::pause::own_pause_delay(policy),
-                archive_target: policy.archive_target,
-                replica_period_secs: policy.replica_period_secs,
+                archive_after_secs: restore.archive_after_secs,
+                archive_target: restore.archive_target,
+                replica_period_secs: restore.replica_period_secs,
                 diagnostics: None,
             },
         };
@@ -694,20 +695,17 @@ impl ApiService {
         mut request: internal::HandoffCommitRequest,
     ) -> Result<internal::ArchiveCommitAnswer> {
         let plan = &request.handoff;
-        let view = self.nodes().view();
-        let target = view
-            .nodes()
-            .find(|node| {
-                node.node_id.as_str() == plan.target.node_id
-                    && node.instance == plan.target.instance_uid
-            })
-            .cloned();
         let refused = || internal::ArchiveCommitAnswer {
             stale: None,
             outcome: internal::ArchiveCommitOutcome::Refused,
         };
-        let Some(target) = target else {
-            return Ok(refused());
+        let target = match self.owner().registry().incarnation(&plan.target).await {
+            Incarnation::Callable(target) => target,
+            Incarnation::Withdrawn | Incarnation::NotCallable => return Ok(refused()),
+            // The registry was not read, which says nothing of the target: the source asks again.
+            Incarnation::Unknown => {
+                return Err(unresolved(Unresolved::OwnerUnavailable(Doubt::TableUnread)));
+            }
         };
         let commit = &request.commit;
         let artifact = &commit.artifact;
@@ -958,102 +956,18 @@ impl ApiService {
     async fn advance_once(&self, recovery: &internal::HandoffRecovery) -> Result<Step> {
         let sandbox = SandboxId::parse(&recovery.sandbox_id)
             .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
-        let view = self.nodes().view();
-        let entry_of = |key: &internal::NodeInstanceKey| {
-            view.nodes()
-                .find(|node| {
-                    node.node_id.as_str() == key.node_id && node.instance == key.instance_uid
-                })
-                .cloned()
-        };
         match &recovery.anchor {
             internal::SandboxAnchor::ActiveAnchor(anchor) => {
-                let Some(pending) = &anchor.pending else {
+                let Some(restore) = Awaited::of(self, sandbox, anchor) else {
                     return Ok(Step::Settled);
                 };
-                let Some(attempt) = recovery
-                    .attempts
-                    .iter()
-                    .rev()
-                    .find(|a| a.operation_id == pending.operation_id)
-                    .cloned()
+                let mut attempts = recovery.attempts.iter().rev();
+                let Some(attempt) =
+                    attempts.find(|a| a.operation_id == restore.pending.operation_id)
                 else {
                     return Ok(Step::Wait);
                 };
-                let Some(target) = entry_of(&attempt.owner) else {
-                    // The target is not admitted here: the attempt is reverted.
-                    self.revert(sandbox, &attempt).await?;
-                    return Ok(Step::Next);
-                };
-                let status = self.restore_of(&target, sandbox, &attempt).status().await;
-                let status = status.map(|status| status.state);
-                match status {
-                    Ok(internal::NodeRestoreState::Running) => {
-                        self.confirm(sandbox, recovery, &attempt).await?;
-                        Ok(Step::Settled)
-                    }
-                    Ok(internal::NodeRestoreState::Restoring) => Ok(Step::Wait),
-                    Ok(internal::NodeRestoreState::Failed) => {
-                        self.revert_on(&target, sandbox, &attempt).await?;
-                        Ok(Step::Next)
-                    }
-                    Ok(internal::NodeRestoreState::Unknown) => {
-                        let now = now_ms(self);
-                        if attempt.lease_until <= now {
-                            // A target that knows no restore past its lease is fenced first,
-                            // so a late restore cannot run after the revert; the fence's
-                            // answer decides.
-                            return match self
-                                .restore_of(&target, sandbox, &attempt)
-                                .fence(attempt.lease_until)
-                                .await
-                            {
-                                Ok(internal::NodeRestoreFenceOutcome::Running) => {
-                                    self.confirm(sandbox, recovery, &attempt).await?;
-                                    Ok(Step::Settled)
-                                }
-                                Ok(internal::NodeRestoreFenceOutcome::Restoring) => Ok(Step::Wait),
-                                Ok(
-                                    internal::NodeRestoreFenceOutcome::Fenced
-                                    | internal::NodeRestoreFenceOutcome::Failed,
-                                ) => {
-                                    self.revert_on(&target, sandbox, &attempt).await?;
-                                    Ok(Step::Next)
-                                }
-                                Err(error) => {
-                                    tracing::info!(%sandbox, error = %error, "a handoff's target did not answer its fence");
-                                    Ok(Step::Wait)
-                                }
-                            };
-                        }
-                        match self
-                            .restore_handoff(&target, sandbox, recovery, &attempt)
-                            .await
-                        {
-                            Ok(()) => {
-                                self.confirm(sandbox, recovery, &attempt).await?;
-                                Ok(Step::Settled)
-                            }
-                            Err(error) if source_waits(recovery, &attempt, &error) => {
-                                tracing::info!(%sandbox, error = %error, "a handoff's source waits for what its restore needs; it is asked again");
-                                Ok(Step::Wait)
-                            }
-                            Err(error) if refused_for_good(&error) => {
-                                tracing::info!(%sandbox, error = %error, "a handoff's target refused its restore");
-                                self.revert_on(&target, sandbox, &attempt).await?;
-                                Ok(Step::Next)
-                            }
-                            Err(error) => {
-                                tracing::info!(%sandbox, error = %error, "a handoff's restore has no answer yet");
-                                Ok(Step::Wait)
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        tracing::info!(%sandbox, error = %error, "a handoff's target did not answer its status");
-                        Ok(Step::Wait)
-                    }
-                }
+                self.settle_attempt(recovery, &restore, attempt).await
             }
             internal::SandboxAnchor::ArchivedAnchor(anchor) => {
                 let now = now_ms(self);
@@ -1064,10 +978,21 @@ impl ApiService {
                 let last = recovery.attempts.len() + 1
                     >= usize::try_from(recovery.retry_attempts).unwrap_or(0);
                 let next = if last {
-                    entry_of(&recovery.source)
+                    None
                 } else {
                     self.next_candidate(recovery, &anchor.restore_spec, sandbox.tenant())?
-                        .or_else(|| entry_of(&recovery.source))
+                };
+                let next = match next {
+                    Some(next) => Some(next),
+                    None => match self.owner().registry().incarnation(&recovery.source).await {
+                        Incarnation::Callable(source) => Some(source),
+                        Incarnation::Withdrawn => None,
+                        // It may hold the only copy: the recovery does not end without a word of it.
+                        Incarnation::NotCallable | Incarnation::Unknown if !spent => {
+                            return Ok(Step::Wait);
+                        }
+                        Incarnation::NotCallable | Incarnation::Unknown => None,
+                    },
                 };
                 let Some(next) = next.filter(|_| !spent) else {
                     self.store()
@@ -1115,6 +1040,125 @@ impl ApiService {
         }
     }
 
+    /// Goes on with the restore of a committed handoff's `attempt`.
+    async fn settle_attempt(
+        &self,
+        recovery: &internal::HandoffRecovery,
+        restore: &Awaited<'_>,
+        attempt: &internal::HandoffAttempt,
+    ) -> Result<Step> {
+        let sandbox = restore.sandbox;
+        let registry = self.owner().registry();
+        let target = match registry.incarnation(&attempt.owner).await {
+            Incarnation::Callable(target) => target,
+            // Its VMs went with it.
+            Incarnation::Withdrawn => {
+                self.revert(sandbox, attempt).await?;
+                return Ok(Step::Next);
+            }
+            // That this replica cannot call it, or did not read the registry, says nothing of
+            // the restore.
+            Incarnation::NotCallable | Incarnation::Unknown => return Ok(Step::Wait),
+        };
+        let mut evidence = self.heard_of(restore).await?.evidence;
+        if evidence == Evidence::Status(internal::NodeRestoreState::Unknown) {
+            // A target that knows no restore past its lease is fenced first, so that a late one
+            // cannot run after the revert: the fence's answer decides.
+            if attempt.lease_until > now_ms(self) {
+                return self.send_attempt(recovery, &target, sandbox, attempt).await;
+            }
+            evidence = match restore.fence().await {
+                Ok(word) => word.evidence,
+                Err(error) => {
+                    tracing::info!(%sandbox, %error, "a handoff's target did not answer its fence");
+                    Evidence::Unclear
+                }
+            };
+        }
+        match evidence {
+            Evidence::Status(internal::NodeRestoreState::Running)
+            | Evidence::Fenced(internal::NodeRestoreFenceOutcome::Running) => {
+                self.confirm(sandbox, recovery, attempt).await?;
+                Ok(Step::Settled)
+            }
+            Evidence::Withdrawn
+            | Evidence::Status(internal::NodeRestoreState::Failed)
+            | Evidence::Fenced(
+                internal::NodeRestoreFenceOutcome::Fenced
+                | internal::NodeRestoreFenceOutcome::Failed,
+            ) => {
+                self.revert_on(&target, sandbox, attempt).await?;
+                Ok(Step::Next)
+            }
+            Evidence::Silent if !restore.was_handed_out().await => {
+                let lost = LostTarget::of(evidence);
+                API_METRICS
+                    .restore_targets_passed_over_total
+                    .with(lost)
+                    .inc();
+                tracing::warn!(
+                    %sandbox, node = %attempt.owner.node_id, tenancy = %attempt.tenancy,
+                    "a handoff's target is lost: the next one restores the sandbox"
+                );
+                self.revert(sandbox, attempt).await?;
+                restore.discard();
+                Ok(Step::Next)
+            }
+            // It is on its way, or nobody knows, or it did work that only its node knows of.
+            _ => Ok(Step::Wait),
+        }
+    }
+
+    /// Asks the target of `restore` how it stands. One that this replica never heard from is asked
+    /// until it answers or its silence says enough.
+    async fn heard_of(&self, restore: &Awaited<'_>) -> Result<Word> {
+        let mut silence = Silence::default();
+        loop {
+            let word = restore.ask(&mut silence).await?;
+            let is_live = |node: &Arc<NodeEntry>| contact(self, node) != Contact::Unseen;
+            let heard_of = match restore.incarnation().await {
+                Incarnation::Callable(node) => is_live(&node),
+                _ => true,
+            };
+            if word.evidence != Evidence::Unclear || silence.is_broken() || heard_of {
+                return Ok(word);
+            }
+            tokio::time::sleep(ASK_AGAIN).await;
+        }
+    }
+
+    /// Sends the restore of `attempt` to `target`, which knows nothing of it.
+    async fn send_attempt(
+        &self,
+        recovery: &internal::HandoffRecovery,
+        target: &NodeEntry,
+        sandbox: SandboxId,
+        attempt: &internal::HandoffAttempt,
+    ) -> Result<Step> {
+        match self
+            .restore_handoff(target, sandbox, recovery, attempt)
+            .await
+        {
+            Ok(()) => {
+                self.confirm(sandbox, recovery, attempt).await?;
+                Ok(Step::Settled)
+            }
+            Err(error) if source_waits(recovery, attempt, &error) => {
+                tracing::info!(%sandbox, %error, "a handoff's source waits for what its restore needs; it is asked again");
+                Ok(Step::Wait)
+            }
+            Err(error) if refused_for_good(&error) => {
+                tracing::info!(%sandbox, %error, "a handoff's target refused its restore");
+                self.revert_on(target, sandbox, attempt).await?;
+                Ok(Step::Next)
+            }
+            Err(error) => {
+                tracing::info!(%sandbox, %error, "a handoff's restore has no answer yet");
+                Ok(Step::Wait)
+            }
+        }
+    }
+
     /// The restore of `attempt`, as its target is asked about it.
     fn restore_of<'a>(
         &'a self,
@@ -1145,34 +1189,21 @@ impl ApiService {
             OperationId::from_uuid(recovery.migration_id),
         )
         .await;
-        let mut source = self
+        let source = self
             .ready_source(&recovery.artifact_id, sandbox, Some(&recovery.peers))
             .await?;
-        if let Some(held) = &mut source.held {
-            leave_out_itself(&mut held.holders, target);
-        }
+        let source = sources::told(&source, target);
         // A checkpoint only its peers hold restores from the closure the target holds: the
         // plan's target holds it since the commit (its hold answers at once), and a later
         // candidate imports it now from a holder.
         if let Some(held) = &source.held {
-            let hold = internal::NodeArtifactHoldRequest {
-                migration_id: recovery.migration_id,
-                sandbox_id: sandbox.to_string(),
-                tenancy: attempt.tenancy.clone(),
-                held: held.clone(),
-                deadline_at: u64::try_from(attempt.lease_until).unwrap_or(0),
+            let restore = HeldFor {
+                operation: recovery.migration_id,
+                sandbox,
+                tenancy: &attempt.tenancy,
+                until: attempt.lease_until,
             };
-            self.client()
-                .verb::<internal::NodeArtifactHoldResult>(
-                    target,
-                    Method::POST,
-                    &InternalPath::new("/internal/v1/artifacts")
-                        .segment(&held.artifact_id)
-                        .verb("hold"),
-                    Some(encode("closure hold", &hold)?),
-                    NODE_CALL,
-                )
-                .await?;
+            sources::hold(self.client(), target, held, restore, NODE_CALL).await?;
         }
         let plan = &recovery.restore_plan;
         let (resume_mode, restore_spec) = match &recovery.anchor {
@@ -1320,45 +1351,11 @@ impl ApiService {
         peers: Option<&internal::PeerHeld>,
     ) -> Result<internal::AuthorizedArtifactDescriptor> {
         let artifact = self.checkpoint(artifact_id, sandbox).await?;
-        // A checkpoint its peers hold reads as sealed; with a durable location it restores as
-        // a ready one does.
-        let mut readable = artifact.clone();
-        if readable.held.is_some() && !readable.durable_locations.is_empty() {
-            readable.state = internal::ArtifactState::Ready;
-        }
-        let Some(mut ready) = convert::ready_descriptor(&readable) else {
-            // A handoff publishes to no origin: its checkpoint only its peers hold, and the
-            // target imported it at its hold.
-            let held =
-                held_descriptor(&artifact, peers, &self.nodes().view()).ok_or_else(|| {
-                    ApiError::refused(
-                        PublicCode::ArtifactUnavailable,
-                        "the checkpoint has no durable location to restore from",
-                    )
-                })?;
-            return Ok(internal::AuthorizedArtifactDescriptor {
-                kind: internal::AuthorizedArtifactKind::Held,
-                sealed: None,
-                committed: None,
-                ready: None,
-                held: Some(held),
-            });
-        };
-        if let Some(peers) = peers {
-            ready.holders = Some(
-                peers
-                    .holders
-                    .iter()
-                    .map(|holder| peer_holder(&self.nodes().view(), holder))
-                    .collect(),
-            );
-        }
-        Ok(internal::AuthorizedArtifactDescriptor {
-            kind: internal::AuthorizedArtifactKind::Ready,
-            sealed: None,
-            committed: None,
-            ready: Some(ready),
-            held: None,
+        sources::source_of(&artifact, peers, &self.nodes().view()).ok_or_else(|| {
+            ApiError::refused(
+                PublicCode::ArtifactUnavailable,
+                "the checkpoint has no durable location to restore from",
+            )
         })
     }
 
@@ -1426,6 +1423,7 @@ impl ApiService {
             return Err(targets::no_target(&placer.node_facts(), virt));
         }
         let digest = SemanticDigest::of_bytes(request_operation.to_string().as_bytes()).to_string();
+        let restored = RestorePolicy::of(policy);
         let mut tenancy: u64 = active.tenancy.parse().unwrap_or(0);
         let mut expect_artifact = replica.artifact_id.clone();
         let mut replica_of = Some(active.owner.clone());
@@ -1474,10 +1472,10 @@ impl ApiService {
                 rootfs: policy.rootfs.clone(),
                 lease_expires_at: lease_until,
                 expires_at: active.expires_at,
-                archive_after_secs: crate::pause::own_pause_delay(policy),
+                archive_after_secs: restored.archive_after_secs,
                 network_authority: network_authority.clone(),
-                archive_target: policy.archive_target,
-                replica_period_secs: policy.replica_period_secs,
+                archive_target: restored.archive_target,
+                replica_period_secs: restored.replica_period_secs,
                 diagnostics: None,
                 expiry: Some(internal::RestoreExpiry::Fresh),
                 activation: Some(internal::RestoreActivation::Run),
@@ -1636,43 +1634,6 @@ fn next_tenancy(tenancy: &str) -> String {
         .map_or_else(|_| tenancy.to_owned(), |t| t.saturating_add(1).to_string())
 }
 
-/// A holder as a handoff's target dials it: the peer endpoint its incarnation registered. A
-/// holder that states none is named by its node, which no peer read reaches: the target then
-/// reads the closure from the durable origin.
-/// The descriptor of a checkpoint only its peers hold (`peers`, else the ones its record
-/// names): its root and holders. None where no peer holds it or the record lacks what a
-/// restore checks.
-fn held_descriptor(
-    record: &internal::InternalArtifactRecord,
-    peers: Option<&internal::PeerHeld>,
-    view: &nodes::NodeView,
-) -> Option<internal::HeldArtifactDescriptor> {
-    let peers = peers.or(record.held.as_ref())?;
-    Some(internal::HeldArtifactDescriptor {
-        artifact_id: record.artifact_id.clone(),
-        kind: record.kind,
-        manifest_digest: record.manifest_digest.clone()?,
-        tenant_id: record.tenant_id.clone(),
-        compatibility_fingerprint: record.compatibility_fingerprint.clone()?,
-        cpu_template: record.cpu_template.clone()?,
-        restore_format: record.restore_format.clone()?,
-        agent_wire: record.agent_wire.clone()?,
-        memory_base: record.memory_base.clone(),
-        boot_fingerprint: record.boot_fingerprint.clone()?,
-        vcpus: record.vcpus?,
-        mem_mib: record.mem_mib?,
-        disk_mib: record.disk_mib?,
-        root: peers.root.clone(),
-        holders: peers
-            .holders
-            .iter()
-            .map(|holder| peer_holder(view, holder))
-            .collect(),
-        memory_chain: record.memory_chain.clone(),
-        rootfs_chain: record.rootfs_chain.clone(),
-    })
-}
-
 /// The target of the migration a round names, where the caller is its source and it has not
 /// ended.
 fn round_target(
@@ -1738,38 +1699,6 @@ const MOST_HOLDERS: usize = 16;
 fn add_holder(peers: &mut internal::PeerHeld, holder: &internal::NodeInstanceKey) {
     if !peers.holders.contains(holder) && peers.holders.len() < MOST_HOLDERS {
         peers.holders.push(holder.clone());
-    }
-}
-
-/// Leaves out of `holders` the `node` they are named to, which reads nothing from itself; a
-/// list of itself alone stays as it is.
-fn leave_out_itself(holders: &mut Vec<internal::PeerHolder>, node: &NodeEntry) {
-    let itself = |holder: &internal::PeerHolder| {
-        holder.instance.node_id == node.node_id.as_str()
-            && holder.instance.instance_uid == node.instance
-    };
-    if !holders.iter().all(itself) {
-        holders.retain(|holder| !itself(holder));
-    }
-}
-
-fn peer_holder(view: &nodes::NodeView, holder: &internal::NodeInstanceKey) -> internal::PeerHolder {
-    let stated = agentrun_identity::NodeId::parse(&holder.node_id)
-        .ok()
-        .and_then(|node| view.get(&node).cloned())
-        .filter(|entry| entry.instance == holder.instance_uid)
-        .and_then(|entry| entry.peer.clone());
-    match stated {
-        Some(peer) => internal::PeerHolder {
-            instance: holder.clone(),
-            endpoint_id: peer.endpoint_id,
-            direct_addresses: peer.direct_addresses,
-        },
-        None => internal::PeerHolder {
-            instance: holder.clone(),
-            endpoint_id: holder.node_id.clone(),
-            direct_addresses: Vec::new(),
-        },
     }
 }
 

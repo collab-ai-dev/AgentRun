@@ -96,3 +96,18 @@ fn nothing_goes_back_to_the_archive_while_a_run_may_start() {
         }
     }
 }
+
+#[test]
+fn a_target_is_silent_only_after_it_had_its_time_to_answer() {
+    let unanswered = |count, for_ms| Unanswered { count, for_ms };
+    let silent = |contact, asked| is_silent(contact, asked, 10_000);
+    // A process that starts again refuses a few calls at once.
+    assert!(!silent(Contact::Unseen, unanswered(1, 30_000)));
+    assert!(!silent(Contact::Unseen, unanswered(50, 9_999)));
+    assert!(silent(Contact::Unseen, unanswered(3, 10_000)));
+    // Its last frame is old already: one question is enough, and none is not.
+    assert!(!silent(Contact::Stale, unanswered(0, 0)));
+    assert!(silent(Contact::Stale, unanswered(1, 0)));
+    // It speaks: the calls that fail say nothing of its runs.
+    assert!(!silent(Contact::Live, unanswered(500, 900_000)));
+}

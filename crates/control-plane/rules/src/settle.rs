@@ -22,6 +22,42 @@ pub enum Evidence {
     Unclear,
 }
 
+/// What a settler's stream of facts shows of a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Contact {
+    /// It speaks: its last frame is within its silent beats.
+    Live,
+    /// Its stream is open, and its last frame is older than that.
+    Stale,
+    /// There is no stream: it never had one here, or it ended. That is no evidence.
+    Unseen,
+}
+
+/// The questions that a target left unanswered in a row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Unanswered {
+    pub count: u32,
+    /// Since the first of them was asked.
+    pub for_ms: i64,
+}
+
+/// How many questions in a row a target leaves unanswered before its silence counts.
+const SILENT_AFTER_CALLS: u32 = 3;
+
+/// Whether a target counts as [`Evidence::Silent`]: its stream went stale and one question confirms
+/// it, or it has no stream and left every question of `silent_after_ms` unanswered. One that still
+/// speaks on its stream is not silent, whatever becomes of the calls to it: they say something of
+/// the way to it, or of a credential.
+pub fn is_silent(contact: Contact, unanswered: Unanswered, silent_after_ms: i64) -> bool {
+    match contact {
+        Contact::Live => false,
+        Contact::Stale => unanswered.count > 0,
+        Contact::Unseen => {
+            unanswered.count >= SILENT_AFTER_CALLS && unanswered.for_ms >= silent_after_ms
+        }
+    }
+}
+
 /// The pending restore.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attempt {

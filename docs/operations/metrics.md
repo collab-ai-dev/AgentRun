@@ -137,7 +137,12 @@ caches (`cache_*{cache}`, `sparse` or `hydration`) and the replica rounds.
 | `agentrun_fact_streams{state}` (`open`, `closed`) | The replica's fact streams, by whether the node has stated its roster on them. `closed` above 0 for a minute: the node refuses the stream or cannot be reached |
 | `agentrun_roster_frames_total{outcome}` (`reset`, `applied`, `ignored`, `gap`, `digest_mismatch`) | Roster frames, by what they did. The last two end the stream; more than a few a day is a defect |
 | `agentrun_directory_foreign_tag_total` | Sandboxes a node reported that another node created and nothing moved. Any is a defect or a hostile node: alert on it |
-| `agentrun_roster_claims_total{answer}` (`vouched`, `refused`) | Restored sandboxes a roster claimed, by whether the anchor names the node at that tenancy |
+| `agentrun_resumes_joined_total` | Resumes of an archived sandbox that waited for one under way at the replica |
+| `agentrun_resume_settle_total{action}` (`confirm`, `revert`, `pass_over`, `fence`, `wait`) | What resumes did with pending restores, each time they looked at one ([lifecycle/archive.md](../lifecycle/archive.md#settling-a-pending-restore)) |
+| `agentrun_restore_targets_passed_over_total{evidence}` (`withdrawn`, `silent`) | Targets of a restore or of a move that were given up as lost. More than a few a day names nodes that die, or a way to them that breaks |
+| `agentrun_roster_claims_total{answer}` (`vouched`, `refused`, `obsolete`, `conflict`) | Restored sandboxes a roster claimed, by whether the anchor names the node at that tenancy, says nothing of the run, says that the sandbox left it, or names another node at that tenancy (a defect: alert on any) |
+| `agentrun_obsolete_runs_total{outcome}` (`discarded`, `already_ended`, `stale`, `failed`) | Runs that their sandboxes have left and a node was told to end ([lifecycle/archive.md](../lifecycle/archive.md#obsolete-runs)) |
+| `agentrun_obsolete_runs` | Such runs that still wait for their nodes; one that does not fall names a node that cannot end them |
 | `agentrun_create_defaults_fingerprint` | One number for the shape, TTL and network of a create that names none, and for the classes. The replicas of a cell must agree on it; replicas of two releases may differ while a roll-out lasts |
 | `agentrun_policies_unpushed` | Configured tenants whose policy the store has neither taken nor refused yet |
 | `agentrun_policies_stale` | Configured tenants whose file states an older credential epoch than the store holds; their tokens are refused on this replica |

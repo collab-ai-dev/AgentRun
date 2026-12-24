@@ -123,29 +123,49 @@ A sweep looks at 64 kept copies at most each pass.
 
 ## Archived resume
 
-The anchor is written before any node restores.
+Every replica resumes a sandbox by the same loop: it reads the anchor, does the next step, and reads again. The steps belong to
+no caller. One task for each sandbox and replica takes them, up to 1,024 at once, every resume of the sandbox waits for that
+task, and a caller that leaves stops nothing. A caller whose wait (`archived_resume_timeout_secs`, 180) runs out receives
+`503 restoring`, and the task goes on. A caller that asked for `restart_application` and joined another's resume gets `409`:
+the sandbox runs, and its application was not replaced. One that asked for another size has the sandbox resized once it runs.
 
-1. The API server reads the archive's descriptor and checks it against the anchor.
+The anchor is written before any node restores:
+
+1. The task reads the checkpoint's record and checks it against the anchor. A checkpoint that no origin has, as after a move that
+ended without a run, is read from the nodes that hold it, whichever incarnation they have by now: where the registry knows none of
+those nodes any more, the checkpoint is lost and the answer is `409 lifecycle_conflict`; while one is only not callable, `503`.
 
 2. It ranks targets: calm host pressure first, then a node that holds a decoded memory image of the
 checkpoint or of its base, then the node the sandbox left. A restore of memory goes only to a
 node of the checkpoint's CPU template, VMM restore format and guest wire major. A resume of a
 filesystem-only pause boots, and goes to any node that holds its template and can realize its
-disk.
+disk. A node that holds a checkpoint which no origin has comes before all others; another one is asked to hold the closure
+(`artifacts/{id}:hold`) before the anchor names it, so what cannot be brought there leaves nothing to take back.
 
 3. It writes `Resume` on the anchor: `Active` at tenancy + 1, with `pending` holding the attempt
 operation, the lease (`restore_lease_secs`, 900) and `assigned_at`. The write is sent at most
-3 times while its answer is lost.
+5 times while its answer is lost.
 
-4. It sends `restore` to the target, naming the tenancy, the lease, the target instance, and the
-request operation with its semantic digest.
+4. It sends `restore` to the target, naming the tenancy, the lease, the target instance, the
+request operation with its semantic digest, and what the tenant's policy says **now** of the archive delay, the archive's target
+and the replicas. While the answer is out it asks the target how the restore stands, so a target that died is not waited for.
 
-5. On ready it answers `200` with the record and the execution. It sends `Confirm` best effort,
-which releases the consumed archive.
+5. On ready it answers `200` with the record and the execution at once. `Confirm`, which releases the consumed archive, is
+sent beside the answer and again until the store takes it; should the replica stop before that, the admin worker confirms.
 
-The steps after the anchor write run in a detached task. If the caller's wait
-(`archived_resume_timeout_secs`, 180) runs out, the caller receives `503 restoring` and the task
-goes on.
+At most 3 targets are tried, and none twice. The node that an earlier resume took the sandbox back from is asked last, not never:
+it may have been full, and it may be the only one. When every target refused, the caller gets the last refusal, and the sandbox is
+archived as before, at a higher tenancy.
+
+What a crash or a lost answer leaves is found by the next resume, at any replica:
+
+| After | Left | The next resume |
+|---|---|---|
+| The anchor's write | A target that was never asked | Fences it once the attempt is `restore_fence_after_ms` old, and takes the next target |
+| The target took the restore on | A restore that ends without a reader | Waits for it |
+| The target runs the sandbox | A pending anchor and a run | Answers the run and confirms it |
+| The target refused | A pending anchor and no run | Reverts it |
+| The revert | The archive, one tenancy higher | Begins anew |
 
 ### The target node
 
@@ -205,40 +225,67 @@ about this one. A restart of the control process fails every attempt that was un
 
 ### Settling a pending restore
 
-A resume that finds a pending restore joins it and settles it from the target's status:
+A resume that finds a pending restore, its own or another's, settles it by what is known of the target. The rule is one pure
+function, which a test enumerates:
 
-| The target says | The resume does |
+| What is known | The resume does |
 |---|---|
-| Its roster shows the run restored at the exact owner and tenancy | Confirm |
-| `running` | Confirm |
-| `restoring` | Wait, with a backoff from 50 ms to 1 s |
-| `failed` | Revert; then try the next candidate at a higher tenancy |
-| `unknown`, attempt older than `restore_fence_after_ms` (2000) | Fence the target; act on the fence's answer |
+| The registry withdrew the target's incarnation | Pass it over |
+| Its roster shows the run at the exact owner and tenancy, or it answers `running` | Confirm |
+| `restoring` | Wait, with a pause from 50 ms to 1 s |
+| `failed`, or a fence granted | Revert; then the next target, at a higher tenancy |
+| `unknown`, the attempt older than `restore_fence_after_ms` (2,000) or its lease over | Fence the target; act on the fence's answer |
 | `unknown`, younger | Wait |
-| Unreachable through the call deadline, contact stale, or its incarnation withdrawn | Pass over: revert the exact assignment by compare-and-set on owner, tenancy and operation; place elsewhere |
-| One failed call only | Ask again |
+| Silent, and nobody was led to the run | Pass it over |
+| Silent, and the sandbox was handed out already | `503`: what it did since is only there |
+| One failed call, or an answer that says nothing of the restore | Ask again |
+| The attempt belongs to a move | Wait: the move's own driver settles it |
+
+A target is **silent** when its stream of facts to this replica went stale and one question to it stayed unanswered, or when it has
+no stream here and left at least three questions in a row over `silent_target_after_ms` (10,000) unanswered. One that still speaks on
+its stream is never silent, whatever becomes of the calls: they say something of the way to it. To pass a target over is to revert
+the exact assignment by compare-and-set on owner, tenancy and operation; the run it may still hold is obsolete, and it is told to
+end it.
 
 The admin worker's settler acts on the same evidence, the roster first: a run shown at exactly the pending owner and
 tenancy, past its start, is confirmed without a call, also when the node no longer answers. Only an incarnation the
 registry withdrew comes before it, since its VMs are gone whatever its roster said last.
 
-At most `top_n` (3) targets are tried, never one that refused this request. A reader that only wants
+A reader that only wants
 to reach the sandbox never fences and never writes the anchor; it answers `503 restoring`.
 Passing a target over says nothing about its VM: the archive and the tenancy high-water mark stay.
 
 ### Obsolete runs
 
-Every API server replica checks the restored roster entries of its own fact streams once a second.
-Only positive evidence counts:
+A node that was cut off, or passed over, may come back with a run that its sandbox has left. Every
+API server replica looks for such runs in the rosters it reads ([control-plane/facts.md](../control-plane/facts.md)),
+and reads the anchor of:
+
+- a restored sandbox that the directory does not yet name at this node and tenancy;
+
+- one that the directory named at another node, when the anchor names a new owner;
+
+- each sandbox of a node that was not heard of for ten minutes, since a node that was given up loses
+the sandboxes that never moved too.
+
+An anchor is read after the roster showed the run, eight at a time, and up to 4,096 wait; beyond that
+the node's roster is read again later. A sandbox that never moved causes no read. Only positive
+evidence counts:
 
 - a higher tenancy on the anchor;
 
-- a tombstone at the run's tenancy;
+- a tombstone at the run's tenancy or a higher one;
 
 - an `Archived` anchor whose `reverted_owner` is that exact instance.
 
-The replica then calls `discard-superseded-run` with the exact instance, tenancy and execution. The
-node checks the tuple before it acts:
+An absent anchor and a store that does not answer prove nothing. A run that is still being restored
+is left to the settling of its attempt. Two owners at one tenancy are a defect: it is logged, and no
+run is ended.
+
+The replica then calls `discard-superseded-run` with the exact instance, tenancy and execution, eight
+calls at a time and two to one node. After a call that failed it reads the node's roster again, after
+a pause of 1 s that doubles up to 60 s. Replicas do this work side by side, since the call can be
+repeated. The node checks the tuple before it acts:
 
 1. Another instance: `stale`.
 

@@ -48,7 +48,7 @@ finds:
 |---|---|
 | A run on its owner | The node kills it and marks its row "ended here". The API server writes the tombstone only when the run may have an anchor: its tenancy is above zero, or the node answers `archive_in_flight` (a commit of its archive, its handoff or a replica was sent, or may have been). A kill of any other run makes no store call. |
 | The owner's row says the sandbox ended there | The tombstone, where the run may have an anchor, by the same rule; then `410` |
-| No run and no anchor | Cancel the attempt at the tag node (`cancel-create`), then `404`. A run that became ready is killed. A tag node that does not answer is `503`. An ID minted more than an hour ago is on no create's way: its node is not asked. |
+| No run and no anchor | Cancel the attempt at the tag node (`cancel-create`), then `404`. A run that became ready is killed. A tag node that does not answer is `503`. The node forgets the cancel once no such create can come. |
 | `Archived` | Write the tombstone, which releases the archive and owes each node that keeps a copy its release as a node notice; tell the source node once at once |
 | A pending restore | Fence the target first; kill a run it holds; then write the tombstone. An unreachable target answers `503`, never a tombstone. |
 | `Deleted` by this same operation | Replay: answer the tombstone's record |

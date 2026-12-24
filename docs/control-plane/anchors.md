@@ -131,9 +131,8 @@ So a sandbox that nobody asks for stays in Redis, and an emptied Redis is full a
 walk. A node's first roster in a process goes to the local view only; the keeper spreads its rows
 over the walk.
 
-After a roster reset every entry above tenancy 0 is a run to check: it is queued (coalesced by node and sandbox, at most 4,096; a full queue marks
-the node for a rescan, backing off from 1 s to 60 s), and a pass every second checks at most 8 at once and 2 per node, each by **one read of its
-anchor** (no batch, no cache), gathering answers for 500 ms. Only evidence that the anchor supersedes the run discards it.
+The same read finds the runs that their sandboxes have left ([Obsolete runs](#obsolete-runs)). It is
+one read of one anchor, never a batch and never a cached answer, made after the roster showed the run.
 
 ### The directory writer
 

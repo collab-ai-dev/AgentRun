@@ -215,6 +215,17 @@ fn alike(a: Option<&Row>, b: Option<&Row>) -> bool {
 }
 
 impl Held {
+    /// Whether this replica may call the incarnation of `row`.
+    fn callable(&self, row: &Row) -> Incarnation {
+        let admitted = row
+            .entry
+            .as_ref()
+            .filter(|entry| self.admissions.instance(&entry.node_id) == Some(entry.instance));
+        admitted.map_or(Incarnation::NotCallable, |entry| {
+            Incarnation::Callable(Arc::clone(entry))
+        })
+    }
+
     /// Takes a registry row; answers whether the view changes with it.
     fn take(&mut self, record: NodeRecord) -> bool {
         let changed = self.replace(record);
@@ -419,15 +430,14 @@ impl NodeTable {
         match row.record.instance.instance_uid.cmp(&owner.instance_uid) {
             std::cmp::Ordering::Less => None,
             std::cmp::Ordering::Greater => Some(Incarnation::Withdrawn),
-            std::cmp::Ordering::Equal => {
-                let admitted = row.entry.as_ref().filter(|entry| {
-                    held.admissions.instance(&entry.node_id) == Some(entry.instance)
-                });
-                Some(admitted.map_or(Incarnation::NotCallable, |entry| {
-                    Incarnation::Callable(Arc::clone(entry))
-                }))
-            }
+            std::cmp::Ordering::Equal => Some(held.callable(row)),
         }
+    }
+
+    /// The incarnation of `node` that the table holds, whichever it is.
+    fn newest(&self, node: &str) -> Option<Incarnation> {
+        let held = self.held.lock();
+        held.rows.get(node).map(|row| held.callable(row))
     }
 
     /// The node `tag` names in the table; `None` where it names none.
@@ -615,6 +625,12 @@ impl NodeRegistry {
             return Incarnation::Unknown;
         }
         self.table.of_owner(owner).unwrap_or(Incarnation::Withdrawn)
+    }
+
+    /// The incarnation that `node` has now, for what its disks keep when it starts again; none
+    /// where the table holds no such node. Ask it after [`NodeRegistry::incarnation`] of an earlier one.
+    pub fn newest(&self, node: &str) -> Option<Incarnation> {
+        self.table.newest(node)
     }
 
     /// Whether a read sent at `read` saw the node that minted `sandbox`, where it is registered

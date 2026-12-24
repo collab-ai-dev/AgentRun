@@ -841,7 +841,7 @@ async fn node_verb(
                 }),
             )
         }
-        other => return restores::verb(&node, id, other, &body),
+        other => return restores::verb(&node, id, other, &body).await,
     };
     node.journaled(&mutation, || {
         let mut records = node.records.lock();
@@ -1116,6 +1116,8 @@ public_endpoint = "https://api.example.test"
 ingress_endpoint = "https://ingress.example.test"
 boot_snapshot_file = "{boot}"
 boot_store_deadline_ms = 2000
+restore_fence_after_ms = 500
+silent_target_after_ms = 1000
 
 [placement]
 domain = "cell-a"
@@ -1383,31 +1385,7 @@ impl Cell {
         body: Option<Value>,
         headers: &[(&str, &str)],
     ) -> Reply {
-        let mut request = Request::builder().method(method).uri(path);
-        if let Some(token) = token {
-            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
-        }
-        for (k, v) in headers {
-            request = request.header(*k, *v);
-        }
-        let request = match body {
-            Some(body) => request
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-            None => request.body(Body::empty()).unwrap(),
-        };
-        let response = self.router.clone().oneshot(request).await.unwrap();
-        let status = response.status();
-        let headers = response.headers().clone();
-        let bytes = to_bytes(response.into_body(), 64 << 20).await.unwrap();
-        let body = serde_json::from_slice(&bytes)
-            .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned()));
-        Reply {
-            status,
-            headers,
-            body,
-        }
+        call_at(&self.router, method, path, token, body, headers).await
     }
 
     /// Creates a sandbox and answers its ID.
@@ -1422,6 +1400,42 @@ impl Cell {
             .await;
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
         SandboxId::parse(reply.body["sandbox_id"].as_str().unwrap()).unwrap()
+    }
+}
+
+/// One call to `router`, a replica's.
+pub async fn call_at(
+    router: &Router,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> Reply {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    for (k, v) in headers {
+        request = request.header(*k, *v);
+    }
+    let request = match body {
+        Some(body) => request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap(),
+        None => request.body(Body::empty()).unwrap(),
+    };
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), 64 << 20).await.unwrap();
+    let body = serde_json::from_slice(&bytes)
+        .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    Reply {
+        status,
+        headers,
+        body,
     }
 }
 

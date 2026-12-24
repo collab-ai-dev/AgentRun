@@ -576,75 +576,38 @@ async fn a_refresh_sees_what_registered_after_the_read_in_flight_began() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn all_who_wait_for_a_restore_look_together_and_hear_what_became_of_it() {
+async fn a_run_was_handed_out_once_the_directory_names_it_as_one_that_serves() {
     let f = fixture(true);
-    let minute = Duration::from_secs(60);
-    f.scripted
-        .answer(A, "GET", &read_path(), 404, error_body("not_found"));
-    f.scripted
-        .answer(STORE, "GET", &anchor_path(), 200, active(true));
-    // One that has no time left hears that it is still pending.
-    let short = f
-        .owner
-        .settled(tenant(), sandbox(), PATIENCE, Duration::from_secs(1));
-    assert!(short.await.unwrap().is_restoring());
-
-    let before = f.scripted.count(STORE, "GET", &anchor_path());
-    let began = tokio::time::Instant::now();
-    let (one, two, three, ()) = tokio::join!(
-        f.owner.settled(tenant(), sandbox(), PATIENCE, minute),
-        f.owner.settled(tenant(), sandbox(), PATIENCE, minute),
-        f.owner.settled(tenant(), sandbox(), PATIENCE, minute),
-        async {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            // The store does not answer for a while: the waiters ask again.
-            f.scripted
-                .refuse(STORE, "GET", &anchor_path(), 503, "internal", true);
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            holds(&f, B, "nodeb", 2);
-            f.scripted
-                .answer(STORE, "GET", &anchor_path(), 200, active(false));
-        }
-    );
-    for resolved in [one, two, three] {
-        let Resolved::Node { node, .. } = resolved.unwrap() else {
-            panic!("not a node");
-        };
-        assert_eq!(node.node_id.as_str(), "nodeb");
-    }
-    assert!(
-        began.elapsed() < Duration::from_secs(16),
-        "{:?}",
-        began.elapsed()
-    );
-    let looks = f.scripted.count(STORE, "GET", &anchor_path()) - before;
-    assert!(looks < 75, "{looks} looks of three waiters in 15 s");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_restore_that_was_taken_back_leaves_the_sandbox_archived() {
-    let f = fixture(true);
-    f.scripted
-        .answer(A, "GET", &read_path(), 404, error_body("not_found"));
-    f.scripted
-        .answer(STORE, "GET", &anchor_path(), 200, active(true));
-    let archived = json!({
-        "state": "archived", "sandbox_id": ID, "tenant_id": "tenant01", "tenancy": "2",
-        "artifact_id": ARTIFACT, "manifest_digest": format!("sha256:{}", "a".repeat(64)),
-        "source": {"node_id": "nodea", "instance_uid": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1))},
-        "reverted_owner": null, "resume_mode": "memory_restore", "restore_spec": restore_spec(),
-        "expires_at": 0, "updated_at": 5,
-    });
-    let (settled, ()) = tokio::join!(
-        f.owner
-            .settled(tenant(), sandbox(), PATIENCE, Duration::from_secs(60)),
-        async {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            f.scripted
-                .answer(STORE, "GET", &anchor_path(), 200, archived);
-        }
-    );
-    assert!(matches!(settled.unwrap(), Resolved::Archived(_)));
+    let anchor: ActiveAnchor = serde_json::from_value(active(true)).unwrap();
+    let entry = |tenancy, state| Entry {
+        sandbox_id: ID.to_owned(),
+        data_plane_address: "https://nodeb.data.test:443".to_owned(),
+        state,
+        warm: None,
+        version: Version {
+            tenancy,
+            owner: Owner {
+                node_id: anchor.owner.node_id.clone(),
+                instance: instance_text(&anchor.owner.instance_uid),
+            },
+            seq: tenancy * 10 + u64::from(state == HintState::Running),
+        },
+    };
+    let tenancy: u64 = anchor.tenancy.parse().unwrap();
+    assert!(!f.owner.was_handed_out(&sandbox(), &anchor).await);
+    // An earlier stay at the same node is another run.
+    f.derived
+        .publish(entry(tenancy - 1, HintState::Running))
+        .unwrap();
+    assert!(!f.owner.was_handed_out(&sandbox(), &anchor).await);
+    f.derived
+        .publish(entry(tenancy, HintState::Restoring))
+        .unwrap();
+    assert!(!f.owner.was_handed_out(&sandbox(), &anchor).await);
+    f.derived
+        .publish(entry(tenancy, HintState::Running))
+        .unwrap();
+    assert!(f.owner.was_handed_out(&sandbox(), &anchor).await);
 }
 
 #[test]

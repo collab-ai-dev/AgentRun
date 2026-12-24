@@ -341,11 +341,16 @@ pub struct Row {
 }
 
 impl Row {
+    /// The execution its node states: another at each tenancy.
+    pub fn execution(&self) -> [u8; 16] {
+        (u128::from(self.tenancy) + 1).to_be_bytes()
+    }
+
     fn canonical(&self) -> CanonicalRosterEntry {
         CanonicalRosterEntry {
             sandbox_key: self.sandbox.id(),
             tenant: self.sandbox.tenant(),
-            execution: [0; 16],
+            execution: self.execution(),
             tenancy: self.tenancy,
             roster_seq: self.seq,
             state: self.state,
@@ -393,7 +398,7 @@ impl Roster {
                 .map(|row| facts::RosterEntry {
                     sandbox_key: row.sandbox.id().to_be_bytes().to_vec(),
                     tenant_ordinal: ordinal(row.sandbox.tenant()),
-                    execution: Vec::new(),
+                    execution: row.execution().to_vec(),
                     state: i32::from(row.state),
                     expires_at_bucket: 0,
                     node_tag: if row.sandbox.tag() == self.tag {

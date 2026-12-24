@@ -188,7 +188,13 @@ impl PeerTransport for Faulty {
 impl Cell {
     /// Another replica of the cell, which reaches its peers through `transport`.
     pub async fn replica(&self, transport: &Faulty, extra_tenant: &str) -> Arc<ApiServer> {
-        let config = ServerConfig::parse(&config_text(self.dir.path(), extra_tenant)).unwrap();
+        let text = config_text(self.dir.path(), extra_tenant);
+        self.replica_of(transport, &text).await
+    }
+
+    /// Another replica, of the configuration `text`.
+    pub async fn replica_of(&self, transport: &Faulty, text: &str) -> Arc<ApiServer> {
+        let config = ServerConfig::parse(text).unwrap();
         let placer = Arc::clone(&self.placer);
         let parts = Parts {
             transport: Arc::new(transport.clone()),
@@ -197,6 +203,7 @@ impl Cell {
             secrets: Arc::new(self.secrets.clone()),
             derived: AnyBackend::Memory(self.derived.clone()),
             facts: None,
+            nodes: Arc::default(),
             placer: Box::new(move |_, _| Ok(placer as Arc<dyn Placer>)),
         };
         ApiServer::boot(config, parts).await.unwrap()
@@ -403,7 +410,7 @@ pub fn archive_commit(
                 "artifact_id": artifact, "pause_operation_id": pause.uuid(),
                 "manifest": manifest, "manifest_digest": manifest_digest,
                 "compatibility_fingerprint": "fp", "cpu_template": record.cpu_template,
-                "restore_format": {"family": "firecracker", "revision": 1},
+                "restore_format": {"family": "simulated", "revision": 1},
                 "agent_wire": "1.0", "memory_base": null, "boot_fingerprint": digest("boot"),
                 "vcpus": record.resources.vcpus, "mem_mib": record.resources.mem_mib,
                 "disk_mib": record.resources.disk_mib,

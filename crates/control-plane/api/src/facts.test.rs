@@ -190,6 +190,56 @@ impl Fixture {
         self.put(node, change).await;
     }
 
+    /// The next stream of `node` is dialled `after` the last one ended.
+    async fn come_back(&mut self, node: u8, after: Duration) {
+        self.nodes[usize::from(node) - 1].cut();
+        settle().await;
+        self.table.set_admissions(Arc::default());
+        tokio::time::sleep(after).await;
+        self.register(&[(1, 1), (2, 1)]);
+        // Meanwhile it was dialled in vain, as a node is whose streams say nothing.
+        let before = self.nodes[usize::from(node) - 1].streams();
+        // A stream that says nothing for some beats is ended: the node speaks once it is dialled.
+        let streams = &self.nodes[usize::from(node) - 1];
+        for _ in 0..600 {
+            if streams.streams() > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(streams.streams() > before, "dialled again");
+        self.open(node, 1).await;
+        settle().await;
+    }
+
+    /// Has each node answer that it ended the run it was named.
+    fn ends_runs(&mut self, sandboxes: &[SandboxId]) {
+        for (node, sandbox) in [1, 2]
+            .iter()
+            .flat_map(|n| sandboxes.iter().map(move |s| (n, s)))
+        {
+            let answer = json!({"outcome": "discarded"});
+            let path = discard_path(sandbox);
+            self.scripted
+                .answer(&format!("http://node{node}"), "POST", &path, 200, answer);
+        }
+        let plane = Arc::clone(&self.plane);
+        self.tasks.spawn(Arc::clone(&plane).check_claims());
+        self.tasks.spawn(plane.end_obsolete_runs());
+    }
+
+    /// The runs of `sandbox` that `node` was told to end.
+    fn told_to_end(&self, node: u8, sandbox: &SandboxId) -> Vec<serde_json::Value> {
+        let origin = format!("http://node{node}");
+        self.scripted
+            .bodies(&origin, "POST", &discard_path(sandbox))
+    }
+
+    fn anchor_reads(&self, sandbox: &SandboxId) -> usize {
+        let path = format!("/internal/v1/anchors/{sandbox}");
+        self.scripted.count(STORE, "GET", &path)
+    }
+
     /// The node ID the directory names for a sandbox.
     fn owner(&self, sandbox: &SandboxId) -> Option<String> {
         let entry = self.derived.view().get(sandbox)?;
@@ -207,6 +257,24 @@ impl Fixture {
         let view = self.table.view();
         let id = NodeId::parse(&format!("node{node}")).unwrap();
         self.plane.may_hold(view.get(&id).unwrap(), tenant)
+    }
+
+    /// The sandbox was deleted at `tenancy`.
+    fn deleted(&self, sandbox: &SandboxId, tenancy: u64) {
+        let path = format!("/internal/v1/anchors/{sandbox}");
+        let body = json!({
+            "state": "deleted",
+            "sandbox_id": sandbox.to_string(),
+            "tenant_id": sandbox.tenant().to_string(),
+            "tenancy": tenancy.to_string(),
+            "reason": "killed",
+            "operation_id": null,
+            "source": null,
+            "restore_spec": null,
+            "expires_at": 9,
+            "updated_at": 1,
+        });
+        self.scripted.answer(STORE, "GET", &path, 200, body);
     }
 
     fn anchor(&self, sandbox: &SandboxId, node: u8, tenancy: u64) {
@@ -373,6 +441,118 @@ async fn a_restored_sandbox_waits_for_its_anchor() {
     assert_eq!(entry.state, HintState::Paused);
     let path = format!("/internal/v1/anchors/{moved}");
     assert_eq!(f.scripted.count(STORE, "GET", &path), 1);
+}
+
+fn discard_path(sandbox: &SandboxId) -> String {
+    format!("/internal/v1/sandboxes/{sandbox}:discard-superseded-run")
+}
+
+/// The run of `row` as a node of incarnation 1 is told to end it.
+fn exactly(row: Row) -> serde_json::Value {
+    json!({
+        "instance_uid": test_support::incarnation(1).uuid(),
+        "tenancy": row.tenancy.to_string(),
+        "execution_id": Uuid::from_bytes(row.execution()),
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_that_its_sandbox_has_left_is_ended() {
+    let mut f = fixture();
+    let [stale, gone, unsaid] = [1, 2, 3].map(|n| sandbox(1, n));
+    f.ends_runs(&[stale, gone, unsaid]);
+    f.open(2, 1).await;
+    f.anchor(&stale, 1, 2);
+    f.deleted(&gone, 1);
+    let nothing = format!("/internal/v1/anchors/{unsaid}");
+    f.scripted
+        .refuse(STORE, "GET", &nothing, 404, "anchor_not_found", false);
+    let rows = [row(stale, 1, 1), row(gone, 1, 2), row(unsaid, 1, 3)];
+    f.change(2, &rows, &[]).await;
+    settle().await;
+    assert_eq!(f.told_to_end(2, &stale), [exactly(rows[0])]);
+    assert_eq!(f.told_to_end(2, &gone), [exactly(rows[1])]);
+    assert!(f.told_to_end(2, &unsaid).is_empty(), "nothing proves it");
+    for sandbox in [stale, gone, unsaid] {
+        assert_eq!(f.owner(&sandbox), None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_under_way_is_left_until_it_ends() {
+    let mut f = fixture();
+    let a = sandbox(1, 1);
+    f.ends_runs(&[a]);
+    f.open(2, 1).await;
+    f.anchor(&a, 1, 2);
+    let restoring = Row {
+        state: 2,
+        ..row(a, 1, 1)
+    };
+    f.change(2, &[restoring], &[]).await;
+    settle().await;
+    assert_eq!(f.anchor_reads(&a), 1);
+    assert!(f.told_to_end(2, &a).is_empty());
+    f.change(2, &[row(a, 1, 2)], &[]).await;
+    settle().await;
+    assert_eq!(f.told_to_end(2, &a).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_that_a_newer_one_displaces_is_ended() {
+    let mut f = fixture();
+    let a = sandbox(1, 1);
+    f.ends_runs(&[a]);
+    f.open(1, 1).await;
+    f.open(2, 1).await;
+    f.anchor(&a, 2, 1);
+    f.change(2, &[row(a, 1, 1)], &[]).await;
+    settle().await;
+    assert_eq!(f.owner(&a).as_deref(), Some("node2"));
+    // It was restored on the other node, and nobody told this one.
+    f.anchor(&a, 1, 2);
+    f.change(1, &[row(a, 2, 2)], &[]).await;
+    settle().await;
+    assert_eq!(f.owner(&a).as_deref(), Some("node1"));
+    assert_eq!(f.told_to_end(2, &a), [exactly(row(a, 1, 1))]);
+    assert!(f.told_to_end(1, &a).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_no_restore_ever_moved_is_checked_only_after_its_node_was_given_up() {
+    let mut f = fixture();
+    let [lives, gone] = [1, 2].map(|n| sandbox(1, n));
+    f.ends_runs(&[lives, gone]);
+    let rows = [row(lives, 0, 1), row(gone, 0, 2)];
+    f.roster(1).change(&rows, &[]);
+    f.open(1, 1).await;
+    // A sandbox that never left its node has no anchor.
+    let nothing = format!("/internal/v1/anchors/{lives}");
+    f.scripted
+        .refuse(STORE, "GET", &nothing, 404, "anchor_not_found", false);
+    f.deleted(&gone, 0);
+    f.come_back(1, Duration::from_secs(60)).await;
+    assert_eq!((f.anchor_reads(&lives), f.anchor_reads(&gone)), (0, 0));
+    f.come_back(1, Duration::from_secs(660)).await;
+    assert_eq!(f.told_to_end(1, &gone), [exactly(rows[1])]);
+    assert!(f.told_to_end(1, &lives).is_empty());
+    assert_eq!(f.owner(&lives).as_deref(), Some("node1"));
+    // Once is enough for the one that lives.
+    f.change(1, &[row(lives, 0, 3)], &[gone]).await;
+    settle().await;
+    assert_eq!((f.anchor_reads(&lives), f.anchor_reads(&gone)), (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn creates_read_no_anchor() {
+    let mut f = fixture();
+    f.ends_runs(&[]);
+    f.open(1, 1).await;
+    let rows: Vec<Row> = (1..=500).map(|n| row(sandbox(1, n.into()), 0, n)).collect();
+    f.change(1, &rows, &[]).await;
+    settle().await;
+    assert_eq!(f.derived.view().snapshot().len(), 500);
+    assert_eq!(f.scripted.calls_to(STORE), 0);
 }
 
 #[tokio::test(start_paused = true)]

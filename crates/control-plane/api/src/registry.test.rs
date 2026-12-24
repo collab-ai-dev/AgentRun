@@ -151,7 +151,22 @@ fn a_new_incarnation_replaces_the_old_in_either_order_of_their_rows() {
             table.tagged(&tag(1)),
             Some(TagNode::NotCallable(NodeId::parse("node1").unwrap()))
         );
+        // What the first one ran is gone. What the node kept is behind another incarnation now.
+        let first = replaced.instance.clone();
+        assert!(matches!(
+            table.of_owner(&first),
+            Some(Incarnation::Withdrawn)
+        ));
+        assert!(matches!(
+            table.newest("node1"),
+            Some(Incarnation::NotCallable)
+        ));
+        assert!(table.newest("node9").is_none());
         table.set_admissions(admits(&[(1, 2)]));
+        let newest = table.newest("node1");
+        assert!(
+            matches!(newest, Some(Incarnation::Callable(node)) if node.instance == instance(2))
+        );
         assert_eq!(
             table.view().by_tag(&tag(1)).unwrap().instance,
             instance(2),
