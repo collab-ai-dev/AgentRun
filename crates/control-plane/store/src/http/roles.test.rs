@@ -22,7 +22,8 @@ fn each_token_names_its_own_role() {
 
 #[test]
 fn no_two_roles_share_a_token_and_a_token_is_visible_and_long_enough() {
-    assert!(Tokens::new(token('a'), token('a'), token('c'), token('d')).is_err());
+    let shared = Tokens::new(token('a'), token('a'), token('c'), token('d')).unwrap_err();
+    assert!(shared.to_string().contains("two roles share a token"));
     assert!(Tokens::new(token('a'), token('b'), token('c'), token('a')).is_err());
     assert!(Tokens::new("short".to_owned(), token('b'), token('c'), token('d')).is_err());
     let spaced = format!("{} {}", token('a'), token('a'));

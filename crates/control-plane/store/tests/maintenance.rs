@@ -9,11 +9,12 @@ mod support;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use agentrun_cp_store::backend::SystemClock;
+use agentrun_cp_store::backend::{Access, SystemClock};
 use agentrun_cp_store::config::{self, BackendSettings};
 use agentrun_cp_store::logic::nodes;
-use agentrun_cp_store::maintenance;
+use agentrun_cp_store::{CallBounds, Store, maintenance};
 use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::NodeRecord;
 use support::*;
@@ -24,6 +25,54 @@ const STORE: &str = env!("CARGO_BIN_EXE_agentrun-store");
 fn register(h: &Harness, n: &agentrun_internal_api::models::NodeInstanceKey, tag: &str) {
     let record: NodeRecord = boundary::from_value(node_record(n, tag)).unwrap();
     h.write(move |tx| nodes::register(tx, &record)).unwrap();
+}
+
+/// A backup is one moment of the store, whatever is written while it is read out.
+#[test]
+fn a_backup_is_whole_while_the_store_goes_on_writing() {
+    let h = Harness::new();
+    for n in 0..200 {
+        register(
+            &h,
+            &node(&format!("node-{n:03}"), n + 1),
+            &format!("tag{n:05}"),
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("store.backup");
+    let stop = AtomicBool::new(false);
+    let (summary, written) = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut written = 0;
+            // Each registration writes the node and withdraws its incarnation before: a backup
+            // that read two moments would hold one half of a pair.
+            while !stop.load(Ordering::SeqCst) || written == 0 {
+                written += 1;
+                register(&h, &node("node-000", 1_000 + written), "tag00000");
+            }
+            written
+        });
+        let summary = maintenance::backup(h.store.database(), &to);
+        stop.store(true, Ordering::SeqCst);
+        (summary, writer.join().unwrap())
+    });
+    let summary = summary.unwrap();
+    assert!(written > 0);
+    assert!(summary.counts["nodes"] >= 200, "{:?}", summary.counts);
+    let settings = BackendSettings::Sqlite {
+        path: dir.path().join("restored.db"),
+    };
+    let read = maintenance::restore(&to, &settings, Arc::new(SystemClock)).unwrap();
+    assert_eq!(read.counts, summary.counts);
+    let restored = Store::new(
+        config::open(&settings, Arc::new(SystemClock)).unwrap(),
+        CallBounds::default(),
+    );
+    let report = maintenance::integrity(restored.database()).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let nodes = restored.call_blocking(Access::Read, &|tx| nodes::snapshot(tx));
+    let admitted = nodes.unwrap().nodes.iter().filter(|n| n.admitted).count();
+    assert_eq!(admitted, 200, "one incarnation of each node");
 }
 
 #[test]

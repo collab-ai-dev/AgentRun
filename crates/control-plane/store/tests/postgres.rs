@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use agentrun_cp_store::backend::postgres::{PostgresDatabase, PostgresSettings, Transport};
 use agentrun_cp_store::backend::{Access, Database, Lock, Row, Tx, Value};
 use agentrun_cp_store::logic::{anchors, archives, nodes, operations};
-use agentrun_cp_store::schema::Table;
+use agentrun_cp_store::schema::{LAYOUT, Table};
 use agentrun_cp_store::watch::{FeedLag, waiting};
 use agentrun_cp_store::{CallBounds, Refusal, Store, StoreError};
 use agentrun_internal_api::boundary;
@@ -87,17 +87,35 @@ fn the_layout_is_declared_once_and_held_on_reopen() {
     let Some((store, schema)) = store("layout") else {
         return;
     };
-    drop(store);
     let url = std::env::var(URL_VARIABLE).unwrap();
-    let again = PostgresDatabase::open(PostgresSettings {
-        url,
-        transport: Transport::TrustedProxy,
-        schema,
-        call_threads: 4,
-        replicas: 1,
-        reserve_connections: 0,
-    });
-    assert!(again.is_ok(), "{again:?}");
+    let open = || {
+        PostgresDatabase::open(PostgresSettings {
+            url: url.clone(),
+            transport: Transport::TrustedProxy,
+            schema: schema.clone(),
+            call_threads: 4,
+            replicas: 1,
+            reserve_connections: 0,
+        })
+    };
+    open().expect("a replica beside the first");
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    for of_another_build in [LAYOUT - 1, LAYOUT + 1] {
+        let layout = format!("UPDATE {schema}.store_layout SET layout = $1");
+        client.execute(&layout, &[&of_another_build]).unwrap();
+        match open().map(drop).unwrap_err() {
+            StoreError::LayoutMismatch {
+                found, expected, ..
+            } => {
+                assert_eq!(found, of_another_build.to_string());
+                assert_eq!(expected, LAYOUT);
+            }
+            other => panic!("{other:?}"),
+        }
+        client.execute(&layout, &[&LAYOUT]).unwrap();
+        open().expect("the layout of this build");
+    }
+    drop(store);
 }
 
 /// PostgreSQL itself refuses a template name's settled form at a level that cannot hold it,

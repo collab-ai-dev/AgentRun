@@ -347,3 +347,24 @@ async fn a_prune_drops_the_oldest_tombstones_first_and_keeps_the_young() {
         assert_eq!(left().await, expected);
     }
 }
+
+/// A caller asks again, gives up or reads the anchor by the code alone.
+#[tokio::test]
+async fn a_kill_says_whether_there_was_anything_to_kill() {
+    let cell = Cell::new().await;
+    let [gone, other] = [1, 2].map(|n| sandbox(TAG_A, n));
+    let first = cell.command(&gone, killed(absent(), 1)).await;
+    let first = first.expect(200).clone();
+    assert_eq!(first["replaced"], Value::Null);
+    assert_eq!(cell.anchor(&gone).await["state"], "deleted");
+    let never_had = archived(&Commit::new(&other, 0, 9));
+    for (sandbox, expect, status, code) in [
+        (&gone, absent(), 410, "gone"),
+        (&other, never_had, 409, "anchor_superseded"),
+    ] {
+        let refused = cell.command(sandbox, killed(expect, 2)).await;
+        refused.refused(status, code);
+        assert_eq!(refused.body["retryable"], false, "{code}");
+    }
+    assert_eq!(cell.anchor(&other).await, Value::Null);
+}

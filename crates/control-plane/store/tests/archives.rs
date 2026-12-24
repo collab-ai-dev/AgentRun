@@ -5,7 +5,9 @@
 
 mod support;
 
+use agentrun_cp_store::logic::network;
 use agentrun_cp_store::schema::Table;
+use agentrun_internal_api::boundary;
 use serde_json::{Value, json};
 use support::cell::*;
 use support::*;
@@ -328,4 +330,38 @@ async fn a_tenant_deletes_its_snapshot_and_not_a_checkpoint_that_an_anchor_holds
     assert_eq!(cell.held(&id).await, ("ready".to_owned(), 1));
     delete(&snapshot).await.expect(200);
     assert_eq!(cell.held(&snapshot).await.0, "deleting");
+}
+
+/// A resume on another node binds the policy by its digest alone.
+#[tokio::test]
+async fn an_inline_policy_is_kept_for_its_tenant_by_the_commit_that_needs_it() {
+    let cell = Cell::new().await;
+    let other = tenant(&cell, "globex").await;
+    let [runs, sent] = ["10.0.0.0/8", "192.168.0.0/16"].map(policy_document);
+    let digest_of = |document: &Value| {
+        network::digest_of(&boundary::from_value(document.clone()).unwrap()).unwrap()
+    };
+    let read = async |tenant: &str, document: &Value| {
+        let digest = digest_of(document);
+        let path = format!("/internal/v1/tenants/{tenant}/network-policy-objects/{digest}");
+        cell.get(&path, API).await
+    };
+    let commit = Commit::new(&sandbox(TAG_A, 1), 0, 1);
+    let mut body = commit.body(&cell.a);
+    let policy = &mut body["commit"]["restore_spec"]["effective_network"]["policy"];
+    policy["inline_digest"] = json!(digest_of(&runs));
+    // What was written of a commit that is refused goes with it.
+    body["commit"]["network_policy_content"] = sent.clone();
+    let path = "/internal/v1/archives/commits";
+    let refused = cell.post(path, API, body.clone()).await;
+    refused.refused(400, "invalid_request");
+    for document in [&runs, &sent] {
+        read(TENANT, document).await.refused(404, "not_found");
+    }
+    body["commit"]["network_policy_content"] = runs.clone();
+    assert_eq!(cell.commit(body).await, "committed");
+    assert_eq!(read(TENANT, &runs).await.expect(200), &runs);
+    read(&other, &runs).await.refused(404, "not_found");
+    let named = cell.read(|tx| tx.count(Table::NetworkPolicyVersions, &[]));
+    assert_eq!(named.unwrap(), 0, "it has no name");
 }

@@ -81,3 +81,61 @@ fn a_long_body_is_one_that_names_objects() {
     ];
     assert_eq!(names, expected.into());
 }
+
+/// Which of the two large roles makes a call that both could think is theirs.
+#[test]
+fn a_call_is_granted_to_the_role_that_makes_it() {
+    use AccessRole::{AdminWorker, ApiServer, Collector, Scraper};
+    let names = |roles: &[AccessRole]| -> BTreeSet<&str> {
+        roles.iter().map(|role| role.as_str()).collect()
+    };
+    let granted: &[(&str, &str, &str, &[AccessRole])] = &[
+        ("POST", "/internal/v1/archives/handoffs", "", &[ApiServer]),
+        (
+            "POST",
+            "/internal/v1/node-evacuations/{node_id}",
+            "cancel",
+            &[ApiServer],
+        ),
+        (
+            "POST",
+            "/internal/v1/node-evacuations/{node_id}",
+            "progress",
+            &[AdminWorker],
+        ),
+        (
+            "DELETE",
+            "/internal/v1/node-notices/{notice_id}",
+            "",
+            &[AdminWorker],
+        ),
+        (
+            "PUT",
+            "/internal/v1/reap-leases/{cell_id}",
+            "",
+            &[AdminWorker, Collector],
+        ),
+        (
+            "GET",
+            "/internal/v1/nodes/watch",
+            "",
+            &[ApiServer, AdminWorker, Collector],
+        ),
+        ("POST", "/internal/v1/replicas/commits", "", &[ApiServer]),
+        ("POST", "/internal/v1/replicas/releases", "", &[ApiServer]),
+        ("GET", "/internal/v1/anchors/replicated", "", &[AdminWorker]),
+        ("GET", "/internal/v1/metrics", "", &[Scraper]),
+        ("POST", "/internal/v1/tenants", "", &[ApiServer]),
+    ];
+    for (method, path, verb, roles) in granted {
+        let of: Vec<_> = ROUTES
+            .iter()
+            .filter(|r| {
+                r.method == *method && r.path == *path && r.verb.unwrap_or_default() == *verb
+            })
+            .map(|r| names(r.roles))
+            .collect();
+        let roles = names(roles);
+        assert_eq!(of, [roles], "{method} {path}:{verb}");
+    }
+}

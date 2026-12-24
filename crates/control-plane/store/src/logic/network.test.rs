@@ -218,3 +218,126 @@ fn a_tenant_with_no_catalog_syncs_empty() {
     assert!(answer.changes.is_empty());
     assert_eq!(answer.cursor.mode, NetworkPolicySyncMode::Changes);
 }
+
+fn reference(version: &str) -> NetworkPolicyReference {
+    NetworkPolicyReference {
+        policy_id: "egress".to_owned(),
+        version: version.to_owned(),
+    }
+}
+
+fn retire_as(db: &Store, version: &str) -> NetworkPolicyRecord {
+    db.call_blocking(Access::Write, &|tx| retire(tx, TENANT, "egress", version))
+        .unwrap()
+}
+
+/// The versions of an answer, in its order.
+fn versions(changes: &[NetworkPolicyMetadata]) -> Vec<(&str, NetworkPolicyVersionState)> {
+    let of = |m: &'_ NetworkPolicyMetadata| m.state;
+    changes
+        .iter()
+        .map(|m| (m.reference.version.as_str(), of(m)))
+        .collect()
+}
+
+#[test]
+fn a_retired_version_stays_retired_when_it_is_published_again() {
+    let db = setup();
+    let named = |domain: &str| -> NetworkPolicyDocument {
+        boundary::from_value(json!({
+            "allow": {"mode": "rules", "rules": [{"transport": "tcp", "domains": [domain]}]},
+            "deny": []
+        }))
+        .unwrap()
+    };
+    let first = publish_as(&db, "egress", "v1", &named("API.Example.com.")).unwrap();
+    let same = publish_as(&db, "egress", "v1", &named("api.example.com")).unwrap();
+    assert_eq!(same, first, "a domain has one normal form");
+    let other = publish_as(&db, "egress", "v1", &named("www.example.com")).unwrap_err();
+    assert_eq!(other.refusal(), Some(Refusal::LifecycleConflict));
+    let retired = retire_as(&db, "v1");
+    assert!(retired.metadata.revision > first.metadata.revision);
+    let again = publish_as(&db, "egress", "v1", &named("api.example.com")).unwrap();
+    assert_eq!(again, retired);
+    assert_eq!(retire_as(&db, "v1"), retired);
+    let stranger = db.call_blocking(Access::Read, &|tx| read(tx, "tenant99", "egress", "v1"));
+    assert_eq!(stranger.unwrap_err().refusal(), Some(Refusal::NotFound));
+}
+
+/// A node applies the versions its sandboxes need from the answer it has, not from the one that
+/// ends its baseline.
+#[test]
+fn a_baseline_stands_still_while_the_versions_that_are_required_do_not() {
+    use NetworkPolicyVersionState::{Active, Retired};
+    let db = setup();
+    for (version, cidr) in [("v1", "10.0.0.0/8"), ("v2", "11.0.0.0/8")] {
+        publish_as(&db, "egress", version, &document(cidr)).unwrap();
+    }
+    let first = sync_as(&db, None, 1, Vec::new());
+    assert_eq!(versions(&first.changes), [("v1", Active)]);
+    assert_eq!((first.cursor.watermark, first.has_more), (2, true));
+    publish_as(&db, "egress", "v3", &document("12.0.0.0/8")).unwrap();
+    retire_as(&db, "v1");
+
+    let required = vec![reference("v1"), reference("v3")];
+    let second = sync_as(&db, Some(first.cursor), 1, required);
+    assert_eq!(versions(&second.changes), [("v2", Active)]);
+    assert!(!second.reset && !second.has_more);
+    assert_eq!(second.cursor.mode, NetworkPolicySyncMode::Changes);
+    assert_eq!(second.cursor.after, 2);
+    let now: Vec<_> = (second.required.iter())
+        .map(|r| r.metadata.clone())
+        .collect();
+    assert_eq!(versions(&now), [("v1", Retired), ("v3", Active)]);
+
+    let rest = sync_as(&db, Some(second.cursor), 10, Vec::new());
+    assert_eq!(versions(&rest.changes), [("v3", Active), ("v1", Retired)]);
+    assert!(!rest.reset);
+}
+
+#[test]
+fn a_cursor_that_the_log_cannot_follow_starts_a_new_baseline() {
+    let db = setup();
+    for i in 0..4 {
+        let doc = document(&format!("10.{i}.0.0/16"));
+        publish_as(&db, "egress", &format!("v{i}"), &doc).unwrap();
+    }
+    let good = sync_as(&db, None, 10, Vec::new()).cursor;
+    assert!(!sync_as(&db, Some(good.clone()), 2, Vec::new()).reset);
+    // The log forgets its oldest changes.
+    db.call_blocking(Access::Write, &|tx| {
+        let (_, mut row) = catalog_for_write(tx, TENANT)?;
+        row.set("floor", 3)?;
+        tx.update(&row)
+    })
+    .unwrap();
+    let with = |change: fn(&mut NetworkPolicyCursor)| {
+        let mut cursor = good.clone();
+        change(&mut cursor);
+        cursor
+    };
+    for (what, cursor) in [
+        (
+            "of another tenant",
+            with(|c| c.tenant_id = "tenant02".to_owned()),
+        ),
+        (
+            "of another epoch",
+            with(|c| c.epoch = agentrun_identity::Uuid::default()),
+        ),
+        ("of the future", with(|c| c.after = 99)),
+        ("of a past that is gone", with(|c| c.after = 1)),
+    ] {
+        let answer = sync_as(&db, Some(cursor), 2, Vec::new());
+        assert!(answer.reset, "{what}");
+        assert_eq!(answer.changes.len(), 2, "{what}");
+        assert!(answer.has_more, "{what}");
+        assert_eq!(answer.cursor.tenant_id, TENANT, "{what}");
+        assert_eq!(answer.cursor.epoch, good.epoch, "{what}");
+        assert_eq!(
+            answer.cursor.mode,
+            NetworkPolicySyncMode::Baseline,
+            "{what}"
+        );
+    }
+}

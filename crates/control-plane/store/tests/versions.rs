@@ -9,6 +9,7 @@ use agentrun_cp_store::backend::Tx;
 use agentrun_cp_store::error::Result;
 use agentrun_cp_store::logic::templates;
 use agentrun_internal_api::boundary;
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{DistributionLevel, StoreTemplateDistribution};
 use serde_json::{Value, json};
 use support::cell::*;
@@ -660,5 +661,109 @@ async fn a_checkpoint_that_lacks_what_a_restore_reads_is_told_to_no_node() {
             let expected = usize::from(entry["artifact_id"] == whole);
             assert_eq!(told, expected, "{what}: {entry:#}");
         }
+    }
+}
+
+/// A create of a name takes the latest version, a restore the newest one that is prepared: both
+/// are in the one entry, and nothing that only a node reads.
+#[tokio::test]
+async fn a_catalog_entry_is_the_latest_version_and_the_newest_prepared_one() {
+    let owner = Owner::new().await;
+    let one = owner.version("base", 1).await;
+    let startup = owner.prepare(&one, 11).await;
+    owner.version("base", 2).await;
+    let catalog = owner.cell.get("/internal/v1/template-catalog", API).await;
+    let catalog = catalog.expect(200).clone();
+    assert_eq!(catalog.get("next").unwrap_or(&Value::Null), &Value::Null);
+    let entries = catalog["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    let (latest, ready) = (&entries[0]["latest"], &entries[0]["ready_snapshot"]);
+    assert_eq!(latest["record"]["version"], 2);
+    assert_eq!(latest["published"], false);
+    assert_eq!(
+        (&latest["ready"], &ready["ready"]),
+        (&json!(false), &json!(true))
+    );
+    assert_eq!(latest["record"]["startups"], json!([]));
+    assert_eq!(ready["record"]["version"], 1);
+    let checkpoints = ready["record"]["startup_artifacts"].as_array().unwrap();
+    assert_eq!(checkpoints.len(), 1);
+    let stored = owner.cell.record(&startup).await;
+    assert_ne!(stored["object_digests"], json!([]), "the record has them");
+    for field in ["artifact_id", "manifest_digest", "durable_locations"] {
+        assert_eq!(checkpoints[0][field], stored[field], "{field}");
+    }
+    for bulk in ["manifest", "object_digests"] {
+        let kept = checkpoints[0].get(bulk).unwrap_or(&Value::Null);
+        assert!(kept.is_null() || *kept == json!([]), "{bulk}: {kept:#}");
+    }
+    let polled = owner
+        .cell
+        .get("/internal/v1/tenants/policies/snapshot", API);
+    let polled = polled.await.expect(200)["template_generation"].clone();
+    assert_eq!(catalog["generation"], polled);
+}
+
+/// A reader that is behind by more than one answer holds reads the whole catalog again: which
+/// names are missing is not known to it.
+#[tokio::test]
+async fn an_answer_that_does_not_hold_every_change_says_so() {
+    let owner = Owner::new().await;
+    let read = |since: &FeedMark| {
+        let since = since.clone();
+        owner
+            .cell
+            .read(move |tx| templates::changes(tx, &since))
+            .unwrap()
+    };
+    let now = || {
+        let catalog = owner.cell.read(|tx| templates::catalog(tx, None, 1));
+        let catalog = catalog.unwrap();
+        FeedMark::new(catalog.epoch, catalog.generation)
+    };
+    owner.version("first", 9_001).await;
+    let before = now();
+    // Every name is a write of its own, and so has a generation of its own.
+    for n in 1..=1_024 {
+        let name = format!("n{n:04}");
+        let body = boundary::from_value(owner.content(&name, n)).unwrap();
+        let made = owner.cell.write(|tx| templates::register(tx, &body));
+        made.unwrap();
+    }
+    let whole = read(&before);
+    assert_eq!((whole.entries.len(), whole.complete), (1_024, true));
+    owner.version("last", 9_002).await;
+    let cut = read(&before);
+    assert_eq!((cut.entries.len(), cut.complete), (1_024, false));
+    assert!(cut.entries.iter().all(|e| e.name != "last"));
+    let none = read(&now());
+    assert_eq!((none.entries.len(), none.complete), (0, true));
+}
+
+/// A reader that names no generation holds nothing, and is told of every name there is.
+#[tokio::test]
+async fn a_changes_read_that_names_no_generation_answers_every_name() {
+    let owner = Owner::new().await;
+    let read = async |query: &str| {
+        let path = format!("/internal/v1/template-catalog{query}");
+        owner.cell.get(&path, API).await
+    };
+    let empty = read("").await.expect(200).clone();
+    assert_eq!(empty["entries"], json!([]));
+    assert_eq!(empty.get("next").unwrap_or(&Value::Null), &Value::Null);
+    let (epoch, generation) = (&empty["epoch"], &empty["generation"]);
+    let since = format!(
+        "/changes?epoch={}&generation={generation}",
+        epoch.as_str().unwrap()
+    );
+    let none = read(&since).await.expect(200).clone();
+    assert_eq!(none["entries"], json!([]));
+    assert_eq!(none["complete"], true);
+    assert_eq!(&none["generation"], generation);
+    owner.version("base", 1).await;
+    for bare in ["/changes", "/changes?generation=0"] {
+        let all = read(bare).await.expect(200).clone();
+        assert_eq!(all["entries"].as_array().unwrap().len(), 1, "{bare}");
+        assert_eq!(all["complete"], true);
     }
 }

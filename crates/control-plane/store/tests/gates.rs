@@ -283,9 +283,12 @@ async fn a_full_store_still_answers_its_probes_and_shows_its_load() {
     while gauge("agentrun_control_store_calls_waiting ", &scrape().await) < 1 {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
+    let counted = "agentrun_control_store_calls_total{outcome=\"overloaded\"} ";
+    let before = gauge(counted, &scrape().await);
     let refused = h.get("/internal/v1/tenants/policies/snapshot", API).await;
     refused.refused(503, "internal");
     assert_eq!(refused.headers["retry-after"], "1");
+    assert_eq!(gauge(counted, &scrape().await), before + 1);
     let health = h.call(Method::GET, "/healthz", None, None).await;
     assert_eq!(health.status.as_u16(), 200);
     release.send(()).unwrap();

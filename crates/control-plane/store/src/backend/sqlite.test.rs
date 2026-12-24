@@ -57,9 +57,12 @@ fn a_new_file_is_declared_and_reopens_at_its_layout() {
 fn a_second_process_cannot_hold_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.db");
-    let _held = SqliteDatabase::open(&path, clock()).unwrap();
+    let held = SqliteDatabase::open(&path, clock()).unwrap();
     let error = SqliteDatabase::open(&path, clock()).unwrap_err();
     assert!(matches!(error, StoreError::FileLocked { .. }), "{error:?}");
+    assert!(error.to_string().contains("store.db.lock"), "{error}");
+    drop(held);
+    SqliteDatabase::open(&path, clock()).unwrap();
 }
 
 #[test]
@@ -69,20 +72,26 @@ fn a_database_of_another_layout_is_refused() {
     {
         let _db = SqliteDatabase::open(&path, clock()).unwrap();
     }
-    {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute("UPDATE store_layout SET layout = 999", [])
-            .unwrap();
-    }
-    let error = SqliteDatabase::open(&path, clock()).unwrap_err();
-    match error {
-        StoreError::LayoutMismatch {
-            found, expected, ..
-        } => {
-            assert_eq!(found, "999");
-            assert_eq!(expected, LAYOUT);
+    for of_another_build in [LAYOUT - 1, LAYOUT + 1] {
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute("UPDATE store_layout SET layout = ?1", [of_another_build])
+                .unwrap();
         }
-        other => panic!("{other:?}"),
+        let error = SqliteDatabase::open(&path, clock()).unwrap_err();
+        match &error {
+            StoreError::LayoutMismatch {
+                found, expected, ..
+            } => {
+                assert_eq!(*found, of_another_build.to_string());
+                assert_eq!(*expected, LAYOUT);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            error.to_string().contains("rebuild the database"),
+            "{error}"
+        );
     }
 }
 

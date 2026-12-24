@@ -245,3 +245,39 @@ async fn a_caller_that_goes_away_leaves_its_place_when_its_call_ends() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_that_goes_away_while_it_waits_gives_its_place_back() {
+    let store = store(CallBounds {
+        call_threads: 1,
+        call_queue: 1,
+    });
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let first = hold_a_thread(&store, &released).await;
+    let admitted = |n: usize| {
+        let store = store.clone();
+        async move {
+            while store.inner.admitted.load(Ordering::SeqCst) != n {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    };
+    let call = |answer: u32| {
+        let store = store.clone();
+        tokio::spawn(async move { store.read(move |_tx| Ok(answer)).await })
+    };
+    // One place that is not given back would refuse the next caller, and so would many.
+    for _ in 0..3 {
+        let given_up = call(2);
+        admitted(2).await;
+        given_up.abort();
+        assert!(given_up.await.unwrap_err().is_cancelled());
+        admitted(1).await;
+    }
+    let third = call(3);
+    admitted(2).await;
+    assert!(!third.is_finished());
+    released.store(true, Ordering::SeqCst);
+    assert_eq!(first.await.unwrap().unwrap(), 1);
+    assert_eq!(third.await.unwrap().unwrap(), 3);
+}

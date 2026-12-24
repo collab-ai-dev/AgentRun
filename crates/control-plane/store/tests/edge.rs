@@ -66,3 +66,21 @@ async fn an_answer_carries_its_request_s_id_and_a_refusal_names_it() {
         Some(id.replace('-', ""))
     );
 }
+
+#[tokio::test]
+async fn a_request_that_names_no_id_is_given_one() {
+    let h = Harness::new();
+    let mut given = Vec::new();
+    for _ in 0..2 {
+        let refused = h
+            .call(Method::GET, "/internal/v1/metrics", None, None)
+            .await;
+        refused.refused(401, "unauthenticated");
+        let header = refused.headers["x-agentrun-request-id"].to_str().unwrap();
+        let of = |id: &str| id.replace('-', "");
+        assert_eq!(of(header), of(refused.body["request_id"].as_str().unwrap()));
+        assert_eq!(of(header).len(), 32);
+        given.push(header.to_owned());
+    }
+    assert_ne!(given[0], given[1]);
+}
