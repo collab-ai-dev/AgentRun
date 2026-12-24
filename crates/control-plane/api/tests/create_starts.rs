@@ -6,16 +6,20 @@
 mod support;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_cp_placement::engine::{Born, PlaceRequest, Placed, Reason};
 use agentrun_identity::{InstanceId, NodeId, OperationId, SandboxId, Uuid};
 use agentrun_scheduling::{AdmissionGeneration, DISK, MEMORY, NodeKey, Unplaced, VCPU};
+use axum::body::Body;
+use axum::extract::Request;
 use axum::response::IntoResponse;
 use http::{Method, StatusCode};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use support::life::Calls;
 use support::*;
+use tower::ServiceExt;
 
 async fn create(cell: &Cell, token: &str, body: Value) -> Reply {
     cell.call(Method::POST, "/v1/sandboxes", Some(token), Some(body))
@@ -550,4 +554,34 @@ async fn a_sandbox_ready_at_a_node_that_left_is_named() {
         "{}",
         reply.body
     );
+}
+
+/// Another replica deletes the version. Until this one hears of it, stock of it may be handed out:
+/// for as long as its poll of the policies takes to come round.
+#[tokio::test(start_paused = true)]
+async fn stock_of_a_version_another_replica_deleted_is_handed_out_for_seconds_at_most() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    register_template(&cell.store, owner, "python", 1).await;
+    let _tasks = cell.server.spawn_tasks();
+    let pinned = || from(boot(&format!("{owner}/python@1")), &json!({}));
+    let take = || cell.placer.push(Script::Stock { on: 0 });
+    take();
+    let taken = create(&cell, TENANT_TOKEN, pinned()).await;
+    assert_eq!(taken.status, StatusCode::CREATED, "{}", taken.body);
+    assert_eq!(taken.body["served_from"], "warm", "{}", taken.body);
+
+    register_template(&cell.store, owner, "python", 2).await;
+    let deleted = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/internal/v1/templates/{owner}/python?version=1"))
+        .header("authorization", format!("Bearer {STORE_TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let deleted = cell.store.clone().oneshot(deleted).await.unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+    // The poll of the policies names the store's generation every 5 s.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    take();
+    refused(&cell, TENANT_TOKEN, pinned(), StatusCode::NOT_FOUND).await;
 }
