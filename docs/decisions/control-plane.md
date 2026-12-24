@@ -337,8 +337,8 @@ that the record names as its home; this page holds the reasons only.
 | Field | Record |
 |---|---|
 | Problem | A sandbox must not be declared gone because its node is slow or partitioned. |
-| Baseline | The reap writes a tombstone only when the node is silent past `evict_after`, expiry plus skew has passed, a fresh probe failed, fewer than 30 % of probes failed (once at least 4 did), and the round wrote fewer than 64. The tenure fence is checked again in the tombstone transaction. Home: [control-plane/workers.md](../control-plane/workers.md#lost-node-reap). |
-| Alternatives | Timeout as death. |
+| Baseline | The reap writes a tombstone only when the node is silent past `evict_after`, expiry plus skew has passed, the node is unreachable now, fewer than 30 % of the nodes gave no answer (once at least 4 gave none), and the round wrote fewer than 64. Unreachable is a probe that a held stream left unanswered or, with no stream, two dials in a row that nothing answered and API servers that did not hear the node either. The tenure fence is checked again in the tombstone transaction. Home: [control-plane/workers.md](../control-plane/workers.md#lost-node-reap). |
+| Alternatives | Timeout as death. Evidence from a held stream only: a host without power holds none, so its sandboxes are never ended. |
 | Cost | A lost node's sandboxes stay `503` until the reap's gates pass. |
 | Failure | A mass failure stops the reap at its round bound instead of tombstoning a healthy cell. |
 | Evidence | Evidence (sandbox-lab): CP-DR-10, CP-DR-25, CP-DR-134, CP-DR-135; invariants T-1 to T-5. AgentRun adds the retirement tombstone of [D-20](register.md#deviations-from-sandbox-lab). |

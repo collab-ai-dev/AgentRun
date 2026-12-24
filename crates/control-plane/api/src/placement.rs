@@ -144,6 +144,13 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// How long ago `node` was last heard on its placement channel; none where the step never had
+    /// one.
+    fn silent_for(&self, node: &NodeKey) -> Option<Duration> {
+        let _ = node;
+        None
+    }
+
     /// The facts of each node the step's view holds (liveness, free room, origins, holdings);
     /// none where the step reads no facts.
     fn node_facts(&self) -> NodeList {
@@ -243,6 +250,10 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
 
     fn operator_drain(&self, node: &NodeKey) -> Option<bool> {
         self.worker.operator_drain(node)
+    }
+
+    fn silent_for(&self, node: &NodeKey) -> Option<Duration> {
+        self.worker.silent_for(node)
     }
 
     fn node_facts(&self) -> NodeList {

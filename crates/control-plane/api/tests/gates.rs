@@ -132,6 +132,7 @@ async fn an_internal_route_lets_in_its_own_caller_and_no_other() {
                 || (name == "operator"
                     && own == "migrator"
                     && !operation.id.contains("Recover")
+                    && operation.id != "postInternalNodesHeard"
                     && operation.id != "postInternalMigrations");
             if let_in {
                 assert!(!matches!(response.status().as_u16(), 401 | 403), "{what}");

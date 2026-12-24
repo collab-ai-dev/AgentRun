@@ -19,7 +19,7 @@ The API server has no roles: one binary serves every route on one listener, and 
 | Metrics | Metrics scraper | `/internal/v1/metrics` |
 | Data plane | Data-plane service | The node table, owner resolution |
 | Warm controller | Warm controller | `/internal/v1/warm-stock:{resolve,create,list,kill}` |
-| Migration | Migrator | `POST /internal/v1/migrations`, `/internal/v1/sandboxes/{id}:recover` |
+| Migration and lost nodes | Migrator | `POST /internal/v1/migrations`, `/internal/v1/sandboxes/{id}:recover`, `/internal/v1/nodes:heard` |
 | Migration and evacuation | Migrator or operator | `/internal/v1/migrations/{id}` and its verbs, `/internal/v1/evacuations` |
 | Health | None | `/healthz`, `/readyz` |
 

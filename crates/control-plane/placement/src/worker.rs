@@ -710,6 +710,15 @@ impl<D: NodeDialer> PlacementWorker<D> {
         self.shared.published.nodes.get()
     }
 
+    /// How long ago `node` sent its last frame here, also where its channel ended since; none
+    /// where there never was one.
+    pub fn silent_for(&self, node: &NodeKey) -> Option<Duration> {
+        let heard = self.shared.view.with(|view| view.last_heard(node))?;
+        Some(Duration::from_millis(
+            self.shared.clock.now().since(heard.at),
+        ))
+    }
+
     /// The nodes the worker holds a channel to.
     pub fn connected(&self) -> Vec<NodeKey> {
         self.shared.connections.lock().keys().cloned().collect()

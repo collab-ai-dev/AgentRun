@@ -45,7 +45,10 @@ tracing.workspace = true
 
 [dev-dependencies]
 agentrun-cp-store.workspace = true
+agentrun-fact-wire = { workspace = true, features = ["test-support"] }
 axum.workspace = true
+hyper = { workspace = true, features = ["http2", "server"] }
+hyper-util = { workspace = true, features = ["service"] }
 proptest.workspace = true
 rcgen.workspace = true
 serde-saphyr.workspace = true

@@ -544,6 +544,11 @@ async fn a_node_that_leaves_hears_that_the_create_it_took_goes_on_elsewhere() {
 #[tokio::test]
 async fn a_channel_the_node_ends_is_dialled_again_with_a_rising_epoch() {
     let cell = cell(&[("node-a", 0)], settings()).await;
+    // How long ago it was heard is known while it has a channel and after that ended; of a node
+    // that never had one, nothing is.
+    let silent = |node: &FakeNode| cell.worker.silent_for(&node.key());
+    assert!(silent(&cell.nodes[0]).unwrap() < Duration::from_secs(60));
+    assert_eq!(silent(&FakeNode::new("node-z", 0)), None);
     let first = cell.nodes[0].seen(|seen| seen.hellos[0].stream_epoch);
     cell.nodes[0].end_channel();
     eventually(|| cell.nodes[0].seen(|seen| seen.hellos.len() >= 2)).await;

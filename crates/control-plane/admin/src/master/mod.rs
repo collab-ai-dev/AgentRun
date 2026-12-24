@@ -100,7 +100,7 @@ impl Policies {
 pub struct RoundFacts {
     /// Every watched node as the round began, in the order of the nodes.
     pub views: Vec<NodeView>,
-    /// Nodes this round's probes found unreachable.
+    /// Nodes that this round's questions found unreachable.
     pub unreachable: BTreeSet<NodeIdentity>,
 }
 
@@ -232,6 +232,7 @@ impl<'a, P: Ports> Round<'a, P> {
 /// What the judgement round remembers.
 #[derive(Debug, Default)]
 struct Memory {
+    reap: reap::ReapMemory,
     targets: targets::TargetsMemory,
     tombstones: tombstones::PruneMemory,
     quota: quota::QuotaMemory,
@@ -284,7 +285,7 @@ impl<P: Ports> MasterRound<P> {
         ctx.metrics.nodes_without_stream.set(silent);
 
         let probed = ctx.settings.probe_timeout + budget::REAP;
-        let body = reap::run(ctx, &registry, &mut facts, held);
+        let body = reap::run(ctx, &registry, &mut facts, &mut memory.reap, held);
         round.step(Step::Reap, probed, body).await?;
         // The probes took their time: the steps behind them look again.
         facts.views = RoundFacts::of(ctx).views;

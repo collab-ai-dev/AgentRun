@@ -7,7 +7,7 @@ use std::sync::Arc;
 use agentrun_cp_derived::redis::RedisBackend;
 use agentrun_cp_derived::{AnyBackend, DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCounter};
 use agentrun_identity::ProcessEpoch;
-use agentrun_tls::{ConnectorSettings, DialMode, HopIdentity, IdentityFiles, PooledConnector};
+use agentrun_tls::{DialMode, HopIdentity, IdentityFiles};
 
 use crate::api::HttpApiServers;
 use crate::clock::{Clock, SystemClock};
@@ -147,7 +147,7 @@ pub fn build(
         )),
         _ => {
             tracing::warn!(
-                "no API server URL or migrator token: the handoff round, the evacuation sweep and replica restores do not run"
+                "no API server URL or migrator token: the handoff round, the evacuation sweep and replica restores do not run, and no node whose stream ended is taken for lost"
             );
             None
         }
@@ -157,10 +157,8 @@ pub fn build(
             "no toolkit seal key: a toolkit build whose send failed waits for its caller's retry"
         );
     }
-    let pool = identity
-        .map(|id| PooledConnector::<tonic::body::Body>::new(id, ConnectorSettings::default()));
     let facts = StreamFacts::new(
-        pool,
+        identity,
         tokens.node_control.clone(),
         consumer_id(&settings.worker_id),
         Arc::clone(&clock),

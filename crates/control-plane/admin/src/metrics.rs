@@ -81,8 +81,20 @@ pub enum PassKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "outcome")]
 pub enum ProbeOutcome {
+    /// It answered on its stream.
     Answered,
+    /// It did not on a stream that is held; or its addresses did not answer twice, and no API
+    /// server heard it.
     Unreachable,
+    /// It has no stream, and something answers at its addresses.
+    DialAnswered,
+    /// It has no stream, and nothing answers at its addresses: it is dialled again.
+    DialSilent,
+    /// As before for the second time, and an API server heard it.
+    HeardElsewhere,
+    /// As before for the second time, and too few API servers said whether they heard it.
+    NotAsked,
+    /// It has no stream and could not be dialled.
     NoStream,
 }
 

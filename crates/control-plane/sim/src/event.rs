@@ -1,11 +1,11 @@
 //! What the interleaving schedules: every message, timer, tick and fault of a run.
 
 use agentrun_cp_admin::CallResult;
-use agentrun_cp_admin::facts::Probe;
+use agentrun_cp_admin::facts::{Dialled, Probe};
 use agentrun_fact_wire::FactPayload;
 use agentrun_identity::{InstanceId, OfferId, OperationId, SandboxId, TenantId, WaitTicketId};
 use agentrun_internal_api::models::{
-    TemplateTargetAck, WarmCreated, WarmResolution, WarmStockKilled, WarmStockList,
+    NodesHeard, TemplateTargetAck, WarmCreated, WarmResolution, WarmStockKilled, WarmStockList,
 };
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{NodeKey, TicketTerminalReason, WaitTicket, WarmKeyText};
@@ -63,6 +63,13 @@ pub enum CallReply {
 pub enum AdminAnswer {
     /// A probe's.
     Probe(Slot<Probe>, Probe),
+    /// A dial's.
+    Dial(Slot<Dialled>, Dialled),
+    /// What each API server said of when it heard some nodes.
+    Heard(
+        Slot<Vec<CallResult<NodesHeard>>>,
+        Vec<CallResult<NodesHeard>>,
+    ),
     /// A template push's.
     Push(
         Slot<CallResult<TemplateTargetAck>>,

@@ -143,8 +143,8 @@ handoff of it has sent its commit.
 
 The control plane writes an `expired` tombstone only for a node it has lost, and only through the
 fenced lost-node reap of the admin worker ([control-plane/workers.md](../control-plane/workers.md#lost-node-reap)).
-All five criteria must hold: a long silence, a passed deadline, a fresh unreachable probe, a failed
-share below 30%, and a round bound of 64 tombstones. A paused sandbox and idle warm stock never
+All five criteria must hold: a long silence, a passed deadline, fresh evidence that nothing reaches the
+node, a silent share below 30%, and a round bound of 64 tombstones. A paused sandbox and idle warm stock never
 pass the deadline criterion. A silent node holds nothing for quota, but its sandboxes are never
 declared dead by silence alone.
 

@@ -98,7 +98,7 @@ and release the replica's artifact.
 |---|---|---|
 | A newer incarnation of the node registered | The node's own registration after its host booted: a new instance ID | Restore of the old incarnation's replicas |
 | An operator declared the node lost | An operator retires the incarnation in the control store | Restore of its replicas |
-| The node is silent | Missing fact frames, failed probes | **Nothing.** A silent node's replicas wait for its return or its retirement; the lost-node reap may end its unprotected sandboxes only while it is admitted and probed unreachable on a held stream. |
+| The node is silent | Missing fact frames, failed probes | **Nothing.** A silent node's replicas wait for its return or its retirement; the lost-node reap may end its unprotected sandboxes only while it is admitted and unreachable now ([the evidence](../control-plane/workers.md#lost-node-reap)). |
 
 The control store admits a replica restore only while the owner's incarnation is withdrawn. So the
 recovery can never give a run that may still live a second owner.

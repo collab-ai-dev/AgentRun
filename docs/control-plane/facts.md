@@ -136,7 +136,8 @@ Retire an incarnation only when its host is gone or powered off: a retired node 
 ## Liveness evidence
 
 The reap master records each frame from a node as contact evidence in memory and writes it to the store every 30 s. To probe a node it sends an `ack` on the stream it
-holds and waits 5 s for the next frame. A stream whose identity was never verified gives no death evidence ([lifecycle/protection-and-host-loss.md](../lifecycle/protection-and-host-loss.md)).
+holds and waits 5 s for the next frame. A stream whose identity was never verified gives no death evidence. To a node with no such stream it opens a connection of its own instead, and asks the API servers
+when they heard the node ([control-plane/workers.md](workers.md#lost-node-reap)).
 
 ## Quota reconciliation
 

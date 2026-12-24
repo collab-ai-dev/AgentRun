@@ -1,7 +1,7 @@
 //! The reap master's view of the nodes: one fact stream per admitted incarnation, held only while
 //! this process holds the tenure. What the master round and the warm controller read of it:
-//! contact evidence, each node's roster and drain progress, its idle warm stock, and probes on
-//! the held stream ([`stream::StreamFacts`] in production).
+//! contact evidence, each node's roster and drain progress, its idle warm stock, probes on the
+//! held stream, and a dial of a node that has none ([`stream::StreamFacts`] in production).
 
 use std::future::Future;
 use std::sync::Arc;
@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use agentrun_internal_api::models::{NodeInstanceKey, NodeRecord};
 
+pub mod dial;
 pub mod stream;
+
+pub use dial::Dialled;
 
 /// A node incarnation as the facts name it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -227,11 +230,9 @@ pub enum Probe {
         /// When the answer arrived.
         at_ms: i64,
     },
-    /// The node did not answer on a verified stream: evidence of unreachability.
-    Unreachable {
-        /// When the probe was sent.
-        probed_at_ms: i64,
-    },
+    /// The node did not answer on a verified stream until the time was over: evidence of
+    /// unreachability.
+    Unreachable,
     /// No verified stream is held: no evidence either way.
     NoStream,
 }
@@ -248,6 +249,13 @@ pub trait FactView: Send + Sync + 'static {
     /// Probes a node on its held stream: sends an acknowledgement and waits up to `timeout`
     /// for the next frame.
     fn probe(&self, node: &NodeIdentity, timeout: Duration) -> impl Future<Output = Probe> + Send;
+
+    /// Dials a node that this process holds no stream of, on a connection of its own, for at most
+    /// `within`.
+    fn dial(&self, node: &NodeRecord, within: Duration) -> impl Future<Output = Dialled> + Send;
+
+    /// When this process last received a frame of a watched node (its wall clock).
+    fn heard_at(&self, node: &NodeIdentity) -> Option<i64>;
 
     /// Closes every stream: the tenure ended.
     fn release(&self);

@@ -5,14 +5,25 @@
 //!    tenure's `observer_resumed_at`.
 //! 2. The sandbox's bucketed expiry plus the snapshot interval has passed (a sandbox with no
 //!    expiry never passes).
-//! 3. A fresh probe on the held stream found the node unreachable; no stream is not evidence.
-//! 4. Fewer than the limit share of admitted nodes failed their probes, once the floor failed.
+//! 3. The node is unreachable, by the evidence below.
+//! 4. Fewer than the limit share of admitted nodes gave no answer, once the floor gave none.
 //! 5. This round has written fewer than the rate limit of tombstones.
 //!
-//! Every suspect is probed before the first tombstone (the ratio check is a barrier); a node that
-//! answers gets a fenced contact write and its reap stops for the round; a deadline row that
-//! cannot be read is no authority to reap. The store checks again, inside its transaction, the
-//! tenure, the probe's age, the incarnation and the contact the decision saw.
+//! | Stream to the node | Asked | Unreachable |
+//! |---|---|---|
+//! | Held | The node, on the stream | No answer until the time is over |
+//! | None | The node, on a new connection to each of its addresses | No answer in two rounds in a row, and in the second one no API server heard it within `evict_after`, by the word of at least half of them |
+//!
+//! Anything that answers at a node's address counts for the node. A connection that is refused does
+//! not: virtual machines outlive a stopped node agent, but only sandboxes whose own time is over are
+//! ended here, and a node that returns ends what has a tombstone.
+//!
+//! Every suspect is asked before the first tombstone (the ratio check is a barrier), and the
+//! evidence is of the moment the last question ended: until then nobody had answered. A node that
+//! answers its probe gets a fenced contact write. One of which a frame arrives after the questions
+//! began gets no further tombstone, nor does any once the evidence is too old for the store. A
+//! deadline row that cannot be read is no authority to reap. The store checks again, inside its
+//! transaction, the tenure, the evidence's age, the incarnation and the contact the decision saw.
 //!
 //! The rows of what ended leave the node's hash: the node that would take them out is dead, and
 //! else each round would read them again. A round makes a bounded number of store calls, whatever
@@ -24,14 +35,16 @@ use agentrun_cp_derived::{DeadlineEntry, DeadlineView};
 use agentrun_internal_api::models::{
     AbsentAnchorExpectation, ActiveAnchorExpectation, AnchorCommand, AnchorExpectation,
     AnchorStateQuery, DeleteAnchorCommand, DeletedReason, InternalErrorCode, NodeAnchorFence,
-    NodeContactQuery, NodeContactState, NodeInstanceKey, NodeProbe, NodeRecord, SandboxAnchor,
-    absent_anchor_expectation, active_anchor_expectation, delete_anchor_command, node_probe,
+    NodeContactQuery, NodeContactState, NodeInstanceKey, NodeProbe, NodeRecord, NodesHeard,
+    SandboxAnchor, absent_anchor_expectation, active_anchor_expectation, delete_anchor_command,
+    node_probe,
 };
 use ahash::AHashMap;
 
+use crate::api::MigratorApi;
 use crate::context::{Context, Ports};
 use crate::error::{CallResult, Result};
-use crate::facts::{FactView, NodeIdentity, Probe};
+use crate::facts::{Dialled, FactView, NodeIdentity, Probe};
 use crate::join::join_limited;
 use crate::master::RoundFacts;
 use crate::master::contact::{CONTACTS_MAX, write_contacts};
@@ -53,8 +66,19 @@ const CALLS_EACH: usize = 3;
 /// Sandboxes whose states one call reads.
 const STATE_QUERY: usize = 1_024;
 
-/// Probes sent at once.
+/// Suspects asked at once.
 const PROBES: usize = 256;
+
+/// How long after its evidence a tombstone may be sent: the store takes none whose evidence is
+/// older than 5 s when it arrives.
+const WRITES_WITHIN_MS: i64 = 4_000;
+
+/// What the reap remembers between its rounds.
+#[derive(Debug, Default)]
+pub struct ReapMemory {
+    /// The nodes without a stream whose addresses gave no answer in the last round.
+    silent: BTreeSet<NodeIdentity>,
+}
 
 /// A node whose silence the store confirmed, and the contact the decision about it saw.
 #[derive(Clone, Debug, PartialEq)]
@@ -197,11 +221,128 @@ pub fn tombstone(
     })
 }
 
+/// Whether the API servers' `answers` say that nobody heard `node` for `evict_after_ms`. One that
+/// did not answer, or not about the node, says nothing; half of them must have.
+fn nobody_heard(
+    answers: &[Option<NodesHeard>],
+    node: &NodeInstanceKey,
+    evict_after_ms: u64,
+) -> Option<bool> {
+    let mut said = 0;
+    for answer in answers.iter().flatten() {
+        let Some(heard) = answer.nodes.iter().find(|heard| heard.instance == *node) else {
+            continue;
+        };
+        if heard.silent_ms.is_some_and(|ms| ms < evict_after_ms) {
+            return Some(false);
+        }
+        said += 1;
+    }
+    (said > 0 && said * 2 >= answers.len()).then_some(true)
+}
+
+/// What one suspect answered.
+#[derive(Clone, Copy, Debug)]
+enum Looked {
+    OnStream(Probe),
+    Dialled(Dialled),
+}
+
+/// What the suspects of a round answered.
+struct Evidence {
+    /// Those that answered on their stream, and when.
+    answered: Vec<(NodeIdentity, i64)>,
+    /// How many answered nothing, on a stream or at their addresses.
+    silent: usize,
+    /// Those that are unreachable.
+    lost: Vec<Suspect>,
+    /// When the first question was put, and when the last one ended.
+    began_ms: i64,
+    ended_ms: i64,
+}
+
+/// Asks every suspect, and the API servers about those that gave no answer the round before.
+async fn ask<P: Ports>(
+    ctx: &Context<P>,
+    suspects: Vec<Suspect>,
+    memory: &mut ReapMemory,
+) -> Evidence {
+    let within = ctx.settings.probe_timeout;
+    let began_ms = ctx.now_ms();
+    let looks = suspects.iter().map(|suspect| async move {
+        let node = NodeIdentity::of(&suspect.record);
+        match ctx.facts.probe(&node, within).await {
+            Probe::NoStream => Looked::Dialled(ctx.facts.dial(&suspect.record, within).await),
+            probe => Looked::OnStream(probe),
+        }
+    });
+    let doubted: Vec<NodeInstanceKey> = (suspects.iter())
+        .filter(|suspect| memory.silent.contains(&NodeIdentity::of(&suspect.record)))
+        .map(|suspect| suspect.record.instance.clone())
+        .take(CONTACTS_MAX)
+        .collect();
+    let elsewhere = async {
+        match &ctx.migrator {
+            Some(api_servers) if !doubted.is_empty() => {
+                let query = NodeContactQuery { instances: doubted };
+                let answers = api_servers.heard(&query, within).await;
+                answers.into_iter().map(Result::ok).collect()
+            }
+            _ => Vec::new(),
+        }
+    };
+    let (looks, answers) = tokio::join!(join_limited(looks, PROBES), elsewhere);
+    let mut evidence = Evidence {
+        answered: Vec::new(),
+        silent: 0,
+        lost: Vec::new(),
+        began_ms,
+        ended_ms: ctx.now_ms(),
+    };
+    let evict_ms = u64::try_from(ctx.settings.evict_after.as_millis()).unwrap_or(u64::MAX);
+    let mut silent = BTreeSet::new();
+    for (suspect, looked) in suspects.into_iter().zip(looks) {
+        let node = NodeIdentity::of(&suspect.record);
+        let outcome = match looked {
+            Looked::OnStream(Probe::Answered { at_ms }) => {
+                evidence.answered.push((node, at_ms));
+                ProbeOutcome::Answered
+            }
+            Looked::OnStream(Probe::Unreachable) => ProbeOutcome::Unreachable,
+            Looked::Dialled(Dialled::Answered) => ProbeOutcome::DialAnswered,
+            Looked::OnStream(Probe::NoStream) | Looked::Dialled(Dialled::Unknown) => {
+                ProbeOutcome::NoStream
+            }
+            Looked::Dialled(Dialled::Silent) => {
+                evidence.silent += 1;
+                let is_second = memory.silent.contains(&node);
+                silent.insert(node);
+                match nobody_heard(&answers, &suspect.record.instance, evict_ms) {
+                    _ if !is_second => ProbeOutcome::DialSilent,
+                    None => ProbeOutcome::NotAsked,
+                    Some(false) => ProbeOutcome::HeardElsewhere,
+                    Some(true) => ProbeOutcome::Unreachable,
+                }
+            }
+        };
+        ctx.metrics.probes_total.with(outcome).inc();
+        if matches!(looked, Looked::OnStream(Probe::Unreachable)) {
+            evidence.silent += 1;
+        }
+        if outcome == ProbeOutcome::Unreachable {
+            evidence.lost.push(suspect);
+        }
+    }
+    memory.silent = silent;
+    evidence
+}
+
 /// One step; answers the tombstones written.
 pub async fn run<P: Ports>(
     ctx: &Context<P>,
     registry: &Registry,
     facts: &mut RoundFacts,
+    memory: &mut ReapMemory,
     held: Held,
 ) -> Result<usize> {
     let s = &ctx.settings;
@@ -224,68 +365,67 @@ pub async fn run<P: Ports>(
     }
     let suspects = confirmed(silent, &states, now, evict_ms);
     if suspects.is_empty() {
+        memory.silent.clear();
         return Ok(0);
     }
-    // Every suspect is probed before the first tombstone.
-    let probes = probe_all(ctx, &suspects).await;
-    let mut failed = Vec::new();
-    let mut answered = Vec::new();
-    for (suspect, probe) in suspects.iter().zip(probes) {
-        let node = NodeIdentity::of(&suspect.record);
-        match probe {
-            Probe::Answered { at_ms } => {
-                ctx.metrics.probes_total.with(ProbeOutcome::Answered).inc();
-                answered.push((node, at_ms));
-            }
-            Probe::Unreachable { probed_at_ms } => {
-                ctx.metrics
-                    .probes_total
-                    .with(ProbeOutcome::Unreachable)
-                    .inc();
-                failed.push((suspect.clone(), probed_at_ms));
-            }
-            Probe::NoStream => {
-                ctx.metrics.probes_total.with(ProbeOutcome::NoStream).inc();
-            }
-        }
-    }
-    write_contacts(ctx, held, &answered).await;
+    // Every suspect is asked before the first tombstone.
+    let evidence = ask(ctx, suspects, memory).await;
+    let reaps = reap_all(ctx, registry, facts, held, &evidence);
+    // The evidence ages: no tombstone waits for the contacts.
+    let (_, reaped) = tokio::join!(write_contacts(ctx, held, &evidence.answered), reaps);
+    Ok(reaped)
+}
+
+/// Writes the tombstones the `evidence` gives authority to; answers how many.
+async fn reap_all<P: Ports>(
+    ctx: &Context<P>,
+    registry: &Registry,
+    facts: &mut RoundFacts,
+    held: Held,
+    evidence: &Evidence,
+) -> usize {
+    let s = &ctx.settings;
     let admitted = registry.admitted_records().count();
     if halted(
-        failed.len(),
+        evidence.silent,
         admitted,
         s.probe_failure_fraction_limit,
         s.probe_failure_floor,
     ) {
         ctx.metrics.reap_halts_total.inc();
         tracing::error!(
-            failed = failed.len(),
+            silent = evidence.silent,
             admitted,
-            "too many nodes failed their probes: the reap stops judging this round"
+            "too many nodes gave no answer: the reap stops judging this round"
         );
-        return Ok(0);
+        return 0;
     }
-    // Only now is a failed probe evidence about its node: where too many fail at once, it is the
+    // Only now is silence evidence about its node: where too many are silent at once, it is the
     // worker that is cut off, and no step of the round may act on what it cannot reach.
-    let lost = failed.iter().map(|(s, _)| NodeIdentity::of(&s.record));
-    facts.unreachable.extend(lost);
+    let lost = evidence.lost.iter();
+    (facts.unreachable).extend(lost.map(|suspect| NodeIdentity::of(&suspect.record)));
     let mut left = Left {
         calls: CALLS,
         tombstones: s.tombstone_rate_limit,
     };
-    for (suspect, probed_at_ms) in &failed {
-        if left.places() == 0 || !ctx.tenure.holds_fence(held.fence) {
-            break;
-        }
+    for suspect in &evidence.lost {
         let node = Node {
             ctx,
             held,
+            identity: NodeIdentity::of(&suspect.record),
             suspect,
-            probed_at_ms: *probed_at_ms,
+            began_ms: evidence.began_ms,
+            evidence_ms: evidence.ended_ms,
         };
+        if left.places() == 0 || !node.is_current() {
+            break;
+        }
         node.reap(&mut left).await;
+        if node.has_spoken() {
+            facts.unreachable.remove(&node.identity);
+        }
     }
-    Ok(s.tombstone_rate_limit.saturating_sub(left.tombstones))
+    s.tombstone_rate_limit.saturating_sub(left.tombstones)
 }
 
 /// What a round may still do.
@@ -311,19 +451,39 @@ enum Reaped {
     Over,
     /// It is left as it is: its anchor gives no authority, or was not read.
     Left,
-    /// The store refused its tombstone.
+    /// The store refused its tombstone, or the evidence gives no authority any more.
     Refused,
 }
 
-/// One node that failed its probe.
+/// One node that is unreachable.
 struct Node<'a, P: Ports> {
     ctx: &'a Context<P>,
     held: Held,
+    identity: NodeIdentity,
     suspect: &'a Suspect,
-    probed_at_ms: i64,
+    /// When the round's questions began, and when the last of them ended.
+    began_ms: i64,
+    evidence_ms: i64,
 }
 
 impl<P: Ports> Node<'_, P> {
+    /// Whether the evidence of the round may still be acted on.
+    fn is_current(&self) -> bool {
+        let age_ms = self.ctx.now_ms().saturating_sub(self.evidence_ms);
+        age_ms < WRITES_WITHIN_MS && self.ctx.tenure.holds_fence(self.held.fence)
+    }
+
+    /// Whether a frame of the node arrived since the questions began.
+    fn has_spoken(&self) -> bool {
+        let heard = self.ctx.facts.heard_at(&self.identity);
+        heard.is_some_and(|at_ms| at_ms >= self.began_ms)
+    }
+
+    /// Whether a tombstone may go out now.
+    fn may_end(&self) -> bool {
+        self.is_current() && !self.has_spoken()
+    }
+
     /// Writes the tombstones of the node's expired sandboxes, as far as the round's bounds go.
     async fn reap(&self, left: &mut Left) {
         let ctx = self.ctx;
@@ -362,7 +522,7 @@ impl<P: Ports> Node<'_, P> {
             let mut open = open.as_slice();
             while !open.is_empty() {
                 let places = left.places().min(open.len());
-                if places == 0 {
+                if places == 0 || !self.may_end() {
                     break 'due;
                 }
                 let (now, later) = open.split_at(places);
@@ -405,6 +565,9 @@ impl<P: Ports> Node<'_, P> {
         // One that never moved has no anchor, unless it is replicated: the store compares, so
         // that is tried before it is asked.
         if entry.tenancy == 0 {
+            if !self.may_end() {
+                return (Reaped::Refused, calls);
+            }
             calls += 1;
             match self.write(sandbox_id, entry, absent()).await {
                 Err(error) if error.is(InternalErrorCode::AnchorSuperseded) => {}
@@ -426,6 +589,9 @@ impl<P: Ports> Node<'_, P> {
         let Some(expect) = expect.filter(|_| !lives_on) else {
             return (Reaped::Left, calls);
         };
+        if !self.may_end() {
+            return (Reaped::Refused, calls);
+        }
         calls += 1;
         let answer = self.write(sandbox_id, entry, expect).await;
         (reaped(sandbox_id, answer), calls)
@@ -439,7 +605,7 @@ impl<P: Ports> Node<'_, P> {
     ) -> CallResult<()> {
         let ctx = self.ctx;
         let cell_id = ctx.tenure.cell_id();
-        let probed_at_ms = self.probed_at_ms;
+        let probed_at_ms = self.evidence_ms;
         let command = tombstone(
             expect,
             self.suspect,
@@ -464,15 +630,6 @@ fn reaped(sandbox_id: &str, answer: CallResult<()>) -> Reaped {
             Reaped::Refused
         }
     }
-}
-
-async fn probe_all<P: Ports>(ctx: &Context<P>, suspects: &[Suspect]) -> Vec<Probe> {
-    let timeout = ctx.settings.probe_timeout;
-    let probes = suspects.iter().map(|suspect| {
-        let node = NodeIdentity::of(&suspect.record);
-        async move { ctx.facts.probe(&node, timeout).await }
-    });
-    join_limited(probes, PROBES).await
 }
 
 #[cfg(test)]

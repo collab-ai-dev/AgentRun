@@ -3,8 +3,9 @@
 //! follower. A stream that ends is dialled again after 2 s; a stream whose incarnation leaves the
 //! admitted list is cancelled; every stream closes when the tenure ends.
 //!
-//! Silence ends no stream here: that a node does not answer on a stream it holds is the evidence a
-//! reap needs, and an ended stream gives none.
+//! Silence ends no stream here: that a node does not answer on a stream it holds is evidence for a
+//! reap. The pool ends one all the same, once a ping stays unanswered: such a node is dialled
+//! ([`super::dial`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -17,12 +18,13 @@ use agentrun_identity::{InstanceId, NodeId, NodeTag};
 use agentrun_internal_api::models::NodeRecord;
 use agentrun_scheduling::NodeKey;
 use agentrun_secret_file::NodeTokens;
-use agentrun_tls::PooledConnector;
+use agentrun_tls::{ConnectorSettings, HopIdentity, PooledConnector};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
+use crate::facts::dial::{Dialled, dial};
 use crate::facts::{
     Drain, FactView, NodeIdentity, NodeView, Probe, RosterSandbox, RosterState, WarmHolding,
 };
@@ -67,6 +69,7 @@ impl Drop for Stream {
 }
 
 struct Inner {
+    identity: Option<HopIdentity>,
     pool: Option<PooledConnector<tonic::body::Body>>,
     tokens: NodeTokens,
     consumer_id: String,
@@ -91,17 +94,35 @@ impl std::fmt::Debug for StreamFacts {
 }
 
 impl StreamFacts {
-    /// Streams over `pool` (none without the process's TLS identity: then no stream is
-    /// dialled), each presenting the token `tokens` hold for its node and naming itself
-    /// `consumer_id`.
+    /// Streams dialled with the process's TLS `identity` (without one none is), each presenting
+    /// the token `tokens` hold for its node and naming itself `consumer_id`.
     pub fn new(
-        pool: Option<PooledConnector<tonic::body::Body>>,
+        identity: Option<HopIdentity>,
         tokens: NodeTokens,
         consumer_id: String,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        Self::pooled(
+            identity,
+            tokens,
+            consumer_id,
+            clock,
+            ConnectorSettings::default(),
+        )
+    }
+
+    /// The same over a pool with `settings`.
+    fn pooled(
+        identity: Option<HopIdentity>,
+        tokens: NodeTokens,
+        consumer_id: String,
+        clock: Arc<dyn Clock>,
+        settings: ConnectorSettings,
+    ) -> Self {
+        let pool = (identity.clone()).map(|identity| PooledConnector::new(identity, settings));
         StreamFacts {
             inner: Arc::new(Inner {
+                identity,
                 pool,
                 tokens,
                 consumer_id,
@@ -250,7 +271,6 @@ impl FactView for StreamFacts {
                 None => return Probe::NoStream,
             }
         };
-        let probed_at_ms = self.inner.clock.now_ms();
         let notified = notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -261,8 +281,9 @@ impl FactView for StreamFacts {
                 _ => return Probe::NoStream,
             }
         };
+        // A full queue is this end's: the question was not put.
         if !outbound.ack(sequence) {
-            return Probe::Unreachable { probed_at_ms };
+            return Probe::NoStream;
         }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -270,18 +291,28 @@ impl FactView for StreamFacts {
                 .await
                 .is_err()
             {
-                return Probe::Unreachable { probed_at_ms };
+                return Probe::Unreachable;
             }
             let s = shared.lock();
-            if s.frames > before {
-                return Probe::Answered {
-                    at_ms: s.last_frame_ms.unwrap_or(probed_at_ms),
-                };
+            if let Some(at_ms) = s.last_frame_ms.filter(|_| s.frames > before) {
+                return Probe::Answered { at_ms };
             }
             drop(s);
             notified.set(notify.notified());
             notified.as_mut().enable();
         }
+    }
+
+    async fn dial(&self, node: &NodeRecord, within: Duration) -> Dialled {
+        match &self.inner.identity {
+            Some(identity) => dial(identity, node, within).await,
+            None => Dialled::Unknown,
+        }
+    }
+
+    fn heard_at(&self, node: &NodeIdentity) -> Option<i64> {
+        let streams = self.inner.streams.lock();
+        streams.get(node)?.shared.lock().last_frame_ms
     }
 
     fn release(&self) {
@@ -426,3 +457,7 @@ async fn run(dial: Dial, shared: Arc<Mutex<Shared>>, notify: Arc<Notify>) {
         tokio::time::sleep(REDIAL_DELAY).await;
     }
 }
+
+#[cfg(test)]
+#[path = "stream.test.rs"]
+mod tests;

@@ -1,6 +1,6 @@
 //! The API server routes the admin worker calls: the warm controller's warm-stock routes (its own
-//! token) and the migrator's routes (handoff advance, migrations, replica restores), behind a
-//! trait so each job's decisions are tested against a fake ([`HttpApiServers`] in production).
+//! token) and the migrator's routes (handoff advance, migrations, replica restores, when each
+//! server heard a node), behind a trait so each job's decisions are tested against a fake ([`HttpApiServers`] in production).
 //!
 //! The worker knows at most 16 API servers. A call starts at the next one in turn, or, where it is
 //! pinned, at the one its pin names; one that gets no answer goes on to the next until each was
@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentrun_internal_api::models::{
-    MigrationRequest, MigrationView, WarmCreateRequest, WarmCreated, WarmResolution,
-    WarmResolveRequest, WarmStockKillRequest, WarmStockKilled, WarmStockList, WarmStockListRequest,
+    MigrationRequest, MigrationView, NodeContactQuery, NodesHeard, WarmCreateRequest, WarmCreated,
+    WarmResolution, WarmResolveRequest, WarmStockKillRequest, WarmStockKilled, WarmStockList,
+    WarmStockListRequest,
 };
 use agentrun_internal_api::path::InternalPath;
 use agentrun_secret_file::Token;
@@ -23,6 +24,7 @@ use http::header::HeaderName;
 
 use crate::error::{CallError, CallResult};
 use crate::http::{Call, HttpClient, Raw, decode, encode};
+use crate::join::join_limited;
 
 /// The most API servers a worker uses.
 pub const MAX_API_SERVERS: usize = 16;
@@ -82,6 +84,14 @@ pub trait MigratorApi: Send + Sync + 'static {
 
     /// Restores a replicated sandbox whose owner's incarnation is withdrawn.
     fn recover(&self, sandbox_id: &str) -> impl Future<Output = CallResult<()>> + Send;
+
+    /// Asks every API server at once how long ago it heard each of `nodes`, for at most `within`:
+    /// one answer for each server.
+    fn heard(
+        &self,
+        nodes: &NodeContactQuery,
+        within: Duration,
+    ) -> impl Future<Output = Vec<CallResult<NodesHeard>>> + Send;
 }
 
 /// Calls to a rotating set of API servers with one role's token.
@@ -297,5 +307,34 @@ impl MigratorApi for HttpApiServers {
         self.send("recover a sandbox", Method::POST, &path, None, Vec::new())
             .await
             .map(|_| ())
+    }
+
+    async fn heard(
+        &self,
+        nodes: &NodeContactQuery,
+        within: Duration,
+    ) -> Vec<CallResult<NodesHeard>> {
+        let what = "ask who heard a node";
+        let path = InternalPath::new("/internal/v1/nodes:heard");
+        let Ok(body) = encode(what, nodes) else {
+            return Vec::new();
+        };
+        let ask = |base: &String| {
+            let url = path.at(base);
+            let body = Some(body.clone());
+            async move {
+                let call = Call {
+                    what,
+                    method: Method::POST,
+                    url,
+                    token: self.token.get(),
+                    body,
+                    headers: Vec::new(),
+                    timeout: within,
+                };
+                decode(what, &self.client.call(call).await?)
+            }
+        };
+        join_limited(self.bases.iter().map(ask), MAX_API_SERVERS).await
     }
 }

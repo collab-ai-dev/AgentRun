@@ -1,10 +1,13 @@
 use std::time::Duration;
 
-use agentrun_internal_api::models::{InternalErrorCode, ReapLease, ReapLeaseClaim};
+use agentrun_internal_api::models::{
+    InternalErrorCode, NodeContactQuery, NodeInstanceKey, ReapLease, ReapLeaseClaim,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::*;
+use crate::api::{HttpApiServers, MigratorApi};
 use crate::nodes::{HttpNodes, NodeApi, NodeTarget};
 use crate::store::{HttpStore, StoreApi};
 use agentrun_secret_file::{NodeTokens, Token};
@@ -202,4 +205,44 @@ async fn a_node_call_presents_that_node_s_own_token() {
         .await
         .unwrap_err();
     assert!(error.unknown(), "{error:?}");
+}
+
+/// One is gone, and one is there and never answers.
+#[tokio::test]
+async fn every_api_server_is_asked_at_once_who_heard_a_node() {
+    let node = NodeInstanceKey {
+        node_id: "node-a".to_owned(),
+        instance_uid: agentrun_identity::Uuid::from_bytes([7; 16]),
+    };
+    let body = format!(
+        r#"{{"nodes":[{{"instance":{{"node_id":"node-a","instance_uid":"{}"}},"silent_ms":1200}}]}}"#,
+        node.instance_uid
+    );
+    let (there, asked) = serve_once(response("200 OK", "", &body)).await;
+    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gone_at = format!("http://{}", gone.local_addr().unwrap());
+    drop(gone);
+    let hangs = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hangs_at = format!("http://{}", hangs.local_addr().unwrap());
+    let api = HttpApiServers::new(
+        HttpClient::new(None),
+        &[gone_at, format!("{there}/"), hangs_at],
+        Token::parse("token-of-the-migrator").unwrap(),
+        Duration::from_secs(60),
+    );
+    let query = NodeContactQuery {
+        instances: vec![node.clone()],
+    };
+    let answers = api.heard(&query, Duration::from_millis(500)).await;
+    assert_eq!(answers.len(), 3);
+    assert!(answers[0].is_err() && answers[2].is_err(), "{answers:?}");
+    let heard = answers[1].as_ref().unwrap();
+    assert_eq!(heard.nodes[0].instance, node);
+    assert_eq!(heard.nodes[0].silent_ms, Some(1_200));
+    let request = asked.await.unwrap();
+    assert!(
+        request.starts_with("POST /internal/v1/nodes:heard "),
+        "{request}"
+    );
+    assert!(request.contains("authorization: Bearer token-of-the-migrator"));
 }

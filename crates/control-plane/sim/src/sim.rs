@@ -980,8 +980,12 @@ impl Simulation {
             }
             Fault::ReplicaCrash => self.replica_crash(target),
             Fault::AdminCrash => self.admin_crash(target),
-            // Its frames are lost while the fault lasts.
-            Fault::AdminDeaf => {}
+            // Its streams end, and none opens while the fault lasts.
+            Fault::AdminDeaf => {
+                for node in &self.nodes {
+                    self.admin_streams_end(&node.key(), Some(target));
+                }
+            }
             Fault::StoreOutage => {
                 let mut faults = self.store.faults();
                 faults.outage = true;

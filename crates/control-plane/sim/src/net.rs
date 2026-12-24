@@ -645,6 +645,20 @@ impl Simulation {
                 self.wake(r);
             }
         }
+        self.admin_streams_end(&key, None);
+    }
+
+    /// The fact streams of `node` end at admin worker `at`, or at every one.
+    pub(crate) fn admin_streams_end(&self, node: &NodeKey, at: Option<usize>) {
+        let identity = agentrun_cp_admin::facts::NodeIdentity {
+            node_id: node.node_id.to_string(),
+            instance_uid: node.incarnation.uuid(),
+        };
+        for admin in &self.admins {
+            if at.is_none_or(|at| at == admin.index) {
+                admin.facts().ended(&identity);
+            }
+        }
     }
 
     pub(crate) fn node_timer(&mut self, n: usize, incarnation: InstanceId, timer: NodeTimer) {
@@ -765,13 +779,7 @@ impl Simulation {
                 },
             );
         }
-        let identity = agentrun_cp_admin::facts::NodeIdentity {
-            node_id: key.node_id.to_string(),
-            instance_uid: key.incarnation.uuid(),
-        };
-        for admin in &self.admins {
-            admin.facts().ended(&identity);
-        }
+        self.admin_streams_end(&key, None);
     }
 
     /// The host is gone for good, and its operator retires its incarnation.

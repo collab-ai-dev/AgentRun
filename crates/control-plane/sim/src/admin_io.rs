@@ -4,14 +4,15 @@
 
 use agentrun_cp_admin::CallError;
 use agentrun_cp_admin::facts::{
-    Drain, NodeIdentity, Probe, RosterSandbox, RosterState, WarmHolding,
+    Dialled, Drain, NodeIdentity, Probe, RosterSandbox, RosterState, WarmHolding,
 };
-use agentrun_identity::{OperationId, SandboxId, TenantId, Uuid};
+use agentrun_identity::{InstanceId, NodeId, OperationId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models::{
-    InternalErrorCode, TemplateTargetAck, WarmResolution, WarmResolutionState,
-    WarmStockKillOutcome, WarmStockKillResult, WarmStockKilled, WarmStockList, WarmStockListed,
+    InternalErrorCode, NodeContactQuery, NodeHeard, NodesHeard, TemplateTargetAck, WarmResolution,
+    WarmResolutionState, WarmStockKillOutcome, WarmStockKillResult, WarmStockKilled, WarmStockList,
+    WarmStockListed,
 };
-use agentrun_scheduling::WarmKeyText;
+use agentrun_scheduling::{NodeKey, WarmKeyText};
 
 use crate::admin::{AdminLoop, AdminRequest, StreamFrame};
 use crate::event::{AdminAnswer, Event};
@@ -90,19 +91,40 @@ impl Simulation {
                     self.nodes[n].reachable()
                         && self.nodes[n].incarnation.uuid() == node.instance_uid
                 });
-                let (delay, probe) = if reachable {
+                let (delay, probe) = if reachable && !self.admin_deaf(a) {
                     let at = i64::try_from(now.plus(rtt).0).unwrap_or(i64::MAX);
                     (rtt, Probe::Answered { at_ms: at })
                 } else {
                     self.stats.probes_unanswered += 1;
-                    (
-                        millis(timeout),
-                        Probe::Unreachable {
-                            probed_at_ms: self.clock.now_i64(),
-                        },
-                    )
+                    (millis(timeout), Probe::Unreachable)
                 };
                 self.answer_admin(a, generation, delay, AdminAnswer::Probe(slot, probe));
+            }
+            AdminRequest::Dial { node, within, slot } => {
+                self.stats.probes += 1;
+                // Whatever runs at the address answers, this incarnation or the next.
+                let is_there =
+                    (self.node_of_id(&node.node_id)).is_some_and(|n| self.nodes[n].reachable());
+                let (delay, dialled) = if is_there && !self.admin_deaf(a) {
+                    (rtt, Dialled::Answered)
+                } else {
+                    self.stats.probes_unanswered += 1;
+                    (millis(within), Dialled::Silent)
+                };
+                self.answer_admin(a, generation, delay, AdminAnswer::Dial(slot, dialled));
+            }
+            AdminRequest::Heard {
+                query,
+                within,
+                slot,
+            } => {
+                let answers = self.nodes_heard(&query);
+                let delay = if answers.iter().all(Result::is_ok) {
+                    rtt
+                } else {
+                    millis(within)
+                };
+                self.answer_admin(a, generation, delay, AdminAnswer::Heard(slot, answers));
             }
             AdminRequest::PushTargets { node, push, slot } => {
                 let reachable = self.node_of_id(&node.node_id).is_some_and(|n| {
@@ -225,6 +247,12 @@ impl Simulation {
             AdminAnswer::Probe(slot, probe) => {
                 slot.fill(probe);
             }
+            AdminAnswer::Dial(slot, dialled) => {
+                slot.fill(dialled);
+            }
+            AdminAnswer::Heard(slot, answers) => {
+                slot.fill(answers);
+            }
             AdminAnswer::Push(slot, answer) => {
                 slot.fill(answer);
             }
@@ -241,6 +269,34 @@ impl Simulation {
                 slot.fill(answer);
             }
         }
+    }
+
+    /// How long ago each API server heard the nodes of `query`; one that is down says nothing.
+    fn nodes_heard(
+        &self,
+        query: &NodeContactQuery,
+    ) -> Vec<agentrun_cp_admin::CallResult<NodesHeard>> {
+        let now = self.clock.now();
+        let answer = |replica: &crate::replica::Replica| {
+            if !replica.up {
+                return Err(CallError::transport("ask who heard a node", "no answer"));
+            }
+            let nodes = query.instances.iter().map(|instance| {
+                let node = NodeId::parse(&instance.node_id).ok();
+                let heard = node.and_then(|node| {
+                    let incarnation = InstanceId::from_uuid(instance.instance_uid);
+                    (replica.view()).last_heard(&NodeKey::new(node, incarnation))
+                });
+                NodeHeard {
+                    instance: instance.clone(),
+                    silent_ms: heard.map(|heard| now.since(heard.at)),
+                }
+            });
+            Ok(NodesHeard {
+                nodes: nodes.collect(),
+            })
+        };
+        self.replicas.iter().map(answer).collect()
     }
 
     /// The idle stock of `(tenant, key)` on the nodes an API server reaches.

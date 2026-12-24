@@ -15,7 +15,7 @@ a secret ([security/keys-and-credentials.md](../../security/keys-and-credentials
 | Role | Routes |
 |---|---|
 | `operator` | Evacuations on API servers. The node snapshot, tools releases and toolkit hosts are **control store** routes of the store's admin worker role, not API server routes; `GET /internal/v1/tools-releases` also takes an API server's store token ([control-plane/store.md](../../control-plane/store.md)) |
-| `migrator` | Migrations and evacuations, and the admin worker's handoff round and evacuation sweep |
+| `migrator` | Migrations and evacuations, the admin worker's handoff round and evacuation sweep, and when a server heard a node |
 | `warm_controller` | The warm-stock routes |
 | `data_plane` | The node table and owner resolution, for the public ingress |
 | `metrics_scraper` | `/internal/v1/metrics` |
@@ -49,6 +49,7 @@ store from the operating system's random source, again on a collision, at most 8
 | Route | Behavior |
 |---|---|
 | `GET /internal/v1/nodes/snapshot` | A control store route: the authoritative admitted-node snapshot: every node with its registration, incarnation, facts freshness, fence reasons, drain state and capacity |
+| `POST /internal/v1/nodes:heard` | `{instances[1..1024]}`: how long ago this API server heard each incarnation, `silent_ms`, or null where it never did; migrator token. It is the answering server's own word, so the lost-node reap asks each one ([control-plane/workers.md](../../control-plane/workers.md#lost-node-reap)) |
 | `POST /internal/v1/evacuations`, `GET .../{node_id}`, `POST .../{node_id}:cancel` | Evacuate a node: move each sandbox that can move ([lifecycle/migration.md](../../lifecycle/migration.md#evacuation)) |
 
 A node is drained on the node itself: `POST /v1/drain` on its admin API, with the node's admin token, closes new admissions (a fence

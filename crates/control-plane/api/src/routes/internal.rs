@@ -86,6 +86,7 @@ pub fn internal_router(state: &State) -> Router<State> {
     let migrator = Router::new()
         .route("/internal/v1/migrations", post(start_migration))
         .route("/internal/v1/sandboxes/{segment}", post(recover))
+        .route("/internal/v1/nodes:heard", post(nodes_heard))
         .route_layer(roles(&[Role::Migrator]));
     let migrator_or_operator = Router::new()
         .route(
@@ -973,6 +974,32 @@ async fn recover(Axum(s): Axum<State>, Path(segment): Path<String>) -> Response 
             let caller = warm_tenant(&s, sandbox.tenant().as_str())?;
             s.service.recover(&caller, sandbox).await?;
             Ok(Answer::no_content())
+        }
+        .await,
+    )
+}
+
+/// Which incarnations are named does not matter to the answer: one this replica knows nothing of
+/// was never heard.
+async fn nodes_heard(Axum(s): Axum<State>, body: Received) -> Response {
+    internal_respond(
+        async {
+            let query: internal::NodeContactQuery = decode_internal("nodes heard", body)?;
+            let placer = s.service.creator().placer();
+            let nodes = query.instances.into_iter().map(|instance| {
+                let node = NodeId::parse(&instance.node_id).ok();
+                let silent = node.and_then(|node| {
+                    let incarnation = InstanceId::from_uuid(instance.instance_uid);
+                    placer.silent_for(&NodeKey::new(node, incarnation))
+                });
+                internal::NodeHeard {
+                    instance,
+                    silent_ms: silent.map(|s| u64::try_from(s.as_millis()).unwrap_or(u64::MAX)),
+                }
+            });
+            Answer::ok(&internal::NodesHeard {
+                nodes: nodes.collect(),
+            })
         }
         .await,
     )

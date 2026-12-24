@@ -264,3 +264,25 @@ async fn a_lost_sandbox_without_a_replica_stays_where_its_anchor_says() {
     assert_eq!(refused.body["code"], "lifecycle_conflict");
     assert_eq!(cell.anchor(&id).await, before);
 }
+
+/// Before the admin worker takes a node it cannot reach for lost, it asks who heard it last: any
+/// incarnation may be named, and one this replica never had a channel to was never heard.
+#[tokio::test]
+async fn the_migrator_reads_how_long_ago_a_node_was_heard() {
+    let cell = Cell::with(store_router(), PROTECTED).await;
+    let node = cell.nodes[0].key();
+    let silent = Duration::from_millis(12_345);
+    cell.placer.silent.lock().insert(node.clone(), silent);
+    let named = |uid: &str| json!({"node_id": node.node_id.to_string(), "instance_uid": uid});
+    let known = named(&node.incarnation.uuid().to_string());
+    let other = named(&agentrun_identity::Uuid::now_v7().to_string());
+    let body = json!({"instances": [known, other]});
+    let path = "/internal/v1/nodes:heard";
+    let reply = (cell.call(Method::POST, path, Some(MIGRATOR_TOKEN), Some(body))).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let expected = json!({"nodes": [
+        {"instance": known, "silent_ms": 12_345},
+        {"instance": other, "silent_ms": null},
+    ]});
+    assert_eq!(reply.body, expected);
+}

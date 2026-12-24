@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use agentrun_cp_derived::DeadlineEntry;
 use agentrun_internal_api::models::{ActiveAnchor, AnchorCommand, PendingRestore};
 use ahash::AHashMap;
@@ -148,19 +150,35 @@ async fn silent_node(rig: &Rig) -> (Registry, crate::tenure::Held) {
     (registry, held)
 }
 
+/// A round that remembers nothing.
+async fn round(rig: &Rig, registry: &Registry, held: Held) -> Result<usize> {
+    let (mut facts, mut memory) = Default::default();
+    run(&rig.ctx, registry, &mut facts, &mut memory, held).await
+}
+
 #[tokio::test]
 async fn an_unreachable_silent_node_s_expired_sandboxes_get_fenced_tombstones() {
     let rig = Rig::new();
     let (registry, held) = silent_node(&rig).await;
     let probed_at = rig.clock.now_ms();
-    rig.facts.state.lock().probes.insert(
-        identity("n1", 1),
-        Probe::Unreachable {
-            probed_at_ms: probed_at,
-        },
-    );
+    rig.facts
+        .state
+        .lock()
+        .probes
+        .insert(identity("n1", 1), Probe::Unreachable);
     let mut facts = RoundFacts::default();
-    assert_eq!(run(&rig.ctx, &registry, &mut facts, held).await.unwrap(), 1);
+    assert_eq!(
+        run(
+            &rig.ctx,
+            &registry,
+            &mut facts,
+            &mut ReapMemory::default(),
+            held
+        )
+        .await
+        .unwrap(),
+        1
+    );
     assert!(facts.unreachable.contains(&identity("n1", 1)));
     let writes = rig.store.state.lock().anchor_writes.clone();
     assert_eq!(writes.len(), 1);
@@ -185,26 +203,164 @@ async fn a_node_that_answers_its_probe_is_not_reaped_and_gets_contact() {
         .lock()
         .probes
         .insert(identity("n1", 1), Probe::Answered { at_ms: at });
-    assert_eq!(
-        run(&rig.ctx, &registry, &mut RoundFacts::default(), held)
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(round(&rig, &registry, held).await.unwrap(), 0);
     assert!(rig.store.state.lock().anchor_writes.is_empty());
     assert_eq!(rig.store.state.lock().contacts[0].1.observed_at, at);
 }
 
+/// `n1` as silent and lost as a node without a stream can be: nothing answers at its addresses,
+/// and three API servers heard it two hours ago or never.
+async fn lost_node(rig: &Rig) -> (Registry, Held) {
+    let (registry, held) = silent_node(rig).await;
+    let mut facts = rig.facts.state.lock();
+    (facts.dials).insert(identity("n1", 1), Dialled::Silent);
+    let long_ago = BTreeMap::from([("n1".to_owned(), 7_200_000)]);
+    rig.api.state.lock().heard = vec![
+        Some(long_ago.clone()),
+        Some(BTreeMap::new()),
+        Some(long_ago),
+    ];
+    drop(facts);
+    (registry, held)
+}
+
 #[tokio::test]
-async fn no_stream_is_no_evidence() {
+async fn a_node_without_a_stream_is_lost_once_two_dials_and_every_api_server_heard_nothing() {
+    let rig = Rig::new();
+    let (registry, held) = lost_node(&rig).await;
+    let mut memory = ReapMemory::default();
+    let mut facts = RoundFacts::default();
+    let first = run(&rig.ctx, &registry, &mut facts, &mut memory, held).await;
+    assert_eq!(first.unwrap(), 0);
+    assert_eq!(facts.unreachable, BTreeSet::new());
+    assert!(rig.api.state.lock().heard_asked.is_empty(), "not yet");
+    let held = pass_time(&rig, 5_000).await;
+    let second = run(&rig.ctx, &registry, &mut facts, &mut memory, held).await;
+    assert_eq!(second.unwrap(), 1);
+    assert_eq!(rig.api.state.lock().heard_asked, [["n1"]], "one question");
+    assert!(facts.unreachable.contains(&identity("n1", 1)));
+    let writes = rig.store.state.lock().anchor_writes.clone();
+    let AnchorCommand::DeleteAnchorCommand(d) = &writes[0].1 else {
+        panic!("a tombstone");
+    };
+    let fence = d.node_fence.as_ref().unwrap();
+    assert_eq!(fence.probe.probed_at, rig.clock.now_ms());
+}
+
+#[tokio::test]
+async fn whatever_speaks_for_a_node_without_a_stream_keeps_its_sandboxes() {
+    let heard = |ms: u64| Some(BTreeMap::from([("n1".to_owned(), ms)]));
+    let never = || Some(BTreeMap::new());
+    for (why, dials, servers) in [
+        ("it was not dialled", [None; 2], vec![never()]),
+        (
+            "something answers",
+            [Some(Dialled::Silent), Some(Dialled::Answered)],
+            vec![never()],
+        ),
+        (
+            "it answered in between",
+            [Some(Dialled::Answered), Some(Dialled::Silent)],
+            vec![never()],
+        ),
+        (
+            "one server hears it",
+            [Some(Dialled::Silent); 2],
+            vec![never(), heard(3_599_999), never()],
+        ),
+        ("no server is there", [Some(Dialled::Silent); 2], vec![]),
+        (
+            "too few answer",
+            [Some(Dialled::Silent); 2],
+            vec![never(), None, None],
+        ),
+    ] {
+        let rig = Rig::new();
+        let (registry, mut held) = lost_node(&rig).await;
+        rig.api.state.lock().heard = servers;
+        let mut memory = ReapMemory::default();
+        let mut facts = RoundFacts::default();
+        for dial in dials {
+            let node = identity("n1", 1);
+            match dial {
+                Some(found) => rig.facts.state.lock().dials.insert(node, found),
+                None => rig.facts.state.lock().dials.remove(&node),
+            };
+            let reaped = run(&rig.ctx, &registry, &mut facts, &mut memory, held).await;
+            assert_eq!(reaped.unwrap(), 0, "{why}");
+            held = pass_time(&rig, 5_000).await;
+        }
+        assert_eq!(facts.unreachable, BTreeSet::new(), "{why}");
+        assert!(rig.store.state.lock().anchor_writes.is_empty(), "{why}");
+    }
+}
+
+#[test]
+fn half_of_the_api_servers_must_have_heard_nobody() {
+    let node = identity("n1", 1).key();
+    let says = |silent_ms: Option<u64>| {
+        let instance = node.clone();
+        let nodes = vec![agentrun_internal_api::models::NodeHeard {
+            instance,
+            silent_ms,
+        }];
+        Some(NodesHeard { nodes })
+    };
+    let other = Some(NodesHeard { nodes: Vec::new() });
+    let ask = |answers: &[Option<NodesHeard>]| nobody_heard(answers, &node, 1_000);
+    assert_eq!(ask(&[]), None);
+    assert_eq!(ask(&[says(None)]), Some(true));
+    assert_eq!(ask(&[says(Some(1_000)), None]), Some(true));
+    assert_eq!(ask(&[says(None), None, None]), None);
+    assert_eq!(ask(&[says(None), other]), Some(true));
+    assert_eq!(ask(&[None, None, says(Some(999))]), Some(false));
+}
+
+/// Its frame came between the question and the tombstone.
+#[tokio::test]
+async fn a_node_that_speaks_after_its_probe_gets_no_tombstone() {
     let rig = Rig::new();
     let (registry, held) = silent_node(&rig).await;
-    assert_eq!(
-        run(&rig.ctx, &registry, &mut RoundFacts::default(), held)
-            .await
-            .unwrap(),
-        0
-    );
+    let node = identity("n1", 1);
+    {
+        let mut facts = rig.facts.state.lock();
+        facts.probes.insert(node.clone(), Probe::Unreachable);
+        facts.heard.insert(node, rig.clock.now_ms());
+    }
+    let (mut facts, mut memory) = <(RoundFacts, ReapMemory)>::default();
+    let reaped = run(&rig.ctx, &registry, &mut facts, &mut memory, held).await;
+    assert_eq!(reaped.unwrap(), 0);
+    assert!(rig.store.state.lock().anchor_writes.is_empty());
+    assert_eq!(facts.unreachable, BTreeSet::new(), "nor is it passed over");
+}
+
+/// The store takes no evidence older than 5 s at its own time.
+#[tokio::test]
+async fn no_tombstone_goes_out_once_its_evidence_is_old() {
+    let rig = Rig::new();
+    let (registry, held) = silent_node(&rig).await;
+    let suspect = Suspect {
+        record: registry.admitted_records().next().unwrap().clone(),
+        last_contact_at: T0,
+    };
+    let mut left = Left {
+        calls: CALLS,
+        tombstones: 64,
+    };
+    for (age_ms, written) in [(4_000, 0), (3_999, 1)] {
+        let evidence_ms = rig.clock.now_ms() - age_ms;
+        let node = Node {
+            ctx: &rig.ctx,
+            held,
+            identity: identity("n1", 1),
+            suspect: &suspect,
+            began_ms: evidence_ms,
+            evidence_ms,
+        };
+        node.reap(&mut left).await;
+        let writes = rig.store.state.lock().anchor_writes.len();
+        assert_eq!(writes, written, "{age_ms}");
+    }
 }
 
 #[tokio::test]
@@ -215,14 +371,9 @@ async fn an_unreadable_deadline_hash_is_no_authority() {
         .state
         .lock()
         .probes
-        .insert(identity("n1", 1), Probe::Unreachable { probed_at_ms: 0 });
+        .insert(identity("n1", 1), Probe::Unreachable);
     rig.backend.fail_next(1);
-    assert_eq!(
-        run(&rig.ctx, &registry, &mut RoundFacts::default(), held)
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(round(&rig, &registry, held).await.unwrap(), 0);
 }
 
 #[tokio::test]
@@ -233,14 +384,9 @@ async fn an_old_holder_s_tombstone_is_refused_by_its_fence() {
         .state
         .lock()
         .probes
-        .insert(identity("n1", 1), Probe::Unreachable { probed_at_ms: 0 });
+        .insert(identity("n1", 1), Probe::Unreachable);
     rig.take_over();
-    assert_eq!(
-        run(&rig.ctx, &registry, &mut RoundFacts::default(), held)
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(round(&rig, &registry, held).await.unwrap(), 0);
     assert!(rig.store.state.lock().anchor_writes.is_empty());
 }
 
@@ -258,14 +404,25 @@ async fn too_many_failed_probes_stop_the_reap() {
         .state
         .lock()
         .probes
-        .insert(identity("n1", 1), Probe::Unreachable { probed_at_ms: 0 });
+        .insert(identity("n1", 1), Probe::Unreachable);
     rig.facts
         .state
         .lock()
         .probes
-        .insert(identity("n2", 2), Probe::Unreachable { probed_at_ms: 0 });
+        .insert(identity("n2", 2), Probe::Unreachable);
     let mut facts = RoundFacts::default();
-    assert_eq!(run(&rig.ctx, &registry, &mut facts, held).await.unwrap(), 0);
+    assert_eq!(
+        run(
+            &rig.ctx,
+            &registry,
+            &mut facts,
+            &mut ReapMemory::default(),
+            held
+        )
+        .await
+        .unwrap(),
+        0
+    );
     assert!(rig.store.state.lock().anchor_writes.is_empty());
     // It is the worker that is cut off: no later step takes these nodes for lost.
     assert_eq!(facts.unreachable, std::collections::BTreeSet::new());
@@ -299,13 +456,8 @@ async fn the_rate_limit_bounds_a_round() {
         .state
         .lock()
         .probes
-        .insert(identity("n1", 1), Probe::Unreachable { probed_at_ms: 0 });
-    assert_eq!(
-        run(&rig.ctx, &registry, &mut RoundFacts::default(), held)
-            .await
-            .unwrap(),
-        1
-    );
+        .insert(identity("n1", 1), Probe::Unreachable);
+    assert_eq!(round(&rig, &registry, held).await.unwrap(), 1);
 }
 
 /// A dead node's sandboxes cost their store calls once.
@@ -323,9 +475,7 @@ async fn what_ended_is_not_read_again_and_a_round_makes_a_bounded_number_of_call
     // The first ones are deleted already.
     rig.store.state.lock().anchor_states.ended = (0..100).map(|i| format!("s{i:03}")).collect();
     let mut held = pass_time(&rig, HOUR + 60_000).await;
-    let probed = Probe::Unreachable {
-        probed_at_ms: rig.clock.now_ms(),
-    };
+    let probed = Probe::Unreachable;
     (rig.facts.state.lock().probes).insert(identity("n1", 1), probed);
     let limit = rig.ctx.settings.tombstone_rate_limit;
     assert_eq!(limit, 64);
@@ -333,7 +483,15 @@ async fn what_ended_is_not_read_again_and_a_round_makes_a_bounded_number_of_call
     loop {
         let before = rig.store.state.lock().anchor_calls;
         let mut facts = RoundFacts::default();
-        let reaped = run(&rig.ctx, &registry, &mut facts, held).await.unwrap();
+        let reaped = run(
+            &rig.ctx,
+            &registry,
+            &mut facts,
+            &mut ReapMemory::default(),
+            held,
+        )
+        .await
+        .unwrap();
         let calls = rig.store.state.lock().anchor_calls - before;
         assert!(calls <= CALLS, "{calls}");
         if reaped == 0 {

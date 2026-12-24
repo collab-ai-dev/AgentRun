@@ -933,6 +933,8 @@ pub struct FakePlacer {
     pub refuse_terms: AtomicBool,
     /// What each node's live stream states of its operator's drain.
     pub drains: Mutex<BTreeMap<NodeKey, bool>>,
+    /// How long ago each node was last heard on its placement channel.
+    pub silent: Mutex<BTreeMap<NodeKey, std::time::Duration>>,
     /// What the placement step states of each node; every node, with room, unless a test says
     /// otherwise.
     pub facts: Mutex<Vec<Arc<NodeSnapshot>>>,
@@ -1106,6 +1108,10 @@ impl Placer for FakePlacer {
 
     fn operator_drain(&self, node: &NodeKey) -> Option<bool> {
         self.drains.lock().get(node).copied()
+    }
+
+    fn silent_for(&self, node: &NodeKey) -> Option<std::time::Duration> {
+        self.silent.lock().get(node).copied()
     }
 
     fn node_facts(&self) -> agentrun_cp_placement::nodes::NodeList {
@@ -1316,6 +1322,7 @@ impl Cell {
             terms: Mutex::new(Vec::new()),
             refuse_terms: AtomicBool::new(false),
             drains: Mutex::new(BTreeMap::new()),
+            silent: Mutex::new(BTreeMap::new()),
             facts: Mutex::new(nodes.iter().map(|node| stated(node, 1 << 20)).collect()),
             board: FaultBoard::new(),
             claims: InFlightClaims::new(),

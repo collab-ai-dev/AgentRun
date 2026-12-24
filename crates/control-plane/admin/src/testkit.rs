@@ -22,7 +22,8 @@ use crate::context::{Context, Ports};
 use crate::directory::DirectoryReader;
 use crate::error::{CallError, CallResult};
 use crate::facts::{
-    Drain, FactView, NodeIdentity, NodeView, Probe, RosterSandbox, RosterState, WarmHolding,
+    Dialled, Drain, FactView, NodeIdentity, NodeView, Probe, RosterSandbox, RosterState,
+    WarmHolding,
 };
 use crate::master::RoundFacts;
 use crate::metrics::AdminMetrics;
@@ -1269,6 +1270,11 @@ pub struct ApiState {
     pub advanced: Vec<agentrun_identity::Uuid>,
     /// The sandboxes whose restore was asked for.
     pub recovered: Vec<String>,
+    /// What each API server says of when it heard a node, by the node: none answers for a server
+    /// that is down. A node it does not name, it never heard.
+    pub heard: Vec<Option<BTreeMap<String, u64>>>,
+    /// The nodes the API servers were asked about, call by call.
+    pub heard_asked: Vec<Vec<String>>,
     /// What a restore of a sandbox is refused with.
     pub recover_refused: BTreeMap<String, InternalErrorCode>,
     /// How long an API server takes to answer about a restore or a migration.
@@ -1448,12 +1454,39 @@ impl MigratorApi for FakeApi {
             None => Ok(()),
         }
     }
+
+    async fn heard(
+        &self,
+        query: &NodeContactQuery,
+        _within: Duration,
+    ) -> Vec<CallResult<NodesHeard>> {
+        let mut s = self.state.lock();
+        let names = query.instances.iter().map(|node| node.node_id.clone());
+        s.heard_asked.push(names.collect());
+        let answer = |heard: &Option<BTreeMap<String, u64>>| {
+            let heard = heard.as_ref();
+            let heard =
+                heard.ok_or_else(|| CallError::transport("ask who heard a node", "down"))?;
+            let nodes = query.instances.iter().map(|instance| NodeHeard {
+                instance: instance.clone(),
+                silent_ms: heard.get(&instance.node_id).copied(),
+            });
+            Ok(NodesHeard {
+                nodes: nodes.collect(),
+            })
+        };
+        s.heard.iter().map(answer).collect()
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct FactsState {
     pub views: Vec<NodeView>,
     pub probes: BTreeMap<NodeIdentity, Probe>,
+    /// What a dial of a node finds; nothing can be dialled where it is not named.
+    pub dials: BTreeMap<NodeIdentity, Dialled>,
+    /// When a frame of a node came, as a tombstone's last look sees it.
+    pub heard: BTreeMap<NodeIdentity, i64>,
     pub probed: Vec<NodeIdentity>,
     pub watched: Vec<NodeIdentity>,
     pub released: usize,
@@ -1478,6 +1511,20 @@ impl FactView for FakeFacts {
         let mut s = self.state.lock();
         s.probed.push(node.clone());
         s.probes.get(node).copied().unwrap_or(Probe::NoStream)
+    }
+
+    async fn dial(&self, node: &NodeRecord, _within: Duration) -> Dialled {
+        let found = self
+            .state
+            .lock()
+            .dials
+            .get(&NodeIdentity::of(node))
+            .copied();
+        found.unwrap_or(Dialled::Unknown)
+    }
+
+    fn heard_at(&self, node: &NodeIdentity) -> Option<i64> {
+        self.state.lock().heard.get(node).copied()
     }
 
     fn release(&self) {

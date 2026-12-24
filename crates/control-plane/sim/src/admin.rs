@@ -15,7 +15,7 @@ use agentrun_cp_admin::config::Settings;
 use agentrun_cp_admin::context::{Context, Ports};
 use agentrun_cp_admin::directory::DirectoryReader;
 use agentrun_cp_admin::facts::{
-    Drain, FactView, NodeIdentity, NodeView, Probe, RosterSandbox, WarmHolding,
+    Dialled, Drain, FactView, NodeIdentity, NodeView, Probe, RosterSandbox, WarmHolding,
 };
 use agentrun_cp_admin::metrics::METRICS;
 use agentrun_cp_admin::nodes::{EncodedPush, NodeApi, NodeTarget};
@@ -26,13 +26,13 @@ use agentrun_cp_derived::{DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCou
 use agentrun_identity::ProcessEpoch;
 use agentrun_internal_api::models::{
     InternalErrorCode, MigrationRequest, MigrationView, NodeArtifactReleaseRequest,
-    NodeArtifactReleaseResult, NodeCancelCreateAnswer, NodeCancelCreateRequest,
+    NodeArtifactReleaseResult, NodeCancelCreateAnswer, NodeCancelCreateRequest, NodeContactQuery,
     NodeForkSourceRequest, NodeMaterializeRequest, NodeMaterializeResult, NodeOperationAccepted,
     NodeOperationDisposition, NodePublicationRequest, NodePublicationStatus, NodeRecord,
     NodeRestoreAttempt, NodeRestoreFence, NodeRestoreFenceAnswer, NodeRestoreStatus,
-    NodeTemplatePrepareRequest, NodeToolkitBuild, NodeToolkitBuildRequest, TemplateTargetAck,
-    TemplateTargetPush, WarmCreateRequest, WarmCreated, WarmResolution, WarmResolveRequest,
-    WarmStockKillRequest, WarmStockKilled, WarmStockList, WarmStockListRequest,
+    NodeTemplatePrepareRequest, NodeToolkitBuild, NodeToolkitBuildRequest, NodesHeard,
+    TemplateTargetAck, TemplateTargetPush, WarmCreateRequest, WarmCreated, WarmResolution,
+    WarmResolveRequest, WarmStockKillRequest, WarmStockKilled, WarmStockList, WarmStockListRequest,
 };
 use parking_lot::Mutex;
 use snafu::ResultExt;
@@ -57,6 +57,24 @@ pub enum AdminRequest {
         timeout: Duration,
         /// Its answer.
         slot: Slot<Probe>,
+    },
+    /// A dial of a node that has no stream.
+    Dial {
+        /// The incarnation.
+        node: NodeIdentity,
+        /// How long it waits.
+        within: Duration,
+        /// What it found.
+        slot: Slot<Dialled>,
+    },
+    /// The question to every API server when it heard some nodes.
+    Heard {
+        /// The incarnations.
+        query: NodeContactQuery,
+        /// How long it waits.
+        within: Duration,
+        /// Each server's answer.
+        slot: Slot<Vec<CallResult<NodesHeard>>>,
     },
     /// A template target push.
     PushTargets {
@@ -230,6 +248,20 @@ impl FactView for SimFacts {
             slot: slot.clone(),
         });
         slot.wait().await
+    }
+
+    async fn dial(&self, node: &NodeRecord, within: Duration) -> Dialled {
+        let slot = Slot::new();
+        self.io.push(AdminRequest::Dial {
+            node: NodeIdentity::of(node),
+            within,
+            slot: slot.clone(),
+        });
+        slot.wait().await
+    }
+
+    fn heard_at(&self, node: &NodeIdentity) -> Option<i64> {
+        self.inner.lock().watched.get(node)?.last_frame_ms
     }
 
     fn release(&self) {
@@ -425,10 +457,11 @@ impl WarmApi for SimWarm {
     }
 }
 
-/// The migrator's routes: a run has no migration workload, and the worker is composed without
-/// a migrator, so these are never called.
+/// The migrator's routes: when each API server heard a node. A run has no migration workload.
 #[derive(Clone, Debug)]
-pub struct SimMigrator;
+pub struct SimMigrator {
+    io: AdminIo,
+}
 
 impl MigratorApi for SimMigrator {
     async fn advance(&self, _migration_id: agentrun_identity::Uuid) -> CallResult<MigrationView> {
@@ -449,6 +482,20 @@ impl MigratorApi for SimMigrator {
 
     async fn recover(&self, _sandbox_id: &str) -> CallResult<()> {
         unsupported("recover a replica")
+    }
+
+    async fn heard(
+        &self,
+        query: &NodeContactQuery,
+        within: Duration,
+    ) -> Vec<CallResult<NodesHeard>> {
+        let slot = Slot::new();
+        self.io.push(AdminRequest::Heard {
+            query: query.clone(),
+            within,
+            slot: slot.clone(),
+        });
+        slot.wait().await
     }
 }
 
@@ -593,7 +640,7 @@ impl AdminProcess {
             store: parts.store,
             nodes: SimNodes { io: io.clone() },
             warm: parts.warm.then(|| SimWarm { io: io.clone() }),
-            migrator: None,
+            migrator: Some(SimMigrator { io: io.clone() }),
             facts: facts.clone(),
             quota,
             deadlines,

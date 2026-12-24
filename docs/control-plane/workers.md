@@ -156,18 +156,29 @@ dropped sandbox answers `404`.
 |---|---|
 | 1 | The node has been silent for `evict_after_secs` since the later of its last contact and `observer_resumed_at` |
 | 2 | The sandbox's bucketed expiry plus the snapshot interval has passed. A sandbox with no expiry never passes: a paused sandbox, idle warm stock, and a sandbox its node may pause on its own (its node states no expiry for it) |
-| 3 | A fresh probe on the held stream found the node unreachable; no stream is not evidence |
-| 4 | Fewer than 30 % of admitted nodes failed their probes, once at least 4 failed |
+| 3 | The node is unreachable now, by the evidence below; a missing stream alone is none |
+| 4 | Fewer than 30 % of admitted nodes gave no answer, to a probe or to a dial, once at least 4 gave none |
 | 5 | This round has written fewer than 64 tombstones |
 
 A node is a suspect when this worker heard nothing from it and the store, asked once for all of them, knows no later contact another worker wrote.
-Every suspect is probed before the first tombstone (the ratio check is a barrier); a node that answers gets a fenced contact write and its reap stops for the round; a
-deadline row that cannot be read is no authority to reap; the tombstone expects no anchor, or a confirmed `Active` anchor at the node and the row's tenancy. The store
-checks again, inside its transaction: the tenure is current, the probe at most 5 s old at the time the transaction reads, the incarnation still admitted, and
-`last_contact_at` the value the decision saw.
+**The evidence.** A host that is gone holds no stream for long: the pool closes a connection whose ping gets no answer within 10 s. So the worker asks in one of two ways:
+
+| Stream to the node | Asked | Unreachable |
+|---|---|---|
+| Held | A probe: the node, on the stream | No frame within `probe_timeout_secs` |
+| None | A dial: a new TLS connection to the node's fact address, and to its control address where that is TLS | Nothing answered in two rounds in a row, and in the second one no API server had heard the node within `evict_after_secs`, by the word of at least half of those the worker is configured with |
+
+Whatever answers at an address counts for the node, a process with another certificate too. A refused or unanswered connection is silence; a name that does not resolve, or an address that the worker
+has no identity to dial, is neither. The API servers hold streams of their own, so a cut between the worker and a node ends nothing (`POST /internal/v1/nodes:heard`, migrator token): without that token, no
+node without a stream is found unreachable. An address that stands for several API servers gives the word of one of them, so name each of them where that is possible.
+
+Every suspect is asked before the first tombstone (the ratio check is a barrier). The evidence is of the moment the last question ended, and no tombstone is sent more than 4 s later. A node that answers its probe
+gets a fenced contact write; one of which any frame arrives after the questions began gets no further tombstone. A deadline row that cannot be read is no authority to reap; the tombstone expects no anchor, or a
+confirmed `Active` anchor at the node and the row's tenancy. The store checks again, inside its transaction: the tenure is current, the evidence at most 5 s old at the time the transaction reads, the
+incarnation still admitted, and `last_contact_at` the value the decision saw. `agentrun_admin_probes_total{outcome}` counts what was found.
 
 The rows of the sandboxes that ended, whoever ended them, then leave the node's hash in the mirror: the node that would take them out is dead, and each round would read them again. A round makes at most 256 calls
-about sandboxes, so a dead node with nothing left to reap costs its probe.
+about sandboxes, so a dead node with nothing left to reap costs its dial and one question to each API server.
 
 ### Pending-resume settler
 
@@ -313,8 +324,8 @@ The admin worker's flags, with their defaults (design goals, not measured):
 | `lease_ttl_secs` | 15 | The cell tenure's lease ([Cell tenure](#cell-tenure)) |
 | `evict_after_secs` | 3,600 | Node silence after which its expired sandboxes may be recorded terminal; must equal the API servers' value, or the two disagree on whether the node's sandboxes still count ([control-plane/api-servers.md](api-servers.md)) |
 | `snapshot_interval_secs` | 30 | The deadline snapshot interval S: the lag compensation of reap criterion 2, the extra reap delay of a dead node, and the write volume of the deadline mirror (a sandbox that lives less than S is never written). The first setting to turn at scale |
-| `probe_timeout_secs` | 5 | How long a probe waits for the fact stream the worker already holds to answer |
-| `probe_failure_fraction_limit`, `probe_failure_floor` | 0.30, 4 | Above this share of probe failures, once at least the floor have failed, the cell stops judging and raises an alarm: many machines dying at once is less likely than the observer's network failing, and the floor keeps a small cell able to reap one dead node |
+| `probe_timeout_secs` | 5 | How long the reap waits for a node's answer, on the fact stream the worker holds or to a dial, and for an API server's word about it |
+| `probe_failure_fraction_limit`, `probe_failure_floor` | 0.30, 4 | Above this share of nodes that give no answer, once at least the floor give none, the cell stops judging and raises an alarm: many machines dying at once is less likely than the observer's network failing, and the floor keeps a small cell able to reap one dead node |
 | `tombstone_rate_limit` | 64 | Tombstones a round writes at most, bounding the reach of a wrong decision before a person sees it |
 | `quota_reconcile_interval_secs` | 30 | Between two absolute overwrites of the approximate quota |
 | `warm_resolve_spread_secs` | 5 | Over how long a new holder spreads the resolutions of its first round, which asks about every source of the cell; at most the interval, 0 for no pacing |
@@ -338,7 +349,7 @@ flags name:
 | `--store-token-file` | The token of the store's admin worker role | No start |
 | `--node-control-token-file` | Each node's control token, a `node_id=token` line for each | No start |
 | `--warm-controller-token-file` | The warm controller's token for the API servers; required with an API server URL | No warm stock is built, and the worker logs it |
-| `--migrator-token-file` | The migrator's token for the API servers | The handoff round, the evacuation sweep and the replica restores do not run |
+| `--migrator-token-file` | The migrator's token for the API servers | The handoff round, the evacuation sweep and the replica restores do not run, and a node the worker has no stream to is never found unreachable |
 | `--toolkit-seal-key-file` | The API servers' toolkit seal keys, each 32 bytes as unpadded base64url | No toolkit build is sent again |
 
 The worker reads the files again on `SIGHUP`, and within 5 s when one of them changed. It takes all of them or none: a file it refuses is logged and counted (`agentrun_admin_secret_reloads_total`), and
@@ -356,7 +367,7 @@ The collector's settings are in [artifacts/collection.md](../artifacts/collectio
 
 2. A pass never repeats a side effect because time passed; every node call is idempotent under its operation.
 
-3. Silence never ends a sandbox: a tombstone needs a probe, a deadline and the round's gates.
+3. Silence never ends a sandbox: a tombstone needs a question that got no answer, a deadline and the round's gates.
 
 4. A replica is restored only for a withdrawn owner.
 

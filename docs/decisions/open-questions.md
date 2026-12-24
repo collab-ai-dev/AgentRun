@@ -126,9 +126,9 @@ threads, and no CPU is pinned (the owner's rule). **Options not taken**, since b
 ### A reap during a split between the API servers and the admin worker
 
 The lost-node reap reads the admin worker's own view of a node. Where API server replicas still reach a node and only the admin worker does not, a
-tenant's explicit pause of an `on_expiry: kill` sandbox goes unseen by the reap, which may tombstone it. **Settled**: as built (D-52 covers the
-node's own pauses). **Option not taken**: before the first tombstone of a node in a round, the admin worker asks one API server replica whether its fact stream
-of that node is live, and a node any replica hears is not unreachable (one internal call per suspect node per round).
+tenant's explicit pause of an `on_expiry: kill` sandbox goes unseen by the reap, which might tombstone it. **Settled**: a node the worker has no stream to is unreachable only
+when no API server heard it either, asked in one call to each server for all such nodes of a round ([control-plane/workers.md](../control-plane/workers.md#lost-node-reap)). What stays open is a node that hangs on
+the stream the worker holds and answers an API server: its reap follows the worker's probe alone (D-52 covers the node's own pauses).
 
 ### Live epoch retirement
 
