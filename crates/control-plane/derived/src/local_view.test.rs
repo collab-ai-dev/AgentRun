@@ -284,6 +284,45 @@ fn a_walk_in_256_steps_sees_every_row_once() {
     assert_eq!(seen, all);
 }
 
+/// A change copies one leaf: where the numbers of sandboxes fell on few of them, each would copy a
+/// large part of the directory.
+#[test]
+fn the_sandboxes_of_creates_spread_over_the_leaves() {
+    let (tenant, tag) = (
+        TenantId::parse("tenant01").unwrap(),
+        NodeTag::parse("tagaaaaa").unwrap(),
+    );
+    let owner = version(0, "a", 0).owner;
+    let ids: Vec<SandboxId> = (0..2 * FANOUT * FANOUT)
+        .map(|_| SandboxId::standalone_create(tenant, tag))
+        .collect();
+    let writes: Vec<Write<'_>> = ids
+        .iter()
+        .map(|id| Write {
+            sandbox: *id,
+            owner: &owner,
+            tenancy: 0,
+            seq: 1,
+            put: Some(Put {
+                data_plane_address: "https://n:1",
+                state: HintState::Running,
+                warm: None,
+            }),
+        })
+        .collect();
+    let view = LocalView::new();
+    view.write(&writes);
+    let snapshot = view.snapshot();
+    let leaves = || {
+        let tables = snapshot.tables.iter().flatten();
+        tables.flat_map(|table| table.leaves.iter().flatten())
+    };
+    assert_eq!(leaves().map(|leaf| leaf.len()).sum::<usize>(), ids.len());
+    // Two a leaf on average: by chance alone, one run in 200,000 has a leaf of more than 16.
+    let longest = leaves().map(|leaf| leaf.len()).max().unwrap();
+    assert!(longest <= 16, "{longest}");
+}
+
 /// A change of one of 40 sandboxes, two of which share a leaf with others.
 fn any_change() -> impl Strategy<Value = Change> {
     (0u32..40, 0u64..4, 0usize..3, 0u64..6, any::<bool>()).prop_map(

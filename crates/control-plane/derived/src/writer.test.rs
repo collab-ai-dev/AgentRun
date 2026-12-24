@@ -1,4 +1,7 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+use proptest::prelude::*;
 
 use super::*;
 use crate::backend::MemoryBackend;
@@ -226,5 +229,83 @@ async fn a_stop_sends_what_waits_and_waits_for_no_store() {
         Arc::clone(&w).run(std::future::ready(())).await;
         assert!(began.elapsed() <= STOP_FLUSH + RETRY_MAX);
         assert_eq!(w.pending(), left);
+    }
+}
+
+/// What becomes of the queue.
+#[derive(Clone, Debug)]
+enum Step {
+    /// A change of one of three sandboxes, at a tenancy and a sequence of it.
+    Change {
+        of: u32,
+        tenancy: u64,
+        seq: u64,
+        removes: bool,
+    },
+    /// The store does not answer the next round.
+    Fails,
+    /// The store answers it.
+    Sends,
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        6 => (0u32..3, 0u64..3, 0u64..5, any::<bool>()).prop_map(
+            |(of, tenancy, seq, removes)| Step::Change { of, tenancy, seq, removes }
+        ),
+        2 => Just(Step::Fails),
+        1 => Just(Step::Sends),
+    ]
+}
+
+proptest! {
+    /// The copy every replica reads is what was last written: a change that a failed round brought
+    /// back over a newer one would send callers to a node that has not had the sandbox for long.
+    #[test]
+    fn the_newest_change_of_each_sandbox_is_the_one_sent(
+        steps in proptest::collection::vec(step(), 1..60),
+        bound in 1usize..4,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            let (backend, w) = writer(512, 16);
+            let (_, narrow) = writer(512, bound);
+            // By (tenancy, sequence, a removal over a publish), since the last round that arrived.
+            let mut newest: BTreeMap<u32, (u64, u64, bool)> = BTreeMap::new();
+            for step in steps {
+                match step {
+                    Step::Change { of, tenancy, seq, removes } => {
+                        let at = Version { tenancy, ..version(seq) };
+                        let mut change = publish(of, seq);
+                        match &mut change {
+                            Change::Publish(entry) if !removes => entry.version = at,
+                            _ => change = Change::Remove { sandbox_id: sandbox(of), version: at },
+                        }
+                        narrow.enqueue(change.clone());
+                        assert!(narrow.pending() <= bound);
+                        w.enqueue(change);
+                        let held = newest.entry(of).or_default();
+                        *held = (*held).max((tenancy, seq, removes));
+                    }
+                    Step::Fails => {
+                        backend.fail_next(1);
+                        assert_eq!(w.flush_once().await.is_err(), !newest.is_empty());
+                        backend.fail_next(0);
+                    }
+                    Step::Sends => {
+                        w.flush_once().await.unwrap();
+                        newest.clear();
+                    }
+                }
+                assert_eq!(w.pending(), newest.len());
+            }
+            let waiting = std::iter::from_fn(|| w.queue.lock().pop_oldest());
+            for Waiting { change, .. } in waiting {
+                let of = (0..3).find(|n| sandbox(*n) == change.sandbox_id()).unwrap();
+                let removes = matches!(change, Change::Remove { .. });
+                let version = change.version();
+                assert_eq!((version.tenancy, version.seq, removes), newest[&of]);
+            }
+        });
     }
 }

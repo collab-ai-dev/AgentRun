@@ -100,11 +100,18 @@ fn the_view_holds_what_is_registered_and_admitted_and_names_what_is_only_registe
 #[test]
 fn a_tag_names_one_node() {
     let table = NodeTable::new();
-    table.set_admissions(admits(&[(1, 1), (2, 1)]));
+    table.set_admissions(admits(&[(1, 1), (2, 1), (3, 1)]));
     let mut second = row(2, 1);
     second.node_tag = "node0001".to_owned();
-    table.install(whole(1, vec![row(1, 1), second]), read_at(1));
+    // A tag in another spelling is no tag, though a reader might take it for node 1's.
+    let mut spelled = row(3, 1);
+    spelled.node_tag = "NODE0001".to_owned();
+    table.install(whole(1, vec![row(1, 1), second, spelled]), read_at(1));
     assert_eq!(table.view().len(), 1);
+    assert_eq!(
+        table.view().by_tag(&tag(1)).unwrap().node_id.as_str(),
+        "node1"
+    );
 }
 
 #[test]

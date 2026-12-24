@@ -325,6 +325,48 @@ async fn a_sandbox_that_ends_on_its_node_leaves_the_directory() {
     assert_eq!(f.shared().await, 1, "the shared copy goes with it");
 }
 
+/// A guest that still boots answers nobody, and one that pauses or saves is where it was. A word of
+/// the roster that is older than a caller's answer takes nothing back.
+#[tokio::test(start_paused = true)]
+async fn a_sandbox_serves_from_the_time_it_runs_and_through_what_passes() {
+    let mut f = fixture();
+    f.open(1, 1).await;
+    let a = sandbox(1, 1);
+    let at = |state, seq| Row {
+        state,
+        ..row(a, 0, seq)
+    };
+    let state = |f: &Fixture, id: &SandboxId| f.derived.view().get(id).unwrap().state;
+    let runs = |f: &Fixture| state(f, &a) == HintState::Running;
+    let [creating, snapshotting, pausing, forking] = [1, 4, 5, 8];
+    f.change(1, &[at(creating, 1)], &[]).await;
+    assert!(!runs(&f));
+    f.change(1, &[at(RUNNING, 5)], &[]).await;
+    assert!(runs(&f));
+    for (seq, passing) in [(6, snapshotting), (7, pausing), (8, forking)] {
+        f.change(1, &[at(passing, seq)], &[]).await;
+        assert!(runs(&f), "{passing}");
+    }
+    for (seq, away) in [(9, 6), (11, 7), (13, 2), (15, 11)] {
+        f.change(1, &[at(away, seq)], &[]).await;
+        assert!(!runs(&f), "{away}");
+        f.change(1, &[at(RUNNING, seq + 1)], &[]).await;
+        assert!(runs(&f));
+    }
+    // The answer of its create wrote the entry; the roster's row of before arrives after it.
+    let b = sandbox(1, 2);
+    let mut answered = f.derived.view().get(&a).unwrap();
+    answered.sandbox_id = b.to_string();
+    answered.version.seq = 21;
+    f.derived.publish(answered).unwrap();
+    let late = Row {
+        state: creating,
+        ..row(b, 0, 20)
+    };
+    f.change(1, &[late], &[]).await;
+    assert_eq!(state(&f, &b), HintState::Running);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_verb_s_newer_copy_does_not_outlive_the_run() {
     let mut f = fixture();
