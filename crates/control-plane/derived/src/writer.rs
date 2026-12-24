@@ -34,6 +34,7 @@ const REFUSED_WARN_EVERY: Duration = Duration::from_secs(60);
 struct Waiting {
     change: Change,
     age: u64,
+    since: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -44,18 +45,25 @@ struct Queue {
 }
 
 impl Queue {
-    /// Keeps `change` at `age` unless what waits for its sandbox is as good; what it replaces
+    /// Keeps `new` at its age unless what waits for its sandbox is as good; what it replaces
     /// leaves.
-    fn keep(&mut self, change: Change, age: u64) {
-        let id = change.sandbox_id();
+    fn keep(&mut self, new: Waiting) {
+        let id = new.change.sandbox_id();
         if let Some(waiting) = self.changes.get(id) {
-            if !change.supersedes(&waiting.change) {
+            if !new.change.supersedes(&waiting.change) {
                 return;
             }
             self.by_age.remove(&waiting.age);
         }
-        self.by_age.insert(age, id.to_owned());
-        self.changes.insert(id.to_owned(), Waiting { change, age });
+        self.by_age.insert(new.age, id.to_owned());
+        self.changes.insert(id.to_owned(), new);
+    }
+
+    /// How long the oldest change has waited.
+    fn oldest(&self) -> Duration {
+        let oldest = self.by_age.values().next();
+        let oldest = oldest.and_then(|id| self.changes.get(id));
+        oldest.map_or(Duration::ZERO, |waiting| waiting.since.elapsed())
     }
 
     fn pop_oldest(&mut self) -> Option<Waiting> {
@@ -102,11 +110,12 @@ impl<B: DerivedBackend> DirectoryWriter<B> {
     /// Queues changes in their order.
     pub fn enqueue_all(&self, changes: impl IntoIterator<Item = Change>) {
         let waiting = {
+            let since = Instant::now();
             let mut queue = self.queue.lock();
             for change in changes {
                 let age = queue.next_age;
                 queue.next_age += 1;
-                queue.keep(change, age);
+                queue.keep(Waiting { change, age, since });
             }
             self.bound(&mut queue)
         };
@@ -125,6 +134,9 @@ impl<B: DerivedBackend> DirectoryWriter<B> {
         self.metrics
             .directory_pending
             .set(i64::try_from(waiting).unwrap_or(i64::MAX));
+        self.metrics
+            .directory_oldest_pending_seconds
+            .set(i64::try_from(queue.oldest().as_secs()).unwrap_or(i64::MAX));
         waiting
     }
 
@@ -152,7 +164,7 @@ impl<B: DerivedBackend> DirectoryWriter<B> {
         if round.is_empty() {
             return Ok(0);
         }
-        let ages: Vec<u64> = round.iter().map(|waiting| waiting.age).collect();
+        let ages: Vec<_> = round.iter().map(|w| (w.age, w.since)).collect();
         let changes: Vec<(String, Change)> = round
             .into_iter()
             .map(|waiting| {
@@ -169,8 +181,8 @@ impl<B: DerivedBackend> DirectoryWriter<B> {
             Err(error) => {
                 self.count(ChangeLabel::Failed, changes.len());
                 let mut queue = self.queue.lock();
-                for ((_, change), age) in changes.into_iter().zip(ages) {
-                    queue.keep(change, age);
+                for ((_, change), (age, since)) in changes.into_iter().zip(ages) {
+                    queue.keep(Waiting { change, age, since });
                 }
                 self.bound(&mut queue);
                 return Err(error);

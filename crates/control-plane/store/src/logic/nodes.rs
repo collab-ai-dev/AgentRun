@@ -6,6 +6,7 @@ use agentrun_internal_api::models::{
     NodeContactQuery, NodeContactState, NodeContactStates, NodeContacts, NodeContactsRecorded,
     NodeRecord, NodeRegistrySnapshot, NodeWatchBatch, NodeWatchEvent,
 };
+use agentrun_tls::HopOrigin;
 use ahash::AHashSet;
 
 use super::{from_json, instance_text, tenures, to_json};
@@ -75,6 +76,10 @@ fn check_resources(record: &NodeRecord) -> Result<()> {
 /// registration, admits the incarnation, and withdraws every other incarnation of the node ID.
 pub fn register(tx: &mut dyn Tx, record: &NodeRecord) -> Result<NodeRecord> {
     let node_id = &record.instance.node_id;
+    // Who reads the row joins a path to this address and sends a token there.
+    if let Err(e) = HopOrigin::parse(&record.control_address) {
+        return refuse(Refusal::InvalidRequest, format!("control_address: {e}"));
+    }
     check_resources(record)?;
     // The tag binding first, then the node rows.
     let binding = tx.get(

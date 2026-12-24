@@ -16,7 +16,9 @@ use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
+use tokio::sync::Semaphore;
 
+use crate::addresses::origin_of;
 use crate::answer::IDEMPOTENCY_REPLAYED;
 use crate::error::{ApiError, Peer, Result};
 pub use crate::registry::{NodeTable, NodeView};
@@ -25,6 +27,10 @@ use crate::transport::{PeerReply, PeerRequest, PeerTransport};
 
 /// Reads, patch, a fork source's seal, a release of an artifact, export reads, warm listing.
 pub const FAST: Duration = Duration::from_secs(15);
+
+/// The longest a connection that is opened ahead takes, and how many are opened at a time.
+const OPEN: Duration = Duration::from_secs(2);
+const OPENS: usize = 32;
 
 /// A sentry dump.
 pub const GUEST_READ: Duration = Duration::from_secs(45);
@@ -98,7 +104,7 @@ impl NodeEntry {
             node_id: NodeId::parse(&record.instance.node_id).ok()?,
             instance: record.instance.instance_uid,
             tag: NodeTag::parse(&record.node_tag).ok()?,
-            control_origin: origin_of(&record.control_address),
+            control_origin: origin_of(&record.control_address).ok()?.as_str().to_owned(),
             data_plane_address: record.data_plane_address.clone(),
             fact_address: record.fact_address.clone(),
             peer: record.peer.as_ref().map(|peer| StatedPeer {
@@ -139,15 +145,6 @@ pub fn kind_of(virt: Option<agentrun_internal_api::models::Virt>) -> Option<Node
         agentrun_internal_api::models::Virt::Hardware => NodeKind::Hardware,
         agentrun_internal_api::models::Virt::Pvm => NodeKind::Pvm,
     })
-}
-
-/// The origin of a control address: an address with a scheme as it is, `host:port` over TLS.
-pub fn origin_of(address: &str) -> String {
-    if address.starts_with("http://") || address.starts_with("https://") {
-        address.trim_end_matches('/').to_owned()
-    } else {
-        format!("https://{address}")
-    }
 }
 
 /// The incarnations the configuration admits, with the tokens of each.
@@ -227,6 +224,7 @@ pub struct NodeAnswer<T> {
 pub struct NodeClient {
     transport: Arc<dyn PeerTransport>,
     admissions: ArcSwap<NodeAdmissions>,
+    opens: Semaphore,
 }
 
 impl NodeClient {
@@ -235,6 +233,20 @@ impl NodeClient {
         NodeClient {
             transport,
             admissions: ArcSwap::new(admissions),
+            opens: Semaphore::new(OPENS),
+        }
+    }
+
+    /// Opens the kept connection to the control routes of `node`, so that the first kill, pause or
+    /// read it is sent waits for no handshake. Its health answer needs no token and tells nothing
+    /// here; where nothing answers, the first call dials again.
+    pub async fn open(&self, node: &NodeEntry) {
+        let Ok(_place) = self.opens.acquire().await else {
+            return;
+        };
+        let probe = PeerRequest::new(Method::GET, &InternalPath::new("/livez"), OPEN);
+        if let Err(no) = self.transport.send(&node.control_origin, probe).await {
+            tracing::debug!(node = %node.node_id, reason = %no, "no connection opened ahead");
         }
     }
 

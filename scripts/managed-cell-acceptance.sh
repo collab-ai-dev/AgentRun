@@ -5843,7 +5843,11 @@ export_cell() {
   fi
   export CELL_API_ENDPOINT="${api_url}" CELL_TENANT_TOKEN_FILE="${secrets}/tenant-token"
   # A sub-drill speaks to an API that answers over TLS through the cell's authority.
-  [[ "${api_url}" == https://* ]] && export CELL_CA_FILE="${certs}/ca.crt"
+  if [[ "${api_url}" == https://* ]]; then
+    export CELL_CA_FILE="${certs}/ca.crt"
+    [[ -f "${certs}/drill.crt" ]] \
+      && export CELL_CLIENT_CERT_FILE="${certs}/drill.crt" CELL_CLIENT_KEY_FILE="${certs}/drill.key"
+  fi
   export CELL_TENANT="${tenant}" CELL_TENANT_ID="${tenant_id}"
   export CELL_BENCH_BIN="${bin}/agentrun-bench" CELL_BENCH_VCPUS="${default_vcpus}" CELL_BENCH_MEM_MIB="${default_mem_mib}"
   export CELL_TEMPLATE=acceptance CELL_REMOTE_IMAGE_BIN="${bin}/agentrun-remote-image"

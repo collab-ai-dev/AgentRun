@@ -165,6 +165,24 @@ async fn an_outage_keeps_the_changes_and_their_age() {
     assert_eq!(backend.keys(), kept);
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_oldest_change_says_how_long_the_store_is_away() {
+    let (backend, w) = writer(512, 16);
+    let oldest = || w.metrics.directory_oldest_pending_seconds.get(());
+    w.enqueue(publish(1, 1));
+    tokio::time::advance(Duration::from_secs(40)).await;
+    w.enqueue(publish(2, 1));
+    assert_eq!(oldest(), 40);
+    backend.fail_next(1);
+    w.flush_once().await.unwrap_err();
+    tokio::time::advance(Duration::from_secs(20)).await;
+    // The newer change of the sandbox that waited longest takes its place.
+    w.enqueue(publish(1, 2));
+    assert_eq!(oldest(), 20);
+    w.flush_once().await.unwrap();
+    assert_eq!(oldest(), 0);
+}
+
 #[tokio::test]
 async fn a_change_that_comes_back_replaces_no_newer_one() {
     // What waits by the time the round comes back, and what is sent then.
@@ -187,8 +205,10 @@ async fn a_change_that_comes_back_replaces_no_newer_one() {
         (publish(1, 5), other_owner(1), other_owner(1)),
     ] {
         let (_, w) = writer(512, 16);
-        w.queue.lock().keep(meanwhile, 9);
-        w.queue.lock().keep(sent, 2);
+        let since = Instant::now();
+        for (change, age) in [(meanwhile, 9), (sent, 2)] {
+            w.queue.lock().keep(Waiting { change, age, since });
+        }
         let waiting = w.queue.lock().pop_oldest().unwrap();
         assert_eq!(waiting.change, kept);
         assert!(w.queue.lock().by_age.is_empty(), "one place a change");

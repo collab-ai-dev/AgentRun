@@ -4,19 +4,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_api::models as public;
 use agentrun_cp_placement::planner::PlannerSettings;
+use agentrun_http_server::TrustedProxies;
 use agentrun_internal_api::models::{
     ArchiveTarget, ArtifactSharing, NetworkPolicyReference, QuotaMode, RedisDegradeMode,
     RemoteMemoryBackend, RootfsRealization, SandboxClass, TenantVirt,
 };
 use agentrun_scheduling::PlacementSettings;
 use agentrun_telemetry::ExportSection;
-use agentrun_tls::{ConnectorSettings, DialMode, ListenerMode};
+use agentrun_ticket::{IssuerKey, KeySet};
+use agentrun_tls::{AddressRule, ConnectorSettings, DialMode, ListenerMode};
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use crate::addresses::NodeAddresses;
 use crate::error::{ApiError, Result};
 
 /// The largest replica count a budget is divided by.
@@ -26,7 +32,7 @@ pub const REPLICAS_MAX: u32 = 1_024;
 pub const RATE_PERIOD_MAX_SECS: u64 = 3_600;
 
 /// The whole configuration of one replica.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// The listener.
@@ -78,16 +84,58 @@ pub struct ServerConfig {
     pub tenants: Vec<TenantSection>,
     /// The admitted node incarnations.
     pub nodes: Vec<NodeSection>,
+    /// Which addresses those nodes may state.
+    #[serde(default)]
+    pub node_addresses: NodeAddressesSection,
+    /// The audit file.
+    #[serde(default)]
+    pub audit: AuditSection,
+}
+
+/// `[audit]`: who changed what.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuditSection {
+    /// The file of this process alone; absent, nothing is audited. One that cannot be opened
+    /// refuses the start.
+    pub file: Option<PathBuf>,
+    /// The networks of the proxies in front, whose `X-Forwarded-For` names the client.
+    pub trusted_proxies: Vec<String>,
+}
+
+/// `[node_addresses]`: what is asked of the addresses that nodes state at their registration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NodeAddressesSection {
+    /// Whether an `http://` address off this host is refused. Absent, it is where this server's
+    /// own internal routes are served over TLS alone.
+    pub require_tls: Option<bool>,
+    /// The networks the nodes are in; without any, every address but loopback, link-local,
+    /// multicast and unspecified ones.
+    pub allowed_cidrs: Vec<String>,
+    /// Whether the certificate of a node must carry the URI name `agentrun-node:<node_id>`.
+    pub require_name: bool,
 }
 
 /// `[api]`: the listener.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApiSection {
-    /// The address the one listener binds.
+    /// The address the listener binds.
     pub listen: SocketAddr,
     /// `loopback-cleartext`, `trusted-proxy`, `permissive` or `tls`.
     pub transport: String,
+    /// The address of a listener of its own for the routes of nodes and platform services. The
+    /// public one serves none of them then.
+    #[serde(default)]
+    pub internal_listen: Option<SocketAddr>,
+    /// The transport of that listener; `transport` where unset.
+    #[serde(default)]
+    pub internal_transport: Option<String>,
+    /// Whether a platform caller on a TLS connection needs a certificate of the cell; `required`
+    /// where the transport of its routes is `tls` and nothing is said.
+    #[serde(default)]
+    pub platform_certificates: Option<PlatformCertificates>,
     /// The memory request bodies are read into, all of them together; one tenant has at most a
     /// quarter of it, and so have the nodes together.
     #[serde(default = "d_body_memory_mib")]
@@ -110,6 +158,30 @@ pub struct ApiSection {
     /// Requests of all tenants open at once.
     #[serde(default = "d_max_in_flight")]
     pub max_in_flight: usize,
+}
+
+/// What a platform caller on a TLS connection shows beside its token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformCertificates {
+    /// A certificate of the cell: without one its token is refused.
+    Required,
+    /// Its token is enough; a metric counts the calls without a certificate.
+    Optional,
+}
+
+/// A listener that serves the routes of nodes and platform services apart from the public ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InternalListener {
+    /// Its address.
+    pub listen: SocketAddr,
+    /// Its transport.
+    pub transport: ListenerMode,
+}
+
+fn mode_of(what: &str, text: &str) -> Result<ListenerMode> {
+    text.parse()
+        .map_err(|_| ApiError::config(format!("{what} {text:?} is not a transport")))
 }
 
 fn d_stop_drain_secs() -> u64 {
@@ -137,7 +209,7 @@ fn d_body_memory_mib() -> usize {
 }
 
 /// `[tls]`: the replica's certificate, key and CA.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsSection {
     /// The certificate chain, PEM.
@@ -149,7 +221,7 @@ pub struct TlsSection {
 }
 
 /// `[classes.<class>]`.
-#[derive(Clone, Debug, PartialEq, Eq, Default, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClassSection {
     /// The class's limits, each per vCPU; absent is unlimited.
@@ -297,7 +369,7 @@ impl ApiServerSection {
 }
 
 /// `[api_server]`.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApiServerSection {
     /// The replica's ID; `AGENTRUN_API_SERVER_REPLICA_ID` overrides it.
@@ -484,7 +556,7 @@ fn d_min_free_disk_mib() -> u64 {
 }
 
 /// `[placement]`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementSection {
     /// The placement domain.
@@ -646,7 +718,7 @@ impl PlacementSection {
 }
 
 /// `[store]`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreSection {
     /// The store API's origin, `http://` or `https://`.
@@ -660,7 +732,7 @@ pub struct StoreSection {
 }
 
 /// `[redis]`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RedisSection {
     /// The Redis URL.
@@ -683,17 +755,51 @@ fn d_directory_ttl_secs() -> u64 {
 }
 
 /// `[ticket]`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TicketSection {
     /// The signing key's ID.
     pub signing_key_id: String,
     /// The 32-byte seed as unpadded base64url: a secret file.
     pub signing_seed_file: PathBuf,
+    /// The public halves every verifier holds, as the public ingress lists them. Where there are
+    /// any, a signing key that is not among them is refused.
+    #[serde(default)]
+    pub verifier_keys: Vec<VerifierKey>,
+}
+
+/// The public half of one ticket key.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifierKey {
+    /// The key ID.
+    pub kid: String,
+    /// The Ed25519 public key, 32 bytes as unpadded base64url.
+    pub public_key: String,
+}
+
+impl TicketSection {
+    /// The keys the verifiers hold; none where the configuration does not say.
+    pub fn verifiers(&self) -> Result<Option<KeySet>> {
+        if self.verifier_keys.is_empty() {
+            return Ok(None);
+        }
+        let keys: std::result::Result<Vec<IssuerKey>, _> = self
+            .verifier_keys
+            .iter()
+            .map(|key| IssuerKey::parse(&key.kid, &key.public_key))
+            .collect();
+        keys.and_then(KeySet::new)
+            .map(Some)
+            .map_err(|source| ApiError::TicketKey {
+                source,
+                location: snafu::location!(),
+            })
+    }
 }
 
 /// `[toolkits]`: the cell's toolkit seal keys, which the admin worker holds too.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolkitsSection {
     /// The seal keys, each 32 bytes as unpadded base64url, separated by whitespace, the sealing
@@ -703,7 +809,7 @@ pub struct ToolkitsSection {
 }
 
 /// A service role's tokens: one per line of the file.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSection {
     /// The token file.
@@ -713,7 +819,7 @@ pub struct ServiceSection {
 /// `[migration]`: the migrator's tokens and the cell's migration settings. None of the
 /// settings has a built-in default: a cell that states none admits the migrator's calls and
 /// refuses every move, and one that states some states them all.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MigrationSection {
     /// The token file.
@@ -834,7 +940,7 @@ impl MigrationSection {
 }
 
 /// `[e2b]`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct E2bSection {
     /// The path the facade is mounted under.
@@ -845,7 +951,7 @@ pub struct E2bSection {
 }
 
 /// Whether a tenant's limiter refuses or only counts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RateMode {
     /// A request past its budget answers `429`.
@@ -856,7 +962,7 @@ pub enum RateMode {
 }
 
 /// A group's budget.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateBudget {
     /// Requests a period.
@@ -874,7 +980,7 @@ fn d_period_secs() -> u64 {
 }
 
 /// The budget of pauses of one sandbox.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PauseBudget {
     /// Pauses a period, which is also the burst.
@@ -885,7 +991,7 @@ pub struct PauseBudget {
 
 /// A tenant's rate limits: each group it names has a budget; a group it does not name is
 /// unlimited.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimits {
     /// Enforced or shadow.
@@ -911,7 +1017,7 @@ pub struct RateLimits {
 }
 
 /// The requests of a tenant that one replica holds open at once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MaxInFlight {
     /// Creates and forks, which wait for a node and a guest.
@@ -930,7 +1036,7 @@ impl Default for MaxInFlight {
 }
 
 /// `[[tenants]]`.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TenantSection {
     /// The tenant's unique name; the store draws its ID.
@@ -1042,7 +1148,7 @@ fn d_rootfs() -> Vec<RootfsRealization> {
 macro_rules! setting {
     ($(#[$doc:meta])* $name:ident => $model:ty, $default:expr) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
         #[serde(transparent)]
         pub struct $name(pub $model);
 
@@ -1080,7 +1186,7 @@ setting!(
 );
 
 /// A network policy version the configuration names.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyReferenceSetting {
     pub policy_id: String,
@@ -1098,7 +1204,7 @@ impl PolicyReferenceSetting {
 }
 
 /// `[[nodes]]`: one admitted incarnation.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSection {
     /// The node's ID.
@@ -1140,12 +1246,80 @@ impl ServerConfig {
 
     /// The listener's transport.
     pub fn transport(&self) -> Result<ListenerMode> {
-        self.api.transport.parse().map_err(|_| {
-            ApiError::config(format!(
-                "api.transport {:?} is not a transport",
-                self.api.transport
-            ))
+        mode_of("api.transport", &self.api.transport)
+    }
+
+    /// The listener of the internal routes, where they have one of their own.
+    pub fn internal_listener(&self) -> Result<Option<InternalListener>> {
+        let Some(listen) = self.api.internal_listen else {
+            return match self.api.internal_transport {
+                Some(_) => Err(ApiError::config(
+                    "api.internal_transport needs api.internal_listen",
+                )),
+                None => Ok(None),
+            };
+        };
+        let transport = match &self.api.internal_transport {
+            Some(text) => mode_of("api.internal_transport", text)?,
+            None => self.transport()?,
+        };
+        Ok(Some(InternalListener { listen, transport }))
+    }
+
+    /// What is asked of the addresses that nodes state.
+    pub fn node_addresses(&self) -> Result<NodeAddresses> {
+        let (listen, transport) = match self.internal_listener()? {
+            Some(internal) => (internal.listen, internal.transport),
+            None => (self.api.listen, self.transport()?),
+        };
+        let section = &self.node_addresses;
+        let allowed = networks("node_addresses.allowed_cidrs", &section.allowed_cidrs)?;
+        Ok(NodeAddresses {
+            rule: Arc::new(AddressRule {
+                require_tls: section
+                    .require_tls
+                    .unwrap_or(transport == ListenerMode::Tls),
+                allowed,
+                // Nodes that reach this server on its own host are there too.
+                own_host: listen.ip().is_loopback(),
+            }),
+            names: section.require_name,
         })
+    }
+
+    /// Whether a platform caller on a TLS connection needs a certificate of the cell.
+    pub fn platform_certificates(&self) -> Result<bool> {
+        let transport = match self.internal_listener()? {
+            Some(internal) => internal.transport,
+            None => self.transport()?,
+        };
+        match self.api.platform_certificates {
+            Some(PlatformCertificates::Optional) => Ok(false),
+            // Behind a proxy the server sees no certificate of its callers.
+            Some(PlatformCertificates::Required) if !transport.serves_tls() => {
+                Err(ApiError::config(format!(
+                    "api.platform_certificates required needs a transport with TLS, and the \
+                     internal routes have {transport}"
+                )))
+            }
+            Some(PlatformCertificates::Required) => Ok(true),
+            None => Ok(transport == ListenerMode::Tls),
+        }
+    }
+
+    /// Refuses a listener whose transport its address or this configuration does not suit.
+    fn check_listener(&self, key: &str, listen: SocketAddr, transport: ListenerMode) -> Result<()> {
+        if transport == ListenerMode::LoopbackCleartext && !listen.ip().is_loopback() {
+            return Err(ApiError::config(format!(
+                "{key} is not a loopback address, which the transport loopback-cleartext needs"
+            )));
+        }
+        if transport.serves_tls() && self.tls.is_none() {
+            return Err(ApiError::config(format!(
+                "the transport {transport} of {key} needs [tls]"
+            )));
+        }
+        Ok(())
     }
 
     /// The descriptors a replica of this configuration may need: one for each connection it
@@ -1153,20 +1327,24 @@ impl ServerConfig {
     pub fn descriptors(&self) -> u64 {
         const OF_A_NODE: usize = 4;
         const BESIDE: usize = 1_024;
-        let need = self.api.max_connections + self.nodes.len() * OF_A_NODE + BESIDE;
+        let listeners = 1 + usize::from(self.api.internal_listen.is_some());
+        let need = self.api.max_connections * listeners + self.nodes.len() * OF_A_NODE + BESIDE;
         u64::try_from(need).unwrap_or(u64::MAX)
     }
 
     /// Checks every rule a start refuses.
     pub fn check(&self) -> Result<()> {
         let refuse = |reason: String| Err(ApiError::config(reason));
-        let transport = self.transport()?;
-        if transport == ListenerMode::LoopbackCleartext && !self.api.listen.ip().is_loopback() {
-            return refuse("api.transport loopback-cleartext needs a loopback api.listen".into());
+        self.check_listener("api.listen", self.api.listen, self.transport()?)?;
+        if let Some(internal) = self.internal_listener()? {
+            self.check_listener("api.internal_listen", internal.listen, internal.transport)?;
+            if internal.listen == self.api.listen {
+                return refuse("api.internal_listen is api.listen".into());
+            }
         }
-        if transport.serves_tls() && self.tls.is_none() {
-            return refuse(format!("api.transport {transport} needs [tls]"));
-        }
+        self.platform_certificates()?;
+        self.node_addresses()?;
+        self.trusted_proxies()?;
         let dial = self.store.transport.as_deref();
         dial.map(str::parse)
             .transpose()
@@ -1407,6 +1585,7 @@ impl ServerConfig {
         if self.ticket.signing_key_id.is_empty() {
             return refuse("ticket.signing_key_id is empty".into());
         }
+        self.ticket.verifiers()?;
         if let Some(e2b) = &self.e2b {
             agentrun_cp_e2b::PathPrefix::parse(&e2b.path_prefix)
                 .map_err(|error| ApiError::config(error.to_string()))?;
@@ -1521,69 +1700,98 @@ impl ServerConfig {
         Ok(())
     }
 
-    /// What a reload may change: tenants (added, with new policies, credentials and limits), nodes,
-    /// and the secrets of every section. Every other setting must be unchanged.
-    pub fn reloadable_from(&self, running: &ServerConfig) -> Result<()> {
-        let fixed = |a: &ServerConfig| {
-            (
-                a.api.clone(),
-                a.tls.clone(),
-                a.classes.clone(),
-                a.api_server.clone(),
-                a.placement.clone(),
-                a.store.url.clone(),
-                a.redis.clone(),
-                a.ticket.clone(),
-                a.e2b.clone(),
-                a.metrics.clone(),
-            )
+    /// The proxies whose word on a client's address is taken.
+    pub fn trusted_proxies(&self) -> Result<TrustedProxies> {
+        let nets = networks("audit.trusted_proxies", &self.audit.trusted_proxies)?;
+        Ok(TrustedProxies::new(nets))
+    }
+
+    /// The top-level sections that differ from those of `running`.
+    pub fn changed_from(&self, running: &ServerConfig) -> Vec<String> {
+        let sections = |config: &ServerConfig| match serde_json::to_value(config) {
+            Ok(Value::Object(sections)) => sections,
+            _ => serde_json::Map::new(),
         };
-        if fixed(self) != fixed(running) {
-            return Err(ApiError::config(
-                "a reload changes a setting other than tenants, nodes and secrets",
-            ));
-        }
-        let names: BTreeSet<&str> = self.tenants.iter().map(|t| t.name.as_str()).collect();
-        if let Some(gone) = running
-            .tenants
-            .iter()
-            .find(|t| !names.contains(t.name.as_str()))
-        {
+        let running = sections(running);
+        let changed = sections(self)
+            .into_iter()
+            .filter(|(name, section)| running.get(name) != Some(section));
+        changed.map(|(name, _)| name).collect()
+    }
+
+    /// Refuses a reload that changes what only a start applies, and names it. [`RELOADED`] lists
+    /// what a reload applies; everything else, a setting added later included, is fixed. No tenant
+    /// is removed: `revoked` ends one.
+    pub fn reloadable_from(&self, running: &ServerConfig) -> Result<()> {
+        let values = |config: &ServerConfig| {
+            serde_json::to_value(config)
+                .map_err(|error| ApiError::config(format!("the settings do not compare: {error}")))
+        };
+        if let Some(changed) = first_change(&values(running)?, &values(self)?, "") {
             return Err(ApiError::config(format!(
-                "a reload removes tenant {}",
-                gone.name
+                "a reload changes {changed}, which only a restart applies"
             )));
         }
-        for (what, now, before) in [
-            ("data_plane", &self.data_plane, &running.data_plane),
-            (
-                "warm_controller",
-                &self.warm_controller,
-                &running.warm_controller,
-            ),
-            (
-                "migration",
-                &self.migration.as_ref().map(MigrationSection::service),
-                &running.migration.as_ref().map(MigrationSection::service),
-            ),
-            (
-                "metrics_scraper",
-                &self.metrics_scraper,
-                &running.metrics_scraper,
-            ),
-            ("operator", &self.operator, &running.operator),
-        ] {
-            if now.is_some() != before.is_some() {
-                return Err(ApiError::config(format!(
-                    "a reload adds or removes [{what}]"
-                )));
-            }
+        let names: BTreeSet<&str> = self.tenants.iter().map(|t| t.name.as_str()).collect();
+        match running
+            .tenants
+            .iter()
+            .find(|tenant| !names.contains(tenant.name.as_str()))
+        {
+            Some(gone) => Err(ApiError::config(format!(
+                "a reload removes tenant {}",
+                gone.name
+            ))),
+            None => Ok(()),
         }
-        if self.toolkits.is_some() != running.toolkits.is_some() {
-            return Err(ApiError::config("a reload adds or removes [toolkits]"));
-        }
-        Ok(())
     }
+}
+
+/// The networks a setting names.
+fn networks(setting: &str, texts: &[String]) -> Result<Vec<IpNet>> {
+    let read = texts.iter().map(|text| {
+        text.parse::<IpNet>().map_err(|_| {
+            ApiError::config(format!(
+                "{setting}: {text:?} is no network (address/prefix)"
+            ))
+        })
+    });
+    read.collect()
+}
+
+/// The settings a reload applies.
+const RELOADED: [&str; 11] = [
+    "tenants",
+    "nodes",
+    "ticket",
+    "placement.replicas",
+    "store.token_file",
+    "data_plane.token_file",
+    "warm_controller.token_file",
+    "migration.token_file",
+    "metrics_scraper.token_file",
+    "operator.token_file",
+    "toolkits.seal_key_file",
+];
+
+/// The first setting under `at` that differs between two configurations and that no reload applies.
+fn first_change(running: &Value, next: &Value, at: &str) -> Option<String> {
+    if RELOADED.contains(&at) || running == next {
+        return None;
+    }
+    let (Value::Object(running), Value::Object(next)) = (running, next) else {
+        return Some(at.to_owned());
+    };
+    // A map holds the keys its file states: a class, for one, is there in one of the two alone.
+    let keys: BTreeSet<&String> = running.keys().chain(next.keys()).collect();
+    keys.into_iter().find_map(|key| {
+        let of = |map: &serde_json::Map<String, Value>| map.get(key).cloned().unwrap_or_default();
+        let path = match at {
+            "" => key.clone(),
+            at => format!("{at}.{key}"),
+        };
+        first_change(&of(running), &of(next), &path)
+    })
 }
 
 /// A class's rank: `best_effort` below `latency_sensitive`.

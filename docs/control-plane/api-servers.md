@@ -59,6 +59,12 @@ deletes. A request counts until its client has taken the answer or gone. Node an
 while tenants overload the replica. Event streams have [bounds of their own](../contracts/api/README.md#synchronous-answers-and-operations). A replica raises its limit
 of descriptors to the hard limit at the start, and refuses to start where that is below what its connections and nodes may need.
 
+**What the log says of a request.** One line at the answer's head: the request ID, the operation, the tenant, the sandbox its path names, what it made, the
+code, the status and the time. It is a warning for a `5xx` and for a read that took more than 10 s, `info` for a change and `debug` for any other. At most 1,000
+such lines above `debug` are written in a second; the next one says how many were held back. A peer's own words about a failure stand in a
+line of their own, with the same request ID ([contracts/errors.md](../contracts/errors.md#what-a-peer-says-to-a-tenant)). The series are in
+[operations/metrics.md](../operations/metrics.md#control-plane).
+
 **An identifier in a path.** The first act of a route is to parse each identifier its path holds into its typed form: no text of
 a request goes on. A sandbox, operation or template name that does not parse is absent (`404 not_found`), as another tenant's is;
 a snapshot, toolkit or warm-profile ID that does not parse answers `400 invalid_request`. A snapshot or toolkit ID states its
@@ -156,11 +162,13 @@ A replica started from its boot snapshot serves as a running replica serves thro
 
 On `SIGHUP` a replica reads its configuration and secrets again and installs, **all of it or none of it**: added tenants (registered first), a new placement
 policy where a tenant's weight, queue or running limits changed (checked whole before the engine takes it), new keyring tables (tenant bearers, E2B keys, epochs; node
-identity and control tokens, a joining node and a node's new incarnation; the store token; service tokens), and each tenant's rate limits. A reload is refused
-whole, and the running tables stay, when it changes another setting, removes a tenant, names a secret it cannot read, adds a tenant the store does not
+identity and control tokens, a joining node and a node's new incarnation; the store token; service tokens), each tenant's rate limits, `placement.replicas`, and the
+[ticket key](../security/keys-and-credentials.md#ticket-keys). A reload is refused
+whole, and the running tables stay, when it changes any other setting (the refusal names it), brings a ticket key that the verifiers do not hold, removes a tenant, names a secret it cannot read, adds a tenant the store does not
 register within `boot_store_deadline_ms`, states a tenant's authority older than the store's policy, or carries a policy the engine refuses. **Only an added
 tenant makes a reload wait for the store**: a revocation or a rotation acts at once on this replica, and the changed policies follow by the policy push. A tenant that waits for
-the store never fails a reload. **Every secret file has no group or other permission, is at most 16 KiB, is a regular file, and is opened without following a symlink**; a
+the store never fails a reload. The replica's certificate is taken apart from this, at the same signal and whenever its files change
+([isolation.md](../security/isolation.md#transport-between-processes)): a bad one leaves the old one and refuses no token. **Every secret file has no group or other permission, is at most 16 KiB, is a regular file, and is opened without following a symlink**; a
 replica refuses a start or reload that finds two identities holding one secret.
 
 ### The policy push
@@ -223,7 +231,7 @@ version that is not `active` answers `409 lifecycle_conflict`.
 waits for a read that began after it, so a toolkit another replica made a moment ago is found; such reads are at least 250 ms apart and
 one serves everybody who waits. The answer of a write this replica makes stands beside the list until a list of that revision is read.
 
-Every internal hop is mutual TLS 1.3 on kept HTTP/2 connections (pinged every 20 s idle, closed after 600 s unused, resumed from a session ticket), so no
+Every internal hop is mutual TLS 1.3 on kept HTTP/2 connections (pinged every 20 s idle, closed after 3,600 s unused, a node's opened as soon as its fact stream answers, resumed from a session ticket), so no
 request waits for a handshake ([security/isolation.md](../security/isolation.md#transport-between-processes)). Measured (M-69, shared host): p50 with one request in flight 43 us
 on a kept mutual-TLS connection (about 18 us above cleartext), 325 us with a resumed handshake each request and 660 to 744 us with
 a full one; at 16 in flight one HTTP/2 connection carried 33,000 to 55,000 requests a second against 5,300 to 5,600 with full handshakes.
@@ -231,24 +239,32 @@ a full one; at 16 in flight one HTTP/2 connection carried 33,000 to 55,000 reque
 ## Rate limits
 
 [contracts/api/README.md](../contracts/api/README.md#rate-limits) holds the groups and headers. Each replica's limiter is in its own memory and holds the
-tenant's budget divided by `placement.replicas`; `agentrun_api_rate_limit_requests_total{group, mode, decision}` counts each checked request.
+tenant's budget divided by the number of replicas; `agentrun_api_rate_limit_requests_total{group, mode, decision}` counts each checked request.
+
+**The replicas count each other.** Every 5 s, in the background, each says in the derived state that it lives (`{prefix}:api-replicas`) and reads how many said so within
+20 s, by Redis's clock. Two reads in a row that agree replace the number: a replica that comes or is killed moves the shares after at most 30 s, one that stops leaves the
+count at once, and a Redis that starts again without its data moves nothing. A tenant's debt goes over to the new share, so no change gives a burst. While Redis is away the last count
+stays. Without `[redis]`, and from a start until the first count, `placement.replicas` is the number, so state it right: `agentrun_api_replicas{source}` shows both, and a
+warning an hour says that they differ.
 
 ## Configuration
 
 | Section | Holds |
 |---|---|
-| `api` | `listen`, `transport`, `body_memory_mib`, `lame_duck_secs`, `stop_drain_secs`, `max_connections`, `max_connections_per_address`, `max_in_flight` |
+| `api` | `listen`, `transport`, `internal_listen`, `internal_transport`, `platform_certificates`, `body_memory_mib`, `lame_duck_secs`, `stop_drain_secs`, `max_connections`, `max_connections_per_address`, `max_in_flight` |
 | `tls` | The replica's certificate, key and CA |
 | `classes` | Each class's disk and egress limits |
 | `api_server` | Replica ID, public and ingress endpoints, defaults for shape, lifecycle and network, timing bounds, boot snapshot settings |
 | `placement` | Domain, create wait ceiling, return margin, node channel timeouts, `replicas` |
 | `store` | `url`, `token_file` |
 | `redis` | `url`, `key_prefix`, `deadline_ms`, `directory_ttl_secs` (optional) |
-| `ticket` | Signing key ID and seed file |
+| `ticket` | Signing key ID and seed file, the public halves that the verifiers hold (optional) |
 | `data_plane`, `warm_controller`, `migration`, `metrics_scraper` | Service token files, one token per line |
 | `e2b` | `path_prefix`, `sdk_domain` (optional) |
 | `toolkits` | `seal_key_file` (optional section) |
 | `tenants`, `nodes` | Tenants by name with their policies, rate limits and tokens; admitted node incarnations with their tokens |
+| `node_addresses` | `require_tls`, `allowed_cidrs`, `require_name` (optional section) |
+| `audit` | `file`, `trusted_proxies` (optional section) |
 
 Keys the sections above hold, with their defaults (design goals, not measured):
 
@@ -257,6 +273,14 @@ the pod name). `public_endpoint` and `ingress_endpoint`: HTTP origins.
 
 - `api_server.browser_domain`: none. The `browser_domain` of the public ingress: an ingress URL then names a host below it, one for each
 port of each sandbox ([ingress.md](ingress.md#origins)). Without it the URL is a path of `ingress_endpoint`, which a browser takes for one site.
+
+- Who shows a certificate: `api.platform_certificates` `required` or `optional`, `required` where the transport is `tls`; `api.internal_listen` none, with
+`api.internal_transport` (`api.transport` where unset) ([isolation.md](../security/isolation.md#transport-between-processes)). Each listener has the bounds of open connections for itself.
+
+- Which addresses the nodes may state ([isolation.md](../security/isolation.md#transport-between-processes)): `node_addresses.require_tls`, set where the transport of the
+internal routes is `tls`; `node_addresses.allowed_cidrs` none; `node_addresses.require_name` `false`.
+
+- The [audit file](../security/audit.md#changes): `audit.file` none, and `audit.trusted_proxies` none: the networks of the proxies whose `X-Forwarded-For` names the client.
 
 - `api.body_memory_mib` 256 (32 to 65,536): the memory of the request bodies a replica reads at once.
 
@@ -282,10 +306,11 @@ it, and at most 60,000; `silent_target_after_ms` 10,000 (1,000 to 600,000); `arc
 
 - `placement`: `round_interval_ms` 100; node connect and request
 timeouts 5,000 ms each (the request timeout at most the create wait); `node_keep_alive_interval_ms` 10,000 and
-`node_keep_alive_timeout_ms` 5,000 on the placement channels; `create_return_margin_ms` below `create_return_margin_from_ms`;
+`node_keep_alive_timeout_ms` 5,000 on the placement channels; `replicas` 1 (1 to 1,024), the number of API servers until they [counted each other](#rate-limits); `create_return_margin_ms` below `create_return_margin_from_ms`;
 and what the scheduler decides by ([scheduling.md](scheduling.md#settings)).
 
-- `ticket`: `signing_key_id` (not empty) and `signing_seed_file` (32 bytes, unpadded base64url).
+- `ticket`: `signing_key_id` (not empty) and `signing_seed_file` (32 bytes, unpadded base64url). `verifier_keys` (`{ kid, public_key }` each, as the
+ingress's `ticket_keys`; none): where it lists any, a start and a reload refuse a signing key that is not among them.
 
 - `toolkits.seal_key_file`: 1 to 8 toolkit seal keys, each 32 bytes as unpadded base64url, separated by whitespace, the sealing one
 first; the admin worker holds the same keys. Each toolkit build's operation keeps its source sealed under the first until it ends
@@ -311,4 +336,5 @@ with `[e2b]`; the accepted memory backends and roots not empty, each named once.
 
 - An https store needs `[tls]`; `api.transport` must suit `api.listen`.
 
-`agentrun-api-server --check` validates a file without starting.
+`agentrun-api-server --check` validates a file without starting, and reads no other file. `--check=full` reads what a start reads: every secret file by its rules, no
+secret under two identities, the ticket and seal keys, and the certificate with its key, CA and dates. Run it with the files of the new replica before the old one stops.

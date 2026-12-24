@@ -29,7 +29,8 @@
 # Optional groups: the DNS witness (CELL_DNS_WITNESS_*, and CELL_DNS_WITNESS_LINES for its TCP
 # loggers' lines, beside its query log by default), a toolkit source (CELL_TOOLKIT_SOURCE), live
 # mounts (CELL_LIVEMOUNT_STORE and CELL_RCLONE_BIN); a section whose group is absent is skipped with
-# a note. CELL_CA_FILE names the authority of a cell whose API answers over TLS.
+# a note. CELL_CA_FILE names the authority of a cell whose API answers over TLS, and
+# CELL_CLIENT_CERT_FILE with CELL_CLIENT_KEY_FILE the certificate its internal routes ask for.
 #
 # Quota is read where the API servers charge it, the tenant's counter in Redis, and compared with
 # the counter at the drill's start, so what the cell's earlier sections left there is not read as
@@ -317,6 +318,8 @@ refills_started() { # the refills the API server's takes started; "?" where it d
   local value
   local -a args=(-sS --fail --max-time 30 -H "Authorization: Bearer $(cat "${CELL_METRICS_TOKEN_FILE}")")
   [[ -n "${CELL_CA_FILE:-}" ]] && args+=(--cacert "${CELL_CA_FILE}")
+  [[ -n "${CELL_CLIENT_CERT_FILE:-}" ]] \
+    && args+=(--cert "${CELL_CLIENT_CERT_FILE}" --key "${CELL_CLIENT_KEY_FILE}")
   value="$(curl "${args[@]}" "${CELL_API_ENDPOINT}/internal/v1/metrics" 2>> "${dir}/curl.log" \
     | awk '$1 == "agentrun_warm_refill_total" { print $2 }')"
   if numeric "${value}"; then echo "${value}"; else echo '?'; fi

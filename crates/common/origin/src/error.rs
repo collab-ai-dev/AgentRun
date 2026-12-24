@@ -87,6 +87,13 @@ pub enum OriginError {
         location: Location,
     },
 
+    #[snafu(display("{host} has no address that may be dialled"))]
+    AddressDenied {
+        host: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the response body broke"))]
     Body {
         #[snafu(source)]
@@ -222,6 +229,7 @@ impl OriginError {
             OriginError::Config { .. }
             | OriginError::TlsRoots { .. }
             | OriginError::Request { .. }
+            | OriginError::AddressDenied { .. }
             | OriginError::Integrity { .. } => Fault::Permanent,
         }
     }

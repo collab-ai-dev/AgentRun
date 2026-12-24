@@ -28,6 +28,22 @@ fn a_token_proves_its_credential() {
 }
 
 #[test]
+fn a_token_has_its_place_in_its_list() {
+    let mut ring = Keyring::new();
+    // The first stands there twice.
+    for token in [T1, T1, T2] {
+        ring.insert(token, tenant()).unwrap();
+    }
+    let place = |token| ring.place(token).map(|(_, place)| place);
+    assert_eq!(place(T1), Some(0));
+    assert_eq!(place(T2), Some(2));
+    assert_eq!(place(b"wrong-token-0123456789"), None);
+    ring.insert(b"operator-token-01234", Credential::Role(Role::Operator))
+        .unwrap();
+    assert_eq!(ring.place(b"operator-token-01234").unwrap().1, 0);
+}
+
+#[test]
 fn one_secret_is_one_identity() {
     let mut ring = Keyring::new();
     ring.insert(T1, tenant()).unwrap();

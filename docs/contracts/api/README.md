@@ -141,12 +141,13 @@ answers `429 rate_limited` with `Retry-After`. A cluster operation is kept `oper
 A tenant's `rate_limits` give each route group a GCRA budget (`rate` requests a `period_secs`, with a `burst`): `list` (the
 list `GET`s), `read` (every other `GET`), `create` (create and `:fork`), `delete` (every `DELETE`), `ticket` (`:connect` and
 `:ingress`), `pause_per_sandbox` (`:pause`, a budget per sandbox), and `mutate` (every other `POST`, `PUT` and `PATCH`). Each replica checks a request
-after authentication and before its handler, in its own memory, holding the rate and burst divided by `placement.replicas` (the burst never
+after authentication and before its handler, in its own memory, holding the rate and burst divided by the number of replicas (the burst never
 below one; a pause budget is not divided): **no limiter is shared across replicas**, and the cell-wide rate is the budget when traffic
 spreads over the replicas ([control-plane/api-servers.md](../../control-plane/api-servers.md#rate-limits)). A request past its budget answers
 `429 rate_limited` ("retry after N s") with `Retry-After`; in the enforced mode every checked answer carries the `RateLimit-*` headers;
 `mode = "shadow"` counts and admits and sends no `RateLimit-*` header and never `Retry-After`. A reload installs new budgets at
 once, counting what the old budget admitted within its window again at the new rate, so a reload gives no free burst.
+A replica keeps the pause budgets of at most 65,536 sandboxes of a tenant: a pause past them, or of an ID that is another tenant's, draws on `mutate`.
 
 **Open requests.** `max_in_flight = {create, other}` bounds the requests a tenant has open at one replica: creates and forks, and every other request
 but the event streams. Both are 1,024 for a tenant that names none, are not divided by the replicas, and hold in shadow mode too. A request past its

@@ -9,6 +9,12 @@ listen = "0.0.0.0:8443"
 # `tls` serves the public API over the certificate below; `loopback-cleartext` only on a
 # loopback address, behind a TLS front.
 transport = "tls"
+# Nodes and platform services show a certificate of the cell beside their token, which the listener
+# asks no tenant for; `optional` lets a cell move to it. They may have a listener of their own, and
+# the public one then serves none of their routes.
+platform_certificates = "required"
+# internal_listen = "0.0.0.0:8444"
+# internal_transport = "tls"
 # A stop: `/readyz` answers 503 while everything is served for `lame_duck_secs`, longer than the
 # balancer takes to see it; then open requests get `stop_drain_secs`, longer than a create waits.
 lame_duck_secs = 5
@@ -72,7 +78,9 @@ min_free_disk_mib = 1
 
 [placement]
 domain = "eu-west"
-replicas = 1
+# How many API servers run: a tenant's request rate is divided among them. With `[redis]` they count
+# each other, and this number holds until the first count.
+replicas = 2
 create_wait_timeout_secs = 60
 create_return_margin_ms = 1000
 create_return_margin_from_ms = 3000
@@ -100,6 +108,9 @@ directory_ttl_secs = 3600
 [ticket]
 signing_key_id = "cell-a-1"
 signing_seed_file = "/etc/agentrun/api/ticket-cell-a-1.seed"
+# The public halves that the ingress's `ticket_keys` lists: a start or a reload refuses to sign with
+# a key that is not among them. Left out, nothing is compared.
+# verifier_keys = [{ kid = "cell-a-1", public_key = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo" }]
 
 # The cell's services, each with the bearer it calls this server with.
 [data_plane]
@@ -221,8 +232,8 @@ virt = "any"
 
 # The tenant's request rate, by group of routes: a group left out is not checked, and a tenant
 # with no table is not checked at all. Each budget is `rate` requests a `period_secs` (1 unset,
-# at most 3600) with a `burst` (`rate` unset). Each replica holds the budget divided by
-# `placement.replicas`, in its own memory. A refusal is `429 rate_limited` with `Retry-After`.
+# at most 3600) with a `burst` (`rate` unset). Each replica holds the budget divided by the
+# number of replicas, in its own memory. A refusal is `429 rate_limited` with `Retry-After`.
 # `enforced`, the default, refuses the requests past a budget; `shadow` here counts and admits
 # them, to size a budget against real traffic first.
 [tenants.rate_limits]
@@ -237,6 +248,21 @@ mutate = { rate = 50, burst = 100 }
 max_in_flight = { create = 1024, other = 1024 }
 # Each sandbox's own budget of pauses, not divided among the replicas.
 pause_per_sandbox = { limit = 10, period_secs = 60 }
+
+# The addresses that nodes state at their registration, where the cell then sends their tokens. By
+# default TLS is needed where `api.transport` is `tls`, and loopback, link-local and multicast
+# addresses are refused; `allowed_cidrs` names the networks of the nodes in their place.
+[node_addresses]
+require_tls = true
+# allowed_cidrs = ["10.0.0.0/8"]
+# Whether a node's certificate must carry the URI name `agentrun-node:<node_id>`.
+require_name = false
+
+# Who changed what: one JSON line for each change, in a file of this process alone. `trusted_proxies`
+# names the networks of the proxies in front, whose `X-Forwarded-For` holds the client's address.
+# [audit]
+# file = "/var/log/agentrun/api-server.audit"
+# trusted_proxies = ["10.0.0.0/8"]
 
 # The nodes the cell admits, each by its incarnation and its two bearers.
 [[nodes]]

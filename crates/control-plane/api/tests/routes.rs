@@ -1332,6 +1332,32 @@ async fn node_registration_checks_the_identity() {
 }
 
 #[tokio::test]
+async fn a_node_cannot_point_the_cell_at_an_address_no_node_has() {
+    let cell = Cell::new().await;
+    let a = &cell.nodes[0];
+    let state = async |control: &str| {
+        let mut body = a.registration();
+        body["control_address"] = json!(control);
+        let path = "/internal/v1/nodes/register";
+        let reply = cell
+            .call(Method::POST, path, Some(&a.identity_token), Some(body))
+            .await;
+        reply.status
+    };
+    let before = cell.server.state().nodes.view().revision();
+    // The metadata service of a cloud host, and a URL whose rest would stand before each path.
+    assert_eq!(state("http://169.254.169.254").await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        state("https://user:pw@h:1/x?y").await,
+        StatusCode::BAD_REQUEST
+    );
+    let view = cell.server.state().nodes.view();
+    assert_eq!(view.revision(), before);
+    let held = view.nodes().find(|node| node.node_id.as_str() == a.node_id);
+    assert_eq!(held.unwrap().control_origin, a.origin);
+}
+
+#[tokio::test]
 async fn a_node_that_holds_the_cell_s_members_is_not_told_them_again() {
     let cell = Cell::new().await;
     let a = &cell.nodes[0];

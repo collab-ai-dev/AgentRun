@@ -21,7 +21,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod addresses;
 pub mod answer;
+pub mod audit;
 pub mod auth;
 pub mod body;
 pub mod boot;
@@ -58,6 +60,8 @@ pub mod push;
 pub mod quota;
 pub mod rate;
 pub mod registry;
+pub mod replicas;
+pub mod requests;
 pub mod resources;
 pub(crate) mod restores;
 mod resume;

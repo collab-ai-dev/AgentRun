@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_internal_api::path::InternalPath;
+use agentrun_tls::{AddressRule, GuardedResolver, HopOrigin, PeerGuard};
 use ahash::AHashMap;
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -189,11 +190,24 @@ where
     })
 }
 
+/// How long a connection to a peer is kept unused. Pings keep it alive, a node has one from each
+/// replica, and a quiet node's next kill or pause then finds it open.
+pub const KEPT_UNUSED: Duration = Duration::from_secs(3_600);
+
 /// The network transport.
 #[derive(Clone)]
 pub struct HttpTransport {
     cleartext: Client<HttpConnector, Full<Bytes>>,
+    /// The peers that said themselves where they are, in cleartext.
+    stated: Option<Stated>,
     tls: Option<agentrun_tls::PooledConnector<Full<Bytes>>>,
+}
+
+#[derive(Clone)]
+struct Stated {
+    guard: Arc<dyn PeerGuard>,
+    rule: Arc<AddressRule>,
+    client: Client<HttpConnector<GuardedResolver>, Full<Bytes>>,
 }
 
 impl std::fmt::Debug for HttpTransport {
@@ -204,17 +218,62 @@ impl std::fmt::Debug for HttpTransport {
     }
 }
 
+fn cleartext<R>(
+    mut connector: HttpConnector<R>,
+    connect: Duration,
+) -> Client<HttpConnector<R>, Full<Bytes>>
+where
+    HttpConnector<R>: hyper_util::client::legacy::connect::Connect + Clone,
+{
+    connector.set_nodelay(true);
+    connector.set_connect_timeout(Some(connect));
+    Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(KEPT_UNUSED)
+        .build(connector)
+}
+
 impl HttpTransport {
     /// A transport that reaches `https://` peers through `tls` and `http://` peers in cleartext.
     /// It spawns its connections' tasks on the current runtime.
     pub fn new(tls: Option<agentrun_tls::PooledConnector<Full<Bytes>>>, connect: Duration) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(connect));
-        let cleartext = Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(Duration::from_secs(600))
-            .build(connector);
-        HttpTransport { cleartext, tls }
+        HttpTransport {
+            cleartext: cleartext(HttpConnector::new(), connect),
+            stated: None,
+            tls,
+        }
+    }
+
+    /// The same, dialling in cleartext the peers of `guard` only where `rule` admits them. The
+    /// guard of `tls` is its own.
+    pub fn guarded(
+        mut self,
+        guard: Arc<dyn PeerGuard>,
+        rule: Arc<AddressRule>,
+        connect: Duration,
+    ) -> Self {
+        let resolver = GuardedResolver::new(Arc::clone(&rule));
+        self.stated = Some(Stated {
+            guard,
+            rule,
+            client: cleartext(HttpConnector::new_with_resolver(resolver), connect),
+        });
+        self
+    }
+
+    /// The peer of `uri` as one that said itself where it is, where it is one and this process
+    /// may dial it.
+    fn stated(&self, uri: &http::Uri) -> Result<Option<&Stated>, NoAnswer> {
+        let asked = |stated: &&Stated| stated.guard.demand(uri).is_some();
+        let Some(stated) = self.stated.as_ref().filter(asked) else {
+            return Ok(None);
+        };
+        // The client asks its resolver nothing of a host that is an address.
+        let authority = uri.authority().map(http::uri::Authority::as_str);
+        let origin = HopOrigin::parse(&format!("http://{}", authority.unwrap_or_default()));
+        origin
+            .and_then(|origin| stated.rule.check(&origin))
+            .map_err(|error| NoAnswer::NeverSent(error.to_string()))?;
+        Ok(Some(stated))
     }
 
     async fn call(&self, origin: &str, request: PeerRequest) -> Result<PeerReply, NoAnswer> {
@@ -235,12 +294,11 @@ impl HttpTransport {
                 .map_err(|error| NoAnswer::of(&error))?;
             read_answer(response, max).await
         } else {
-            let response = self
-                .cleartext
-                .request(request)
-                .await
-                .map_err(|error| NoAnswer::of(&error))?;
-            read_answer(response, max).await
+            let sent = match self.stated(request.uri())? {
+                Some(stated) => stated.client.request(request),
+                None => self.cleartext.request(request),
+            };
+            read_answer(sent.await.map_err(|error| NoAnswer::of(&error))?, max).await
         }
     }
 }

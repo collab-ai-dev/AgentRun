@@ -891,6 +891,9 @@ impl FactSink for Reader<'_> {
     fn opened(&mut self, _: Outbound) {
         self.dial = None;
         self.opened.store(true, Ordering::Relaxed);
+        // The node is up, perhaps again: its control routes are dialled before a caller waits.
+        let (client, entry) = (Arc::clone(&self.plane.client), Arc::clone(&self.node.entry));
+        tokio::spawn(async move { client.open(&entry).await });
     }
 
     fn frame(&mut self, consumer: &FactConsumer, event: FactEvent, _: u64) {

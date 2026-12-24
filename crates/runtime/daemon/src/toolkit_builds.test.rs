@@ -1,4 +1,3 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,17 +10,50 @@ fn only_allowed_hosts_and_reachable_addresses_are_fetched() {
     let allowed = vec!["tools.example".to_owned()];
     assert!(host_allowed("TOOLS.example", &allowed));
     assert!(!host_allowed("other.example", &allowed));
-    assert!(address_allowed(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))));
+    let admits = |filter: &AddressFilter, address: &str| filter.admits(address.parse().unwrap());
+    let closed = reachable(Arc::new(DenySet::new(&[], &[]).unwrap()));
+    assert!(admits(&closed, "203.0.113.7") && admits(&closed, "2001:db8::7"));
     for denied in [
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        IpAddr::V4(Ipv4Addr::BROADCAST),
-        IpAddr::V6(Ipv6Addr::LOCALHOST),
-        IpAddr::V6("fe80::1".parse().unwrap()),
-        IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+        "127.0.0.1",
+        "169.254.169.254",
+        "0.0.0.0",
+        "255.255.255.255",
+        "224.0.0.1",
+        "::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        // The store or a node's control port, under an allowed name.
+        "10.0.0.5",
+        "::ffff:10.0.0.5",
+        "fd00::1",
+        // The same address through a translator.
+        "64:ff9b::10.0.0.5",
     ] {
-        assert!(!address_allowed(denied), "{denied}");
+        assert!(!admits(&closed, denied), "{denied}");
+    }
+    // A registry inside a private range that the operator opened, and an address it closed.
+    let cidr = |text: &str| Cidr::parse(text).unwrap();
+    let opened = DenySet::new(&[cidr("10.9.0.0/16")], &[cidr("203.0.113.0/24")]).unwrap();
+    let opened = reachable(Arc::new(opened));
+    assert!(admits(&opened, "10.9.1.1") && !admits(&opened, "10.8.1.1"));
+    assert!(!admits(&opened, "203.0.113.7"));
+}
+
+#[test]
+fn a_source_at_a_private_address_is_refused_before_a_dial() {
+    let fetch = HttpSourceFetch::new(Arc::new(DenySet::new(&[], &[]).unwrap()));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    for url in [
+        "https://10.0.0.5/kit.tar",
+        "https://[::ffff:10.0.0.5]/kit.tar",
+        "https://localhost/kit.tar",
+    ] {
+        let source = internal::NodeToolkitSource {
+            url: url.to_owned(),
+            ..internal::NodeToolkitSource::default()
+        };
+        let refused = fetch.fetch(&source, deadline).unwrap_err();
+        assert!(refused.contains("may be dialled"), "{url}: {refused}");
     }
 }
 

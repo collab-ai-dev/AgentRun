@@ -3,9 +3,8 @@
 
 use rustls::pki_types::CertificateDer;
 
-const SEQUENCE: u8 = 0x30;
-const INTEGER: u8 = 0x02;
-const VERSION: u8 = 0xa0;
+use crate::der::{Der, SEQUENCE, after_issuer};
+
 const UTC_TIME: u8 = 0x17;
 const GENERALIZED_TIME: u8 = 0x18;
 
@@ -21,15 +20,7 @@ pub struct Validity {
 impl Validity {
     /// The times of `certificate`; none where its bytes are not laid out as RFC 5280 says.
     pub fn of(certificate: &CertificateDer<'_>) -> Option<Self> {
-        let mut whole = Der(certificate.as_ref());
-        let mut certificate = Der(whole.take(SEQUENCE)?);
-        let mut signed = Der(certificate.take(SEQUENCE)?);
-        if signed.0.first() == Some(&VERSION) {
-            signed.take(VERSION)?;
-        }
-        signed.take(INTEGER)?; // the serial number
-        signed.take(SEQUENCE)?; // the signature's algorithm
-        signed.take(SEQUENCE)?; // the issuer
+        let mut signed = after_issuer(certificate)?;
         let mut validity = Der(signed.take(SEQUENCE)?);
         Some(Validity {
             not_before: validity.time()?,
@@ -50,35 +41,11 @@ impl Validity {
     }
 }
 
-/// The rest of a run of DER values.
-struct Der<'a>(&'a [u8]);
-
-impl<'a> Der<'a> {
-    /// The content of the next value, which has this tag.
-    fn take(&mut self, tag: u8) -> Option<&'a [u8]> {
-        let (&found, rest) = self.0.split_first()?;
-        let (&first, rest) = rest.split_first()?;
-        let (length, rest) = if first < 0x80 {
-            (usize::from(first), rest)
-        } else {
-            // The long form: so many bytes hold the length.
-            let bytes = usize::from(first & 0x7f);
-            if bytes == 0 || bytes > 4 {
-                return None;
-            }
-            let (digits, rest) = rest.split_at_checked(bytes)?;
-            let length = digits.iter().fold(0, |sum, b| sum << 8 | usize::from(*b));
-            (length, rest)
-        };
-        let (content, rest) = rest.split_at_checked(length)?;
-        self.0 = rest;
-        (found == tag).then_some(content)
-    }
-
+impl Der<'_> {
     /// The next value, a time in one of the two forms: `YYMMDDHHMMSSZ` until 2049, else with four
     /// digits of the year.
     fn time(&mut self) -> Option<i64> {
-        let (tag, digits) = match *self.0.first()? {
+        let (tag, digits) = match self.tag()? {
             UTC_TIME => (UTC_TIME, 2),
             GENERALIZED_TIME => (GENERALIZED_TIME, 4),
             _ => return None,

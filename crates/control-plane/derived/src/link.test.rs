@@ -28,6 +28,11 @@ impl Server {
     async fn start(self: &Arc<Self>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        self.serve_on(listener);
+        format!("redis://{address}")
+    }
+
+    fn serve_on(self: &Arc<Self>, listener: TcpListener) {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -35,7 +40,6 @@ impl Server {
                 tokio::spawn(Arc::clone(&this).serve(stream, number));
             }
         });
-        format!("redis://{address}")
     }
 
     /// Every connection made until now is dead, although no packet says so.
@@ -164,6 +168,36 @@ async fn a_silent_server_costs_few_callers_their_deadline() {
     server.dead_to.store(0, Ordering::SeqCst);
     answers_within(&backend, Duration::from_secs(5)).await;
     assert!(backend.connected());
+}
+
+/// A replica starts while its Redis is away, and uses it once it is there.
+#[tokio::test]
+async fn a_server_that_starts_later_is_used_and_nobody_waited_for_it() {
+    let place = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = place.local_addr().unwrap();
+    drop(place);
+    let began = Instant::now();
+    let backend = open(&format!("redis://{address}"));
+    for _ in 0..20 {
+        assert!(!read(&backend).await.0);
+    }
+    assert!(!backend.connected());
+    assert!(began.elapsed() < DEADLINE * 5, "{:?}", began.elapsed());
+    let server = Arc::new(Server::default());
+    let listener = TcpListener::bind(address).await.unwrap();
+    server.serve_on(listener);
+    answers_within(&backend, Duration::from_secs(5)).await;
+}
+
+#[test]
+fn a_url_that_is_no_server_of_this_kind_is_refused_at_once() {
+    let config = DerivedConfig::api_server("cp");
+    for url in ["http://127.0.0.1:1/", "127.0.0.1:6379", ""] {
+        assert!(
+            RedisBackend::connect_in_background(url, &config).is_err(),
+            "{url:?}"
+        );
+    }
 }
 
 #[tokio::test]

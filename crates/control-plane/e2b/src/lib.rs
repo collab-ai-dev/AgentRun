@@ -40,7 +40,7 @@ use wire::models;
 /// facade does not know, and a refusal of one names this release, so its reader knows what to install.
 pub const QUALIFIED_SDK: &str = "2.26.0";
 
-pub use auth::{E2bKey, KEYS_PER_TENANT_MAX};
+pub use auth::{E2bKey, KEY_HEADER, KEYS_PER_TENANT_MAX};
 pub use backend::{
     Caller, FacadeBackend, NativeListQuery, PauseOutcome, RateDecision, RateGroup, RateHeaders,
     RateVerdict, ResolvedTemplate, Startup,

@@ -938,6 +938,7 @@ impl Cell {
                     secrets: Arc::new(FileSecrets),
                     derived,
                     facts: Some(Arc::new(agentrun_cp_api::facts::TlsFactDialer::new(facts))),
+                    nodes: Arc::default(),
                     placer,
                 },
             )

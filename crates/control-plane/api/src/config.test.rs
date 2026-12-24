@@ -278,6 +278,12 @@ fn a_reload_changes_tenants_nodes_and_secrets_only() {
     let resealed =
         ServerConfig::parse(&with("[toolkits]\nseal_key_file = \"/secrets/seal2\"\n")).unwrap();
     resealed.reloadable_from(&sealing).unwrap();
+    // What it refuses it names.
+    let named = |from: &str, to: &str| {
+        let next = ServerConfig::parse(&MINIMAL.replace(from, to)).unwrap();
+        next.reloadable_from(&running).unwrap_err().to_string()
+    };
+    assert!(named("8443", "9443").contains("api.listen"));
 }
 
 #[test]
@@ -346,5 +352,74 @@ fn the_default_network_is_a_creates_own_and_names_no_tenants_policy() {
     ] {
         let error = with(&network).unwrap_err().to_string();
         assert!(error.contains(why), "{why}: {error}");
+    }
+}
+
+#[test]
+fn the_addresses_of_nodes_follow_the_transport_of_their_routes() {
+    let tls = "[tls]\ncertificate_file = \"/t/c\"\nkey_file = \"/t/k\"\nca_file = \"/t/a\"\n";
+    let of = |transport: &str, section: &str| {
+        let text = with(&format!("{tls}[node_addresses]\n{section}\n")).replace(
+            "transport = \"loopback-cleartext\"\n",
+            &format!("transport = \"{transport}\"\n"),
+        );
+        ServerConfig::parse(&text).and_then(|config| config.node_addresses())
+    };
+    assert!(of("tls", "").unwrap().rule.require_tls);
+    assert!(!of("trusted-proxy", "").unwrap().rule.require_tls);
+    assert!(!of("tls", "require_tls = false").unwrap().rule.require_tls);
+    let own = of(
+        "tls",
+        "allowed_cidrs = [\"10.0.0.0/8\"]\nrequire_name = true",
+    )
+    .unwrap();
+    assert!(own.names);
+    // The example listens on loopback: its nodes may be there too.
+    assert!(own.rule.admits("127.0.0.1".parse().unwrap()));
+    assert!(own.rule.admits("10.1.2.3".parse().unwrap()));
+    assert!(!own.rule.admits("203.0.113.5".parse().unwrap()));
+    let refused = of("tls", "allowed_cidrs = [\"10.0.0.0\"]").unwrap_err();
+    assert!(
+        refused.to_string().contains("node_addresses.allowed_cidrs"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn platform_callers_need_a_certificate_where_the_listener_is_tls() {
+    let tls = "[tls]\ncertificate_file = \"/t/c\"\nkey_file = \"/t/k\"\nca_file = \"/t/a\"\n";
+    let api = |lines: &str| {
+        let text = with(tls).replace(
+            "transport = \"loopback-cleartext\"\n",
+            &format!("{lines}\n"),
+        );
+        ServerConfig::parse(&text)
+    };
+    let required = |lines: &str| api(lines).unwrap().platform_certificates().unwrap();
+    assert!(required("transport = \"tls\""));
+    assert!(!required("transport = \"permissive\""));
+    assert!(!required("transport = \"trusted-proxy\""));
+    assert!(!required(
+        "transport = \"tls\"\nplatform_certificates = \"optional\""
+    ));
+    assert!(required(
+        "transport = \"permissive\"\nplatform_certificates = \"required\""
+    ));
+    // The server behind a proxy sees no certificate, unless the internal routes have their own way.
+    api("transport = \"trusted-proxy\"\nplatform_certificates = \"required\"").unwrap_err();
+    let apart = "transport = \"trusted-proxy\"\ninternal_listen = \"0.0.0.0:8444\"\n\
+                 internal_transport = \"tls\"";
+    assert!(required(apart));
+    let listener = api(apart).unwrap().internal_listener().unwrap().unwrap();
+    assert_eq!(listener.transport, ListenerMode::Tls);
+    assert_eq!(listener.listen.port(), 8444);
+
+    for refused in [
+        "transport = \"tls\"\ninternal_transport = \"tls\"",
+        "transport = \"tls\"\ninternal_listen = \"0.0.0.0:8444\"\ninternal_transport = \"no\"",
+        "transport = \"tls\"\ninternal_listen = \"0.0.0.0:8444\"\ninternal_transport = \"loopback-cleartext\"",
+        "transport = \"tls\"\ninternal_listen = \"127.0.0.1:8443\"",
+    ] {
+        api(refused).unwrap_err();
     }
 }

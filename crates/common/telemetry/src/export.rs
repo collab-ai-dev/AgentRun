@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use agentrun_metrics::{ExportSettings, Exporter, PeriodicExport};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::error::{Error, ExportSettingsSnafu};
@@ -13,7 +13,7 @@ use crate::error::{Error, ExportSettingsSnafu};
 pub const DEFAULT_PERIODIC_INTERVAL_SECS: u64 = 60;
 
 /// `[metrics]` of a configuration file: where the process writes its registry to files.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExportSection {
     /// Whether the registry is written once at exit, where a file for it is named.
@@ -35,7 +35,7 @@ impl Default for ExportSection {
 }
 
 /// `[metrics.periodic]`: the registry written every interval to one file.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeriodicSection {
     /// The file; absolute, and not the exit file.

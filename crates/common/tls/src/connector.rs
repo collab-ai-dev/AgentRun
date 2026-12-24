@@ -5,6 +5,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -23,10 +24,11 @@ use tokio_rustls::client::TlsStream;
 use tower::Service;
 
 use crate::error::{
-    ConnectSnafu, Error, HandshakeSnafu, InvalidOriginSnafu, NotHttpsSnafu, ServerNameSnafu,
-    TimedOutSnafu,
+    ConnectSnafu, Error, HandshakeSnafu, InvalidOriginSnafu, NotHttpsSnafu, PeerNameSnafu,
+    ServerNameSnafu, TimedOutSnafu,
 };
 use crate::identity::{CLIENT_ALPN, HopIdentity};
+use crate::peer::{PeerGuard, admitted, carries_name};
 use crate::shared::{CONNECTION_WINDOW, HOP_HEAD_BYTES, SEND_BUFFER, STREAM_WINDOW};
 
 /// A boxed error, as the gRPC service contract takes.
@@ -75,12 +77,23 @@ impl Default for ConnectorSettings {
 pub struct HopConnector {
     identity: HopIdentity,
     settings: ConnectorSettings,
+    guard: Option<Arc<dyn PeerGuard>>,
 }
 
 impl HopConnector {
     /// A dialer with `identity`.
     pub fn new(identity: HopIdentity, settings: ConnectorSettings) -> Self {
-        Self { identity, settings }
+        Self {
+            identity,
+            settings,
+            guard: None,
+        }
+    }
+
+    /// The dialer asking of each peer what `guard` says.
+    pub fn guarded(mut self, guard: Option<Arc<dyn PeerGuard>>) -> Self {
+        self.guard = guard;
+        self
     }
 
     /// Dials `uri` (an `https` URI): one connection, handshaken.
@@ -106,7 +119,22 @@ impl HopConnector {
         let settings = self.settings;
         let started = tokio::time::Instant::now();
         let connect_timeout = settings.connect_timeout.min(settings.dial_timeout);
-        let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port)))
+        let demand = self.guard.as_ref().and_then(|guard| guard.demand(uri));
+        let connect = async {
+            let connected = match &demand {
+                None => TcpStream::connect((host.as_str(), port)).await,
+                // The address that was asked about is the address that is dialled.
+                Some(demand) => {
+                    let addresses = admitted(&host, port, &demand.addresses).await?;
+                    TcpStream::connect(addresses.as_slice()).await
+                }
+            };
+            connected.context(ConnectSnafu {
+                host: host.clone(),
+                port,
+            })
+        };
+        let tcp = tokio::time::timeout(connect_timeout, connect)
             .await
             .ok()
             .context(TimedOutSnafu {
@@ -114,11 +142,7 @@ impl HopConnector {
                 host: host.clone(),
                 port,
                 waited: connect_timeout,
-            })?
-            .context(ConnectSnafu {
-                host: host.clone(),
-                port,
-            })?;
+            })??;
         if let Err(error) = tcp.set_nodelay(true) {
             tracing::warn!(host = %host, port, error = %error, "cannot set TCP_NODELAY; keeping the connection");
         }
@@ -135,7 +159,18 @@ impl HopConnector {
             port,
             waited: settings.dial_timeout,
         })?
-        .context(HandshakeSnafu { host, port })?;
+        .context(HandshakeSnafu {
+            host: host.clone(),
+            port,
+        })?;
+        if let Some(name) = demand.and_then(|demand| demand.name) {
+            let shown = tls.get_ref().1.peer_certificates();
+            let leaf = shown.and_then(<[_]>::first);
+            ensure!(
+                leaf.is_some_and(|leaf| carries_name(leaf, &name)),
+                PeerNameSnafu { host, port, name }
+            );
+        }
         Ok(HopClientStream { inner: tls })
     }
 }
@@ -254,6 +289,15 @@ where
 {
     /// A pool dialing with `identity`. It spawns its connections' tasks on the current runtime.
     pub fn new(identity: HopIdentity, settings: ConnectorSettings) -> Self {
+        Self::guarded(identity, settings, None)
+    }
+
+    /// The same, asking of each peer what `guard` says before a request is sent to it.
+    pub fn guarded(
+        identity: HopIdentity,
+        settings: ConnectorSettings,
+        guard: Option<Arc<dyn PeerGuard>>,
+    ) -> Self {
         let mut client = Client::builder(TokioExecutor::new());
         if settings.shared {
             // Never the adaptive window: it sets both sizes again, and to the same one.
@@ -272,7 +316,7 @@ where
             .http2_keep_alive_interval(settings.ping_interval)
             .http2_keep_alive_timeout(settings.ping_timeout)
             .http2_keep_alive_while_idle(true)
-            .build(HopConnector::new(identity, settings));
+            .build(HopConnector::new(identity, settings).guarded(guard));
         Self { client, settings }
     }
 

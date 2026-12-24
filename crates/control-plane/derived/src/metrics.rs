@@ -33,6 +33,8 @@ pub enum CallLabel {
     Quota,
     /// A read or a write of the deadline mirror.
     Deadlines,
+    /// A replica that says that it lives, and counts those that do.
+    Replicas,
     /// A read of the store's clock.
     Clock,
 }
@@ -90,6 +92,8 @@ pub struct DerivedMetrics {
     pub directory_changes_total: Counter<ChangeLabel, { ChangeLabel::CARDINALITY }>,
     /// Directory changes that wait now.
     pub directory_pending: Gauge,
+    /// How long the oldest of them has waited, as of the last change or round.
+    pub directory_oldest_pending_seconds: Gauge,
     /// Directory entries that were no hint because they name a node this process may not ask.
     pub directory_hints_unusable_total: Counter<HintSourceLabel, { HintSourceLabel::CARDINALITY }>,
     /// Calls to the shared store, by kind and end.

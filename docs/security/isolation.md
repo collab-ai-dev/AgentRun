@@ -119,15 +119,29 @@ Every listener that carries a bearer token, a ticket or forwarded metadata names
 |---|---|
 | Node control API, node fact and placement listener, the control store | Required |
 | Node data plane (network process, its own identity), API servers | Checked where presented (tenants reach them) |
+| An API server's `api.internal_listen` | Required |
+
+**A platform token needs a certificate.** On an API server the token of a node, the public ingress, the warm controller, the migrator, an operator or the metrics scraper is
+refused (`403 forbidden`) where the TLS connection showed no certificate of the cell, so a token that leaked opens nothing from the outside. A tenant needs none. This is the
+default where the transport is `tls`; `api.platform_certificates = "optional"` serves such a call, and `agentrun_api_platform_calls_without_certificate_total{role}` counts it in both
+cases: move a cell by watching that count stand still. With `trusted-proxy` the server sees no certificate, so `required` refuses the start. `api.internal_listen` gives the
+internal routes a listener of their own: the public one answers `404` for them, and a network rule can then separate the two.
+
+**A node cannot send the cell elsewhere.** A node states its addresses at its registration, and its control token and the environment of its creates
+follow them. An API server therefore refuses (`403 forbidden`) an `http://` address where its own hops are TLS, and an address that is loopback, link-local, multicast,
+broadcast or unspecified; `node_addresses.allowed_cidrs` replaces those ranges by the networks of the cell. Nodes on the host of a server that listens on a loopback address
+may be there too. What is more than a scheme, a host and a port is refused (`400`), by the control store as well. The API server asks again at each dial, of the address the name resolved to,
+so a name that changes its answer gains nothing. With `node_addresses.require_name` the certificate of a node must also carry the URI name `agentrun-node:<node_id>`: a
+certificate that another node lost then opens nothing in its place. Turn it on once each node's certificate has the name.
 
 **A token leaves its host over TLS only.** A process that dials the control store or an API server takes the transport from the URL's scheme: `https://` needs the process's
 identity, and `http://` to an address that is not loopback is refused at the start and by `--check`. An operator whose network encrypts the path says so by `trusted-proxy`
 (`store.transport` of an API server, `store_transport` of the collector, `--store-transport` and `--api-server-transport` of the admin worker).
 
 Every connection is TLS 1.3; a peer's certificate must chain to the CA, and the bearer token, ticket or metadata still names its role. **No request waits for a handshake**:
-clients keep HTTP/2 connections, ping them idle every 20 s, close them after 600 s unused, and resume sessions from tickets.
-When a node attaches, each API server opens its pooled connection to the node's control API at once (a `GET /livez`), so
-the first pause, kill or restore it sends waits for no handshake. Peer reads use raw Ed25519 keys instead of
+clients keep HTTP/2 connections, ping them idle every 20 s, close them after 600 s unused (an API server its connections to nodes and stores after 3,600 s), and
+resume sessions from tickets. When a node answers an API server's fact stream, the server opens its kept connection to the node's control API at once
+(a `GET /livez`, 2 s at most, 32 at a time), so the first pause, kill or restore it sends waits for no handshake. Peer reads use raw Ed25519 keys instead of
 certificates ([contracts/peer-transport.md](../contracts/peer-transport.md)).
 
 **Listener and client bounds.** A TLS listener does the work of at most 256 handshakes at once, and a connection takes one of those

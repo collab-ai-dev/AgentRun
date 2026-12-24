@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentrun_tls::{
-    CallerRole, ConnectorSettings, GrpcChannel, HopIdentity, HopListener, HopPeer, IdentityFiles,
-    ListenerMode, ListenerSettings, PeerCertificates, PooledConnector, Transport,
+    AddressRule, CallerRole, ConnectorSettings, GrpcChannel, HopIdentity, HopListener, HopPeer,
+    IdentityFiles, ListenerMode, ListenerSettings, NODE_NAME, PeerCertificates, PeerDemand,
+    PeerGuard, PooledConnector, Transport,
 };
 use axum::extract::ConnectInfo;
 use bytes::Bytes;
@@ -59,9 +60,10 @@ impl Pki {
 
     fn leaf(&self, name: &str) -> Leaf {
         let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
-        params
-            .subject_alt_names
-            .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
+        params.subject_alt_names.extend([
+            SanType::IpAddress("127.0.0.1".parse().unwrap()),
+            SanType::URI(format!("{NODE_NAME}{name}").try_into().unwrap()),
+        ]);
         params.distinguished_name.push(DnType::CommonName, name);
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
@@ -208,6 +210,59 @@ async fn mutual_tls_carries_http2_over_one_kept_connection() {
         .await
         .unwrap();
     assert!(by_address.contains("certificate=true"));
+}
+
+/// Asks each peer for one name, at the addresses of a rule.
+#[derive(Debug)]
+struct Asks {
+    addresses: Arc<AddressRule>,
+    name: Option<&'static str>,
+}
+
+impl PeerGuard for Asks {
+    fn demand(&self, _: &http::Uri) -> Option<PeerDemand> {
+        Some(PeerDemand {
+            addresses: Arc::clone(&self.addresses),
+            name: self.name.map(|name| format!("{NODE_NAME}{name}")),
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_stated_its_address_is_asked_for_its_place_and_its_name() {
+    let pki = Pki::new("cell ca");
+    let node = pki.identity("node-a");
+    let server = listen(ListenerMode::Tls, PeerCertificates::Required, &node).await;
+    let ask = async |port, name, own_host| {
+        let addresses = Arc::new(AddressRule {
+            own_host,
+            ..AddressRule::default()
+        });
+        let pool = PooledConnector::guarded(
+            pki.identity("api-server"),
+            ConnectorSettings::default(),
+            Some(Arc::new(Asks { addresses, name })),
+        );
+        // Twice: the second dial resumes the session of the first.
+        let first = get(&pool, format!("https://localhost:{port}/x")).await;
+        let again = get(&pool, format!("https://127.0.0.1:{port}/x")).await;
+        assert_eq!(first.is_ok(), again.is_ok());
+        first
+    };
+    let port = server.address.port();
+    ask(port, None, true).await.unwrap();
+    ask(port, Some("node-a"), true).await.unwrap();
+    // Another node of the cell has a certificate of the same CA, and this address names node-b.
+    let other = ask(port, Some("node-b"), true).await.unwrap_err();
+    assert!(other.contains("does not carry the name"), "{other}");
+    let unasked = listen(ListenerMode::Tls, PeerCertificates::Required, &node).await;
+    let port = unasked.address.port();
+    let away = ask(port, Some("node-a"), false).await.unwrap_err();
+    assert!(
+        away.contains("no address that this process may dial"),
+        "{away}"
+    );
+    assert_eq!(unasked.connections.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

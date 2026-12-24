@@ -16,10 +16,12 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use tokio_util::sync::CancellationToken;
 
+use crate::addresses::NodeAddresses;
 use crate::answer::{
     Answer, IDEMPOTENCY_KEY, RATE_LIMIT_LIMIT, RATE_LIMIT_REMAINING, RATE_LIMIT_RESET,
     error_response, respond,
 };
+use crate::audit::Audit;
 use crate::auth::Auth;
 use crate::body::BodyMemory;
 use crate::error::{ApiError, Result};
@@ -68,6 +70,10 @@ pub struct Shared {
     pub bodies: Arc<BodyMemory>,
     /// The registry the metrics route encodes.
     pub registry: &'static Registry,
+    /// The audit file, where the configuration names one.
+    pub audit: Option<Arc<Audit>>,
+    /// Which addresses a node may state.
+    pub node_addresses: NodeAddresses,
     /// The freshness window a node's beats must fit three times.
     pub placement_max_staleness_secs: u64,
 }
@@ -75,12 +81,28 @@ pub struct Shared {
 /// The state of every router.
 pub type State = Arc<Shared>;
 
-/// The whole router of one listener: the public API, the internal routes and the probes. The
-/// caller nests the E2B facade under its prefix.
-pub fn router(state: State) -> Router {
-    Router::new()
-        .merge(public_router(&state))
-        .merge(internal_router(&state))
+/// Which routes a listener serves beside the probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Served {
+    /// The public API and the internal routes.
+    All,
+    /// The public API.
+    Public,
+    /// The routes of nodes and platform services.
+    Internal,
+}
+
+/// The router of one listener. The caller nests the E2B facade under its prefix where the public
+/// API is served.
+pub fn router(state: State, served: Served) -> Router {
+    let mut router = Router::new();
+    if served != Served::Internal {
+        router = router.merge(public_router(&state));
+    }
+    if served != Served::Public {
+        router = router.merge(internal_router(&state));
+    }
+    router
         .route("/healthz", axum::routing::get(healthz))
         .route("/readyz", axum::routing::get(readyz))
         .fallback(fallback)
@@ -236,6 +258,9 @@ pub fn internal_error(error: &ApiError) -> Response {
         _ => StatusCode::CONFLICT,
     };
     let mut response = Response::new(Body::from(serde_json::to_vec(&body).unwrap_or_default()));
+    // For the audit's line.
+    let public = error.public_answer(OperationKind::Other).code;
+    response.extensions_mut().insert(public);
     *response.status_mut() = status;
     response.headers_mut().insert(
         header::CONTENT_TYPE,

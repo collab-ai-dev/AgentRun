@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use agentrun_error::OperationKind;
+use agentrun_error::{ErrorExt as _, OperationKind};
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
@@ -100,6 +100,10 @@ impl IntoResponse for FacadeError {
             StatusCode::from_u16(answer.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let body = models::Error::new(u64::from(answer.status), answer.message);
         let mut response = (status, Json(body)).into_response();
+        // For whoever counts the answers.
+        if let Some(public) = self.status_code().public_answer(OperationKind::Other) {
+            response.extensions_mut().insert(public.code);
+        }
         if let Some(secs) = answer.retry_after_secs {
             response
                 .headers_mut()
@@ -205,6 +209,7 @@ async fn rate_check<B: FacadeBackend>(
         headers.insert(RATE_LIMIT_REMAINING, HeaderValue::from(rate.remaining));
         headers.insert(RATE_LIMIT_RESET, HeaderValue::from(rate.reset_secs));
     }
+    response.extensions_mut().insert(caller);
     response
 }
 

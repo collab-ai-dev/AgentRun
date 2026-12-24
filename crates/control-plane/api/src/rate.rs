@@ -29,6 +29,12 @@ const NANOS_PER_SEC: u64 = 1_000_000_000;
 /// The fewest entries a tenant's pause map holds before it drops any.
 pub const PAUSE_PRUNE_AT: usize = 4_096;
 
+/// The most entries a tenant's pause map holds.
+pub const PAUSES_MAX: usize = 65_536;
+
+/// How long the entries of a map are not looked through again.
+const PAUSE_LOOK_NS: u64 = NANOS_PER_SEC;
+
 /// The groups a budget names, in table order.
 const GROUPS: usize = 6;
 
@@ -194,14 +200,30 @@ struct PauseTats {
     /// How many entries it holds before it drops those whose budget is full again: twice what the
     /// last look left, so that a map of sandboxes paused lately is not walked for each pause.
     prune_at: usize,
+    /// The last look.
+    looked_at: Option<u64>,
 }
 
 impl PauseTats {
     fn new(of: AHashMap<SandboxId, u64>) -> Self {
         PauseTats {
-            prune_at: PAUSE_PRUNE_AT.max(of.len() * 2),
+            prune_at: (of.len() * 2).clamp(PAUSE_PRUNE_AT, PAUSES_MAX),
+            looked_at: None,
             of,
         }
+    }
+
+    /// Whether one more sandbox has room, after a look for entries whose budget is full again.
+    fn has_room(&mut self, now: u64) -> bool {
+        let due = self
+            .looked_at
+            .is_none_or(|at| now.saturating_sub(at) >= PAUSE_LOOK_NS);
+        if self.of.len() >= self.prune_at && due {
+            self.of.retain(|_, tat| *tat > now);
+            self.prune_at = (self.of.len() * 2).clamp(PAUSE_PRUNE_AT, PAUSES_MAX);
+            self.looked_at = Some(now);
+        }
+        self.of.len() < PAUSES_MAX
     }
 }
 
@@ -212,18 +234,19 @@ struct PauseBuckets {
 }
 
 impl PauseBuckets {
-    fn take(&self, sandbox: SandboxId, now: u64) -> Check {
+    /// Takes one pause of `sandbox`; none where as many others were paused lately as a tenant may
+    /// have entries for.
+    fn take(&self, sandbox: SandboxId, now: u64) -> Option<Check> {
         let mut tats = self.tats.lock();
-        if tats.of.len() >= tats.prune_at {
-            tats.of.retain(|_, tat| *tat > now);
-            tats.prune_at = PAUSE_PRUNE_AT.max(tats.of.len() * 2);
+        let held = tats.of.get(&sandbox).copied();
+        if held.is_none() && !tats.has_room(now) {
+            return None;
         }
-        let tat = tats.of.get(&sandbox).copied().unwrap_or(0);
-        let check = self.gcra.check(tat, now);
+        let check = self.gcra.check(held.unwrap_or(0), now);
         if let Check::Admitted { next, .. } = check {
             tats.of.insert(sandbox, next);
         }
-        check
+        Some(check)
     }
 }
 
@@ -314,6 +337,8 @@ struct RateTable {
 #[derive(Debug)]
 pub struct TenantRate {
     table: ArcSwap<RateTable>,
+    /// Held while a table is made from the one before.
+    installing: Mutex<()>,
     /// The requests of every tenant that are open, and the most there may be.
     open: Arc<AtomicUsize>,
     open_max: usize,
@@ -328,6 +353,7 @@ impl TenantRate {
                 replicas: 1,
                 tenants: AHashMap::new(),
             }),
+            installing: Mutex::new(()),
             open: Arc::default(),
             open_max: usize::MAX,
             clock,
@@ -344,6 +370,22 @@ impl TenantRate {
     /// change keeps its buckets; a changed one carries its debt at the new rate; a tenant not
     /// named becomes unlimited.
     pub fn install(&self, replicas: u32, limits: impl IntoIterator<Item = (TenantId, RateLimits)>) {
+        let _installing = self.installing.lock();
+        self.replace(replicas, limits);
+    }
+
+    /// Divides the budgets by `replicas` from here on. A tenant carries its debt, so nobody gets a
+    /// burst out of it.
+    pub fn divide(&self, replicas: u32) {
+        let _installing = self.installing.lock();
+        let held = self.table.load_full();
+        if held.replicas != replicas {
+            let limits = held.tenants.iter();
+            self.replace(replicas, limits.map(|(tenant, of)| (*tenant, of.limits)));
+        }
+    }
+
+    fn replace(&self, replicas: u32, limits: impl IntoIterator<Item = (TenantId, RateLimits)>) {
         let now = self.clock.monotonic_ns();
         let old = self.table.load_full();
         let mut tenants = AHashMap::new();
@@ -392,7 +434,9 @@ impl TenantRate {
         Ok(place)
     }
 
-    /// Checks one request of `tenant` in `group`.
+    /// Checks one request of `tenant` in `group`. A pause that gets no entry of its own, for an ID
+    /// of another tenant or past [`PAUSES_MAX`], draws on the budget of the tenant's other changes:
+    /// the ID comes from the path, and nobody has looked yet whether there is such a sandbox.
     pub fn check(&self, tenant: TenantId, group: RateGroup) -> RateDecision {
         let table = self.table.load();
         let Some(buckets) = table.tenants.get(&tenant) else {
@@ -400,15 +444,23 @@ impl TenantRate {
         };
         let enforce = buckets.limits.mode == RateMode::Enforced;
         let now = self.clock.monotonic_ns();
-        let (check, burst) = match group {
-            RateGroup::Pause(sandbox) => match &buckets.pause {
-                Some(pause) => (pause.take(sandbox, now), pause.gcra.burst),
-                None => return RateDecision::UNLIMITED,
-            },
-            other => match group_index(other).and_then(|i| buckets.groups[i].as_ref()) {
-                Some(bucket) => (bucket.take(now), bucket.gcra.burst),
-                None => return RateDecision::UNLIMITED,
-            },
+        let own = match (group, &buckets.pause) {
+            (RateGroup::Pause(_), None) => return RateDecision::UNLIMITED,
+            (RateGroup::Pause(sandbox), Some(pause)) if sandbox.tenant() == tenant => pause
+                .take(sandbox, now)
+                .map(|check| (check, pause.gcra.burst)),
+            _ => None,
+        };
+        let group = match (group, &own) {
+            (RateGroup::Pause(_), None) => RateGroup::Mutate,
+            (group, _) => group,
+        };
+        let shared = || {
+            let bucket = buckets.groups[group_index(group)?].as_ref()?;
+            Some((bucket.take(now), bucket.gcra.burst))
+        };
+        let Some((check, burst)) = own.or_else(shared) else {
+            return RateDecision::UNLIMITED;
         };
         let decision = match check {
             Check::Admitted { .. } => DecisionLabel::Allowed,

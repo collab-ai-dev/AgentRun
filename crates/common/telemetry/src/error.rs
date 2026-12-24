@@ -12,6 +12,15 @@ use snafu::{Location, Snafu};
 #[derive(Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum Error {
+    #[snafu(display("cannot open the audit file {}", path.display()))]
+    AuditFile {
+        path: PathBuf,
+        #[snafu(source)]
+        error: std::io::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("{variable} names an empty log filter"))]
     EmptyFilter {
         variable: &'static str,
@@ -115,7 +124,8 @@ pub enum Error {
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
-            Error::EmptyFilter { .. }
+            Error::AuditFile { .. }
+            | Error::EmptyFilter { .. }
             | Error::InvalidFilter { .. }
             | Error::NotUnicode { .. }
             | Error::InvalidSwitch { .. }

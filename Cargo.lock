@@ -331,6 +331,7 @@ dependencies = [
  "agentrun-domain",
  "agentrun-error",
  "agentrun-fact-wire",
+ "agentrun-http-server",
  "agentrun-identity",
  "agentrun-internal-api",
  "agentrun-metrics",
@@ -351,8 +352,10 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ipnet",
  "parking_lot",
  "proptest",
+ "rcgen",
  "rustix",
  "serde",
  "serde_json",
@@ -1302,6 +1305,7 @@ dependencies = [
  "snafu",
  "tempfile",
  "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -1656,6 +1660,7 @@ dependencies = [
  "http",
  "parking_lot",
  "serde",
+ "serde_json",
  "snafu",
  "tempfile",
  "tokio",
@@ -1699,6 +1704,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ipnet",
  "parking_lot",
  "rcgen",
  "rustls",

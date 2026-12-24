@@ -1546,6 +1546,13 @@ impl<B: Backend> ControlProcess<B> {
             std::env::args_os().next().map(PathBuf::from),
         ) {
             let held = child_hold(B::KIND, &qualified.netns)?;
+            let network = &configuration.network;
+            let deny = agentrun_net::deny_set_from_files(
+                network.internal_allow_file.as_deref(),
+                network.deny_always_file.as_deref(),
+            )
+            .map_err(boxed("read the node's deny lists"))?;
+            let deny = Arc::new(deny);
             let child = |heap_mib| crate::toolkit_builds::ChildCommand {
                 program: program.clone(),
                 confinement: crate::command::Confinement {
@@ -1561,7 +1568,7 @@ impl<B: Backend> ControlProcess<B> {
             ));
             api_settings.toolkit_builds = Some(agentrun_node_api::toolkits::ToolkitBuilds::new(
                 Arc::new(crate::toolkit_builds::DaemonToolkitBuilder {
-                    fetch: Arc::new(crate::toolkit_builds::HttpSourceFetch),
+                    fetch: Arc::new(crate::toolkit_builds::HttpSourceFetch::new(deny)),
                     child: child(512),
                     toolkits,
                     store: crate::cell::origins_of(&configuration)

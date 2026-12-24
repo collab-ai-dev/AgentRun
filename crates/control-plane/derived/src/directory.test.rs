@@ -143,8 +143,28 @@ fn an_entry_round_trips_through_its_fields_with_padded_numbers() {
         Entry::of_fields(SANDBOX, &bad).is_err(),
         "a terminal entry does not exist"
     );
-    assert!(padded(u64::MAX).len() == 20);
-    assert!(padded(9) < padded(10), "text order is numeric order");
+}
+
+/// The scripts compare text: a number of Lua holds no more than 53 bits.
+#[test]
+fn the_order_of_padded_numbers_is_the_order_of_the_numbers() {
+    let numbers = [
+        0,
+        1,
+        9,
+        10,
+        (1 << 53) - 1,
+        1 << 53,
+        (1 << 53) + 1,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    for one in numbers {
+        assert_eq!(padded(one).len(), 20);
+        for other in numbers {
+            assert_eq!(padded(one).cmp(&padded(other)), one.cmp(&other));
+        }
+    }
 }
 
 #[test]

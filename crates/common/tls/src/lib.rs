@@ -14,6 +14,10 @@
 //!   `h2` then `http/1.1`; session tickets are stateless.
 //! - **Dials** ([`DialMode`]): cleartext goes to a loopback address, or where the operator says
 //!   that something on the path encrypts it; a URL that says neither is refused at start.
+//! - **Peers that state their own address** ([`PeerGuard`]): a node says at its registration where
+//!   it is, and the cell's credentials follow it there. [`AddressRule`] says which addresses that
+//!   may be, asked of what the name resolved to as the connection is made, and the certificate may
+//!   have to carry the node's name.
 //! - **Pooled connectors** ([`PooledConnector`], [`GrpcChannel`]): kept HTTP/2 connections,
 //!   pinged idle every 20 s, closed after 600 s unused, resumed from session tickets, so no
 //!   request waits for a handshake. Every connection sets `TCP_NODELAY`.
@@ -25,11 +29,13 @@
 
 mod accept;
 mod connector;
+mod der;
 mod dial;
 mod error;
 mod identity;
 mod listener;
 mod metrics;
+mod peer;
 mod renew;
 mod role;
 mod shared;
@@ -49,6 +55,7 @@ pub use identity::{
 };
 pub use listener::{HopConnection, HopListener, HopStream, ListenerMode, ListenerSettings};
 pub use metrics::{HandshakeResult, METRICS, RenewalResult, TlsMetrics, register_metrics};
+pub use peer::{AddressRule, GuardedResolver, HopOrigin, NODE_NAME, PeerDemand, PeerGuard};
 pub use renew::{LOOK_EVERY, keep_identities};
 pub use role::{CallerRole, HopPeer, Transport};
 pub use shared::{

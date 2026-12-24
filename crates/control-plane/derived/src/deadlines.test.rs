@@ -206,8 +206,19 @@ fn an_entry_round_trips_and_refuses_the_separator() {
         ..entry(1, 1)
     };
     assert!(bad.encode().is_err());
-    assert!(DeadlineEntry::decode("1|x|y").is_err());
-    assert!(DeadlineEntry::decode("x|x|y|1").is_err());
+    // A paused sandbox has no run.
+    let paused = DeadlineEntry {
+        execution: String::new(),
+        state: "paused_local_ready".to_owned(),
+        ..entry(7, 123)
+    };
+    assert_eq!(
+        DeadlineEntry::decode(&paused.encode().unwrap()).unwrap(),
+        paused
+    );
+    for bad in ["", "1|x|y", "1|x|y|1|2", "x|x|y|1", "1|x|y|soon"] {
+        assert!(DeadlineEntry::decode(bad).is_err(), "{bad:?}");
+    }
 }
 
 /// The sandboxes a read finds.

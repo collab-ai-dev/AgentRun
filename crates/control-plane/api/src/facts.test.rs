@@ -359,6 +359,24 @@ async fn what_ended_while_the_stream_was_down_leaves_with_the_next_roster() {
     assert_eq!(f.owner(&b), None);
 }
 
+/// The first kill or pause of a node that is up waits for no handshake.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_is_up_has_its_control_routes_dialled() {
+    let mut f = fixture();
+    let dialled = |f: &Fixture| f.scripted.count("http://node1", "GET", "/livez");
+    assert_eq!(dialled(&f), 0);
+    f.open(1, 1).await;
+    assert_eq!(dialled(&f), 1);
+    // Nothing answered there: the stream is not touched.
+    assert_eq!(f.nodes[0].streams(), 1);
+    assert!(!f.may_hold(1, &tenant(0)), "its roster is read");
+    f.nodes[0].cut();
+    settle().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    f.open(1, 1).await;
+    assert_eq!(dialled(&f), 2, "a node that comes back is dialled again");
+}
+
 #[tokio::test(start_paused = true)]
 async fn what_a_node_serves_its_peers_is_known_while_its_stream_is_open() {
     let mut f = fixture();

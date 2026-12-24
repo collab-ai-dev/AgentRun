@@ -70,6 +70,10 @@ API servers sign tickets with an Ed25519 seed; every verifier (the public ingres
 `auth.ticket_seed_file` and refuses to start unless its own public half is listed. A key rotates by adding its public half everywhere, signing with it, and removing the old half once the
 longest ticket lifetime has passed. The network process never reads a seed.
 
+An API server takes a new `ticket.signing_key_id` and seed file at `SIGHUP`. It refuses another seed under the key ID in use, because the verifiers would refuse every ticket,
+and a key that `ticket.verifier_keys` does not list. Keep that list equal to the ingress's `ticket_keys`: it is what stops an API server from signing with a key that
+no verifier holds yet.
+
 ## Forwarded metadata key
 
 The public ingress seals the forwarded metadata with one key and owner ingress holds one or two: its file has one key a line, the newer one first, and either one opens a request. So the key of a

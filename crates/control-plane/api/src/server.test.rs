@@ -195,6 +195,28 @@ fn a_missing_or_malformed_secret_refuses_the_read() {
 
 const SEAL_KEY: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
 
+#[test]
+fn a_full_check_reads_every_secret_and_asks_nobody() {
+    let config = ServerConfig::parse(CONFIG).unwrap();
+    check_secrets(&config, &secrets()).unwrap();
+    for (file, text) in [
+        ("/s/globex", "acme-token-0123456789"),
+        ("/s/nodea-control", "data-plane-token-0123456789"),
+        ("/s/seed", "no seed"),
+        ("/s/dp", ""),
+    ] {
+        let wrong = secrets();
+        wrong.put(file, text);
+        assert!(check_secrets(&config, &wrong).is_err(), "{file}");
+    }
+    let listed = CONFIG.replace(
+        "signing_seed_file = \"/s/seed\"\n",
+        "signing_seed_file = \"/s/seed\"\nverifier_keys = [{ kid = \"k1\", public_key = \"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\" }]\n",
+    );
+    let error = check_secrets(&ServerConfig::parse(&listed).unwrap(), &secrets()).unwrap_err();
+    assert!(error.to_string().contains("verifier_keys"), "{error}");
+}
+
 fn sealing() -> ServerConfig {
     ServerConfig::parse(&format!(
         "{CONFIG}\n[toolkits]\nseal_key_file = \"/s/seal\"\n"

@@ -138,6 +138,8 @@ pub fn error_response(error: &ApiError, kind: OperationKind) -> Response {
     };
     let bytes = serde_json::to_vec(&body).unwrap_or_default();
     let mut response = Response::new(Body::from(bytes));
+    // For whoever counts the answers.
+    response.extensions_mut().insert(answer.code);
     *response.status_mut() =
         StatusCode::from_u16(answer.status.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let headers = response.headers_mut();

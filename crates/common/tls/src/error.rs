@@ -120,6 +120,30 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("the address {origin:?} is refused: {reason}"))]
+    PeerOrigin {
+        origin: String,
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("{host:?} has no address that this process may dial"))]
+    AddressDenied {
+        host: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the certificate of {host}:{port} does not carry the name {name:?}"))]
+    PeerName {
+        host: String,
+        port: u16,
+        name: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("{value:?} is not a caller role"))]
     InvalidRole {
         value: String,
@@ -218,6 +242,7 @@ impl ErrorExt for Error {
             | Error::InvalidDial { .. }
             | Error::PeerUrl { .. }
             | Error::CleartextPeer { .. }
+            | Error::PeerOrigin { .. }
             | Error::InvalidRole { .. }
             | Error::NotLoopback { .. }
             | Error::NoIdentity { .. }
@@ -227,9 +252,11 @@ impl ErrorExt for Error {
                 StatusCode::Public(PublicCode::InvalidRequest.answer())
             }
             Error::Bind { .. } => StatusCode::Public(PublicCode::Internal.answer()),
-            Error::Connect { .. } | Error::TimedOut { .. } | Error::Handshake { .. } => {
-                StatusCode::Public(PublicCode::OwnerUnavailable.answer())
-            }
+            Error::Connect { .. }
+            | Error::TimedOut { .. }
+            | Error::Handshake { .. }
+            | Error::AddressDenied { .. }
+            | Error::PeerName { .. } => StatusCode::Public(PublicCode::OwnerUnavailable.answer()),
         }
     }
 

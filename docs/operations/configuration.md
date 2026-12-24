@@ -12,7 +12,7 @@
 | File | Process | Check | Reload |
 |---|---|---|---|
 | `/etc/agentrun/config.toml` | The node's control, remote and network processes (one file) | `agentrund --check` | Restart; ticket keys and forwarded metadata keys on `SIGHUP` to the network unit |
-| `/etc/agentrun-cp/api-server.toml` | API servers | `agentrun-api-server --check` | `SIGHUP` for tenants, credentials, nodes and rate limits; anything else refuses the reload |
+| `/etc/agentrun-cp/api-server.toml` | API servers | `agentrun-api-server --check`; `--check=full` reads its secret files too | `SIGHUP` for tenants, credentials, nodes, rate limits, the ticket key and the number of replicas; anything else refuses the reload, named |
 | Flags and environment | The admin worker ([control-plane/workers.md](../control-plane/workers.md#settings)) | none | Restart |
 | `/etc/agentrun-cp/collector.toml` | The collector | `--check` | Restart |
 | Flags and environment | The control store | `--check` | Restart; its certificate, key and CA on `SIGHUP` or within 60 s of a change, its role tokens on `SIGHUP` |

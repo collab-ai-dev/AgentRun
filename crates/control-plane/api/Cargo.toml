@@ -22,6 +22,7 @@ agentrun-cp-rules.workspace = true
 agentrun-domain.workspace = true
 agentrun-error.workspace = true
 agentrun-fact-wire.workspace = true
+agentrun-http-server.workspace = true
 agentrun-identity.workspace = true
 agentrun-internal-api.workspace = true
 agentrun-metrics.workspace = true
@@ -42,6 +43,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "server-auto", "tokio"] }
+ipnet.workspace = true
 parking_lot.workspace = true
 rustix = { workspace = true, features = ["process"] }
 serde.workspace = true
@@ -61,6 +63,7 @@ agentrun-artifact-format = { workspace = true, features = ["test-support"] }
 agentrun-cp-store.workspace = true
 agentrun-fact-wire = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
+rcgen.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream.workspace = true

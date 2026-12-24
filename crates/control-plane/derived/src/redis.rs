@@ -137,6 +137,21 @@ redis.call('EXPIRE', KEYS[1], ARGV[6])
 return 1
 ";
 
+/// Notes when the replica ARGV[1] last lived (ARGV[2] is `1`), or forgets it, and drops every
+/// replica that said nothing for ARGV[3] milliseconds: the count of those left.
+pub const BEAT_SCRIPT: &str = r"
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+if ARGV[2] == '1' then
+  redis.call('ZADD', KEYS[1], string.format('%d', now), ARGV[1])
+  redis.call('PEXPIRE', KEYS[1], ARGV[3])
+else
+  redis.call('ZREM', KEYS[1], ARGV[1])
+end
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', string.format('%d', now - tonumber(ARGV[3])))
+return redis.call('ZCARD', KEYS[1])
+";
+
 /// The derived state in Redis.
 #[derive(Debug)]
 pub struct RedisBackend {
@@ -152,6 +167,7 @@ struct Scripts {
     quota_acquire: Script,
     quota_return: Script,
     quota_overwrite: Script,
+    beat: Script,
 }
 
 impl std::fmt::Debug for Scripts {
@@ -184,6 +200,7 @@ impl RedisBackend {
                 quota_acquire: Script::new(QUOTA_ACQUIRE_SCRIPT),
                 quota_return: Script::new(QUOTA_RETURN_SCRIPT),
                 quota_overwrite: Script::new(QUOTA_OVERWRITE_SCRIPT),
+                beat: Script::new(BEAT_SCRIPT),
             },
         }))
     }
@@ -377,6 +394,15 @@ impl DerivedBackend for RedisBackend {
             .ask(CallLabel::Quota, calls.query_async(&mut conn))
             .await?;
         Ok(answers.iter().all(|code| *code == 1))
+    }
+
+    async fn beat(&self, key: &str, replica: &str, stays: bool, alive_ms: i64) -> Result<u32> {
+        let mut conn = self.link.connection(CallLabel::Replicas)?;
+        let mut invocation = self.scripts.beat.key(key);
+        invocation.arg(replica).arg(i32::from(stays)).arg(alive_ms);
+        self.link
+            .ask(CallLabel::Replicas, invocation.invoke_async(&mut conn))
+            .await
     }
 
     async fn now_ms(&self) -> Result<i64> {

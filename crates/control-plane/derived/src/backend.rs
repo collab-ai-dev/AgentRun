@@ -166,6 +166,16 @@ pub trait DerivedBackend: Send + Sync + 'static {
         round: QuotaRound,
     ) -> impl Future<Output = Result<bool>> + Send;
 
+    /// Notes under `key` that `replica` lives, or with `stays` false that it leaves, by the store's
+    /// clock; answers how many replicas said within `alive_ms` that they live.
+    fn beat(
+        &self,
+        key: &str,
+        replica: &str,
+        stays: bool,
+        alive_ms: i64,
+    ) -> impl Future<Output = Result<u32>> + Send;
+
     /// The store's clock in Unix milliseconds.
     fn now_ms(&self) -> impl Future<Output = Result<i64>> + Send;
 }
@@ -175,6 +185,8 @@ struct Stored {
     entries: AHashMap<String, (Entry, i64)>,
     deadlines: AHashMap<String, AHashMap<String, String>>,
     quotas: AHashMap<String, Counter>,
+    /// Under each key, when each replica last said that it lives.
+    beats: AHashMap<String, AHashMap<String, i64>>,
 }
 
 /// A quota counter as the store holds it.
@@ -283,6 +295,10 @@ impl DerivedBackend for NoBackend {
     }
 
     async fn quota_overwrite(&self, _: &[(String, u64)], _: QuotaRound) -> Result<bool> {
+        no_store()
+    }
+
+    async fn beat(&self, _: &str, _: &str, _: bool, _: i64) -> Result<u32> {
         no_store()
     }
 
@@ -539,6 +555,20 @@ impl DerivedBackend for MemoryBackend {
             };
         }
         Ok(applied)
+    }
+
+    async fn beat(&self, key: &str, replica: &str, stays: bool, alive_ms: i64) -> Result<u32> {
+        self.gate()?;
+        let now = self.clock.load(Ordering::SeqCst);
+        let mut stored = self.stored.lock();
+        let beats = stored.beats.entry(key.to_owned()).or_default();
+        if stays {
+            beats.insert(replica.to_owned(), now);
+        } else {
+            beats.remove(replica);
+        }
+        beats.retain(|_, at| *at > now - alive_ms);
+        Ok(u32::try_from(beats.len()).unwrap_or(u32::MAX))
     }
 
     async fn now_ms(&self) -> Result<i64> {

@@ -35,7 +35,7 @@ pub enum AccessRole {
 }
 
 impl AccessRole {
-    const fn as_str(self) -> &'static str {
+    pub(super) const fn as_str(self) -> &'static str {
         match self {
             AccessRole::ApiServer => "API server",
             AccessRole::AdminWorker => "admin worker",

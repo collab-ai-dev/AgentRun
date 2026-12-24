@@ -325,6 +325,7 @@ impl ApiError {
     /// failure.
     pub fn note(&self, kind: OperationKind) {
         let answer = self.public_answer(kind);
+        let request_id = agentrun_telemetry::current_request_id().map(tracing::field::display);
         match self {
             ApiError::Answered {
                 peer,
@@ -334,11 +335,11 @@ impl ApiError {
             } => {
                 let message = bounded(message, LOGGED_MESSAGE_MAX);
                 if self.is_peer_credential_refused() {
-                    tracing::error!(%peer, %code, ?message, "a peer refused this server's credential");
+                    tracing::error!(request_id, %peer, %code, ?message, "a peer refused this server's credential");
                 } else if answer.status.0 >= 500 {
-                    tracing::warn!(%peer, %code, ?message, "a peer failed a request");
+                    tracing::warn!(request_id, %peer, %code, ?message, "a peer failed a request");
                 } else {
-                    tracing::info!(%peer, %code, ?message, "a peer refused a request");
+                    tracing::info!(request_id, %peer, %code, ?message, "a peer refused a request");
                 }
             }
             ApiError::Refused { .. } if answer.code != PublicCode::Internal => {}
@@ -346,7 +347,7 @@ impl ApiError {
                 || answer == PublicAnswer::DEPENDENCY_AWAY
                 || self.is_unreachable() =>
             {
-                tracing::warn!(error = ?self, "a request failed");
+                tracing::warn!(request_id, error = ?self, "a request failed");
             }
             _ => {}
         }

@@ -142,7 +142,7 @@ async fn an_internal_route_lets_in_its_own_caller_and_no_other() {
 
 #[test]
 fn every_public_operation_has_its_row_and_no_row_is_left_over() {
-    let contract: BTreeSet<(String, String, String)> = operations("public")
+    let contract: BTreeSet<(String, String, String, String)> = operations("public")
         .into_iter()
         .map(|o| {
             // The verb of a path that serves several is a row's own.
@@ -154,13 +154,14 @@ fn every_public_operation_has_its_row_and_no_row_is_left_over() {
             let path = path
                 .replace("{sandbox_id}", "{id}")
                 .replace("{operation_id}", "{id}");
-            (o.method.to_string(), path, verb)
+            (o.id, o.method.to_string(), path, verb)
         })
         .collect();
-    let rows: BTreeSet<(String, String, String)> = PUBLIC
+    let rows: BTreeSet<(String, String, String, String)> = PUBLIC
         .iter()
         .map(|row| {
             (
+                row.name.to_owned(),
                 row.method.to_string(),
                 row.path.to_owned(),
                 row.verb.to_owned(),

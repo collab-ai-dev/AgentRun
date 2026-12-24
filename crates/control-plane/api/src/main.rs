@@ -14,7 +14,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentrun_cp_api::clock::SystemClock;
+use agentrun_cp_api::addresses::NodeGuard;
+use agentrun_cp_api::clock::{Clock, SystemClock};
 use agentrun_cp_api::config::ServerConfig;
 use agentrun_cp_api::derived::AnyBackend;
 use agentrun_cp_api::facts::{FactDialer, TlsFactDialer};
@@ -23,9 +24,11 @@ use agentrun_cp_api::metrics::{API_EVENTS, API_METRICS, API_REQUESTS, REPLICA_ME
 use agentrun_cp_api::placement::{
     AdmittedTokens, NoPlacement, Placer, StrayReaper, TableMembership, WorkerPlacer,
 };
-use agentrun_cp_api::server::{ApiServer, FileSecrets, Parts};
+use agentrun_cp_api::registry::NodeTable;
+use agentrun_cp_api::routes::Served;
+use agentrun_cp_api::server::{ApiServer, FileSecrets, Parts, check_secrets};
 use agentrun_cp_api::times::CREATE_METRICS;
-use agentrun_cp_api::transport::HttpTransport;
+use agentrun_cp_api::transport::{HttpTransport, KEPT_UNUSED};
 use agentrun_cp_derived::{DerivedConfig, NoBackend};
 use agentrun_cp_placement::client::TlsDialer;
 use agentrun_cp_placement::planner::PlannerSettings;
@@ -37,7 +40,7 @@ use agentrun_metrics::{Exporter, Registry};
 use agentrun_scheduling::DomainId;
 use agentrun_tls::{
     ConnectorSettings, HopIdentity, HopListener, IdentityFiles, ListenerSettings, PeerCertificates,
-    PooledConnector,
+    PeerGuard, PooledConnector,
 };
 use clap::Parser;
 use tokio::signal::unix::{Signal, SignalKind};
@@ -49,9 +52,19 @@ struct Flags {
     /// The configuration file.
     #[arg(long, default_value = "/etc/agentrun/api-server.toml")]
     config: PathBuf,
-    /// Validates the configuration file and exits.
-    #[arg(long)]
-    check: bool,
+    /// Validates the configuration file and exits; `--check=full` reads the secret files and the
+    /// certificate it names too.
+    #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "file")]
+    check: Option<Check>,
+}
+
+/// What a check reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Check {
+    /// The configuration file alone.
+    File,
+    /// Every file a start reads.
+    Full,
 }
 
 static REGISTRY: Registry = Registry::new();
@@ -75,9 +88,21 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if flags.check {
-        println!("{}: valid", flags.config.display());
-        return ExitCode::SUCCESS;
+    if let Some(check) = flags.check {
+        let checked = match check {
+            Check::File => Ok(()),
+            Check::Full => check_files(&config),
+        };
+        return match checked {
+            Ok(()) => {
+                println!("{}: valid", flags.config.display());
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("agentrun-api-server: {message}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let style = match agentrun_telemetry::LogStyle::from_env() {
         Ok(style) => style,
@@ -116,6 +141,37 @@ fn main() -> ExitCode {
             tracing::error!("{message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The transport identity `[tls]` names.
+fn identity_of(config: &ServerConfig) -> Result<Option<HopIdentity>, String> {
+    let Some(tls) = &config.tls else {
+        return Ok(None);
+    };
+    HopIdentity::load(&IdentityFiles {
+        certificate: tls.certificate_file.clone(),
+        key: tls.key_file.clone(),
+        ca: tls.ca_file.clone(),
+    })
+    .map(Some)
+    .map_err(|e| format!("the transport identity: {e}"))
+}
+
+/// Reads every file that a start reads, so that what would fail the start fails before the running
+/// replica is stopped.
+fn check_files(config: &ServerConfig) -> Result<(), String> {
+    check_secrets(config, &FileSecrets).map_err(|e| e.to_string())?;
+    let validity = identity_of(config)?.and_then(|identity| identity.validity());
+    let now = SystemClock::new().unix_ms() / 1_000;
+    let now = i64::try_from(now).unwrap_or(i64::MAX);
+    match validity {
+        Some(valid) if now < valid.not_before || now >= valid.not_after => Err(format!(
+            "the transport identity: the certificate is valid from {} to {} (Unix seconds), and \
+             now is {now}",
+            valid.not_before, valid.not_after
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -160,9 +216,11 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     REGISTRY.register_collection(&CREATE_METRICS);
     REGISTRY.register_collection(&agentrun_cp_derived::metrics::DERIVED_METRICS);
     REGISTRY.register(&API_EVENTS);
+    REGISTRY.register(&agentrun_cp_api::requests::REQUESTS);
     REGISTRY.register_collection(&API_REQUESTS);
     REGISTRY.register_collection(&agentrun_cp_placement::metrics::PLACEMENT_METRICS);
     REGISTRY.register(&agentrun_telemetry::LOG_EVENTS_DROPPED);
+    REGISTRY.register(&agentrun_telemetry::AUDIT_EVENTS_DROPPED);
     agentrun_tls::register_metrics(&REGISTRY);
     let exporter = config
         .metrics
@@ -171,22 +229,27 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
         .map(|settings| Exporter::start(&REGISTRY, settings))
         .transpose()
         .map_err(|e| format!("the metrics export: {e:?}"))?;
-    let identity = match &config.tls {
-        Some(tls) => Some(
-            HopIdentity::load(&IdentityFiles {
-                certificate: tls.certificate_file.clone(),
-                key: tls.key_file.clone(),
-                ca: tls.ca_file.clone(),
-            })
-            .map_err(|e| format!("the transport identity: {e}"))?,
-        ),
-        None => None,
-    };
+    let identity = identity_of(&config)?;
     let settings = ConnectorSettings::default();
-    let transport = Arc::new(HttpTransport::new(
-        identity
-            .as_ref()
-            .map(|identity| PooledConnector::new(identity.clone(), settings)),
+    let kept = ConnectorSettings {
+        idle_timeout: KEPT_UNUSED,
+        ..settings
+    };
+    let nodes = Arc::new(NodeTable::new());
+    let addresses = config.node_addresses().map_err(|e| e.to_string())?;
+    let rule = Arc::clone(&addresses.rule);
+    let guard: Arc<dyn PeerGuard> = Arc::new(NodeGuard::new(
+        addresses,
+        &config.store.url,
+        Arc::clone(&nodes),
+    ));
+    let guarded = || Some(Arc::clone(&guard));
+    let hops = identity
+        .as_ref()
+        .map(|identity| PooledConnector::guarded(identity.clone(), kept, guarded()));
+    let transport = Arc::new(HttpTransport::new(hops, settings.connect_timeout).guarded(
+        Arc::clone(&guard),
+        rule,
         settings.connect_timeout,
     ));
     let derived = match &config.redis {
@@ -220,10 +283,11 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     };
     let grpc_identity = identity.clone();
     let facts = identity.clone().map(|identity| {
-        let pool = PooledConnector::<tonic::body::Body>::new(identity, settings);
+        let pool = PooledConnector::<tonic::body::Body>::guarded(identity, settings, guarded());
         Arc::new(TlsFactDialer::new(pool)) as Arc<dyn FactDialer>
     });
     let node_connections = config.placement.connector();
+    let dials = guarded();
     let placer: agentrun_cp_api::server::PlacerFactory = Box::new(move |nodes, client| {
         let Some(identity) = grpc_identity else {
             tracing::warn!(
@@ -231,7 +295,7 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
             );
             return Ok(Arc::new(NoPlacement) as Arc<dyn Placer>);
         };
-        let pool = PooledConnector::<tonic::body::Body>::new(identity, node_connections);
+        let pool = PooledConnector::<tonic::body::Body>::guarded(identity, node_connections, dials);
         let strays = Arc::new(StrayReaper::new(Arc::clone(nodes), Arc::clone(client))?);
         let worker = PlacementWorker::start(
             WorkerConfig {
@@ -267,6 +331,8 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
         drain: Duration::from_secs(config.api.stop_drain_secs),
     };
     let mode = config.transport().map_err(|e| e.to_string())?;
+    let internal = config.internal_listener().map_err(|e| e.to_string())?;
+    let certificates = config.platform_certificates().map_err(|e| e.to_string())?;
     let boot = ApiServer::boot(
         config,
         Parts {
@@ -277,6 +343,7 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
             derived,
             facts,
             placer,
+            nodes,
         },
     );
     let server = tokio::select! {
@@ -304,16 +371,36 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
             }
         }
     });
-    let listener = HopListener::bind(
-        listen,
-        ListenerSettings::new(mode, PeerCertificates::WherePresented),
-        identity,
-    )
-    .await
-    .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
-    tracing::info!(%listen, "serving");
+    let bind = async |listen, mode, certificates| {
+        let settings = ListenerSettings::new(mode, certificates);
+        HopListener::bind(listen, settings, identity.clone())
+            .await
+            .map_err(|e| format!("cannot listen on {listen}: {e}"))
+    };
+    // Tenants reach this one, and have no certificate.
+    let public = bind(listen, mode, PeerCertificates::WherePresented).await?;
     let stop = Stop::default();
-    let serving = listen::serve(listener, server.router(), bounds, stop.clone());
+    let mut servings = vec![match &internal {
+        Some(_) => (public, server.router_of(Served::Public)),
+        None => (public, server.router()),
+    }];
+    if let Some(own) = internal {
+        let certificates = match certificates {
+            true => PeerCertificates::Required,
+            false => PeerCertificates::WherePresented,
+        };
+        let listener = bind(own.listen, own.transport, certificates).await?;
+        servings.push((listener, server.router_of(Served::Internal)));
+        tracing::info!(listen = %own.listen, "serving the internal routes");
+    }
+    tracing::info!(%listen, "serving");
+    // The first that fails ends the replica.
+    let serving = futures_util::future::try_join_all(
+        servings
+            .into_iter()
+            .map(|(listener, router)| listen::serve(listener, router, bounds, stop.clone())),
+    );
+    let serving = async { serving.await.map(drop) };
     let mut serving = std::pin::pin!(serving);
     let mut lost = None;
     let served = tokio::select! {
@@ -344,6 +431,7 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     }
     // The other replicas learn of the last requests from what this one still has to send.
     tasks.stop().await;
+    server.close_audit();
     agentrun_telemetry::finish_export(exporter);
     served.map_err(|e| format!("the listener failed: {e}"))?;
     match lost {

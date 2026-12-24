@@ -125,6 +125,32 @@ fn a_bad_seed_or_key_id_is_refused() {
     assert!(TicketIssue::new("bad kid!", SEED, 300, "https://x", clock).is_err());
 }
 
+#[test]
+fn another_key_signs_once_installed_and_never_under_the_id_in_use() {
+    let issue = issuer();
+    let other = TicketIssuer::seed_text(&[9; 32]);
+    let refused = issue.another("k1", &other).unwrap_err().to_string();
+    assert!(refused.contains("signing_key_id"), "{refused}");
+    let next = issue.another("k2", &other).unwrap();
+    assert_eq!(next.connect_ttl_secs(), 300);
+    let old = issue.connect(tenant(), sandbox()).unwrap().ticket;
+    let listed = KeySet::new([issue.issuer_key(), next.issuer_key()]).unwrap();
+    issue.install(next);
+    let new = issue.connect(tenant(), sandbox()).unwrap().ticket;
+    assert_eq!(issue.issuer_key().kid().as_str(), "k2");
+    // What was signed before stays good while the verifiers list its key.
+    let verifier = OfflineVerifier::new(listed.clone(), 0);
+    for ticket in [old, new] {
+        verifier.verify(&ticket, (NOW_MS / 1_000) as i64).unwrap();
+    }
+    check_listed(&issue.issuer_key(), Some(&listed)).unwrap();
+    check_listed(&issue.issuer_key(), None).unwrap();
+    let without = KeySet::new([issuer().issuer_key()]).unwrap();
+    check_listed(&issue.issuer_key(), Some(&without)).unwrap_err();
+    // The same seed under the same ID is what a reload mostly reads.
+    issue.another("k2", &other).unwrap();
+}
+
 /// Where the ingress serves browsers, a URL names a host of the sandbox's port, on the ingress's
 /// own scheme and port.
 #[test]

@@ -2,6 +2,11 @@
 //! [`REPLICA_METRICS`] with its registry.
 
 use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
+use agentrun_tls::CallerRole;
+
+use crate::keyring::Role;
+use crate::replicas::ReplicaSource;
+use crate::requests::RequestClass;
 
 /// A rate-limited route group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -247,8 +252,14 @@ pub struct ApiMetrics {
     pub connection_waits_total: Counter,
     /// Connections closed at once because their client address has as many as it may.
     pub connections_refused_total: Counter,
+    /// Calls of platform callers whose TLS connection showed no certificate of the cell.
+    pub platform_calls_without_certificate_total:
+        Counter<PlatformCaller, { PlatformCaller::CARDINALITY }>,
     /// Requests refused because their tenant or the replica has as many open as it may.
     pub requests_crowded_out_total: Counter<Scope, { Scope::CARDINALITY }>,
+    /// The time from a request's arrival to its answer's head, by what it does.
+    #[metric(buckets = crate::requests::EDGES)]
+    pub request_seconds: Histogram<18, RequestClass, { RequestClass::CARDINALITY }>,
     /// Each request a tenant rate limit checked, by group, mode and decision.
     pub rate_limit_requests_total: Counter<RateLabels, { RateLabels::CARDINALITY }>,
     /// Owner resolutions, by the step that answered.
@@ -377,6 +388,9 @@ pub struct ReplicaMetrics {
     /// How long ago the store last vouched for the tenant policy snapshot this replica serves
     /// from.
     pub policy_snapshot_age_seconds: Gauge,
+    /// Registrations refused for the addresses they state.
+    pub node_registrations_refused_total:
+        Counter<RegistrationLabel, { RegistrationLabel::CARDINALITY }>,
     /// How long ago the newest read of the whole node registry was sent.
     pub node_table_age_seconds: Gauge,
     /// Registered nodes whose incarnation this replica's configuration does not admit: it calls
@@ -424,6 +438,10 @@ pub struct ReplicaMetrics {
     pub template_catalog_names: Gauge,
     /// The bytes of those names as the store encodes them.
     pub template_catalog_bytes: Gauge,
+    /// The API server replicas a tenant's budgets are divided by, as the configuration states them
+    /// and as the replicas counted each other.
+    #[metric(name = "agentrun_api_replicas")]
+    pub replicas: Gauge<ReplicaSource, { ReplicaSource::CARDINALITY }>,
     /// The names with a startup checkpoint that some node class of the cell restores none of.
     pub templates_uncovered: Gauge,
     /// Creates through the E2B facade, by what they start from.
@@ -438,6 +456,60 @@ pub static REPLICA_METRICS: ReplicaMetrics = ReplicaMetrics::new();
 impl std::fmt::Debug for ReplicaMetrics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReplicaMetrics").finish_non_exhaustive()
+    }
+}
+
+/// Why a node's registration was refused for the addresses it states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "why")]
+pub enum RegistrationLabel {
+    /// An address is no scheme, host and port.
+    Malformed,
+    /// No node of this cell is at such an address, or its scheme is cleartext.
+    Address,
+}
+
+/// A platform caller of the internal routes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "role")]
+pub enum PlatformCaller {
+    /// A node.
+    Node,
+    /// The public ingress.
+    DataPlane,
+    /// The warm controller.
+    WarmController,
+    /// Migrations, evacuations and replica recoveries.
+    Migrator,
+    /// An operator.
+    Operator,
+    /// The metrics scraper.
+    MetricsScraper,
+}
+
+impl PlatformCaller {
+    /// The role as the transport's rule knows it.
+    pub fn role(self) -> CallerRole {
+        match self {
+            PlatformCaller::Node => CallerRole::NodeIdentity,
+            PlatformCaller::DataPlane => CallerRole::DataPlane,
+            PlatformCaller::WarmController => CallerRole::WarmController,
+            PlatformCaller::Migrator => CallerRole::Migrator,
+            PlatformCaller::Operator => CallerRole::Operator,
+            PlatformCaller::MetricsScraper => CallerRole::MetricsScraper,
+        }
+    }
+}
+
+impl From<Role> for PlatformCaller {
+    fn from(role: Role) -> Self {
+        match role {
+            Role::Operator => PlatformCaller::Operator,
+            Role::Migrator => PlatformCaller::Migrator,
+            Role::WarmController => PlatformCaller::WarmController,
+            Role::DataPlane => PlatformCaller::DataPlane,
+            Role::MetricsScraper => PlatformCaller::MetricsScraper,
+        }
     }
 }
 

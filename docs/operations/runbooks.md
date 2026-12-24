@@ -89,9 +89,20 @@ with the new key, and remove the old public half once the longest ticket lifetim
 | A tenant's E2B key | Lines of its `e2b_key_file`, at most 4 | Every API server | The same; a file with one key refuses the clients that hold the other |
 | A service token (`data_plane`, `warm_controller`, `migration`, `metrics_scraper`, `operator`) | Lines of the section's `token_file` | Every API server | Reload the service that presents it, then remove the old line |
 | A node's identity token | Lines of the node's `identity_token_file` | Every API server | Restart the node's control process with the new one, then remove the old line |
-| The ticket key | Public halves at every ingress and node | Every verifier, then every API server | Remove the old public half after the longest ticket lifetime |
+| The ticket key | Public halves at every ingress and node | Every verifier, then every API server | [Below](#rotate-the-ticket-key) |
 
 Raise a tenant's `auth_epoch` only to cut a credential that leaked: a planned rotation needs none, and a raised epoch refuses the old credential at once.
+
+### Rotate the ticket key
+
+A key gets a new ID: an API server refuses another seed under the ID in use.
+
+1. Add the new public half beside the old one to `ticket_keys` of every public ingress and to the ticket keys of every node, reload them, and wait for all of them.
+
+2. On every API server, add it to `ticket.verifier_keys`, set `ticket.signing_key_id` to the new ID, put the new seed into a file for `ticket.signing_seed_file`, and send
+`SIGHUP`. The log says "tickets are signed with another key". A refused reload names what it found and signs with the old key.
+
+3. Wait 86,400 s, the longest life of a ticket, and the clock skew that the verifiers allow. Then remove the old public half everywhere, and the old seed file.
 
 ### Rotate the forwarded metadata key
 

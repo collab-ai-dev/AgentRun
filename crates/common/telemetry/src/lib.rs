@@ -7,6 +7,8 @@
 //!   ([`LogWriter::Lossy`]): a queue of 8,192 events drained by a thread of its own, so the thread
 //!   that logs never waits; an event that finds the queue full is dropped and counted in
 //!   [`LOG_EVENTS_DROPPED`].
+//! - **The audit file** ([`AuditLog`]): one JSON line for each event, through a queue of the same
+//!   kind, rotated at 128 MiB with eight files kept.
 //! - **Repeated failures** ([`FailureTracker`], [`LogRate`]): the first failure is logged, then a
 //!   reminder every period with the count, and the count again when it recovers.
 //! - **Request IDs** ([`RequestId`], [`RequestLayer`]): an inbound ID that parses as a UUID is
@@ -27,6 +29,7 @@
 
 #![forbid(unsafe_code)]
 
+mod audit;
 mod error;
 mod events;
 mod export;
@@ -38,6 +41,7 @@ mod phase;
 mod request;
 
 pub use agentrun_identity::RequestId;
+pub use audit::{AUDIT_EVENTS_DROPPED, AUDIT_FILES_KEPT, AUDIT_ROTATE_BYTES, AuditLog};
 pub use error::Error;
 pub use events::{EVENTS_TOTAL, EdgeEvent, EventSeries};
 pub use export::{DEFAULT_PERIODIC_INTERVAL_SECS, ExportSection, PeriodicSection, finish_export};

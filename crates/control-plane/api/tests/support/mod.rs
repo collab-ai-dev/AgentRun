@@ -1358,6 +1358,7 @@ impl Cell {
                 secrets: Arc::new(secrets.clone()),
                 derived: AnyBackend::Memory(derived.clone()),
                 facts: None,
+                nodes: Arc::default(),
                 placer: Box::new(move |_, _| Ok(placer as Arc<dyn Placer>)),
             },
         )

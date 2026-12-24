@@ -16,7 +16,7 @@ use axum::routing::{get, post};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::gate::{node_gate, role_gate};
+use super::gate::{REGISTER, node_gate, role_gate};
 use super::query::{only, pairs};
 use super::{State, internal_respond, split_verb};
 use crate::answer::{Answer, decode_internal};
@@ -34,7 +34,7 @@ pub fn internal_router(state: &State) -> Router<State> {
         axum::middleware::from_fn_with_state((state.clone(), roles), role_gate)
     };
     let nodes = Router::new()
-        .route("/internal/v1/nodes/register", post(register))
+        .route(REGISTER, post(register))
         .route("/internal/v1/archives:commit", post(archive_commit))
         .route("/internal/v1/archives:handoff", post(archive_handoff))
         .route("/internal/v1/archives:abandon", post(archive_abandon))
@@ -258,6 +258,7 @@ async fn register(
             NodeTag::parse(&request.node_tag).map_err(|e| {
                 ApiError::refused(PublicCode::InvalidRequest, format!("node_tag: {e}"))
             })?;
+            s.node_addresses.check(&request)?;
             if request.beat_interval_secs == 0
                 || request.beat_interval_secs.saturating_mul(3) > s.placement_max_staleness_secs
             {
@@ -502,6 +503,11 @@ fn archive_failure_error(request: &internal::ArchiveFailRequest) -> internal::In
             false,
             "the sandbox was resumed before its checkpoint was published",
         ),
+        internal::ArchiveFailure::SandboxEnded => (
+            internal::InternalErrorCode::Gone,
+            false,
+            "the sandbox ended before its checkpoint was published",
+        ),
         internal::ArchiveFailure::NotConverging => (
             internal::InternalErrorCode::CapacityUnavailable,
             true,
@@ -511,11 +517,6 @@ fn archive_failure_error(request: &internal::ArchiveFailRequest) -> internal::In
             internal::InternalErrorCode::CapacityUnavailable,
             true,
             "the node that was to take the sandbox failed",
-        ),
-        internal::ArchiveFailure::SandboxEnded => (
-            internal::InternalErrorCode::Gone,
-            false,
-            "the sandbox ended before its checkpoint was published",
         ),
     };
     internal::InternalError {

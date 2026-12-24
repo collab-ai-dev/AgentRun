@@ -147,3 +147,15 @@ async fn planted_failures_answer_unavailable_then_clear() {
     assert!(b.read("k", SANDBOX).await.is_err());
     assert_eq!(b.now_ms().await.unwrap(), 7);
 }
+
+#[tokio::test]
+async fn the_replicas_that_said_so_lately_live() {
+    let b = MemoryBackend::new(100_000);
+    assert_eq!(b.beat("r", "a", true, 1_000).await.unwrap(), 1);
+    b.advance(600);
+    assert_eq!(b.beat("r", "b", true, 1_000).await.unwrap(), 2);
+    b.advance(600);
+    assert_eq!(b.beat("r", "b", true, 1_000).await.unwrap(), 1);
+    assert_eq!(b.beat("r", "b", false, 1_000).await.unwrap(), 0);
+    assert!(NoBackend.beat("r", "a", true, 1_000).await.is_err());
+}

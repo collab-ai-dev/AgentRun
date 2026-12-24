@@ -80,6 +80,10 @@ impl DerivedBackend for AnyBackend {
         each!(self, store => store.quota_overwrite(counts, round).await)
     }
 
+    async fn beat(&self, key: &str, replica: &str, stays: bool, alive_ms: i64) -> Result<u32> {
+        each!(self, store => store.beat(key, replica, stays, alive_ms).await)
+    }
+
     async fn now_ms(&self) -> Result<i64> {
         each!(self, store => store.now_ms().await)
     }

@@ -6,7 +6,8 @@ use std::sync::Arc;
 use agentrun_api::models::{ConnectTicket, IngressTicket, IngressTicketRequest};
 use agentrun_error::PublicCode;
 use agentrun_identity::{SandboxId, TenantId};
-use agentrun_ticket::{IssuedTicket, KeyId, TTL_MAX_SECS, TicketIssuer};
+use agentrun_ticket::{IssuedTicket, IssuerKey, KeyId, KeySet, TTL_MAX_SECS, TicketIssuer};
+use arc_swap::ArcSwap;
 
 use crate::clock::Clock;
 use crate::error::{ApiError, Result};
@@ -14,7 +15,8 @@ use crate::error::{ApiError, Result};
 /// The issuer of a replica's tickets.
 #[derive(Debug)]
 pub struct TicketIssue {
-    issuer: TicketIssuer,
+    /// What signs; a reload may replace it.
+    issuer: ArcSwap<TicketIssuer>,
     ingress_endpoint: String,
     browser: Option<BrowserOrigin>,
     clock: Arc<dyn Clock>,
@@ -68,6 +70,32 @@ pub fn check_tenant(caller: TenantId, sandbox: &SandboxId) -> Result<()> {
     Ok(())
 }
 
+/// The issuer of a seed file's text under `key_id`, whose `connect` tickets live
+/// `connect_ttl_secs`.
+pub fn issuer_of(key_id: &str, seed_text: &str, connect_ttl_secs: u32) -> Result<TicketIssuer> {
+    let refused = |source| ApiError::TicketKey {
+        source,
+        location: snafu::location!(),
+    };
+    TicketIssuer::from_seed_text(KeyId::parse(key_id).map_err(refused)?, seed_text)
+        .map_err(refused)?
+        .with_connect_ttl_secs(connect_ttl_secs)
+        .map_err(|error| ApiError::config(error.to_string()))
+}
+
+/// Refuses a signing key whose public half is not among `verifiers`, where the configuration lists
+/// what the verifiers hold: they would refuse every ticket it signs.
+pub fn check_listed(key: &IssuerKey, verifiers: Option<&KeySet>) -> Result<()> {
+    match verifiers {
+        Some(listed) if !listed.lists(key) => Err(ApiError::config(format!(
+            "ticket.verifier_keys does not list the public half of the signing key {}: {}",
+            key.kid().as_str(),
+            key.public_key_text(),
+        ))),
+        _ => Ok(()),
+    }
+}
+
 impl TicketIssue {
     /// An issuer of `seed_text` (the seed file's text) under `key_id`, whose `connect` tickets live
     /// `connect_ttl_secs`, naming the public ingress at `ingress_endpoint`.
@@ -78,19 +106,8 @@ impl TicketIssue {
         ingress_endpoint: &str,
         clock: Arc<dyn Clock>,
     ) -> Result<Self> {
-        let kid = KeyId::parse(key_id).map_err(|source| ApiError::TicketKey {
-            source,
-            location: snafu::location!(),
-        })?;
-        let issuer = TicketIssuer::from_seed_text(kid, seed_text)
-            .map_err(|source| ApiError::TicketKey {
-                source,
-                location: snafu::location!(),
-            })?
-            .with_connect_ttl_secs(connect_ttl_secs)
-            .map_err(|error| ApiError::config(error.to_string()))?;
         Ok(TicketIssue {
-            issuer,
+            issuer: ArcSwap::from_pointee(issuer_of(key_id, seed_text, connect_ttl_secs)?),
             ingress_endpoint: ingress_endpoint.trim_end_matches('/').to_owned(),
             browser: None,
             clock,
@@ -109,14 +126,40 @@ impl TicketIssue {
     }
 
     /// The public half verifiers must list.
-    pub fn issuer_key(&self) -> agentrun_ticket::IssuerKey {
-        self.issuer.issuer_key()
+    pub fn issuer_key(&self) -> IssuerKey {
+        self.issuer.load().issuer_key()
+    }
+
+    /// An issuer of `seed_text` under `key_id`, ready for [`install`](Self::install). Another seed
+    /// under the ID that signs now is refused: the verifiers hold one public half under each ID.
+    pub fn another(&self, key_id: &str, seed_text: &str) -> Result<TicketIssuer> {
+        let running = self.issuer.load();
+        let next = issuer_of(key_id, seed_text, running.connect_ttl_secs())?;
+        if next.kid() == running.kid() && next.issuer_key() != running.issuer_key() {
+            return Err(ApiError::config(format!(
+                "ticket.signing_seed_file holds another seed under the key ID {key_id}: a new key \
+                 needs a new ticket.signing_key_id, which every verifier lists first"
+            )));
+        }
+        Ok(next)
+    }
+
+    /// Signs with `issuer` from here on. Tickets signed before stay good for as long as the
+    /// verifiers list their key.
+    pub fn install(&self, issuer: TicketIssuer) {
+        if self.issuer.load().kid() != issuer.kid() {
+            tracing::info!(
+                key = issuer.kid().as_str(),
+                "tickets are signed with another key"
+            );
+        }
+        self.issuer.store(Arc::new(issuer));
     }
 
     /// The first `connect` ticket of a sandbox a create or a take of `caller` made.
     pub fn first(&self, caller: TenantId, sandbox: SandboxId) -> Result<FirstTicket> {
         check_tenant(caller, &sandbox)?;
-        let ticket = self.issuer.issue_connect(sandbox, self.now_secs());
+        let ticket = self.issuer.load().issue_connect(sandbox, self.now_secs());
         Ok(FirstTicket {
             expires_at_ms: expires_ms(&ticket),
             token: ticket.into_token(),
@@ -126,7 +169,7 @@ impl TicketIssue {
     /// `POST /v1/sandboxes/{id}/connect`: a renewed `connect` ticket; it names no endpoint.
     pub fn connect(&self, caller: TenantId, sandbox: SandboxId) -> Result<ConnectTicket> {
         check_tenant(caller, &sandbox)?;
-        let ticket = self.issuer.issue_connect(sandbox, self.now_secs());
+        let ticket = self.issuer.load().issue_connect(sandbox, self.now_secs());
         Ok(ConnectTicket {
             sandbox_id: sandbox.to_string(),
             expires_at_ms: expires_ms(&ticket),
@@ -162,6 +205,7 @@ impl TicketIssue {
         };
         let ticket = self
             .issuer
+            .load()
             .issue_ingress(sandbox, port, ttl, self.now_secs())
             .map_err(|error| ApiError::refused(PublicCode::InvalidRequest, error.to_string()))?;
         let expires_at_ms = expires_ms(&ticket);

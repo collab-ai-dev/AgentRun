@@ -34,6 +34,13 @@ fn page(limit: Option<i64>) -> Result<i64> {
     Err(bad_request(format!("limit is 1 to {PAGE_MAX}")))
 }
 
+/// One line for a change of what the cell serves or keeps: the role that asked, and of what.
+fn note(c: &Call<'_>, change: &'static str, object: impl std::fmt::Display) {
+    let id = c.headers.get(agentrun_telemetry::REQUEST_ID_HEADER);
+    let request_id = id.and_then(|id| id.to_str().ok());
+    tracing::info!(request_id, role = c.role.as_str(), %object, change);
+}
+
 /// The sandbox a page starts after. A text that is none would start it in the middle of the order,
 /// and what is before it would never be read.
 fn after_sandbox(after: Option<String>) -> Result<Option<String>> {
@@ -200,15 +207,24 @@ fn kinds_of(text: Option<&str>) -> Result<Vec<models::OperationKind>> {
 
 pub(super) fn post_tenant(c: &Call<'_>) -> Result<Reply> {
     let request: models::TenantRegistration = c.body()?;
-    c.create(|tx| {
+    let reply = c.create(|tx| {
         let r = tenants::register(tx, &request)?;
         Ok((r.record, r.created))
-    })
+    })?;
+    // Each start of an API server asks for each of its tenants.
+    if reply.status == StatusCode::CREATED {
+        note(c, "a tenant is registered", &request.name);
+    }
+    Ok(reply)
 }
 
 pub(super) fn post_policy(c: &Call<'_>) -> Result<Reply> {
     let request: models::TenantPolicy = c.body()?;
-    c.write(|tx| tenants::put_policy(tx, &request))
+    let reply = c.write(|tx| tenants::put_policy(tx, &request))?;
+    let (tenant, epoch, revoked) = (&request.tenant_id, request.auth_epoch, request.revoked);
+    let object = format_args!("{tenant} auth_epoch={epoch} revoked={revoked}");
+    note(c, "a tenant's policy is written", object);
+    Ok(reply)
 }
 
 pub(super) fn get_snapshot(c: &Call<'_>) -> Result<Reply> {
@@ -288,7 +304,10 @@ pub(super) fn post_registry_node(c: &Call<'_>) -> Result<Reply> {
 pub(super) fn delete_incarnation(c: &Call<'_>) -> Result<Reply> {
     let node_id = c.param("node_id")?;
     let instance_uid = c.param("instance_uid")?;
-    c.write(|tx| nodes::retire(tx, node_id, instance_uid))
+    let reply = c.write(|tx| nodes::retire(tx, node_id, instance_uid))?;
+    let object = format_args!("{node_id}/{instance_uid}");
+    note(c, "a node's incarnation is retired", object);
+    Ok(reply)
 }
 
 pub(super) fn put_tenure(c: &Call<'_>) -> Result<Reply> {
@@ -653,7 +672,11 @@ pub(super) fn put_decision(c: &Call<'_>) -> Result<Reply> {
     let origin_id = c.param("origin_id")?;
     let id = c.number("condemnation_id", "a condemnation ID")?;
     let request: models::CondemnationDecisionRequest = c.body()?;
-    c.write(|tx| condemnations::decide(tx, origin_id, id, &request))
+    let reply = c.write(|tx| condemnations::decide(tx, origin_id, id, &request))?;
+    let claimed = request.claimed.len();
+    let object = format_args!("{origin_id}/{id} claimed={claimed}");
+    note(c, "a condemnation is decided", object);
+    Ok(reply)
 }
 
 pub(super) fn put_purge(c: &Call<'_>) -> Result<Reply> {

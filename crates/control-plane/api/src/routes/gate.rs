@@ -10,6 +10,7 @@ use std::sync::Arc;
 use agentrun_cp_e2b::RateGroup;
 use agentrun_error::{OperationKind, PublicCode};
 use agentrun_identity::SandboxId;
+use agentrun_tls::HopPeer;
 use axum::body::Body;
 use axum::extract::{MatchedPath, RawPathParams, Request, State as Axum};
 use axum::http::Method;
@@ -18,9 +19,11 @@ use axum::response::Response;
 
 use super::{State, insert_rate_headers, internal_error, rate_limited, split_verb};
 use crate::answer::error_response;
+use crate::audit::{Call, Object};
 use crate::body::{self, BodyRules, Guarded, Holder, Shape, close_unread};
 use crate::error::ApiError;
 use crate::keyring::Role;
+use crate::requests::{Route, Told};
 
 /// The budget a route draws on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +41,8 @@ pub enum Group {
 /// One public route: a method and a path, and the verb where one path serves several.
 #[derive(Clone, Debug)]
 pub struct Row {
+    /// The contract's name of the operation, which the metrics and the log use.
+    pub name: &'static str,
     /// The method.
     pub method: Method,
     /// The path as the router matches it.
@@ -51,6 +56,7 @@ pub struct Row {
 }
 
 const fn row(
+    name: &'static str,
     method: Method,
     path: &'static str,
     verb: &'static str,
@@ -58,6 +64,7 @@ const fn row(
     body: usize,
 ) -> Row {
     Row {
+        name,
         method,
         path,
         verb,
@@ -80,72 +87,75 @@ const PROFILE: &str = "/v1/warm-profiles/{profile_id}";
 const POLICY: &str = "/v1/network-policies/{policy_id}/versions/{version}";
 const TOOLKIT: &str = "/v1/toolkits/{toolkit_id}";
 
+/// The registration of a node.
+pub const REGISTER: &str = "/internal/v1/nodes/register";
+
 /// Every public route.
 #[rustfmt::skip]
 pub const PUBLIC: &[Row] = &[
-    row(POST,   "/v1/sandboxes", "",          Group::Create, body::DOCUMENT),
-    row(GET,    "/v1/sandboxes", "",          Group::List,   body::SMALL),
-    row(GET,    SANDBOX,         "",          Group::Read,   body::SMALL),
-    row(PATCH,  SANDBOX,         "",          Group::Mutate, body::SMALL),
-    row(DELETE, SANDBOX,         "",          Group::Delete, body::SMALL),
-    row(POST,   SANDBOX,         "pause",     Group::Pause,  body::SMALL),
-    row(POST,   SANDBOX,         "resume",    Group::Mutate, body::SMALL),
-    row(POST,   SANDBOX,         "resize",    Group::Mutate, body::SMALL),
-    row(POST,   SANDBOX,         "touch",     Group::Mutate, body::SMALL),
-    row(POST,   SANDBOX,         "snapshot",  Group::Mutate, body::SMALL),
-    row(POST,   SANDBOX,         "fork",      Group::Create, body::DOCUMENT),
-    row(POST,   SANDBOX,         "rollback",  Group::Mutate, body::SMALL),
-    row(POST,   SANDBOX,         "template",  Group::Mutate, body::DOCUMENT),
-    row(GET,    "/v1/sandboxes/{id}/environment", "",             Group::Read,   body::SMALL),
-    row(PUT,    "/v1/sandboxes/{id}/environment", "",             Group::Mutate, body::DOCUMENT),
-    row(GET,    "/v1/sandboxes/{id}/application", "",             Group::Read,   body::SMALL),
-    row(POST,   "/v1/sandboxes/{id}/application/restart", "",     Group::Mutate, body::SMALL),
-    row(GET,    "/v1/sandboxes/{id}/network-policy", "",          Group::Read,   body::SMALL),
-    row(PUT,    "/v1/sandboxes/{id}/network-policy", "",          Group::Mutate, body::DOCUMENT),
-    row(GET,    "/v1/sandboxes/{id}/usage", "",                   Group::Read,   body::SMALL),
-    row(GET,    "/v1/sandboxes/{id}/diagnostics", "",             Group::Read,   body::SMALL),
-    row(POST,   "/v1/sandboxes/{id}/diagnostics/sentry-dumps", "", Group::Mutate, body::SMALL),
-    row(GET,    "/v1/sandboxes/{id}/exports", "",                 Group::List,   body::SMALL),
-    row(POST,   "/v1/sandboxes/{id}/exports", "",                 Group::Mutate, body::SMALL),
-    row(POST,   "/v1/sandboxes/{id}/connect", "",                 Group::Ticket, body::SMALL),
-    row(POST,   "/v1/sandboxes/{id}/ingress", "",                 Group::Ticket, body::SMALL),
-    row(GET,    "/v1/operations/{id}", "",                        Group::Read,   body::SMALL),
-    row(GET,    EVENTS,          "",          Group::Read,   body::SMALL),
-    row(GET,    "/v1/snapshots", "",                              Group::List,   body::SMALL),
-    row(GET,    "/v1/snapshots/{artifact_id}", "",                Group::Read,   body::SMALL),
-    row(DELETE, "/v1/snapshots/{artifact_id}", "",                Group::Delete, body::SMALL),
-    row(GET,    "/v1/templates", "",                              Group::List,   body::SMALL),
-    row(PUT,    TEMPLATE, "",                                     Group::Mutate, body::COMMIT),
-    row(GET,    TEMPLATE, "",                                     Group::Read,   body::SMALL),
-    row(DELETE, TEMPLATE, "",                                     Group::Delete, body::SMALL),
-    row(GET,    "/v1/templates/{owner}/{name}/versions", "",      Group::List,   body::SMALL),
-    row(POST,   "/v1/templates/{owner}/{name}/startup", "",       Group::Mutate, body::DOCUMENT),
-    row(PUT,    DISTRIBUTION, "",                                 Group::Mutate, body::SMALL),
-    row(GET,    DISTRIBUTION, "",                                 Group::Read,   body::SMALL),
-    row(DELETE, DISTRIBUTION, "",                                 Group::Delete, body::SMALL),
-    row(GET,    "/v1/warm-profiles", "",                          Group::List,   body::SMALL),
-    row(PUT,    PROFILE, "",                                      Group::Mutate, body::DOCUMENT),
-    row(GET,    PROFILE, "",                                      Group::Read,   body::SMALL),
-    row(DELETE, PROFILE, "",                                      Group::Delete, body::SMALL),
-    row(GET,    "/v1/network-policies", "",                       Group::List,   body::SMALL),
-    row(PUT,    POLICY, "",                                       Group::Mutate, body::DOCUMENT),
-    row(GET,    POLICY, "",                                       Group::Read,   body::SMALL),
-    row(DELETE, POLICY, "",                                       Group::Delete, body::SMALL),
-    row(POST,   "/v1/network-policies/{policy_id}/versions/{version}/revoke", "", Group::Mutate, body::SMALL),
-    row(POST,   "/v1/toolkits", "",                               Group::Mutate, body::DOCUMENT),
-    row(GET,    "/v1/toolkits", "",                               Group::List,   body::SMALL),
-    row(GET,    TOOLKIT, "",                                      Group::Read,   body::SMALL),
-    row(DELETE, TOOLKIT, "",                                      Group::Delete, body::SMALL),
-    row(PUT,    "/v1/toolkits/{toolkit_id}/distribution", "",     Group::Mutate, body::SMALL),
+    row("createSandbox",                POST,   "/v1/sandboxes",                                              "",         Group::Create, body::DOCUMENT),
+    row("listSandboxes",                GET,    "/v1/sandboxes",                                              "",         Group::List,   body::SMALL),
+    row("getSandbox",                   GET,    SANDBOX,                                                      "",         Group::Read,   body::SMALL),
+    row("patchSandbox",                 PATCH,  SANDBOX,                                                      "",         Group::Mutate, body::SMALL),
+    row("deleteSandbox",                DELETE, SANDBOX,                                                      "",         Group::Delete, body::SMALL),
+    row("pauseSandbox",                 POST,   SANDBOX,                                                      "pause",    Group::Pause,  body::SMALL),
+    row("resumeSandbox",                POST,   SANDBOX,                                                      "resume",   Group::Mutate, body::SMALL),
+    row("resizeSandbox",                POST,   SANDBOX,                                                      "resize",   Group::Mutate, body::SMALL),
+    row("touchSandbox",                 POST,   SANDBOX,                                                      "touch",    Group::Mutate, body::SMALL),
+    row("snapshotSandbox",              POST,   SANDBOX,                                                      "snapshot", Group::Mutate, body::SMALL),
+    row("forkSandbox",                  POST,   SANDBOX,                                                      "fork",     Group::Create, body::DOCUMENT),
+    row("rollbackSandbox",              POST,   SANDBOX,                                                      "rollback", Group::Mutate, body::SMALL),
+    row("publishSandboxTemplate",       POST,   SANDBOX,                                                      "template", Group::Mutate, body::DOCUMENT),
+    row("getSandboxEnvironment",        GET,    "/v1/sandboxes/{id}/environment",                             "",         Group::Read,   body::SMALL),
+    row("updateSandboxEnvironment",     PUT,    "/v1/sandboxes/{id}/environment",                             "",         Group::Mutate, body::DOCUMENT),
+    row("getSandboxApplication",        GET,    "/v1/sandboxes/{id}/application",                             "",         Group::Read,   body::SMALL),
+    row("restartSandboxApplication",    POST,   "/v1/sandboxes/{id}/application/restart",                     "",         Group::Mutate, body::SMALL),
+    row("getSandboxNetworkPolicy",      GET,    "/v1/sandboxes/{id}/network-policy",                          "",         Group::Read,   body::SMALL),
+    row("updateSandboxNetworkPolicy",   PUT,    "/v1/sandboxes/{id}/network-policy",                          "",         Group::Mutate, body::DOCUMENT),
+    row("getSandboxUsage",              GET,    "/v1/sandboxes/{id}/usage",                                   "",         Group::Read,   body::SMALL),
+    row("getSandboxDiagnostics",        GET,    "/v1/sandboxes/{id}/diagnostics",                             "",         Group::Read,   body::SMALL),
+    row("dumpSandboxSentries",          POST,   "/v1/sandboxes/{id}/diagnostics/sentry-dumps",                "",         Group::Mutate, body::SMALL),
+    row("listSandboxExports",           GET,    "/v1/sandboxes/{id}/exports",                                 "",         Group::List,   body::SMALL),
+    row("createSandboxExport",          POST,   "/v1/sandboxes/{id}/exports",                                 "",         Group::Mutate, body::SMALL),
+    row("issueConnectTicket",           POST,   "/v1/sandboxes/{id}/connect",                                 "",         Group::Ticket, body::SMALL),
+    row("issueIngressTicket",           POST,   "/v1/sandboxes/{id}/ingress",                                 "",         Group::Ticket, body::SMALL),
+    row("getOperation",                 GET,    "/v1/operations/{id}",                                        "",         Group::Read,   body::SMALL),
+    row("streamOperationEvents",        GET,    EVENTS,                                                       "",         Group::Read,   body::SMALL),
+    row("listSnapshots",                GET,    "/v1/snapshots",                                              "",         Group::List,   body::SMALL),
+    row("getSnapshot",                  GET,    "/v1/snapshots/{artifact_id}",                                "",         Group::Read,   body::SMALL),
+    row("deleteSnapshot",               DELETE, "/v1/snapshots/{artifact_id}",                                "",         Group::Delete, body::SMALL),
+    row("listTemplates",                GET,    "/v1/templates",                                              "",         Group::List,   body::SMALL),
+    row("registerTemplate",             PUT,    TEMPLATE,                                                     "",         Group::Mutate, body::COMMIT),
+    row("getTemplate",                  GET,    TEMPLATE,                                                     "",         Group::Read,   body::SMALL),
+    row("deleteTemplateVersion",        DELETE, TEMPLATE,                                                     "",         Group::Delete, body::SMALL),
+    row("listTemplateVersions",         GET,    "/v1/templates/{owner}/{name}/versions",                      "",         Group::List,   body::SMALL),
+    row("prepareTemplateStartup",       POST,   "/v1/templates/{owner}/{name}/startup",                       "",         Group::Mutate, body::DOCUMENT),
+    row("setTemplateDistribution",      PUT,    DISTRIBUTION,                                                 "",         Group::Mutate, body::SMALL),
+    row("getTemplateDistribution",      GET,    DISTRIBUTION,                                                 "",         Group::Read,   body::SMALL),
+    row("withdrawTemplateDistribution", DELETE, DISTRIBUTION,                                                 "",         Group::Delete, body::SMALL),
+    row("listWarmProfiles",             GET,    "/v1/warm-profiles",                                          "",         Group::List,   body::SMALL),
+    row("setWarmProfile",               PUT,    PROFILE,                                                      "",         Group::Mutate, body::DOCUMENT),
+    row("getWarmProfile",               GET,    PROFILE,                                                      "",         Group::Read,   body::SMALL),
+    row("deleteWarmProfile",            DELETE, PROFILE,                                                      "",         Group::Delete, body::SMALL),
+    row("listNetworkPolicyVersions",    GET,    "/v1/network-policies",                                       "",         Group::List,   body::SMALL),
+    row("publishNetworkPolicyVersion",  PUT,    POLICY,                                                       "",         Group::Mutate, body::DOCUMENT),
+    row("getNetworkPolicyVersion",      GET,    POLICY,                                                       "",         Group::Read,   body::SMALL),
+    row("retireNetworkPolicyVersion",   DELETE, POLICY,                                                       "",         Group::Delete, body::SMALL),
+    row("revokeNetworkPolicyVersion",   POST,   "/v1/network-policies/{policy_id}/versions/{version}/revoke", "",         Group::Mutate, body::SMALL),
+    row("createToolkit",                POST,   "/v1/toolkits",                                               "",         Group::Mutate, body::DOCUMENT),
+    row("listToolkits",                 GET,    "/v1/toolkits",                                               "",         Group::List,   body::SMALL),
+    row("getToolkit",                   GET,    TOOLKIT,                                                      "",         Group::Read,   body::SMALL),
+    row("deleteToolkit",                DELETE, TOOLKIT,                                                      "",         Group::Delete, body::SMALL),
+    row("setToolkitDistribution",       PUT,    "/v1/toolkits/{toolkit_id}/distribution",                     "",         Group::Mutate, body::SMALL),
 ];
 
-/// The row of a request: its method, the path the router matched, and the path's last segment as
-/// the handler reads it.
-pub fn row_of(method: &Method, path: &str, last: &str) -> Option<&'static Row> {
+/// Which row of the table serves a request: its method, the path the router matched, and the
+/// path's last segment as the handler reads it.
+pub fn row_of(method: &Method, path: &str, last: &str) -> Option<usize> {
     let verb = split_verb(last).map_or("", |(_, verb)| verb);
     PUBLIC
         .iter()
-        .find(|row| {
+        .position(|row| {
             row.path == path && row.method == *method && (row.verb.is_empty() || row.verb == verb)
         })
         // HEAD is served by the route of its GET.
@@ -168,11 +178,48 @@ fn group_of(row: &Row, last: &str) -> Result<RateGroup, ApiError> {
     })
 }
 
-/// The gate of the public routes: the tenant's token, its policy, its budget, and the body rules.
+/// The gate of the public routes, which tells what became of each request.
 pub async fn tenant_gate(
     Axum(state): Axum<State>,
     path: MatchedPath,
     params: RawPathParams,
+    request: Request,
+    next: Next,
+) -> Response {
+    // The text the router decoded, as the handler reads it: a verb spelled with an escape draws
+    // on the same budget.
+    let first = params.iter().next().map_or("", |(_, value)| value);
+    let last = match path.as_str() {
+        SANDBOX => first,
+        _ => "",
+    };
+    let row = row_of(request.method(), path.as_str(), last);
+    let mut told = Told::begin(row.map_or(Route::Unknown, Route::Public));
+    if path.as_str().starts_with(SANDBOX) {
+        let id = split_verb(first).map_or(first, |(id, _)| id);
+        told.sandbox = SandboxId::parse(id).ok();
+    }
+    let mut object = Object::of(path.as_str(), request.uri().path());
+    if path.as_str() == SANDBOX
+        && let Some(object) = &mut object
+    {
+        // The action says the verb.
+        object.take_verb();
+    }
+    told.audit(state.audit.as_ref(), &state.auth, &request, object);
+    let row = row.map(|row| &PUBLIC[row]);
+    let response = let_through(&state, path, last, row, &mut told, request, next).await;
+    told.answered(&response);
+    response
+}
+
+/// The tenant's token, its policy, its budget, and the body rules.
+async fn let_through(
+    state: &State,
+    path: MatchedPath,
+    last: &str,
+    row: Option<&'static Row>,
+    told: &mut Told,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -191,13 +238,8 @@ pub async fn tenant_gate(
         Ok(caller) => caller,
         Err(error) => return refuse(error),
     };
-    // The text the router decoded, as the handler reads it: a verb spelled with an escape draws
-    // on the same budget.
-    let last = match path.as_str() {
-        SANDBOX => params.iter().next().map_or("", |(_, value)| value),
-        _ => "",
-    };
-    let Some(row) = row_of(request.method(), path.as_str(), last) else {
+    told.tenant = Some(caller.tenant);
+    let Some(row) = row else {
         if path.as_str() == SANDBOX {
             return refuse(ApiError::refused(PublicCode::NotFound, "no such route"));
         }
@@ -240,6 +282,30 @@ pub async fn tenant_gate(
     }
 }
 
+/// The line of an internal call in the audit file, where there is one. `changes` says whether the
+/// call changes something.
+fn audited(state: &State, request: &Request, changes: bool) -> Option<Call> {
+    let audit = state.audit.as_ref()?;
+    let path = request.extensions().get::<MatchedPath>()?.as_str();
+    let mut object = Object::of(path, request.uri().path());
+    let verb = match &mut object {
+        Some(object) if path.ends_with("{segment}") => object.take_verb(),
+        _ => None,
+    };
+    let verb = verb.unwrap_or_default();
+    let action = format!("{} {path}{verb}", request.method());
+    let mut call = Call::begin(audit, request, action, object, changes);
+    call.actor = state.auth.actor(request.headers());
+    Some(call)
+}
+
+/// Whether a call of a service or an operator changes something: a question that is too long for a
+/// path is a `POST` too.
+fn changes(request: &Request) -> bool {
+    let path = request.uri().path();
+    request.method() == Method::POST && !path.ends_with(":resolve") && !path.ends_with(":list")
+}
+
 fn let_in(state: &State, request: &mut Request, holder: Holder, limit: usize) {
     request.extensions_mut().insert(BodyRules {
         limit,
@@ -255,34 +321,47 @@ pub async fn role_gate(
     mut request: Request,
     next: Next,
 ) -> Response {
-    match state.auth.role(request.headers(), roles) {
+    let call = audited(&state, &request, changes(&request));
+    let peer = request.extensions().get::<HopPeer>();
+    let response = match state.auth.role(request.headers(), peer, roles) {
         Ok(role) => {
             request.extensions_mut().insert(role);
             let_in(&state, &mut request, Holder::Services, body::DOCUMENT);
             next.run(request).await
         }
-        Err(error) => {
-            let mut response = internal_error(&error);
-            close_unread(&mut response, body::sends(&request));
-            response
-        }
+        Err(error) => refused(&error, &request),
+    };
+    if let Some(call) = call {
+        call.answered(&response);
     }
+    response
 }
 
-/// The gate of the routes a node calls. It leaves the node its identity token proves.
+/// The gate of the routes a node calls. It leaves the node its identity token proves. The audit
+/// file holds its registrations: the store and the node keep the rest as operations.
 pub async fn node_gate(Axum(state): Axum<State>, mut request: Request, next: Next) -> Response {
-    match state.auth.node(request.headers()) {
+    let registers = request.uri().path() == REGISTER;
+    let call = audited(&state, &request, registers);
+    let peer = request.extensions().get::<HopPeer>();
+    let response = match state.auth.node(request.headers(), peer) {
         Ok(node) => {
             request.extensions_mut().insert(node);
             let_in(&state, &mut request, Holder::Nodes, body::COMMIT);
             next.run(request).await
         }
-        Err(error) => {
-            let mut response = internal_error(&error);
-            close_unread(&mut response, body::sends(&request));
-            response
-        }
+        Err(error) => refused(&error, &request),
+    };
+    if let Some(call) = call {
+        call.answered(&response);
     }
+    response
+}
+
+/// The answer to an internal caller that is not let in, before its body is read.
+fn refused(error: &ApiError, request: &Request) -> Response {
+    let mut response = internal_error(error);
+    close_unread(&mut response, body::sends(request));
+    response
 }
 
 #[cfg(test)]

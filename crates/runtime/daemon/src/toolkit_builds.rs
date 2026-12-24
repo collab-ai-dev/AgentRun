@@ -13,7 +13,6 @@
 //! the tar stream as a file of mode 0644 at its key below the prefix.
 
 use std::io::Read;
-use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -21,8 +20,10 @@ use std::time::{Duration, Instant};
 
 use agentrun_domain::{SourceUrl, fetch_host};
 use agentrun_internal_api::models as internal;
+use agentrun_network_policy::{Cidr, DenySet, Destination, Nat64Prefix};
 use agentrun_node::subsystems::RemoteChannel;
 use agentrun_node_api::toolkits::{BuiltToolkit, ToolkitBuilder};
+use agentrun_origin::AddressFilter;
 use sha2::Digest as _;
 
 use crate::command::{Confinement, SourceForm};
@@ -153,27 +154,14 @@ pub fn host_allowed(host: &str, allowed: &[String]) -> bool {
     allowed.iter().any(|entry| entry.eq_ignore_ascii_case(host))
 }
 
-/// Whether a build may reach `address`: never loopback, link-local (the instance metadata
-/// address included), unspecified, multicast or broadcast, in either family.
-pub fn address_allowed(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(v4) => {
-            !(v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast())
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return address_allowed(IpAddr::V4(mapped));
-            }
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80)
-        }
-    }
+/// The addresses a build reads its source from: those a guest of this node could be allowed, so
+/// never the node itself, the instance's metadata, or a private range the operator did not open.
+pub fn reachable(deny: Arc<DenySet>) -> AddressFilter {
+    let nat64: Vec<Nat64Prefix> = Cidr::parse(Nat64Prefix::WELL_KNOWN)
+        .and_then(Nat64Prefix::new)
+        .into_iter()
+        .collect();
+    AddressFilter::new(move |address| !deny.denies(&Destination::of(address, &nat64)))
 }
 
 /// What the fetched bytes of `request` are, for the child that reads them. A source kept as it is
@@ -417,29 +405,39 @@ impl Drop for WorkDir {
     }
 }
 
-/// The fetch over HTTP(S) of the origin client: each address the host resolves to is checked
-/// first, no redirect is followed, and a source with a key is signed with SigV4 (an `s3://`
+/// The fetch over HTTPS of the origin client: only an address the node's guests could reach is
+/// dialled, no redirect is followed, and a source with a key is signed with SigV4 (an `s3://`
 /// source read path-style at its endpoint).
-#[derive(Debug, Default)]
-pub struct HttpSourceFetch;
+#[derive(Debug)]
+pub struct HttpSourceFetch {
+    reachable: AddressFilter,
+}
 
-/// Checks that `host` resolves only to addresses a build reaches.
-fn check_reachable(url: &SourceUrl) -> Result<(), String> {
-    let addresses: Vec<_> = (url.host.as_str(), url.port.unwrap_or(443))
-        .to_socket_addrs()
-        .map_err(|error| format!("{} does not resolve: {error}", url.host))?
-        .collect();
-    if addresses.is_empty()
-        || addresses
-            .iter()
-            .any(|address| !address_allowed(address.ip()))
-    {
-        return Err(format!(
-            "{} resolves to an address no build reaches",
-            url.host
-        ));
+impl HttpSourceFetch {
+    /// A fetch that dials no address of `deny`.
+    pub fn new(deny: Arc<DenySet>) -> Self {
+        HttpSourceFetch {
+            reachable: reachable(deny),
+        }
     }
-    Ok(())
+
+    fn client(&self) -> Result<(tokio::runtime::Runtime, agentrun_origin::OriginClient), String> {
+        let settings = agentrun_origin::ClientSettings {
+            max_response_bytes: MAX_SOURCE_BYTES,
+            max_redirects: 0,
+            ..agentrun_origin::ClientSettings::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let client = runtime
+            .block_on(async {
+                agentrun_origin::OriginClient::within(settings, self.reachable.clone())
+            })
+            .map_err(|error| error.to_string())?;
+        Ok((runtime, client))
+    }
 }
 
 /// The server a source is read from.
@@ -501,29 +499,13 @@ async fn get(
     Ok(bytes.to_vec())
 }
 
-fn client() -> Result<(tokio::runtime::Runtime, agentrun_origin::OriginClient), String> {
-    let settings = agentrun_origin::ClientSettings {
-        max_response_bytes: MAX_SOURCE_BYTES,
-        max_redirects: 0,
-        ..agentrun_origin::ClientSettings::default()
-    };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let client = runtime
-        .block_on(async { agentrun_origin::OriginClient::new(settings) })
-        .map_err(|error| error.to_string())?;
-    Ok((runtime, client))
-}
-
 impl SourceFetch for HttpSourceFetch {
     fn fetch(
         &self,
         source: &internal::NodeToolkitSource,
         deadline: Instant,
     ) -> Result<Vec<u8>, String> {
-        check_reachable(&server_of(source)?)?;
+        server_of(source)?;
         let url = SourceUrl::parse(&source.url).map_err(|error| error.to_string())?;
         let target = match &source.endpoint {
             Some(endpoint) => format!(
@@ -536,7 +518,7 @@ impl SourceFetch for HttpSourceFetch {
             None => source.url.split('#').next().unwrap_or_default().to_owned(),
         };
         let signer = signer_of(source);
-        let (runtime, client) = client()?;
+        let (runtime, client) = self.client()?;
         runtime.block_on(get(
             &client,
             signer.as_ref(),
@@ -551,7 +533,7 @@ impl SourceFetch for HttpSourceFetch {
         source: &internal::NodeToolkitSource,
         deadline: Instant,
     ) -> Result<Vec<u8>, String> {
-        check_reachable(&server_of(source)?)?;
+        server_of(source)?;
         let url = SourceUrl::parse(&source.url).map_err(|error| error.to_string())?;
         let Some(endpoint) = &source.endpoint else {
             return Err("a directory source is a prefix of a bucket".to_owned());
@@ -560,7 +542,7 @@ impl SourceFetch for HttpSourceFetch {
         let signer = signer_of(source);
         let prefix = url.path.trim_start_matches('/').to_owned();
         let bucket = agentrun_origin::sigv4::uri_encode(&url.host, true);
-        let (runtime, client) = client()?;
+        let (runtime, client) = self.client()?;
         runtime.block_on(async {
             let mut objects = Vec::new();
             let mut token: Option<String> = None;

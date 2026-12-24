@@ -23,7 +23,7 @@ use std::time::Duration;
 use agentrun_cp_derived::{DerivedConfig, QuotaCounter};
 use agentrun_cp_e2b::{E2bKey, FacadeConfig, KEYS_PER_TENANT_MAX, PathPrefix, SdkDomain};
 use agentrun_domain::ReturnMargin;
-use agentrun_error::PublicCode;
+use agentrun_error::{OperationKind, PublicCode};
 use agentrun_identity::{NodeId, TenantId};
 use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models as internal;
@@ -35,6 +35,7 @@ use axum::Router;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::audit::Audit;
 use crate::auth::{Auth, Tables};
 use crate::body::BodyMemory;
 use crate::boot::{BootSnapshot, KeptSnapshot};
@@ -59,12 +60,13 @@ use crate::push::{AT_ONCE, PolicyPush, Wanted, each, goes_back};
 use crate::quota::QuotaGate;
 use crate::rate::TenantRate;
 use crate::registry::{NodeRegistry, ReadStart};
+use crate::replicas::ReplicaCount;
 use crate::resources::Resources;
-use crate::routes::{Shared, State};
+use crate::routes::{Served, Shared, State};
 use crate::service::ApiService;
 use crate::store::StoreClient;
 use crate::tasks::Tasks;
-use crate::tickets::TicketIssue;
+use crate::tickets::{TicketIssue, check_listed, issuer_of};
 use crate::tools::ToolsCatalog;
 use crate::transport::PeerTransport;
 
@@ -158,6 +160,8 @@ pub struct Parts {
     pub facts: Option<Arc<dyn FactDialer>>,
     /// The placement step.
     pub placer: PlacerFactory,
+    /// The node table, empty: what guards the dials of the transports asks it.
+    pub nodes: Arc<NodeTable>,
 }
 
 impl std::fmt::Debug for Parts {
@@ -282,6 +286,23 @@ fn read_secrets(config: &ServerConfig, source: &dyn SecretSource) -> Result<Secr
         toolkit_seal,
         toolkit_seal_texts,
     })
+}
+
+/// Checks everything of a configuration that a start reads from other files: each secret by the
+/// rules of its file, no secret under two identities, the ticket key, the seal keys. It asks nobody.
+pub fn check_secrets(config: &ServerConfig, source: &dyn SecretSource) -> Result<()> {
+    let secrets = read_secrets(config, source)?;
+    // A tenant without an ID holds its place in the tables: which one it is does not matter here.
+    tables(config, &secrets, &BTreeMap::new())?;
+    for tenant in &config.tenants {
+        terms_of(tenant)?;
+    }
+    let key = issuer_of(
+        &config.ticket.signing_key_id,
+        &secrets.ticket_seed,
+        config.api_server.ticket_ttl_secs,
+    )?;
+    check_listed(&key.issuer_key(), config.ticket.verifiers()?.as_ref())
 }
 
 /// The credential tables and node admissions of a configuration whose registered tenants are
@@ -486,6 +507,10 @@ pub struct ApiServer {
     facade: Option<(PathPrefix, FacadeConfig)>,
     /// The strays that takes of warm stock left.
     strays: Arc<StrayReaper>,
+    tickets: Arc<TicketIssue>,
+    /// The replica's ID.
+    replica: String,
+    replicas: Arc<ReplicaCount>,
 }
 
 impl std::fmt::Debug for ApiServer {
@@ -505,6 +530,17 @@ impl ApiServer {
     /// Boots a replica of `config` over `parts`.
     pub async fn boot(config: ServerConfig, parts: Parts) -> Result<Arc<Self>> {
         config.check()?;
+        let replica = config.replica_id();
+        // First: what cannot be written down does not start.
+        let audit = match &config.audit.file {
+            Some(file) => {
+                let proxies = config.trusted_proxies()?;
+                let clock = Arc::clone(&parts.clock);
+                let audit = Audit::open(file, replica.clone(), proxies, clock)?;
+                Some(Arc::new(audit))
+            }
+            None => None,
+        };
         let secrets = read_secrets(&config, parts.secrets.as_ref())?;
         let store = Arc::new(StoreClient::new(
             Arc::clone(&parts.transport),
@@ -567,9 +603,11 @@ impl ApiServer {
             TenantRate::new(Arc::clone(&parts.clock)).with_open_max(config.api.max_in_flight);
         let rate = Arc::new(rate);
         rate.install(config.placement.replicas, rate_limits(&config, &ids));
-        let auth = Arc::new(Auth::new(tables, Arc::clone(&policies), Arc::clone(&rate)));
+        let auth = Auth::new(tables, Arc::clone(&policies), Arc::clone(&rate))
+            .with_platform_certificates(config.platform_certificates()?);
+        let auth = Arc::new(auth);
         let admissions = Arc::new(admissions);
-        let nodes = Arc::new(NodeTable::new());
+        let nodes = Arc::clone(&parts.nodes);
         nodes.set_admissions(Arc::clone(&admissions));
         nodes.install(snapshot.nodes, snapshot.nodes_read);
         let registry = Arc::new(NodeRegistry::new(
@@ -613,7 +651,7 @@ impl ApiServer {
         ));
         let facts = Arc::new(FactPlane::new(
             parts.facts,
-            &config.api_server.replica_id,
+            &replica,
             Arc::clone(&nodes),
             Arc::clone(&client),
             Arc::clone(&store),
@@ -633,6 +671,7 @@ impl ApiServer {
             )?
             .with_browser_domain(config.api_server.browser_domain.as_deref()),
         );
+        check_listed(&tickets.issuer_key(), config.ticket.verifiers()?.as_ref())?;
         let catalog = Arc::new(Catalog::new(Arc::clone(&store), Arc::clone(&parts.clock)));
         if !from_store {
             Self::kept_templates(&config, &catalog);
@@ -680,7 +719,7 @@ impl ApiServer {
                 Arc::clone(&store),
                 create,
                 Arc::clone(&quota),
-                tickets,
+                Arc::clone(&tickets),
                 Arc::clone(&parts.clock),
                 Lister::new(
                     Arc::clone(&nodes),
@@ -732,6 +771,8 @@ impl ApiServer {
             )),
             bodies: Arc::new(BodyMemory::new(config.api.body_memory_mib << 20)),
             registry: parts.registry,
+            audit,
+            node_addresses: config.node_addresses()?,
             placement_max_staleness_secs: PLACEMENT_MAX_STALENESS_SECS,
         });
         let facade = match &config.e2b {
@@ -748,7 +789,11 @@ impl ApiServer {
             }
             None => None,
         };
+        let replicas = Arc::new(ReplicaCount::new(config.placement.replicas));
         let server = Arc::new(ApiServer {
+            tickets,
+            replica,
+            replicas,
             installed: Mutex::new(Installed {
                 config,
                 secrets,
@@ -905,10 +950,23 @@ impl ApiServer {
         tokio::time::timeout(most, settled).await.is_ok()
     }
 
+    /// Writes what the audit file still has to hold, and closes it. The last step of a stop.
+    pub fn close_audit(&self) {
+        if let Some(audit) = &self.state.audit {
+            audit.stop();
+        }
+    }
+
     /// The whole router: every route, the request edge, and the facade under its prefix.
     pub fn router(&self) -> Router {
-        let mut router = crate::routes::router(Arc::clone(&self.state));
-        if let Some((prefix, config)) = &self.facade {
+        self.router_of(Served::All)
+    }
+
+    /// The router of a listener that serves `served`. The facade goes with the public API.
+    pub fn router_of(&self, served: Served) -> Router {
+        let mut router = crate::routes::router(Arc::clone(&self.state), served);
+        let facade = self.facade.as_ref().filter(|_| served != Served::Internal);
+        if let Some((prefix, config)) = facade {
             let backend = Arc::new(FacadeService::new(
                 Arc::clone(&self.state.service),
                 Arc::clone(&self.auth),
@@ -916,9 +974,16 @@ impl ApiServer {
                 Arc::clone(&self.tools),
                 Arc::clone(&self.clock),
             ));
+            let facade = crate::requests::Facade {
+                prefix: prefix.as_str().into(),
+                auth: Arc::clone(&self.auth),
+                audit: self.state.audit.clone(),
+            };
+            let tell = move |request, next| crate::requests::facade(facade.clone(), request, next);
             router = router.nest(
                 prefix.as_str(),
-                agentrun_cp_e2b::router(backend, config.clone()),
+                agentrun_cp_e2b::router(backend, config.clone())
+                    .layer(axum::middleware::from_fn(tell)),
             );
         }
         router.layer(agentrun_telemetry::RequestLayer::new(
@@ -1001,11 +1066,17 @@ impl ApiServer {
         ids: BTreeMap<String, TenantId>,
     ) -> Result<()> {
         let (tables, admissions) = tables(&config, &secrets, &ids)?;
+        let issuer = self
+            .tickets
+            .another(&config.ticket.signing_key_id, &secrets.ticket_seed)?;
+        check_listed(&issuer.issuer_key(), config.ticket.verifiers()?.as_ref())?;
         self.state.placer.set_terms(&all_terms(&config, &ids)?)?;
         // Nothing below this line can fail.
+        self.tickets.install(issuer);
+        self.replicas.configure(config.placement.replicas);
         self.auth
             .rate()
-            .install(config.placement.replicas, rate_limits(&config, &ids));
+            .install(self.replicas.now(), rate_limits(&config, &ids));
         self.auth.install(tables);
         // The client first: a node the table names is then one it has a token for.
         let admissions = Arc::new(admissions);
@@ -1110,25 +1181,31 @@ impl ApiServer {
             tools: self.tools.changes(),
             ceilings,
         };
-        let (path, replica) = {
+        let path = {
             let installed = self.installed.lock();
-            let section = &installed.config.api_server;
-            (
-                section.boot_snapshot_file.clone(),
-                section.replica_id.clone(),
-            )
+            installed.config.api_server.boot_snapshot_file.clone()
         };
         if self.kept_from.lock().as_ref() == Some(&from) {
             return Ok(());
         }
-        snapshot.write(&path, &replica, now_ms(self.clock.as_ref()))?;
+        snapshot.write(&path, &self.replica, now_ms(self.clock.as_ref()))?;
         *self.kept_from.lock() = Some(from);
         Ok(())
     }
 
     /// Reloads `config`: all of it or none of it.
     pub async fn reload(&self, config: ServerConfig) -> Result<()> {
+        let began = std::time::Instant::now();
+        let changed = {
+            let installed = self.installed.lock();
+            config.changed_from(&installed.config)
+        };
         let result = self.reload_inner(config).await;
+        if let Some(audit) = &self.state.audit {
+            let refused = result.as_ref().err();
+            let code = refused.map(|error| error.public_answer(OperationKind::Other).code);
+            audit.reload(changed, code, began.elapsed());
+        }
         if let Err(error) = &result {
             API_EVENTS.record(ApiEvent::ReloadRefused);
             tracing::warn!(error = ?error, "the reload is refused; the running tables stay");
@@ -1264,6 +1341,16 @@ impl ApiServer {
         });
         let events = Arc::clone(&self.state.events);
         tasks.restarted("operation watch", move || Arc::clone(&events).run());
+        let this = Arc::clone(self);
+        tasks.restarted("replica count", move || {
+            let this = Arc::clone(&this);
+            async move {
+                let (derived, stopping) = (&this.derived, &this.state.stopping);
+                this.replicas
+                    .follow(&this.replica, derived, this.auth.rate(), stopping)
+                    .await
+            }
+        });
         let push = Arc::clone(&self.push);
         tasks.restarted("policy push", move || Arc::clone(&push).run());
         let quota = Arc::clone(&self.quota);

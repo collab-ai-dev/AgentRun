@@ -92,7 +92,9 @@ fn digest(token: &[u8]) -> TokenDigest {
 /// The credential table, swapped whole on a reload.
 #[derive(Clone, Default)]
 pub struct Keyring {
-    by_digest: AHashMap<TokenDigest, Credential>,
+    by_digest: AHashMap<TokenDigest, (Credential, u16)>,
+    /// The tokens each identity has been given so far.
+    given: AHashMap<Credential, u16>,
     forbidden: AHashMap<TokenDigest, String>,
 }
 
@@ -121,12 +123,17 @@ impl Keyring {
                 "a token of {credential} is also {what}"
             )));
         }
+        // A token that stands in its list twice has the first place.
+        let given = self.given.entry(credential.clone()).or_default();
+        let place = *given;
+        *given = place.saturating_add(1);
         match self.by_digest.get(&key) {
-            Some(held) if *held != credential => Err(ApiError::config(format!(
+            Some((held, _)) if *held != credential => Err(ApiError::config(format!(
                 "one secret is held by two identities: {held} and {credential}"
             ))),
-            _ => {
-                self.by_digest.insert(key, credential);
+            Some(_) => Ok(()),
+            None => {
+                self.by_digest.insert(key, (credential, place));
                 Ok(())
             }
         }
@@ -137,7 +144,7 @@ impl Keyring {
     pub fn forbid(&mut self, token: &[u8], what: impl Into<String>) -> Result<()> {
         let what = what.into();
         let key = digest(token);
-        if let Some(held) = self.by_digest.get(&key) {
+        if let Some((held, _)) = self.by_digest.get(&key) {
             return Err(ApiError::config(format!(
                 "one secret is held by two identities: {held} and {what}"
             )));
@@ -155,10 +162,17 @@ impl Keyring {
 
     /// The credential a token proves.
     pub fn authenticate(&self, token: &[u8]) -> Option<Credential> {
+        self.place(token).map(|(credential, _)| credential.clone())
+    }
+
+    /// The credential a token proves, and the token's place among those of that credential, from
+    /// 0, in the order they were inserted.
+    pub fn place(&self, token: &[u8]) -> Option<(&Credential, u16)> {
         if token.is_empty() || token.len() > TOKEN_MAX_BYTES {
             return None;
         }
-        self.by_digest.get(&digest(token)).cloned()
+        let (credential, place) = self.by_digest.get(&digest(token))?;
+        Some((credential, *place))
     }
 
     /// The credential the request's `Authorization: Bearer` header proves. No header, a header of

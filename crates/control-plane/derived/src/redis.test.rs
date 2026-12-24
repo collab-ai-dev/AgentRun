@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
-use crate::directory::{HintState, Owner, Version};
+use crate::directory::{HintState, Owner, Version, Warm};
 use crate::link::local_now_ms;
 use crate::{DeadlineEntry, DeadlineMirror, DeadlineView, DirectoryWriter};
 
@@ -67,7 +67,26 @@ async fn the_scripts_order_copies_as_the_memory_backend_does() {
         (true, version(u64::MAX, "b", 1 << 60)),
         (false, version(u64::MAX, "b", 1 << 60)),
         (false, version(3, "b", 1)),
-    ];
+    ]
+    .into_iter()
+    // Beside the numbers that a double of the scripts' language cannot tell apart.
+    .chain([1 << 53, u64::MAX - 1].into_iter().flat_map(|n: u64| {
+        [
+            (false, version(u64::MAX, "z", u64::MAX)),
+            (true, version(5, "a", n)),
+            (true, version(5, "a", n - 1)),
+            (true, version(5, "a", n + 1)),
+            (true, version(5, "a", n)),
+            (false, version(5, "a", n)),
+            (true, version(5, "b", n + 1)),
+            (true, version(n, "a", 1)),
+            (true, version(n - 1, "a", u64::MAX)),
+            (false, version(n - 1, "a", u64::MAX)),
+            (true, version(n + 1, "b", 0)),
+            (false, version(n + 1, "b", 0)),
+        ]
+    }))
+    .collect();
     for (publish, v) in steps {
         let change = if publish {
             Change::Publish(entry(v.clone()))
@@ -86,6 +105,34 @@ async fn the_scripts_order_copies_as_the_memory_backend_does() {
             redis.read(&key, SANDBOX).await.unwrap(),
             memory.read(&key, SANDBOX).await.unwrap()
         );
+    }
+}
+
+#[tokio::test]
+async fn idle_stock_is_a_route_once_it_is_taken() {
+    let Some((redis, config)) = backend("stock").await else {
+        return;
+    };
+    let memory = crate::MemoryBackend::new(0);
+    let key = config.sandbox_key(SANDBOX);
+    for (seq, warm, routable) in [
+        (1, Some(Warm::Idle), false),
+        (2, Some(Warm::Taken), true),
+        (3, None, true),
+    ] {
+        let mut stock = entry(version(1, "a", seq));
+        stock.warm = warm;
+        let round = [(key.clone(), Change::Publish(stock.clone()))];
+        redis.write_directory(&round, 60).await.unwrap();
+        memory.write_directory(&round, 60).await.unwrap();
+        for held in [
+            redis.read(&key, SANDBOX).await.unwrap(),
+            memory.read(&key, SANDBOX).await.unwrap(),
+        ] {
+            let held = held.unwrap();
+            assert_eq!(held, stock);
+            assert_eq!(held.routable(), routable, "{warm:?}");
+        }
     }
 }
 
@@ -261,4 +308,29 @@ async fn the_quota_scripts_count_as_the_memory_backend_does() {
         (0..300).map(|n| (format!("m{n}"), n)).collect();
     assert!(same!(reconcile(&many, 5, lease_until, 60_000)));
     assert_eq!(same!(give_back("m299", 1)), 298);
+}
+
+#[tokio::test]
+async fn redis_counts_the_replicas_that_said_so_lately() {
+    let Some((redis, config)) = backend("beats").await else {
+        return;
+    };
+    let key = config.replicas_key();
+    let beat =
+        async |replica, stays, alive_ms| redis.beat(&key, replica, stays, alive_ms).await.unwrap();
+    assert_eq!(beat("a", true, 20_000).await, 1);
+    assert_eq!(beat("a", true, 20_000).await, 1);
+    assert_eq!(beat("b", true, 20_000).await, 2);
+    assert_eq!(beat("b", false, 20_000).await, 1);
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    // The one that says nothing for the time asked is dropped.
+    assert_eq!(beat("c", true, 20).await, 1);
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let mut raw = raw().await;
+    let there: bool = redis::cmd("EXISTS")
+        .arg(&key)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    assert!(!there, "a count nobody beats for leaves the store");
 }

@@ -380,16 +380,18 @@ fn a_refused_pause_says_when_the_next_one_fits() {
     assert!(admitted(&rate, pause));
 }
 
+/// How many sandboxes the tenant's pause map holds, and when it is looked through.
+fn held(rate: &TenantRate) -> (usize, usize) {
+    let table = rate.table.load();
+    let tats = table.tenants[&tenant()].pause.as_ref().unwrap().tats.lock();
+    (tats.of.len(), tats.prune_at)
+}
+
 /// A map by sandbox would grow with every sandbox that was ever paused; and one that holds only
 /// sandboxes paused lately is not walked for each pause.
 #[test]
 fn a_full_pause_map_drops_the_sandboxes_whose_budget_is_full_again() {
     let (rate, clock) = limiter(pauses(60), 1);
-    let held = |rate: &TenantRate| {
-        let table = rate.table.load();
-        let tats = table.tenants[&tenant()].pause.as_ref().unwrap().tats.lock();
-        (tats.of.len(), tats.prune_at)
-    };
     for n in 0..PAUSE_PRUNE_AT + 1 {
         assert!(admitted(&rate, RateGroup::Pause(sandbox(n))));
     }
@@ -398,8 +400,47 @@ fn a_full_pause_map_drops_the_sandboxes_whose_budget_is_full_again() {
         assert!(admitted(&rate, RateGroup::Pause(sandbox(n))));
     }
     clock.advance_ms(9_000);
-    assert!(admitted(&rate, RateGroup::Pause(sandbox(0))));
+    assert!(admitted(
+        &rate,
+        RateGroup::Pause(sandbox(2 * PAUSE_PRUNE_AT))
+    ));
     assert_eq!(held(&rate), (1, PAUSE_PRUNE_AT));
+}
+
+/// An ID is read from the path before anybody looks whether there is such a sandbox.
+#[test]
+fn ids_that_a_client_makes_up_fill_no_memory() {
+    let limits = RateLimits {
+        mutate: Some(budget(1, Some(3))),
+        ..pauses(3_600)
+    };
+    let (rate, clock) = limiter(limits, 1);
+    for n in 0..PAUSES_MAX {
+        assert!(admitted(&rate, RateGroup::Pause(sandbox(n))), "{n}");
+    }
+    // Past the bound a pause draws on the budget of the tenant's other changes.
+    let more = |n| admitted(&rate, RateGroup::Pause(sandbox(PAUSES_MAX + n)));
+    let passed = (0..1_000).filter(|n| more(*n)).count();
+    assert_eq!(passed, 3);
+    assert_eq!(held(&rate).0, PAUSES_MAX);
+    // A sandbox that has an entry keeps its own budget.
+    assert!(admitted(&rate, RateGroup::Pause(sandbox(7))));
+    assert!(!admitted(&rate, RateGroup::Mutate));
+    // The next look comes a second after the last, and drops what is as good as new.
+    clock.advance_ms(3_600_000);
+    assert!(more(0));
+    assert_eq!(held(&rate).0, 1);
+}
+
+#[test]
+fn a_pause_of_another_tenant_s_sandbox_makes_no_entry() {
+    let (rate, _) = limiter(pauses(1), 1);
+    let foreign = "ar1-tenant02-0000000000000000000000001-node0001";
+    let foreign = RateGroup::Pause(SandboxId::parse(foreign).unwrap());
+    for _ in 0..3 {
+        assert!(admitted(&rate, foreign));
+    }
+    assert_eq!(held(&rate).0, 0);
 }
 
 fn at_most(create: u32, other: u32) -> RateLimits {

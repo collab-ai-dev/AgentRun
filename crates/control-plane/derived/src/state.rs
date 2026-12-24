@@ -3,6 +3,7 @@
 //! never decides ownership, termination or authorization.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_identity::SandboxId;
 
@@ -67,6 +68,20 @@ impl<B: DerivedBackend> DerivedState<B> {
     /// The deadline mirror.
     pub fn deadlines(&self) -> &DeadlineMirror<B> {
         &self.deadlines
+    }
+
+    /// Says that the API server `replica` lives, or with `stays` false that it leaves, and counts
+    /// the replicas that said so within `alive`.
+    pub async fn beat(&self, replica: &str, stays: bool, alive: Duration) -> Result<u32> {
+        let alive_ms = i64::try_from(alive.as_millis()).unwrap_or(i64::MAX);
+        self.backend
+            .beat(&self.config.replicas_key(), replica, stays, alive_ms)
+            .await
+    }
+
+    /// Whether other processes read the store of this state.
+    pub fn is_shared(&self) -> bool {
+        self.backend.is_shared()
     }
 
     /// Publishes a hint: the local view at once, then the shared directory through the writer.
