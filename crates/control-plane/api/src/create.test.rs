@@ -896,3 +896,29 @@ async fn a_lookup_that_does_not_end_is_a_retryable_refusal_and_its_own_answer_pa
     let answer = late.public_answer(OperationKind::Create);
     assert!(answer.retryable, "{answer:?}");
 }
+
+/// A rate of `bytes` and `operations`, or of one of them.
+fn token_rate(bytes: Option<u64>, operations: Option<u64>) -> internal::TokenRate {
+    internal::TokenRate {
+        bytes_per_sec: bytes,
+        operations_per_sec: operations,
+        burst_secs: 30,
+    }
+}
+
+#[test]
+fn a_resize_moves_a_rate_of_the_class_and_only_lowers_one_of_the_sandbox() {
+    let resized = |now: &Option<_>, was: &Option<_>, will: &Option<_>| {
+        super::resized_rate(now.as_ref(), was.as_ref(), will.as_ref())
+    };
+    let class = |vcpus: u64| Some(token_rate(Some(50 * vcpus), Some(1_000 * vcpus)));
+    assert_eq!(resized(&class(2), &class(2), &class(4)), class(4));
+    // Its own rate of bytes beside the class's rate of operations.
+    let own = Some(token_rate(Some(120), Some(4_000)));
+    let larger = Some(token_rate(Some(120), Some(8_000)));
+    assert_eq!(resized(&own, &class(4), &class(8)), larger);
+    assert_eq!(resized(&own, &class(4), &class(1)), class(1));
+    // A class that sets no ceiling gives none, and takes none away.
+    assert_eq!(resized(&None, &None, &None), None);
+    assert_eq!(resized(&own, &None, &None), own);
+}

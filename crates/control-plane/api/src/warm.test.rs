@@ -2791,6 +2791,10 @@ mod restore {
             network.inspection = public::NetworkInspectionProfile::Packet;
             network.dns =
                 serde_json::from_value(json!({"servers": [{"address": "192.0.2.53"}]})).unwrap();
+            network.policy = serde_json::from_value(json!({
+                "restrictions": [], "inline": {"allow": {"mode": "none"}, "deny": []}
+            }))
+            .unwrap();
         });
         let served = fixture.create_of(closed).await.unwrap();
         assert_eq!(served.served_from, Some(public::ServedFrom::Warm));

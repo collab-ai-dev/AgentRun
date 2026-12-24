@@ -143,6 +143,11 @@ async fn a_create_carries_the_class_of_its_tenant_and_that_class_s_limits_narrow
     let above = boot(&json!({"class": "latency_sensitive"}));
     let refused = create(&cell, OTHER_TOKEN, above.clone()).await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    let said = refused.body["message"].as_str().unwrap();
+    assert!(
+        said.contains("latency_sensitive") && said.contains("best_effort"),
+        "{said}"
+    );
     assert_eq!(placed(&cell), 0);
     let default = create(&cell, OTHER_TOKEN, boot(&json!({}))).await;
     assert_eq!(default.status, StatusCode::CREATED, "{}", default.body);
@@ -178,6 +183,11 @@ async fn a_create_carries_the_class_of_its_tenant_and_that_class_s_limits_narrow
     )
     .await;
     assert_eq!(wide.status, StatusCode::BAD_REQUEST, "{}", wide.body);
+    let said = wide.body["message"].as_str().unwrap();
+    assert!(
+        said.contains("limits.disk.operations_per_sec 1001 is above 1000"),
+        "{said}"
+    );
 }
 
 /// The caller's own time is the request's bound, and its node is told to answer before it.
@@ -272,6 +282,9 @@ async fn a_request_at_its_bounds_is_served_and_one_past_them_is_refused_before_a
             .collect();
         network(&json!({"dns": {"servers": servers}}))
     };
+    let dns_port = |port: u32| {
+        network(&json!({"dns": {"servers": [{"address": "192.0.2.53", "port": port}]}}))
+    };
     let env = |env: Value| boot(&json!({ "env": env }));
     let names =
         |count: usize| -> Value { (0..count).map(|n| (format!("V{n}"), json!("x"))).collect() };
@@ -297,9 +310,19 @@ async fn a_request_at_its_bounds_is_served_and_one_past_them_is_refused_before_a
         dns(&[]),
         dns(&["192.0.2.53", "192.0.2.54", "192.0.2.55", "192.0.2.56"]),
         dns(&["192.0.2.53", "192.0.2.53"]),
-        dns(&["127.0.0.53"]),
-        dns(&["169.254.0.1"]),
+        dns(&["192.0.2.53", "::ffff:192.0.2.53"]),
         dns(&["dns.example.test"]),
+        dns(&["fe80::1%eth0"]),
+        dns(&["0.0.0.0"]),
+        dns(&["127.0.0.53"]),
+        dns(&["::1"]),
+        dns(&["169.254.169.254"]),
+        dns(&["fe80::1"]),
+        dns(&["224.0.0.251"]),
+        dns(&["ff02::fb"]),
+        dns(&["255.255.255.255"]),
+        dns_port(0),
+        dns_port(65_536),
         env(names(129)),
         env(json!({"A": "v".repeat(32_769)})),
         env(json!({ too_long: "x" })),
@@ -316,6 +339,7 @@ async fn a_request_at_its_bounds_is_served_and_one_past_them_is_refused_before_a
             "{body}: {}",
             reply.body
         );
+        assert_eq!(reply.body["code"], "invalid_request", "{body}");
     }
     assert_eq!(placed(&cell), served);
 }

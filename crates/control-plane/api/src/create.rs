@@ -1658,9 +1658,12 @@ impl CreateBoundary {
             Some(class) => class,
             None => same_shape("class", &policy.default_class)?,
         };
-        let rank = class_rank(same_shape("class", &class)?);
-        if rank > class_rank(policy.max_class) {
-            return Err(invalid("the class is above the tenant's highest class"));
+        let asked: internal::SandboxClass = same_shape("class", &class)?;
+        if class_rank(asked) > class_rank(policy.max_class) {
+            return Err(invalid(format!(
+                "the class {asked} is above {}, the tenant's highest class",
+                policy.max_class
+            )));
         }
         Ok(class)
     }
@@ -1717,10 +1720,6 @@ impl CreateBoundary {
                     asked: Option<&public::RateRequest>,
                     (bytes, ops): (Option<u64>, Option<u64>)|
          -> Result<Option<internal::TokenRate>> {
-            let fits = |ask: Option<u64>, cap: Option<u64>| match (ask, cap) {
-                (Some(a), Some(c)) => a <= c,
-                _ => true,
-            };
             let asked_bytes = asked.and_then(|a| a.bytes_per_sec);
             let asked_ops = asked.and_then(|a| a.operations_per_sec);
             if asked.is_some() && asked_bytes.is_none() && asked_ops.is_none() {
@@ -1728,10 +1727,17 @@ impl CreateBoundary {
                     "limits.{what} names neither bytes_per_sec nor operations_per_sec"
                 )));
             }
-            if !fits(asked_bytes, bytes) || !fits(asked_ops, ops) {
-                return Err(invalid(format!(
-                    "limits.{what} is above the class's ceiling for {vcpus} vCPUs"
-                )));
+            for (name, ask, cap) in [
+                ("bytes_per_sec", asked_bytes, bytes),
+                ("operations_per_sec", asked_ops, ops),
+            ] {
+                if let (Some(ask), Some(cap)) = (ask, cap)
+                    && ask > cap
+                {
+                    return Err(invalid(format!(
+                        "limits.{what}.{name} {ask} is above {cap}, the class's ceiling for {vcpus} vCPUs"
+                    )));
+                }
             }
             let bytes = asked_bytes.or(bytes);
             let ops = asked_ops.or(ops);
