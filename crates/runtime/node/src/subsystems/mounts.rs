@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, Weak};
 
+use agentrun_domain::ProviderName;
 use agentrun_error::BoxError;
 use agentrun_identity::{ExecutionGeneration, MountSessionId, OperationId, SandboxId, Tenancy};
 use agentrun_mounts::{
@@ -299,6 +300,20 @@ impl MountPlane for PlaneMounts {
             .teardown(sandbox)
             .map(drop)
             .map_err(BoxError::new)
+    }
+
+    fn await_live(
+        &self,
+        sandbox: SandboxId,
+        providers: &[ProviderName],
+    ) -> Result<(), MountRefusal> {
+        (self.plane.room())
+            .await_sandbox(sandbox, providers)
+            .map_err(refusal)
+    }
+
+    fn end_awaited(&self, sandbox: SandboxId) {
+        self.plane.room().end_awaited(&sandbox);
     }
 
     fn admit_live(

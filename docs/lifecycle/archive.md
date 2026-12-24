@@ -224,8 +224,8 @@ volume.
 
 7. The checkpoint's template must equal the restore's `template_ref`.
 
-8. `activation: pause` plans nothing and adopts a paused row; `run` plans, then refuses a start the class or memory cannot
-take. Admission takes the room a migration held for the sandbox where there is one.
+8. The start is planned, and refused where the class or memory cannot take it. `activation: pause` starts too, and pauses the run
+at once. Admission takes the room a migration held for the sandbox where there is one.
 
 9. After the mounts are armed the lease is checked again. The registry of running restores is checked before and after the
 resolve and at the start.

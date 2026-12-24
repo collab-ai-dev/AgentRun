@@ -83,12 +83,12 @@ pub use entry::{
     ApplicationRestartRequest, ApplicationView, BindingPhase, BindingView, BuildImages,
     ConfiguredDrive, CutDisk, EnvironmentChange, EnvironmentUpdate, EnvironmentView, ExportEntry,
     ExportRequest, ExportsView, GuestBase, GuestMetrics, GuestSentry, GuestSentryLauncher,
-    ImageFacts, LayerPlan, LayerReport, PUBLICATIONS_AT_ONCE, PinnedTools, PoolPin, PublishTools,
-    RegisteredRoot, RegisteredTemplate, ResumeRequest, SnapshotView, StartupBuildSettings,
-    StartupCheckpoint, TemplateOrder, ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart,
-    UsageView, check_environment, check_firmware, kernel_switcher, node_runtime, node_tenant,
-    read_reference, read_registered, read_tools_drive, resume_size, sentry_boot_line, sentry_of,
-    toolkits,
+    ImageFacts, InboundNeeds, LayerPlan, LayerReport, PUBLICATIONS_AT_ONCE, PinnedTools, PoolPin,
+    PublishTools, RegisteredRoot, RegisteredTemplate, ResumeRequest, SnapshotView,
+    StartupBuildSettings, StartupCheckpoint, TemplateOrder, ToolkitImageRef, ToolkitMode,
+    ToolkitMount, ToolkitStart, UsageView, check_environment, check_firmware, kernel_switcher,
+    node_runtime, node_tenant, read_reference, read_registered, read_tools_drive, resume_size,
+    sentry_boot_line, sentry_of, toolkits,
 };
 pub use entry::{BUILD_GRACE, build_lifecycle};
 pub use entry::{CUSTODY_PAGE, CustodyPhase, CustodyReport, STALE_IMPORT, Settlement, UNADOPTED};

@@ -5,7 +5,7 @@
 
 mod support;
 
-use agentrun_identity::{OperationId, SemanticDigest, Uuid};
+use agentrun_identity::{OperationId, SandboxId, SemanticDigest, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::validate::Validated;
 use agentrun_node::SnapshotRequest;
@@ -713,6 +713,55 @@ async fn rollback_restores_the_sandbox_s_snapshot() {
     assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
     valid::<internal::NodeResumeReady>(&answer.body);
     assert_ne!(answer.body["sandbox"]["execution_id"], json!(execution));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_of_an_inbound_move_judges_the_mounts_before_the_guest_stops() {
+    let node = TestNode::build(
+        |engine, _| {
+            engine.max_network_slots = 1;
+            engine.ceiling = agentrun_launch::Charge::new(8, 8_192, 65_536, 65_536, 1);
+        },
+        true,
+    );
+    let router = node.router();
+    let id = SandboxId::standalone_create(tenant(), node.tag()).to_string();
+    let hold = json!({
+        "migration_id": Uuid::now_v7(),
+        "template_ref": "python",
+        "resources": {"vcpus": 1, "mem_mib": 256, "disk_mib": 1_024},
+        "egress_mode": "native",
+        "ceiling_secs": 60,
+    });
+    let post = async |what: &str, body: &Value| {
+        let path = verb(&id, what);
+        call(
+            &router,
+            "POST",
+            &path,
+            Some(CONTROL),
+            &[],
+            Some(body.clone()),
+        )
+        .await
+    };
+    // This node runs no server for live mounts.
+    let mut mounted = hold.clone();
+    mounted["mounts"] = json!({"s3": 1});
+    let refused = post("hold-inbound", &mounted).await;
+    assert_eq!(
+        refused.body["code"], "unsupported_combination",
+        "{:#}",
+        refused.body
+    );
+    for held_before in [false, true] {
+        let held = post("hold-inbound", &hold).await;
+        assert_eq!(held.status, StatusCode::OK, "{:#}", held.body);
+        assert_eq!(held.body["held_before"], held_before);
+    }
+    let migration = json!({"migration_id": hold["migration_id"]});
+    let released = post("release-inbound", &migration).await;
+    assert_eq!(released.status, StatusCode::OK, "{:#}", released.body);
 }
 
 #[tokio::test(flavor = "multi_thread")]

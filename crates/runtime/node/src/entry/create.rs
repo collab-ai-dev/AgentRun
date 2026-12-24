@@ -283,7 +283,16 @@ impl<D: Driver + 'static> Engine<D> {
         self.core
             .mounts
             .admit_live(sandbox, start, &options.mounts)
-            .map_err(|refusal| mount_refusal(&options.mounts, refusal))
+            .map_err(|refusal| {
+                let mounts = options.mounts.mounts.iter();
+                let provider = mounts
+                    .clone()
+                    .find_map(|declaration| match declaration.source() {
+                        agentrun_mounts::Source::Provider(live) => Some(live.provider.to_string()),
+                        _ => None,
+                    });
+                mount_refusal(provider, refusal)
+            })
     }
 
     /// Step 6, for toolkits: the mounts checked again (no warm stock build names one, and the
@@ -2374,15 +2383,8 @@ pub(crate) fn target_of<D: Driver + 'static>(
     core.target(entry, live.backend_id, live.generation)
 }
 
-/// The typed refusal of a start's live mounts.
-fn mount_refusal(mounts: &crate::subsystems::LiveMounts, refusal: MountRefusal) -> EngineError {
-    let provider = mounts
-        .mounts
-        .iter()
-        .find_map(|declaration| match declaration.source() {
-            agentrun_mounts::Source::Provider(live) => Some(live.provider.to_string()),
-            _ => None,
-        });
+/// The typed refusal of live mounts, the first of them of `provider`.
+pub(crate) fn mount_refusal(provider: Option<String>, refusal: MountRefusal) -> EngineError {
     match refusal {
         MountRefusal::NoRoom { provider, reason } => EngineError::refused(
             Refusal::capacity(format!("a live mount's provider has no room: {reason}"))

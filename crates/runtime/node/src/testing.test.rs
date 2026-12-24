@@ -2461,6 +2461,8 @@ pub struct FakeNetwork {
     pub held: Mutex<std::collections::BTreeSet<SandboxId>>,
     /// Whether the plane carries live policy updates.
     pub transfers: std::sync::atomic::AtomicBool,
+    /// Whether the node has no gateway for its guests.
+    pub no_gateway: std::sync::atomic::AtomicBool,
     /// Every live update step run, in order.
     pub steps: Mutex<Vec<crate::subsystems::PolicyStep>>,
     /// Steps that fail; a commit listed in `lost` applies and answers a failure.
@@ -2572,7 +2574,8 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
     }
 
     fn gateway(&self) -> Option<std::net::IpAddr> {
-        Some(std::net::IpAddr::from([169, 254, 0, 1]))
+        let is_there = !self.no_gateway.load(Ordering::SeqCst);
+        is_there.then(|| std::net::IpAddr::from([169, 254, 0, 1]))
     }
 
     fn take_pooled(&self, sandbox: SandboxId, generation: u64, token: u64) -> bool {

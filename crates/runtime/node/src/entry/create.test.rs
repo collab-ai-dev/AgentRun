@@ -847,24 +847,27 @@ fn a_full_node_that_holds_the_room_takes_the_guest() {
     let node = FakeNode::new();
     let (id, artifact) = archived(&node);
     let engine = node.engine();
-    let demand = agentrun_launch::SandboxDemand {
-        vcpus: 1,
-        memory_mib: 256,
-        disk_mib: 1_024,
-        scratch_mib: 0,
-        native_network: false,
+    let needs = crate::InboundNeeds {
+        sandbox: id,
+        size: agentrun_launch::SandboxDemand {
+            vcpus: 1,
+            memory_mib: 256,
+            disk_mib: 1_024,
+            scratch_mib: 0,
+            native_network: false,
+        },
+        mounts: Vec::new(),
+        toolkits: Vec::new(),
     };
-    let hold = |n: u128, demand| {
+    let hold = |n: u128| {
         let migration = agentrun_identity::Uuid::from_bytes(n.to_be_bytes());
         let ceiling = std::time::Duration::from_secs(600);
-        let held = engine.hold_inbound(migration, demand, ceiling);
+        let held = engine.hold_inbound(migration, &needs, ceiling);
         held.map(|_| migration)
     };
-    let migration = hold(1, demand).unwrap();
+    let migration = hold(1).unwrap();
     // The others take what is left, to the last guest that fits.
-    let others = (2..100_000)
-        .take_while(|n| hold(*n, demand).is_ok())
-        .count();
+    let others = (2..100_000).take_while(|n| hold(*n).is_ok()).count();
     assert!(others < 90_000, "the node was never full");
     let error = restore_archived(&node, id, artifact).unwrap_err();
     let refusal = error.refusal().unwrap();
@@ -883,7 +886,47 @@ fn a_full_node_that_holds_the_room_takes_the_guest() {
     assert!(!engine.release_inbound(migration));
     assert_eq!(engine.inbound_holds(), others);
     // Its room came once: nobody else fits, now as before.
-    assert!(hold(200_000, demand).is_err());
+    assert!(hold(200_000).is_err());
+}
+
+#[test]
+fn a_restore_has_the_place_of_its_mount_that_its_hold_took() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = live_mounts(dir.path(), 1);
+    let node = FakeNode::with_mounts(TemplateHooks::default(), mounts.clone() as _);
+    let (id, artifact) = archived(&node);
+    let provider = agentrun_domain::ProviderName::parse(LIVE_PROVIDER).unwrap();
+    let needs = crate::InboundNeeds {
+        sandbox: id,
+        size: agentrun_launch::SandboxDemand {
+            vcpus: 1,
+            memory_mib: 256,
+            disk_mib: 1_024,
+            scratch_mib: 0,
+            native_network: false,
+        },
+        mounts: vec![provider.clone()],
+        toolkits: Vec::new(),
+    };
+    let migration = agentrun_identity::Uuid::from_bytes(1_u128.to_be_bytes());
+    let minute = std::time::Duration::from_secs(60);
+    node.engine()
+        .hold_inbound(migration, &needs, minute)
+        .unwrap();
+    let volume = |name| mounted(vec![live_mount("data", "/data", name)]);
+    let request = node.boot_request(sandbox());
+    let refused = node.engine().create_with_options(request, volume("vol-b"));
+    assert_eq!(
+        refused.unwrap_err().refusal().unwrap().code(),
+        RefusalCode::CapacityUnavailable
+    );
+    let held = crate::StartOptions {
+        inbound_hold: Some(migration),
+        ..volume("vol-a")
+    };
+    restore_archived_with(&node, id, artifact, 1, held).unwrap();
+    assert!(!node.engine().release_inbound(migration));
+    assert_eq!(mounts.plane().room().held(&provider), 1);
 }
 
 #[test]

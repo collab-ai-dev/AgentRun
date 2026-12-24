@@ -65,20 +65,22 @@ end by the operation. A migration whose sandbox ended, was archived or moved mea
 ### 2. The target holds room before the first stop
 
 The task first reads all that may fail (the tenant's network authority among it), then asks the target to hold the room the
-guest takes (`:hold-inbound`) for `deadline_secs + hold_margin_secs`. The target charges the guest's shape, the scratch disks of its
-template and a network slot to its ledger as a placement offer under the migration's ID. It refuses,
-as unavailable, when it is draining, its disk is full or the guest does not fit. A refusal or no
+guest takes (`:hold-inbound`) for `deadline_secs + hold_margin_secs`. The target charges the guest's size, its disk
+and a network slot to its ledger as a placement offer under the migration's ID, takes a place at the server of each of the
+guest's live mounts, and begins to fetch the toolkit images that it lacks, so that the stopped guest waits for none. It refuses,
+as unavailable, when it is draining, its disk is full, the guest does not fit or a mount's provider has no place left, and as
+infeasible where it does not have the provider, or no open native network for a toolkit mount. A refusal or no
 answer fails the migration `no_target` with `running_on_source`, and no pause is sent. The hold
 lives in memory on the target's monotonic clock and is never renewed; the sweep ends it at its
-ceiling, a drain gives back every hold, and `:release-inbound` gives back one. The API server that
+ceiling, a drain gives back every hold, and `:release-inbound` gives back one, each with its places. The API server that
 records a migration's failure sends that release, whoever ended the migration (its own task, the
 source's report of a rollback, the migrator's abort): a room kept until its ceiling would refuse the
 moves that come next.
 
 The restore names the hold (`inbound_hold`), and the target turns that room into the guest's in one step of its ledger: no other
 start comes in between, a node that is full but for the hold takes the guest, and the pressure of a full ledger is read without
-the held room. A restore that is refused leaves the hold as it was. The restore asks for its live mounts and its toolkit images
-itself; the hold names them, and the target does not judge them before the stop.
+the held room. A restore that is refused leaves the room as it was. The places of the mounts are the restore's own from its admission
+on, and go back with it where it fails.
 
 ### 3. The handoff plan
 
@@ -297,9 +299,9 @@ running deadline.
 
 A paused transfer is a handoff with plan mode `paused`. The source archives the checkpoint it
 already holds and stops no guest. The target holds the closure and is sent a restore with
-`activation: pause`: it installs the checkpoint, keeps the sandbox `paused` with its archive delay
-armed, records its application start as `restored`, and starts no VM. Its `restoring` row holds a
-running sandbox's charge until the step makes it paused, which holds its disk alone. A node refuses a
+`activation: pause`: it restores the guest and pauses it again at once, so that the sandbox lies `paused` on a checkpoint of
+its own with its archive delay armed. The move therefore needs the room of a running guest for that time, which the hold keeps
+as for a running one; a node that has room only for the disk is no target. Once it is paused the sandbox holds its disk alone. A node refuses a
 paused plan on a sandbox that is neither `paused` nor `archiving`.
 
 ## Lost replies and late restores

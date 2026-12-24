@@ -29,6 +29,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agentrun_domain::ProviderName;
 use agentrun_error::Disposition;
 use agentrun_identity::{OperationId, SandboxId, SemanticDigest, Uuid};
 use agentrun_launch::{ChargedState, Refusal, RefusalCode, SandboxDemand};
@@ -41,8 +42,9 @@ use snafu::ResultExt;
 
 use crate::engine::{Core, Engine, HandoffRecord, LiveVm};
 use crate::entry::capture::{Captured, place};
+use crate::entry::create::mount_refusal;
 use crate::entry::pause::{PauseRun, capture_failed, seal_failed, seal_pause};
-use crate::entry::{Mutation, SandboxView, live_row};
+use crate::entry::{Mutation, SandboxView, ToolkitImageRef, live_row};
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::kp;
 
@@ -54,9 +56,23 @@ pub(crate) struct HeldVm<V> {
     pub running_deadline_ms: i64,
 }
 
+/// What a sandbox that is to move here needs of the node.
+#[derive(Clone, Debug)]
+pub struct InboundNeeds {
+    /// The sandbox.
+    pub sandbox: SandboxId,
+    /// Its size.
+    pub size: SandboxDemand,
+    /// The provider of each of its live mounts.
+    pub mounts: Vec<ProviderName>,
+    /// The images of its toolkit mounts.
+    pub toolkits: Vec<ToolkitImageRef>,
+}
+
 /// Room held for an inbound move.
 #[derive(Clone, Copy, Debug)]
 struct InboundHold {
+    sandbox: SandboxId,
     until: Instant,
 }
 
@@ -546,12 +562,13 @@ impl<D: Driver + 'static> Engine<D> {
     // ---- the target
 
     /// Holds the room of an inbound move under its migration until `ceiling` passes: the
-    /// guest's full charge as an offer of the ledger. Answers whether the hold was there
-    /// already. A draining node, or one where the guest does not fit, refuses as unavailable.
+    /// guest's full charge as an offer of the ledger, and a place at the server of each of its
+    /// live mounts. Answers whether the hold was there already. A draining node, one where the
+    /// guest does not fit and one that cannot serve its mounts refuse.
     pub fn hold_inbound(
         &self,
         migration: Uuid,
-        demand: SandboxDemand,
+        needs: &InboundNeeds,
         ceiling: Duration,
     ) -> Result<bool> {
         let core = &self.core;
@@ -565,16 +582,33 @@ impl<D: Driver + 'static> Engine<D> {
         if inbound.contains_key(&migration) {
             return Ok(true);
         }
+        let sandbox = needs.sandbox;
+        if !needs.toolkits.is_empty() && core.network.gateway().is_none() {
+            return Err(EngineError::refused(Refusal::new(
+                RefusalCode::NodeInfeasible,
+                "the node has no open native network, which a toolkit mount needs",
+            )));
+        }
+        core.mounts
+            .await_live(sandbox, &needs.mounts)
+            .map_err(|refusal| {
+                let provider = needs.mounts.first().map(ToString::to_string);
+                mount_refusal(provider, refusal)
+            })?;
         let conditions = core.conditions();
         let operation = OperationId::from_uuid(migration);
-        core.with_book(|book| {
-            let room = book.charge_demand(&demand, ChargedState::Running);
+        let reserved = core.with_book(|book| {
+            let room = book.charge_demand(&needs.size, ChargedState::Running);
             book.reserve_offer(operation, room, conditions)
-        })
-        .map_err(EngineError::refused)?;
+        });
+        if let Err(refusal) = reserved {
+            core.mounts.end_awaited(sandbox);
+            return Err(EngineError::refused(refusal));
+        }
         inbound.insert(
             migration,
             InboundHold {
+                sandbox,
                 until: Instant::now() + ceiling,
             },
         );
@@ -586,16 +620,36 @@ impl<D: Driver + 'static> Engine<D> {
     /// Gives back the room of an inbound move; answers whether a hold was there.
     pub fn release_inbound(&self, migration: Uuid) -> bool {
         let core = &self.core;
-        let held = core.mobility.inbound.lock().remove(&migration);
-        if held.is_some() {
-            core.with_book(|book| book.release_offer(&OperationId::from_uuid(migration)));
+        let mut inbound = core.mobility.inbound.lock();
+        let held = inbound.remove(&migration);
+        if let Some(hold) = held {
+            self.end_inbound(&inbound, migration, hold);
         }
         held.is_some()
     }
 
+    /// Gives back what `hold` kept, which is out of `inbound` by now.
+    fn end_inbound(
+        &self,
+        inbound: &AHashMap<Uuid, InboundHold>,
+        migration: Uuid,
+        hold: InboundHold,
+    ) {
+        let core = &self.core;
+        core.with_book(|book| book.release_offer(&OperationId::from_uuid(migration)));
+        // A later move of the sandbox holds its places as its own.
+        if !inbound.values().any(|other| other.sandbox == hold.sandbox) {
+            core.mounts.end_awaited(hold.sandbox);
+        }
+    }
+
     /// The restore of the migration's guest took the held room for its own.
     pub(super) fn take_inbound(&self, migration: Uuid) {
-        self.core.mobility.inbound.lock().remove(&migration);
+        let held = self.core.mobility.inbound.lock().remove(&migration);
+        if let Some(hold) = held {
+            // Those of its mounts are its own since it was admitted; none is left behind.
+            self.core.mounts.end_awaited(hold.sandbox);
+        }
     }
 
     /// Whether the node holds room for the migration.
@@ -609,19 +663,15 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let draining = core.fence.has(crate::engine::FenceReason::Drain);
         let now = Instant::now();
-        let ended: Vec<Uuid> = {
-            let mut inbound = core.mobility.inbound.lock();
-            let gone: Vec<Uuid> = inbound
-                .iter()
-                .filter(|(_, hold)| draining || hold.until <= now)
-                .map(|(id, _)| *id)
-                .collect();
-            gone.into_iter()
-                .filter(|id| inbound.remove(id).is_some())
-                .collect()
-        };
-        for migration in &ended {
-            core.with_book(|book| book.release_offer(&OperationId::from_uuid(*migration)));
+        let mut inbound = core.mobility.inbound.lock();
+        let ended: Vec<(Uuid, InboundHold)> = inbound
+            .iter()
+            .filter(|(_, hold)| draining || hold.until <= now)
+            .map(|(id, hold)| (*id, *hold))
+            .collect();
+        for (migration, hold) in &ended {
+            inbound.remove(migration);
+            self.end_inbound(&inbound, *migration, *hold);
         }
         ended.len()
     }

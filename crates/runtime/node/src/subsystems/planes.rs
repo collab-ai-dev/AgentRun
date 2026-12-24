@@ -525,6 +525,25 @@ pub trait MountPlane: Send + Sync {
         Ok(())
     }
 
+    /// Takes a place at the server of each of `providers`, one for each live mount of a sandbox
+    /// that is to move here: every place or none. The admission of its restore takes them over.
+    fn await_live(
+        &self,
+        _sandbox: SandboxId,
+        providers: &[agentrun_domain::ProviderName],
+    ) -> Result<(), MountRefusal> {
+        if providers.is_empty() {
+            Ok(())
+        } else {
+            Err(MountRefusal::Infeasible {
+                reason: "this node runs no mount plane".to_owned(),
+            })
+        }
+    }
+
+    /// Gives back the places of a sandbox that did not move here. One that did keeps its own.
+    fn end_awaited(&self, _sandbox: SandboxId) {}
+
     /// Admits a start's or a take's mounts before anything is written, as what `start` may
     /// carry: each provider is registered and has room, which the sandbox holds until its
     /// release.

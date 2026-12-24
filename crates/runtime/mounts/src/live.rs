@@ -113,10 +113,41 @@ pub struct Forward {
     pub server_port: u16,
 }
 
+/// The places of one sandbox.
+#[derive(Debug)]
+struct Places {
+    /// One entry for each live mount, sorted.
+    providers: Vec<ProviderName>,
+    /// The sandbox is still to move here: its admission takes these over.
+    awaited: bool,
+}
+
 #[derive(Debug, Default)]
 struct RoomState {
     counts: BTreeMap<ProviderName, u32>,
-    held: HashMap<SandboxId, Vec<ProviderName>>,
+    held: HashMap<SandboxId, Places>,
+}
+
+impl RoomState {
+    fn take(&mut self, sandbox: SandboxId, places: Places) {
+        for provider in &places.providers {
+            *self.counts.entry(provider.clone()).or_default() += 1;
+        }
+        self.held.insert(sandbox, places);
+    }
+
+    fn give_back(&mut self, sandbox: &SandboxId) -> Option<Places> {
+        let places = self.held.remove(sandbox)?;
+        for provider in &places.providers {
+            if let Some(count) = self.counts.get_mut(provider) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.counts.remove(provider);
+                }
+            }
+        }
+        Some(places)
+    }
 }
 
 /// The room each live mount provider gives on this node: at most `max_mounts` live mounts. A
@@ -167,19 +198,36 @@ impl LiveRoom {
     }
 
     /// Whether the providers have room for these mounts, taking none: a take before it moves
-    /// stock, a migration's hold on its target.
+    /// stock.
     pub fn check(&self, providers: &[ProviderName]) -> Result<()> {
         self.fits(&self.state.lock(), providers)
+    }
+
+    /// Takes the places of a sandbox that is to move here, for every provider or none. Its
+    /// admission takes them over, whatever it then asks for; [`LiveRoom::end_awaited`] ends them.
+    pub fn await_sandbox(&self, sandbox: SandboxId, providers: &[ProviderName]) -> Result<()> {
+        self.hold(sandbox, providers, true)
+    }
+
+    /// Gives back the places of a sandbox that did not move here; `false` where none awaited it.
+    pub fn end_awaited(&self, sandbox: &SandboxId) -> bool {
+        let mut state = self.state.lock();
+        let awaited = state.held.get(sandbox).is_some_and(|places| places.awaited);
+        awaited && state.give_back(sandbox).is_some()
     }
 
     /// Takes a sandbox's count: one per live mount, for every provider or none. A sandbox that
     /// holds the same count already holds it; another count is a conflict.
     pub fn admit(&self, sandbox: SandboxId, providers: &[ProviderName]) -> Result<()> {
+        self.hold(sandbox, providers, false)
+    }
+
+    fn hold(&self, sandbox: SandboxId, providers: &[ProviderName], awaited: bool) -> Result<()> {
         let mut providers = providers.to_vec();
         providers.sort();
         let mut state = self.state.lock();
-        if let Some(held) = state.held.get(&sandbox) {
-            if *held == providers {
+        if let Some(held) = state.held.get(&sandbox).filter(|held| !held.awaited) {
+            if held.providers == providers {
                 return Ok(());
             }
             return conflict(
@@ -187,15 +235,17 @@ impl LiveRoom {
                 "the sandbox holds another count",
             );
         }
-        if providers.is_empty() {
-            return Ok(());
+        let before = state.give_back(&sandbox);
+        let fits = self.fits(&state, &providers);
+        match (&fits, before) {
+            // What awaited the sandbox stays as it was.
+            (Err(_), Some(places)) => state.take(sandbox, places),
+            (Ok(()), _) if !providers.is_empty() => {
+                state.take(sandbox, Places { providers, awaited });
+            }
+            _ => {}
         }
-        self.fits(&state, &providers)?;
-        for provider in &providers {
-            *state.counts.entry(provider.clone()).or_default() += 1;
-        }
-        state.held.insert(sandbox, providers);
-        Ok(())
+        fits
     }
 
     /// Records a count a sandbox held before a restart, past the limits: the room was given
@@ -207,27 +257,18 @@ impl LiveRoom {
         if providers.is_empty() || state.held.contains_key(&sandbox) {
             return;
         }
-        for provider in &providers {
-            *state.counts.entry(provider.clone()).or_default() += 1;
-        }
-        state.held.insert(sandbox, providers);
+        state.take(
+            sandbox,
+            Places {
+                providers,
+                awaited: false,
+            },
+        );
     }
 
     /// Gives a sandbox's count back at its end; `false` where it held none.
     pub fn give_back(&self, sandbox: &SandboxId) -> bool {
-        let mut state = self.state.lock();
-        let Some(providers) = state.held.remove(sandbox) else {
-            return false;
-        };
-        for provider in providers {
-            if let Some(count) = state.counts.get_mut(&provider) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    state.counts.remove(&provider);
-                }
-            }
-        }
-        true
+        self.state.lock().give_back(sandbox).is_some()
     }
 
     /// The live mounts a provider serves on this node.

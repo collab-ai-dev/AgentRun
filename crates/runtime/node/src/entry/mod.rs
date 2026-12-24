@@ -95,7 +95,7 @@ pub use environment::{
 pub use exports::ExportRequest;
 pub use flat_build::{FLAT_BUILD_TICK, FlatBuildReport};
 pub use fork::{ForkOutcome, ForkRequest};
-pub use handoff::{HandoffFailure, HandoffOutcome};
+pub use handoff::{HandoffFailure, HandoffOutcome, InboundNeeds};
 pub use held::{HELD_FIRST_RETRY, HELD_MOST_RETRY};
 pub use holding::{RootHolding, RootImage, RootShape, StartupHolding};
 pub use hydration::{DistributionLevel, FlatAsk, HYDRATION_TICK, HeldStartup, HydrationReport};

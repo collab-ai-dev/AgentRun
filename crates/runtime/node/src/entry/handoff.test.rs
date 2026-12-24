@@ -4,16 +4,17 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agentrun_domain::ProviderName;
 use agentrun_error::Disposition;
 use agentrun_identity::{ArtifactId, SandboxId, Uuid};
-use agentrun_launch::SandboxDemand;
+use agentrun_launch::{RefusalCode, SandboxDemand};
 use agentrun_node_store::NodeState;
 
 use crate::engine::HandoffRecord;
 use crate::kp::{Crash, Point, hook};
-use crate::subsystems::ArchiveAnswer;
-use crate::testing::{FakeNode, mutation};
-use crate::{EngineError, FenceReason, HandoffOutcome, KillOutcome};
+use crate::subsystems::{ArchiveAnswer, TemplateHooks};
+use crate::testing::{FakeNode, LIVE_PROVIDER, live_mounts, mutation, sandbox};
+use crate::{EngineError, FenceReason, HandoffOutcome, InboundNeeds, KillOutcome, ToolkitImageRef};
 
 fn record(running: bool) -> HandoffRecord {
     HandoffRecord {
@@ -407,23 +408,17 @@ fn a_restart_ends_the_held_vm_and_a_rollback_restores_the_checkpoint() {
 fn inbound_holds_charge_the_ledger_until_released_or_their_ceiling() {
     let node = FakeNode::new();
     let engine = node.engine();
-    let demand = SandboxDemand {
-        vcpus: 1,
-        memory_mib: 256,
-        disk_mib: 1_024,
-        scratch_mib: 0,
-        native_network: false,
-    };
+    let demand = needs(sandbox(), Vec::new());
     let migration = Uuid::from_bytes(u128::to_be_bytes(7));
     let before = engine.ledger_view();
     assert!(
         !engine
-            .hold_inbound(migration, demand, Duration::from_secs(60))
+            .hold_inbound(migration, &demand, Duration::from_secs(60))
             .unwrap()
     );
     assert!(
         engine
-            .hold_inbound(migration, demand, Duration::from_secs(60))
+            .hold_inbound(migration, &demand, Duration::from_secs(60))
             .unwrap()
     );
     assert_ne!(engine.ledger_view(), before, "the hold charges the ledger");
@@ -432,7 +427,7 @@ fn inbound_holds_charge_the_ledger_until_released_or_their_ceiling() {
     assert_eq!(engine.ledger_view(), before);
     // A hold past its ceiling ends at the sweep.
     engine
-        .hold_inbound(migration, demand, Duration::from_millis(1))
+        .hold_inbound(migration, &demand, Duration::from_millis(1))
         .unwrap();
     std::thread::sleep(Duration::from_millis(5));
     engine.sweep();
@@ -442,9 +437,82 @@ fn inbound_holds_charge_the_ledger_until_released_or_their_ceiling() {
     engine.fence().close(FenceReason::Drain);
     assert!(
         engine
-            .hold_inbound(migration, demand, Duration::from_secs(60))
+            .hold_inbound(migration, &demand, Duration::from_secs(60))
             .is_err()
     );
+}
+
+fn needs(sandbox: SandboxId, mounts: Vec<ProviderName>) -> InboundNeeds {
+    InboundNeeds {
+        sandbox,
+        size: SandboxDemand {
+            vcpus: 1,
+            memory_mib: 256,
+            disk_mib: 1_024,
+            scratch_mib: 0,
+            native_network: false,
+        },
+        mounts,
+        toolkits: Vec::new(),
+    }
+}
+
+/// Else the guest is stopped for nothing: its restore would be refused here.
+#[test]
+fn a_node_that_cannot_serve_a_guest_s_mounts_does_not_hold_it_room() {
+    let minute = Duration::from_secs(60);
+    let migration = |n| Uuid::from_bytes(u128::to_be_bytes(n));
+    let provider = |name: &str| ProviderName::parse(name).unwrap();
+    let none = FakeNode::new();
+    let before = none.engine().ledger_view();
+    let mounted = needs(sandbox(), vec![provider(LIVE_PROVIDER)]);
+    let refused = none.engine().hold_inbound(migration(1), &mounted, minute);
+    let refused = refused.unwrap_err();
+    assert_eq!(
+        refused.refusal().unwrap().code(),
+        RefusalCode::NodeInfeasible
+    );
+    // A toolkit's mount needs the gateway of a native network.
+    none.network
+        .no_gateway
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let toolkits = InboundNeeds {
+        toolkits: vec![ToolkitImageRef {
+            digest: format!("sha256:{}", "a".repeat(64)),
+            size_bytes: 1,
+            copy: None,
+        }],
+        ..needs(sandbox(), Vec::new())
+    };
+    let refused = none.engine().hold_inbound(migration(1), &toolkits, minute);
+    assert!(refused.is_err());
+    assert_eq!(none.engine().ledger_view(), before);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = live_mounts(dir.path(), 1);
+    let node = FakeNode::with_mounts(TemplateHooks::default(), mounts.clone() as _);
+    let engine = node.engine();
+    let room = mounts.plane().room();
+    assert!(!engine.hold_inbound(migration(1), &mounted, minute).unwrap());
+    assert_eq!(room.held(&provider(LIVE_PROVIDER)), 1);
+    let other = needs(sandbox(), vec![provider(LIVE_PROVIDER)]);
+    let refused = engine.hold_inbound(migration(2), &other, minute);
+    let refused = refused.unwrap_err();
+    assert_eq!(
+        refused.refusal().unwrap().code(),
+        RefusalCode::CapacityUnavailable
+    );
+    assert_eq!(engine.inbound_holds(), 1);
+    // The place goes back with the room, whoever ends the hold.
+    assert!(engine.release_inbound(migration(1)));
+    assert!(
+        !engine
+            .hold_inbound(migration(2), &other, Duration::from_millis(1))
+            .unwrap()
+    );
+    std::thread::sleep(Duration::from_millis(5));
+    engine.sweep();
+    assert_eq!(room.held(&provider(LIVE_PROVIDER)), 0);
 }
 
 // ---------------------------------------------------------------- a crash at every point
