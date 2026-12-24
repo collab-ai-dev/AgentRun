@@ -26,6 +26,8 @@ pub enum Refusal {
     AuthEpochConflict,
     Gone,
     QuotaExceeded,
+    /// A bound of the whole cell is reached, whoever asks.
+    CapacityUnavailable,
     NodeTagConflict,
     NodeTagTaken,
     RevisionGap,
@@ -46,6 +48,7 @@ impl Refusal {
             Refusal::AuthEpochConflict => InternalErrorCode::AuthEpochConflict,
             Refusal::Gone => InternalErrorCode::Gone,
             Refusal::QuotaExceeded => InternalErrorCode::QuotaExceeded,
+            Refusal::CapacityUnavailable => InternalErrorCode::CapacityUnavailable,
             Refusal::NodeTagConflict => InternalErrorCode::NodeTagConflict,
             Refusal::NodeTagTaken => InternalErrorCode::NodeTagTaken,
             Refusal::RevisionGap => InternalErrorCode::RevisionGap,
@@ -69,6 +72,7 @@ impl Refusal {
             | Refusal::RevisionGap => 409,
             Refusal::Gone => 410,
             Refusal::QuotaExceeded => 429,
+            Refusal::CapacityUnavailable => 503,
         }
     }
 
@@ -87,6 +91,7 @@ impl Refusal {
             Refusal::OperationSuperseded => PublicCode::OperationSuperseded,
             Refusal::Gone => PublicCode::Gone,
             Refusal::QuotaExceeded => PublicCode::QuotaExceeded,
+            Refusal::CapacityUnavailable => PublicCode::CapacityUnavailable,
             Refusal::RevisionGap => PublicCode::RevisionGap,
         }
     }
@@ -355,8 +360,12 @@ impl StoreError {
             | StoreError::TimedOut { .. }
             | StoreError::CommitUnknown { .. }
             | StoreError::Overloaded { .. }
-            | StoreError::Panicked { .. } => true,
-            // A refusal stands until something else changes, a limit of a tenant included.
+            | StoreError::Panicked { .. }
+            | StoreError::Refused {
+                refusal: Refusal::CapacityUnavailable,
+                ..
+            } => true,
+            // Another refusal stands until something else changes, a limit of a tenant included.
             _ => false,
         }
     }

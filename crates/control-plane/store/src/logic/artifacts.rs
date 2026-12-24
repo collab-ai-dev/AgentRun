@@ -580,6 +580,8 @@ pub fn stage(tx: &mut dyn Tx, request: &ArtifactStageRequest) -> Result<Internal
             ),
         );
     }
+    let published = request.artifact_id.starts_with("art1-pub-");
+    templates::sharing_allows(tx, &request.tenant_id, published, &[])?;
     if let Some(parent) = &request.parent_id {
         let Some(p) = load(tx, parent, Lock::Share, false)? else {
             return tell(Refusal::NotFound, format!("no parent artifact {parent}"));

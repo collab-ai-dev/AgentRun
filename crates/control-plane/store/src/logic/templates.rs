@@ -14,7 +14,8 @@ use agentrun_internal_api::models::{
     RegisteredStartupRef, RegisteredTemplateRef, StoreDistributedTemplates,
     StoreTemplateDistribution, StoreTemplatePage, StoreTemplateRecord, StoreTemplateRegistration,
     StoreTemplateStartupRecord, TemplateCatalogChanges, TemplateCatalogEntry, TemplateCatalogPage,
-    TemplateCatalogVersion, TemplatePublishPlan, TemplateStart, TemplateStartup, WarmTemplateKind,
+    TemplateCatalogVersion, TemplatePublishPlan, TemplateStart, TemplateStartup,
+    TemplateStartupProducer, WarmTemplateKind,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -24,6 +25,8 @@ use crate::backend::{Cond, Horizon, Lock, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, UnprovenSnafu, refuse, tell};
 use crate::schema::Table;
 
+/// How a checkpoint's row says that it is the memory of the sandbox its version was made from.
+const SOURCE_CAPTURE: &str = "source_capture";
 /// Startup checkpoints one version holds at most.
 pub const STARTUPS_MAX: usize = 8;
 /// Names the cell distributes at most.
@@ -397,7 +400,14 @@ pub fn warm_read(
     find(tx, Some(tenant), owner, name, version, kind)
 }
 
-fn sharing_allows(tx: &mut dyn Tx, owner: &str, published: bool, grants: &[String]) -> Result<()> {
+/// Refuses an audience that the owner's sharing policy does not allow. A tenant without a policy
+/// shares nothing.
+pub fn sharing_allows(
+    tx: &mut dyn Tx,
+    owner: &str,
+    published: bool,
+    grants: &[String],
+) -> Result<()> {
     if !published && grants.is_empty() {
         return Ok(());
     }
@@ -600,6 +610,10 @@ fn registered(
 /// content (manifest, backend, origin, start, slots, audience and tools pin), wherever its copies
 /// are. One that brings a startup checkpoint makes a version that holds it.
 pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<Registered> {
+    // No mount slot, said or left out, is one content.
+    let mut request = request.clone();
+    request.mount_slots = request.mount_slots.filter(|slots| !slots.is_empty());
+    let request = &request;
     let owner = &request.owner;
     let name = &request.name;
     if !request.artifact_id.starts_with(&format!("art1-{owner}-"))
@@ -918,6 +932,11 @@ fn put_startup(
     for row in &rows {
         if row.text("node_class")? == class {
             existing = Some(row.text("artifact_id")?.to_owned());
+        } else if row.text("artifact_id")? == startup.artifact_id {
+            return tell(
+                Refusal::LifecycleConflict,
+                "a checkpoint restores on the nodes of one class, and the version has it for another",
+            );
         }
     }
     if existing.is_none() && rows.len() >= STARTUPS_MAX {
@@ -927,8 +946,8 @@ fn put_startup(
         );
     }
     let made_by = match startup.producer {
-        agentrun_internal_api::models::TemplateStartupProducer::Source => "source_capture",
-        agentrun_internal_api::models::TemplateStartupProducer::Start => "boot",
+        TemplateStartupProducer::Source => SOURCE_CAPTURE,
+        TemplateStartupProducer::Start => "boot",
     };
     let row = Row::new(
         Table::TemplateStartups,
@@ -999,6 +1018,15 @@ fn settle_ready(tx: &mut dyn Tx, name: &mut Name) -> Result<()> {
     name.row.set("ready", highest.as_str())
 }
 
+/// Whether a version was published with the memory of the sandbox that it was made from.
+fn carries_memory(tx: &mut dyn Tx, version: &Version) -> Result<bool> {
+    let of = [
+        Cond::Eq("template", Value::text(version.artifact())),
+        Cond::Eq("made_by", Value::text(SOURCE_CAPTURE)),
+    ];
+    Ok(tx.count(Table::TemplateStartups, &of)? > 0)
+}
+
 /// Records a template version's startup checkpoint for one node class; a later checkpoint of the
 /// class replaces it.
 pub fn record_startup(
@@ -1029,6 +1057,18 @@ pub fn record_startup(
     let Some(version) = version_of(tx, &name.owner, &name.name, version.version)? else {
         return missing();
     };
+    if request.startup.producer == TemplateStartupProducer::Source {
+        return tell(
+            Refusal::InvalidRequest,
+            "the memory of a source comes with the registration of its version, and with no other",
+        );
+    }
+    if carries_memory(tx, &version)? {
+        return tell(
+            Refusal::LifecycleConflict,
+            "the version carries the memory of its source, and no guest booted from its disk is it",
+        );
+    }
     put_startup(tx, &mut name, &version, &request.startup)?;
     name.save(tx)?;
     record_of(tx, &name, &version)
@@ -1446,7 +1486,7 @@ pub fn distribute(
                 tx.count(Table::TemplateNames, &[Cond::NotNull("distribution_level")])?;
             if distributed >= DISTRIBUTED_MAX {
                 return tell(
-                    Refusal::QuotaExceeded,
+                    Refusal::CapacityUnavailable,
                     format!("the cell distributes at most {DISTRIBUTED_MAX} templates"),
                 );
             }

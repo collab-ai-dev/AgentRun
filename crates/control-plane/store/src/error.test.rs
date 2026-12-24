@@ -67,6 +67,11 @@ fn refusals_answer_their_codes() {
             429,
             InternalErrorCode::QuotaExceeded,
         ),
+        (
+            Refusal::CapacityUnavailable,
+            503,
+            InternalErrorCode::CapacityUnavailable,
+        ),
         (Refusal::NodeTagTaken, 409, InternalErrorCode::NodeTagTaken),
     ];
     for (refusal, status, code) in cases {
@@ -79,4 +84,6 @@ fn refusals_answer_their_codes() {
     // A tenant's limit does not move by asking again.
     assert!(!refused(Refusal::QuotaExceeded).retryable());
     assert!(!refused(Refusal::Gone).retryable());
+    // Room in the cell comes back when somebody else lets go of some.
+    assert!(refused(Refusal::CapacityUnavailable).retryable());
 }
