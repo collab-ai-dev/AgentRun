@@ -39,7 +39,14 @@ pub enum Sent {
     /// The owner answered with this head.
     Answered(Response<Incoming>),
     /// No connection opened: nothing was sent.
-    NeverConnected(String),
+    NeverConnected {
+        /// What the client said.
+        reason: String,
+        /// Whether a connection was tried and failed. Requests to a TLS owner share one
+        /// connection, and its dial belongs to the request that came first: when that client
+        /// leaves, the others lose the dial, which says nothing about the owner.
+        dialed: bool,
+    },
     /// The request went, and no answer came.
     Failed(String),
 }
@@ -58,6 +65,20 @@ impl std::fmt::Debug for OwnerClients {
             .field("tls", &self.tls.as_ref().map(Vec::len))
             .finish()
     }
+}
+
+/// A send this process cannot even try; another try at the same owner cannot help.
+fn refused_here(reason: &str) -> Sent {
+    Sent::NeverConnected {
+        reason: reason.to_owned(),
+        dialed: true,
+    }
+}
+
+/// Whether the TLS connector's own error is behind `error`: its dial ran and failed.
+fn caused_by_dial(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(error.source(), |cause| cause.source())
+        .any(|cause| cause.is::<agentrun_tls::Error>())
 }
 
 impl OwnerClients {
@@ -120,22 +141,30 @@ impl OwnerClients {
     ) -> Sent {
         let result = if Self::is_tls(origin) {
             let Some(pools) = &self.tls else {
-                return Sent::NeverConnected("a TLS owner needs a transport identity".to_owned());
+                return refused_here("a TLS owner needs a transport identity");
             };
             let Some(pool) = pools.get(self.pick((origin, sandbox))) else {
-                return Sent::NeverConnected("no pool".to_owned());
+                return refused_here("no pool");
             };
             pool.request(request).await
         } else {
             let Some(pool) = self.cleartext.get(self.pick(origin)) else {
-                return Sent::NeverConnected("no pool".to_owned());
+                return refused_here("no pool");
             };
             pool.request(request).await
         };
         match result {
             Ok(response) => Sent::Answered(response),
-            Err(error) if error.is_connect() => Sent::NeverConnected(error.to_string()),
+            Err(error) if error.is_connect() => Sent::NeverConnected {
+                // A cleartext connection carries one request, so its dial is this request's own.
+                dialed: !Self::is_tls(origin) || caused_by_dial(&error),
+                reason: error.to_string(),
+            },
             Err(error) => Sent::Failed(error.to_string()),
         }
     }
 }
+
+#[cfg(test)]
+#[path = "owner_client.test.rs"]
+mod tests;

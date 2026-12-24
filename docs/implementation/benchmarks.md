@@ -199,7 +199,7 @@ source's runs, and AgentRun's own where a row names its commit.
 | Fact plane | Encoded sizes, the cost of a report, and the memory a replica keeps of a node | State reports (M-16, M-24) |
 | Control store calls | The store router over loopback on a real disk, SQLite and PostgreSQL | M-1, M-22, tombstone retention |
 | Node store, node store burst | A commit beside readers; writer holds and waits | A shard a boot (M-42), the store build and background steps (M-52) |
-| Owner lookup | The proxy's caches, born and moved, 1 to 64 threads | Padded shards (M-17) |
+| Owner lookup (`agentrun-bench-owner-lookup`) | The proxy's caches: a cell where no sandbox moved, those that stayed, and the mix; 1 to 64 threads | Padded shards (M-17), no lock on an empty shard |
 | Ticket verify | The full check against a remembered ticket | M-23, M-101 |
 | TLS hop | Kept, resumed or full handshakes; HTTP/2 or HTTP/1.1 | Kept mutual-TLS connections (M-69) |
 | Metrics | The registry's cost at 1 and 16 threads | The metrics layout |

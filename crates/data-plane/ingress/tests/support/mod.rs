@@ -39,6 +39,17 @@ pub fn sandbox() -> SandboxId {
     SandboxId::parse(ID).unwrap()
 }
 
+/// The `n`th of many sandboxes born on the same node.
+pub fn sibling(n: u128) -> String {
+    let sandbox = sandbox();
+    SandboxId::new(
+        agentrun_identity::TenantId::parse("t0a1b2c3").unwrap(),
+        n,
+        sandbox.tag(),
+    )
+    .to_string()
+}
+
 pub fn issuer() -> TicketIssuer {
     TicketIssuer::new(KeyId::parse("k1").unwrap(), &[7u8; 32])
 }
@@ -602,4 +613,9 @@ pub fn path_target(port: u16, rest: &str, cap: &str) -> String {
         "/sandbox/{ID}/{port}{rest}{}cap={cap}",
         if rest.contains('?') { "&" } else { "?" }
     )
+}
+
+/// The path origin's target for port 8080 of the sandbox `id`, with a ticket of its own.
+pub fn target_of(id: &str) -> String {
+    format!("/sandbox/{id}/8080/?cap={}", ticket(id, 8080))
 }

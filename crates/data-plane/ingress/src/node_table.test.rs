@@ -37,7 +37,10 @@ fn the_table_maps_tags_and_origins_both_ways() {
     assert_eq!(table.len(), 2);
     assert_eq!(table.skipped(), 2);
     let a = NodeTag::parse("tagaaaaa").unwrap();
-    assert_eq!(table.origin(a), Some("http://10.0.0.5:8443"));
+    assert_eq!(
+        table.origin(a).map(AsRef::as_ref),
+        Some("http://10.0.0.5:8443")
+    );
     assert_eq!(table.tag("http://10.0.0.5:8443"), Some(a));
     assert_eq!(table.origin(NodeTag::parse("tagzzzzz").unwrap()), None);
     assert!(!table.is_empty());

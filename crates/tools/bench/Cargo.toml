@@ -36,6 +36,11 @@ path = "src/crc.rs"
 name = "agentrun-bench-scheduling"
 path = "src/scheduling/main.rs"
 
+# What the public ingress pays to find a sandbox's owner, without a network.
+[[bin]]
+name = "agentrun-bench-owner-lookup"
+path = "src/public_path/owner_lookup.rs"
+
 [features]
 # The scheduling bench's `--virtual-time`: a paused clock, which only tokio's test utilities have.
 virtual-time = ["tokio/test-util"]
@@ -46,6 +51,8 @@ ahash.workspace = true
 agentrun-allocator.workspace = true
 # The scheduling bench runs the production placement worker.
 agentrun-cp-placement.workspace = true
+# The public path's benches run the production ingress's lookup and proxy.
+agentrun-dp-ingress.workspace = true
 agentrun-error.workspace = true
 # The cold-cell bench's placed creates ask their resources as a scheduler replica does.
 agentrun-fact-wire.workspace = true
@@ -110,7 +117,6 @@ agentrun-cp-store.workspace = true
 agentrun-cow.workspace = true
 agentrun-daemon.workspace = true
 # The public path's test: the public ingress and the node's owner ingress in one process.
-agentrun-dp-ingress.workspace = true
 agentrun-owner-ingress.workspace = true
 agentrun-node-channel.workspace = true
 agentrun-fact-wire.workspace = true

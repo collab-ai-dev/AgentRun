@@ -7,6 +7,7 @@ mod support;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentrun_tls::{HopIdentity, PeerCertificates};
@@ -144,16 +145,32 @@ async fn answer(
 }
 
 async fn tls_owner(identity: &HopIdentity) -> (SocketAddr, Arc<Mutex<Vec<TlsSeen>>>) {
+    tls_owner_that(identity, Duration::ZERO, 0).await
+}
+
+/// A TLS owner that waits `pause` before each handshake, and closes its first `lost` connections
+/// without one.
+async fn tls_owner_that(
+    identity: &HopIdentity,
+    pause: Duration,
+    lost: usize,
+) -> (SocketAddr, Arc<Mutex<Vec<TlsSeen>>>) {
     let acceptor = TlsAcceptor::from(identity.server_config(PeerCertificates::Required));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let seen: Arc<Mutex<Vec<TlsSeen>>> = Arc::default();
     let kept = Arc::clone(&seen);
     tokio::spawn(async move {
+        let mut accepted = 0;
         while let Ok((stream, _)) = listener.accept().await {
+            accepted += 1;
+            if accepted <= lost {
+                continue;
+            }
             let acceptor = acceptor.clone();
             let seen = Arc::clone(&kept);
             tokio::spawn(async move {
+                tokio::time::sleep(pause).await;
                 let Ok(tls) = acceptor.accept(stream).await else {
                     return;
                 };
@@ -278,4 +295,152 @@ async fn a_tls_owner_without_an_identity_is_passed_over() {
     assert_eq!(raw.status, 503);
     assert_eq!(raw.code(), "owner_unavailable");
     assert!(seen.lock().is_empty());
+}
+
+/// Counts the connections to an address where nobody speaks TLS: `keeps` holds each open in
+/// silence, else it is closed at once.
+async fn no_tls(keeps: bool) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let dials = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&dials);
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            if keeps {
+                held.push(stream);
+            }
+        }
+    });
+    (origin, dials)
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_during_the_shared_dial_fails_no_other() {
+    let pki = Pki::new();
+    let (address, seen) =
+        tls_owner_that(&pki.identity("owner"), Duration::from_millis(200), 0).await;
+    let control = FakeControl::default();
+    control.route_tag_to(&format!("https://127.0.0.1:{}", address.port()));
+    let h = start(
+        control,
+        Options {
+            identity: Some(pki.identity("ingress")),
+            connect_timeout: Duration::from_secs(2),
+            ..Options::default()
+        },
+    )
+    .await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let mut first = tokio::net::TcpStream::connect(h.address).await.unwrap();
+    first
+        .write_all(format!("GET {target} HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let others: Vec<_> = (0..15)
+        .map(|_| {
+            let (address, target) = (h.address, target.clone());
+            tokio::spawn(async move { get(address, HOST, &target, &[]).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(first);
+    for other in others {
+        let raw = other.await.unwrap();
+        assert_eq!(raw.status, 200, "{raw:?}");
+    }
+    assert_eq!(h.control.asked(), 0, "the owner was well the whole time");
+    assert!(h.ingress.owners().peers().is_empty());
+    assert_eq!(seen.lock().len(), 15);
+}
+
+#[tokio::test]
+async fn an_owner_that_starts_no_tls_costs_one_connect_bound() {
+    let pki = Pki::new();
+    let (hung, dials) = no_tls(true).await;
+    let current = fake_owner().await;
+    let control = FakeControl::default();
+    control.route_tag_to(&hung);
+    control.answer_owner(&current.origin());
+    let h = start(
+        control,
+        Options {
+            identity: Some(pki.identity("ingress")),
+            connect_timeout: Duration::from_millis(300),
+            ..Options::default()
+        },
+    )
+    .await;
+    let body = "x".repeat(1024);
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let started = std::time::Instant::now();
+    let raw = post(h.address, HOST, &target, &[], &body).await;
+    let took = started.elapsed();
+    assert_eq!(raw.status, 200, "{raw:?}");
+    assert_eq!((current.count(), current.last().body.len()), (1, 1024));
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+    assert!(took >= Duration::from_millis(300), "{took:?}");
+    assert!(took < Duration::from_millis(1_500), "{took:?}");
+}
+
+#[tokio::test]
+async fn a_dead_node_is_dialled_once_for_all_its_sandboxes() {
+    let pki = Pki::new();
+    let (dead, dials) = no_tls(false).await;
+    let current = fake_owner().await;
+    let control = FakeControl::default();
+    control.route_tag_to(&dead);
+    control.answer_owner(&current.origin());
+    let h = start(
+        control,
+        Options {
+            identity: Some(pki.identity("ingress")),
+            ..Options::default()
+        },
+    )
+    .await;
+    let started = std::time::Instant::now();
+    for n in 0..60 {
+        let raw = get(h.address, HOST, &target_of(&sibling(n)), &[]).await;
+        assert_eq!(raw.status, 200, "{raw:?}");
+    }
+    // One dial starts the memory, and each second that passes ends it once.
+    let seconds = usize::try_from(started.elapsed().as_secs()).unwrap();
+    let dials = dials.load(Ordering::SeqCst);
+    assert!(dials <= 1 + seconds, "{dials} dials in {seconds} s");
+    assert_eq!(h.control.asked(), 60, "one question for each sandbox");
+}
+
+#[tokio::test]
+async fn a_node_that_lost_one_connection_still_serves_all_its_sandboxes() {
+    let pki = Pki::new();
+    let (address, seen) = tls_owner_that(&pki.identity("owner"), Duration::ZERO, 1).await;
+    let origin = format!("https://127.0.0.1:{}", address.port());
+    let control = FakeControl::default();
+    control.route_tag_to(&origin);
+    control.answer_owner(&origin);
+    let h = start(
+        control,
+        Options {
+            identity: Some(pki.identity("ingress")),
+            ..Options::default()
+        },
+    )
+    .await;
+    // The request that met the lost connection knows no other owner; the client sends it again.
+    let raw = get(h.address, HOST, &target_of(&sibling(0)), &[]).await;
+    assert_eq!(
+        (raw.status, raw.code().as_str()),
+        (503, "owner_unavailable")
+    );
+    for n in 0..60 {
+        let raw = get(h.address, HOST, &target_of(&sibling(n)), &[]).await;
+        assert_eq!(raw.status, 200, "{raw:?}");
+    }
+    assert_eq!(seen.lock().len(), 60);
 }

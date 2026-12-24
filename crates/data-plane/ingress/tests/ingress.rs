@@ -509,7 +509,102 @@ async fn a_failure_after_the_request_went_is_an_unknown_outcome_and_not_repeated
     let raw = get(h.address, HOST, &target, &[]).await;
     assert_refused(&raw, 504, "outcome_unknown", true);
     assert_eq!(owner.count(), 2);
+    assert_eq!(
+        h.control.asked(),
+        1,
+        "an owner that did not answer is asked about before it is used again"
+    );
+}
+
+#[tokio::test]
+async fn a_settled_refusal_after_the_body_went_is_the_answer() {
+    for (code, status, answered) in [
+        ("gone", 410, "gone"),
+        ("not_found", 404, "not_found"),
+        ("explicit_resume_required", 409, "owner_unresolved"),
+    ] {
+        let (h, birth) = one_owner(Options::default()).await;
+        birth.set(Behavior::NotHereAfterBody);
+        h.control.refuse(code, status);
+        let target = path_target(8080, "/upload", &ticket(ID, 8080));
+        let raw = post(h.address, HOST, &target, &[], "the body went").await;
+        assert_refused(&raw, status, answered, false);
+        assert_eq!((birth.count(), h.control.asked()), (1, 1), "{code}");
+    }
+}
+
+/// An owner that took a request and never answered it.
+async fn silent_owner() -> (Harness, FakeOwner, String) {
+    let (h, owner) = one_owner(Options {
+        head_bounds: bounds(1_000, 150),
+        ..Options::default()
+    })
+    .await;
+    owner.set(Behavior::Never);
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_refused(&raw, 504, "outcome_unknown", true);
+    assert_eq!((owner.count(), h.control.asked()), (1, 0));
+    (h, owner, target)
+}
+
+#[tokio::test]
+async fn a_sandbox_restored_elsewhere_is_found_after_one_silent_answer() {
+    let (h, hung, target) = silent_owner().await;
+    let current = fake_owner().await;
+    h.control.answer_owner(&current.origin());
+    for n in 1..=3 {
+        let raw = get(h.address, HOST, &target, &[]).await;
+        assert_eq!(raw.status, 200, "{raw:?}");
+        assert_eq!((hung.count(), current.count()), (1, n));
+        assert_eq!(h.control.asked(), 1, "the new owner is kept as the route");
+    }
+}
+
+#[tokio::test]
+async fn a_silent_owner_that_still_holds_the_sandbox_is_asked_about_once_and_used() {
+    let (h, owner, target) = silent_owner().await;
+    h.control.answer_owner(&owner.origin());
+    for n in 2..=3 {
+        let raw = get(h.address, HOST, &target, &[]).await;
+        assert_refused(&raw, 504, "outcome_unknown", true);
+        assert_eq!((owner.count(), h.control.asked()), (n, 1));
+    }
+    // One answer clears the mark, for every sandbox of the node.
+    owner.set(Behavior::Echo);
+    assert_eq!(get(h.address, HOST, &target, &[]).await.status, 200);
+    let sibling = target_of(&sibling(1));
+    assert_eq!(get(h.address, HOST, &sibling, &[]).await.status, 200);
+    assert_eq!(h.control.asked(), 1);
+}
+
+#[tokio::test]
+async fn a_refusal_of_the_api_server_spares_a_silent_owner_the_request() {
+    let (h, owner, target) = silent_owner().await;
+    h.control.refuse("gone", 410);
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_refused(&raw, 410, "gone", false);
+    assert_eq!(owner.count(), 1);
+}
+
+#[tokio::test]
+async fn a_client_that_breaks_its_upload_is_not_held_against_the_owner() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let mut client = tokio::net::TcpStream::connect(h.address).await.unwrap();
+    let head =
+        format!("POST {target} HTTP/1.1\r\nHost: {HOST}\r\nTransfer-Encoding: chunked\r\n\r\n");
+    client.write_all(head.as_bytes()).await.unwrap();
+    client
+        .write_all(b"4\r\ndata\r\nnot a length\r\n")
+        .await
+        .unwrap();
+    let raw = read_raw(&mut client).await;
+    assert!(raw.status >= 400, "{raw:?}");
+    assert!(h.ingress.owners().peers().is_empty());
+    assert_eq!(get(h.address, HOST, &target, &[]).await.status, 200);
     assert_eq!(h.control.asked(), 0);
+    drop(owner);
 }
 
 #[tokio::test]

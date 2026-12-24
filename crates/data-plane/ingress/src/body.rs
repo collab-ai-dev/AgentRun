@@ -32,6 +32,8 @@ struct Slot {
     generation: u64,
     /// Whether an attempt got a frame, or the error the body ended with.
     sent: bool,
+    /// Whether the body ended with an error: the client left, or sent what is no body.
+    broken: bool,
 }
 
 /// The body of one client request. Its lock has no contention: one attempt polls at a time, and
@@ -51,6 +53,7 @@ impl BodySlot {
                 body,
                 generation: 0,
                 sent: false,
+                broken: false,
             }),
         })
     }
@@ -76,6 +79,12 @@ impl BodySlot {
     /// Whether an attempt got any of the body.
     pub fn was_sent(&self) -> bool {
         self.slot.lock().sent
+    }
+
+    /// Whether the body broke on the client's side: an attempt that failed with it says nothing
+    /// about its owner.
+    pub fn is_broken(&self) -> bool {
+        self.slot.lock().broken
     }
 
     /// How far the present attempt's body came.
@@ -117,6 +126,7 @@ impl Body for LentBody {
             // The owner saw a broken body: the request cannot be sent again as it was meant.
             Poll::Ready(Some(Err(_))) => {
                 slot.sent = true;
+                slot.broken = true;
                 progress.end();
             }
             Poll::Ready(None) => progress.end(),

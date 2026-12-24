@@ -3,6 +3,7 @@
 //! refresh; a file that cannot be read is passed over.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agentrun_identity::NodeTag;
 use agentrun_internal_api::boundary;
@@ -21,8 +22,8 @@ pub fn normalize_origin(url: &str) -> Option<String> {
 /// The table: tag to origin, and origin to tag.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NodeTable {
-    by_tag: ahash::AHashMap<NodeTag, String>,
-    by_origin: ahash::AHashMap<String, NodeTag>,
+    by_tag: ahash::AHashMap<NodeTag, Arc<str>>,
+    by_origin: ahash::AHashMap<Arc<str>, NodeTag>,
     nodes: Vec<DataPlaneNode>,
     skipped: usize,
 }
@@ -40,16 +41,17 @@ impl NodeTable {
                 out.skipped += 1;
                 continue;
             };
-            out.by_tag.insert(tag, origin.clone());
-            out.by_origin.insert(origin.clone(), tag);
+            let shared: Arc<str> = Arc::from(origin.as_str());
+            out.by_tag.insert(tag, Arc::clone(&shared));
+            out.by_origin.insert(shared, tag);
             out.nodes.push(DataPlaneNode::new(tag.to_string(), origin));
         }
         out
     }
 
     /// The origin of the node with `tag`.
-    pub fn origin(&self, tag: NodeTag) -> Option<&str> {
-        self.by_tag.get(&tag).map(String::as_str)
+    pub fn origin(&self, tag: NodeTag) -> Option<&Arc<str>> {
+        self.by_tag.get(&tag)
     }
 
     /// The tag of the node at `origin`.

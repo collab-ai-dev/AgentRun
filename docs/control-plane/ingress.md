@@ -86,8 +86,9 @@ would also end an upload to a living guest that pauses.
 | Outcome at a candidate | Next |
 |---|---|
 | No connection, TLS handshake included, within `owner_connect_timeout_ms` | Nothing was sent; take the body back; try the next |
+| The dial of a TLS owner given up because the client that started it left | The same owner once more: requests to it share one connection, and a client that leaves says nothing about the owner |
 | Marked `not_here` before any of the body went | Take the body back; try the next. A body that was polled and gave no frame yet did not go |
-| Marked `not_here` after some of the body went | Find the owner for the client's retry, then answer `503 owner_unavailable` |
+| Marked `not_here` after some of the body went | Ask an API server: a sandbox absent, archived or deleted is answered so; else `503 owner_unavailable`, the owner found for the client's retry |
 | Any failure or timeout after the request went | `504 outcome_unknown`; **never sent again**, because the owner may have acted on it. Its `retryable` is true only for a method with no effect by contract |
 
 ## Owner resolution
@@ -99,10 +100,28 @@ would also end an upload to a living guest that pauses.
 | API owner resolution | `GET /internal/v1/data-plane/sandboxes/{id}/owner?not_here=...` | Into the route cache |
 
 Order: the cached owner (if not tried); a remembered tombstone; the node the ID's tag names; any other remembered refusal; an API server, naming the nodes that answered
-`not_here` (one question per sandbox and candidate set at a time). The route and refusal caches are split by sandbox into up to 64 shards, each with its own lock on a cache
-line of its own. Evidence (sandbox-lab): with one lock per cache a lookup at 64 threads took 74 µs; with the shards 1.2 µs ([provenance.md](../provenance.md#measurements),
-M-17). The proxy remembers `gone` for 60 s, absent, attempt-cancelled and explicit-resume-required for 2 s, `restoring` and `owner_unavailable` for the given `Retry-After`;
-it remembers no refusal given while an unreachable node was among the candidates. **The node tag is a hint and never decides the owner.**
+`not_here` (one question per sandbox and candidate set at a time). A node an API server names that this request already passed is no candidate and is not kept.
+The proxy remembers `gone` for 60 s, absent, attempt-cancelled and explicit-resume-required for 2 s, `restoring` and `owner_unavailable` for the given `Retry-After`.
+Given while an unreachable node was among the candidates, only `owner_unavailable` is remembered, for at most 1 s and while that node stays marked
+([below](#owners-that-do-not-answer)): the cut may be this replica's own. **The node tag is a hint and never decides the owner.**
+
+The caches are split by sandbox into up to 64 shards, each with its own lock on a cache line of its own and its length outside the lock, so that a read of an empty shard
+takes no lock: in a healthy cell nearly every sandbox is on its birth node and the caches are almost empty. A full shard lets its oldest entry go. Evidence (sandbox-lab): with
+one lock per cache a lookup at 64 threads took 74 µs; with the shards 1.2 µs ([provenance.md](../provenance.md#measurements), M-17).
+
+### Owners that do not answer
+
+A node that opens no connection is marked unreachable for 1 s; one that took a request and gave no answer head is marked silent for 5 s. Any answer head clears both. A broken
+upload marks nobody. **A mark changes the order of the steps and never refuses a request**, so one lost packet does not take the sandboxes of a healthy node away:
+
+| An API server, asked first | The marked owner |
+|---|---|
+| Names another node | Is left aside; the other node is used and kept as the route |
+| Names the same node, or none answers | Is used |
+| `not_found`, `gone`, `explicit_resume_required`, `owner_unavailable` | Is left aside; the refusal is the answer |
+
+A sandbox is asked about once in the time of its owner's mark. So a hung network process costs a restored sandbox one request, and a dead node one dial a second for each
+replica, not one for each request.
 
 ## Forwarded metadata
 
@@ -175,7 +194,8 @@ replicas stand in for each other. Metrics are served on a second listener (`--me
 | No API server answers | Route by the node table and route cache; a sandbox that left its birth node and is not cached answers `503` |
 | No node table yet | Every request asks an API server; `/readyz` answers `503` |
 | The kept table file unreadable | Start without it and read one |
-| An owner node down | Passed over; the next candidate is asked |
+| An owner node down | Passed over, and left aside while [marked](#owners-that-do-not-answer); an API server is asked for the next candidate |
+| An owner that takes requests and never answers | The request ends at its bound; the next one asks an API server first |
 | An owner restarting its network process | The owner answers a retryable `503`, which reaches the client |
 
 ## Settings

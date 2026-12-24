@@ -11,8 +11,9 @@
 //!   ([`TrustedProxies`]), forwarded metadata, retries over at most three owner candidates, and
 //!   upgrades bridged byte for byte.
 //! - [`OwnerLookup`] finds owners: the route cache, the node table ([`NodeTable`],
-//!   [`NodeTableFile`]), remembered refusals and one API question per sandbox and candidate set
-//!   at a time ([`ControlPlane`], [`ApiClient`]).
+//!   [`NodeTableFile`]), remembered refusals, the nodes that lately did not answer
+//!   ([`PeerHealth`]) and one API question per sandbox and candidate set at a time
+//!   ([`ControlPlane`], [`ApiClient`]).
 //! - [`Drain`] stops a replica: admission closes, relays finish for the drain time, what is left
 //!   ends.
 
@@ -20,6 +21,7 @@
 
 mod api;
 mod body;
+mod cache;
 pub mod checks;
 mod client;
 mod config;
@@ -29,12 +31,14 @@ mod metrics;
 mod node_table;
 mod owner_client;
 mod owners;
+mod peers;
 pub mod proxy;
 pub mod route;
 mod server;
 
 pub use api::{ApiClient, MAX_API_ANSWER_BYTES};
 pub use body::{BodySlot, ClientBody, LentBody, client_body};
+pub use cache::{Cache, SHARDS};
 pub use client::{TrustedProxies, X_FORWARDED_FOR};
 pub use config::{ControlPlaneConfig, IngressConfig, TicketKeyConfig, TlsConfig};
 pub use drain::{Drain, DrainGuard, END_WAIT, Phase, Stopped, wait_phase};
@@ -47,8 +51,9 @@ pub use node_table::{NodeTable, NodeTableFile, normalize_origin};
 pub use owner_client::{IDLE_PER_OWNER, IDLE_TIMEOUT, OwnerClients, POOLS, Sent};
 pub use owners::{
     ABSENT_MEMORY, Attempts, Candidate, ControlPlane, GONE_MEMORY, LookupSettings, MAX_CANDIDATES,
-    OwnerLookup, Refusal, SHARDS, Shards,
+    OwnerLookup, Refusal,
 };
+pub use peers::{PeerHealth, PeerMark, SILENT_MEMORY, UNREACHABLE_MEMORY};
 pub use proxy::{
     CAPABILITY_HEADER, IngressSettings, NOT_HERE_HEADER, ProxyBody, PublicIngress, unix_now,
 };

@@ -1,7 +1,7 @@
 //! The public ingress's metric families. The binary registers [`METRICS`] with its registry.
 
 use agentrun_error::DataPlaneCode;
-use agentrun_metrics::{Collection, Counter, Gauge, LabelSet, Registry};
+use agentrun_metrics::{Collection, Counter, Gauge, LabelSet, Registry, ShardedCounter};
 use agentrun_telemetry::{EVENTS_TOTAL, EdgeEvent, EventSeries, LOG_EVENTS_DROPPED, RequestSeries};
 
 /// A data-plane code the ingress answered itself.
@@ -61,8 +61,10 @@ pub enum ForwardOutcome {
     Unreachable,
     /// The request went and no answer came.
     Failed,
-    /// The owner's answer did not start within the handshake timeout.
+    /// The owner's answer did not start in time.
     TimedOut,
+    /// A known owner that lately did not answer was left aside for what an API server said.
+    Skipped,
 }
 
 /// Where an owner was found.
@@ -77,6 +79,10 @@ pub enum LookupSource {
     Api,
 }
 
+/// Copies of a counter that every lookup adds to; one cell would be the only cache line all
+/// threads of a lookup write.
+const SHARDS: usize = 8;
+
 /// The public ingress's families.
 #[derive(Collection)]
 #[metrics(prefix = "agentrun_ingress_")]
@@ -86,11 +92,13 @@ pub struct IngressMetrics {
     /// Sends to owners, by how they ended.
     pub forwards_total: Counter<ForwardOutcome, { ForwardOutcome::CARDINALITY }>,
     /// Owner candidates, by where they were found.
-    pub lookups_total: Counter<LookupSource, { LookupSource::CARDINALITY }>,
+    pub lookups_total: ShardedCounter<SHARDS, LookupSource, { LookupSource::CARDINALITY }>,
     /// Relays holding a connection permit.
     pub relays: Gauge,
     /// Bridged upgrades.
     pub tunnels: Gauge,
+    /// Nodes that lately opened no connection or gave no answer.
+    pub peers_unreachable: Gauge,
     /// Nodes in the node table.
     pub node_table_nodes: Gauge,
     /// Node table refreshes that failed.

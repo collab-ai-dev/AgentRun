@@ -53,7 +53,7 @@ use crate::drain::{Drain, wait_phase};
 use crate::error::{ConnectionLimitSnafu, RequestError, SdkPortSnafu, TicketSnafu};
 use crate::metrics::{AnswerCode, EVENTS, ForwardOutcome, METRICS, REQUESTS};
 use crate::owner_client::{OwnerClients, Sent};
-use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLookup};
+use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLookup, Refusal};
 use crate::route::{
     self, ACCESS_TOKEN_HEADER, IngressOrigin, Route, SDK_DAEMON_PORT, host_name, sdk_label,
 };
@@ -506,43 +506,69 @@ impl<C: ControlPlane> PublicIngress<C> {
     async fn forward(&self, mut forward: Forward) -> Result<Response<ProxyBody>, RequestError> {
         let sandbox = forward.route.sandbox;
         let mut attempts = Attempts::default();
-        for _ in 0..MAX_CANDIDATES {
-            let origin = match self.owners.next(&sandbox, &attempts).await {
-                Candidate::Owner { origin, .. } => origin,
-                Candidate::Refuse(refusal) => return Err(refusal.error()),
+        let mut redial: Option<Arc<str>> = None;
+        let mut redialed = false;
+        let mut tried = false;
+        while attempts.count() < MAX_CANDIDATES {
+            let origin = match redial.take() {
+                Some(origin) => origin,
+                None => match self.owners.next(&sandbox, &attempts).await {
+                    Candidate::Owner { origin, .. } => origin,
+                    Candidate::Refuse(refusal) => return Err(refusal.error()),
+                },
             };
-            if attempts.count() > 0 && !forward.slot.take_back() {
+            if std::mem::replace(&mut tried, true) && !forward.slot.take_back() {
                 return Err(RequestError::owner_unavailable(
                     "the request's body already went",
                 ));
             }
             let request = self.owner_request(&origin, &forward)?;
-            match self.send(&origin, &forward, request).await {
+            let sent = self.send(&origin, &forward, request).await;
+            if matches!(sent, Ok(Sent::Answered(_))) {
+                self.owners.peers().answered(&origin);
+            }
+            match sent {
                 Ok(Sent::Answered(response)) if is_not_here(&response) => {
                     METRICS.forwards_total.with(ForwardOutcome::NotHere).inc();
                     self.owners.passed(&sandbox, &origin);
                     attempts.not_here(&origin);
                     if forward.slot.was_sent() {
-                        // Find the owner for the client's retry; this request is not sent again.
-                        let _ = self.owners.resolve(&sandbox, &attempts).await;
+                        // This request is not sent again. An owner found now serves the client's
+                        // retry; a settled refusal spares it one.
+                        if let Candidate::Refuse(
+                            refusal
+                            @ (Refusal::NotFound | Refusal::Gone | Refusal::OwnerUnresolved),
+                        ) = self.owners.resolve(&sandbox, &attempts).await
+                        {
+                            return Err(refusal.error());
+                        }
                         return Err(RequestError::owner_unavailable(
                             "the sandbox moved after the request's body went",
                         ));
                     }
                 }
                 Ok(Sent::Answered(response)) => return self.answer(response, &mut forward),
-                Ok(Sent::NeverConnected(reason)) => {
+                Ok(Sent::NeverConnected { reason, dialed }) => {
+                    if !dialed && !std::mem::replace(&mut redialed, true) {
+                        tracing::debug!(owner = %origin, reason = %reason, "another request's dial was given up; dialling again");
+                        redial = Some(origin);
+                        continue;
+                    }
                     METRICS
                         .forwards_total
                         .with(ForwardOutcome::Unreachable)
                         .inc();
                     tracing::debug!(owner = %origin, reason = %reason, "an owner could not be reached");
+                    self.owners.peers().unreachable(&origin);
                     self.owners.passed(&sandbox, &origin);
                     attempts.unreachable(&origin);
                 }
                 Ok(Sent::Failed(reason)) => {
                     METRICS.forwards_total.with(ForwardOutcome::Failed).inc();
                     tracing::debug!(owner = %origin, reason = %reason, "an owner did not answer");
+                    if !forward.slot.is_broken() {
+                        self.owners.peers().silent(&origin);
+                    }
                     return Err(RequestError::outcome_unknown(
                         "the owner did not answer",
                         &forward.method,
@@ -551,7 +577,10 @@ impl<C: ControlPlane> PublicIngress<C> {
                 Err(unanswered) => {
                     METRICS.forwards_total.with(ForwardOutcome::TimedOut).inc();
                     let reason = match unanswered {
-                        Unanswered::Head => "the owner did not answer in time",
+                        Unanswered::Head => {
+                            self.owners.peers().silent(&origin);
+                            "the owner did not answer in time"
+                        }
                         Unanswered::BodyIdle => "the request's body stood still",
                     };
                     return Err(RequestError::outcome_unknown(reason, &forward.method));
