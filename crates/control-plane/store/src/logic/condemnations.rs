@@ -516,6 +516,12 @@ pub fn decide(
         }
         CondemnationState::Recorded => {}
     }
+    if c.mode == CondemnationMode::DryRun {
+        return refuse(
+            Refusal::LifecycleConflict,
+            "a dry run decides nothing: no node holds its list",
+        );
+    }
     let keys = taken(&c.candidates, |_| true);
     if c.mode == CondemnationMode::Enforce {
         lock_copies(tx, origin, &keys)?;

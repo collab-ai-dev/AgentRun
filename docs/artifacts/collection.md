@@ -188,7 +188,7 @@ The ready record names `K.c2`, which exists. An acceptance scenario drives this 
 
 | Mode | Effect |
 |---|---|
-| `dry_run` (default) | Records a ledger of what a round would condemn, a list that repeats an earlier one kept once; moves no copy and no record; tells no node; deletes nothing |
+| `dry_run` (default) | Records a ledger of what a round would condemn, a list that repeats an earlier one kept once; moves no copy and no record; tells no node; deletes nothing. The store refuses its decision (`409`), since a decided list is one that every node holds |
 | `observe` | Runs the whole protocol (condemn, deliver, decide) over its own row; moves no copy and no record; deletes nothing; every node counts what touches a condemned copy (`agentrun_condemned_object_touches_total`) |
 | `enforce` | Deletes doomed copies |
 
