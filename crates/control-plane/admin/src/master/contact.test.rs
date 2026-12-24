@@ -92,6 +92,11 @@ async fn a_node_whose_contact_was_not_taken_gets_no_deadlines() {
     let round = ContactRound::new(Arc::clone(&rig.ctx));
     round.round().await.unwrap();
     assert!(rig.store.state.lock().contacts.is_empty());
+    assert_eq!(
+        rig.store.state.lock().contact_calls,
+        1,
+        "it is not sent again"
+    );
     assert_eq!(mirrored(&rig, 1).await, None);
 }
 
@@ -176,4 +181,164 @@ async fn a_redis_that_does_not_answer_ends_the_pass_early() {
     for n in [1, 100, 200] {
         assert!(mirrored(&rig, n).await.is_some(), "{n}");
     }
+}
+
+/// A write names the latest frame of each node that sent one since the last write.
+#[tokio::test]
+async fn a_contact_is_written_once_and_a_node_that_said_nothing_has_none() {
+    let rig = Rig::new();
+    cell(&rig, 3);
+    let round = ContactRound::new(Arc::clone(&rig.ctx));
+    let heard = |n: usize, at| rig.facts.state.lock().views[n].last_frame_ms = at;
+    let written = async || {
+        rig.hold().await;
+        round.round().await.unwrap();
+        let contacts = std::mem::take(&mut rig.store.state.lock().contacts);
+        let of = |(_, c): (_, NodeContact)| (c.instance.node_id, c.observed_at);
+        contacts.into_iter().map(of).collect::<Vec<_>>()
+    };
+    let first = rig.clock.now_ms();
+    heard(2, None);
+    let spoke = |n: &str, at| (n.to_owned(), at);
+    assert_eq!(written().await, [spoke("n1", first), spoke("n2", first)]);
+    pass(&rig, 30_000).await;
+    // One speaks twice in between, one not at all.
+    heard(0, Some(first));
+    heard(1, Some(first + 100));
+    heard(1, Some(first + 140));
+    heard(2, None);
+    assert_eq!(written().await, [spoke("n2", first + 140)]);
+}
+
+/// What a roster held only between two passes costs nothing, and what it holds at a pass is what
+/// the mirror has after it.
+#[tokio::test]
+async fn a_pass_compares_the_roster_of_its_own_moment() {
+    let rig = Rig::new();
+    cell(&rig, 1);
+    let round = ContactRound::new(Arc::clone(&rig.ctx));
+    let now = rig.clock.now_ms();
+    let states = |ids: &[&str]| {
+        let expires = Some(now + 3_600_000);
+        let row = |id: &&str| sandbox(id, "t1", RosterState::Running, expires);
+        let rows = ids.iter().map(row).collect();
+        rig.facts.state.lock().views[0].roster = Some(Arc::new(rows));
+    };
+    let writes = async || {
+        pass(&rig, 30_000).await;
+        rig.hold().await;
+        let before = rig.backend.calls();
+        round.round().await.unwrap();
+        rig.backend.calls() - before
+    };
+    states(&[]);
+    assert_eq!(writes().await, 1, "the first write of a tenure is whole");
+    // It lives for less than an interval.
+    states(&["short"]);
+    states(&[]);
+    assert_eq!(writes().await, 0);
+    states(&["long"]);
+    assert_eq!(writes().await, 1);
+    assert_eq!(mirrored(&rig, 1).await, Some(vec!["long".to_owned()]));
+    states(&[]);
+    assert_eq!(writes().await, 1);
+    assert_eq!(mirrored(&rig, 1).await, None, "no row is left");
+}
+
+/// A node may state another roster while its rows are written: the mirror then holds the older
+/// one, and the next pass compares again.
+#[tokio::test]
+async fn a_roster_that_arrives_during_a_write_is_written_by_the_next_pass() {
+    let rig = Rig::new();
+    cell(&rig, 1);
+    rig.hold().await;
+    let round = ContactRound::new(Arc::clone(&rig.ctx));
+    let (before, answers) = (rig.backend.calls(), rig.backend.hold_rounds());
+    let states_another = async {
+        while rig.backend.calls() == before {
+            tokio::task::yield_now().await;
+        }
+        rig.facts.state.lock().views[0].roster = Some(Arc::default());
+        answers.add_permits(2);
+    };
+    let (ended, ()) = tokio::join!(round.round(), states_another);
+    ended.unwrap();
+    assert_eq!(mirrored(&rig, 1).await, Some(vec!["s1".to_owned()]));
+    pass(&rig, 30_000).await;
+    round.round().await.unwrap();
+    assert_eq!(mirrored(&rig, 1).await, None, "no row is left");
+}
+
+/// The node decides which of its sandboxes have a deadline, whatever they do at that moment: none
+/// for idle warm stock and for one that is paused.
+#[test]
+fn a_row_stands_for_each_stated_expiry_in_every_state() {
+    let states: Vec<RosterState> = (0..=u8::MAX).map(RosterState::of).collect();
+    let mut v = view("n1", 1, 1_000_000);
+    let id = |n: usize, has: bool| format!("s{n}-{has}");
+    let rows = states.iter().enumerate().flat_map(|(n, state)| {
+        [true, false].map(|has| sandbox(&id(n, has), "t1", *state, has.then_some(2_000_000)))
+    });
+    v.roster = Some(Arc::new(rows.collect()));
+    let rows = deadline_rows(&v, 1_000_000, 30_000).unwrap();
+    assert_eq!(rows.len(), states.len());
+    for (n, state) in states.iter().enumerate() {
+        assert_eq!(rows[&id(n, true)].state, state.as_str());
+    }
+}
+
+/// Idle stock that is handed over gets its row with the next pass.
+#[tokio::test]
+async fn a_warm_sandbox_that_was_taken_gets_its_row() {
+    let rig = Rig::new();
+    cell(&rig, 1);
+    let round = ContactRound::new(Arc::clone(&rig.ctx));
+    let states = |state, expires| {
+        let row = sandbox("s1", "t1", state, expires);
+        rig.facts.state.lock().views[0].roster = Some(Arc::new(vec![row]));
+    };
+    states(RosterState::Warm, None);
+    rig.hold().await;
+    round.round().await.unwrap();
+    assert_eq!(mirrored(&rig, 1).await, None);
+    pass(&rig, 30_000).await;
+    states(RosterState::Running, Some(rig.clock.now_ms() + 600_000));
+    round.round().await.unwrap();
+    assert_eq!(mirrored(&rig, 1).await, Some(vec!["s1".to_owned()]));
+}
+
+/// What was not written stays owed, and by then it is the latest frame.
+#[tokio::test]
+async fn a_contact_whose_write_failed_goes_out_again_with_the_later_frame() {
+    let rig = Rig::new();
+    cell(&rig, 1);
+    let round = ContactRound::new(Arc::clone(&rig.ctx));
+    let fails = |fails: bool| {
+        let mut store = rig.store.state.lock();
+        store.unavailable.clear();
+        store.unavailable.extend(fails.then_some("record_contacts"));
+    };
+    fails(true);
+    rig.hold().await;
+    round.round().await.unwrap();
+    let state = |rig: &Rig| {
+        let store = rig.store.state.lock();
+        let at = |(_, c): &(u64, NodeContact)| c.observed_at;
+        (
+            store.contact_calls,
+            store.contacts.iter().map(at).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(state(&rig), (1, vec![]));
+    assert_eq!(mirrored(&rig, 1).await, None);
+    fails(false);
+    pass(&rig, 30_000).await;
+    round.round().await.unwrap();
+    assert_eq!(state(&rig), (2, vec![rig.clock.now_ms()]));
+    // Nothing is owed any more.
+    let heard = rig.facts.state.lock().views[0].last_frame_ms;
+    pass(&rig, 30_000).await;
+    rig.facts.state.lock().views[0].last_frame_ms = heard;
+    round.round().await.unwrap();
+    assert_eq!(state(&rig).0, 2);
 }

@@ -494,3 +494,125 @@ async fn what_ended_is_not_read_again_and_a_round_makes_a_bounded_number_of_call
     let names: std::collections::BTreeSet<_> = writes.iter().map(|(id, _)| id).collect();
     assert_eq!((writes.len(), names.len()), (400, 400), "each once");
 }
+
+/// `n1` with the deadline rows `rows`, lost to its probe an hour after the last contact.
+async fn lost_with(rig: &Rig, rows: &[(&str, DeadlineEntry)]) -> (Registry, Held) {
+    let held = rig.hold().await;
+    let rows = rows.iter().map(|(id, row)| ((*id).to_owned(), row.clone()));
+    let rows: AHashMap<_, _> = rows.collect();
+    let uid = identity("n1", 1).instance_uid.to_string();
+    let written = (rig.ctx.deadlines).reset("n1", &uid, held.fence, &rows);
+    written.await.unwrap();
+    let held = pass_time(rig, HOUR + 60_000).await;
+    let lost = (identity("n1", 1), Probe::Unreachable);
+    rig.facts.state.lock().probes.extend([lost]);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    (registry, held)
+}
+
+/// One without an anchor and one that settled at the lost node end. A resume that is under way,
+/// an archive, and a run that moved on are left to whoever drives them.
+#[tokio::test]
+async fn a_round_ends_what_is_the_lost_nodes_alone_and_names_the_run_it_ends() {
+    let rig = Rig::new();
+    let ids = ["a-plain", "b-settled", "c-resumes", "d-archived", "e-moved"];
+    let rows = ids.map(|id| (id, entry(u64::from(id != "a-plain"), T0)));
+    let (registry, held) = lost_with(&rig, &rows).await;
+    let settled = ActiveAnchor {
+        owner: identity("n1", 1).key(),
+        tenancy: "1".to_owned(),
+        ..ActiveAnchor::default()
+    };
+    let anchor = |id: &str, anchor: ActiveAnchor| {
+        let sandbox_id = id.to_owned();
+        let anchor = ActiveAnchor {
+            sandbox_id: sandbox_id.clone(),
+            ..anchor
+        };
+        (sandbox_id, SandboxAnchor::ActiveAnchor(anchor))
+    };
+    let resumes = ActiveAnchor {
+        pending: Some(PendingRestore::default()),
+        ..settled.clone()
+    };
+    let moved = ActiveAnchor {
+        owner: identity("n2", 2).key(),
+        ..settled.clone()
+    };
+    let archived = SandboxAnchor::ArchivedAnchor(Default::default());
+    rig.store.state.lock().anchors = BTreeMap::from([
+        anchor("b-settled", settled),
+        anchor("c-resumes", resumes),
+        ("d-archived".to_owned(), archived),
+        anchor("e-moved", moved),
+    ]);
+    assert_eq!(round(&rig, &registry, held).await.unwrap(), 2);
+    let writes = rig.store.state.lock().anchor_writes.clone();
+    let expected: BTreeMap<&str, &AnchorExpectation> = (writes.iter())
+        .map(|(id, command)| match command {
+            AnchorCommand::DeleteAnchorCommand(d) => (id.as_str(), &d.expect),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        expected.keys().copied().collect::<Vec<_>>(),
+        ["a-plain", "b-settled"]
+    );
+    assert_eq!(expected["a-plain"], &absent());
+    let AnchorExpectation::ActiveAnchorExpectation(run) = expected["b-settled"] else {
+        panic!("{expected:?}");
+    };
+    assert_eq!(
+        (&run.owner, run.tenancy.as_str()),
+        (&identity("n1", 1).key(), "1")
+    );
+}
+
+/// A worker that lost its streams dials instead. What stays silent there counts with what stays
+/// silent on a stream: four of ten stop the reap, three do not.
+#[tokio::test]
+async fn silence_at_a_dial_counts_with_silence_on_a_stream_when_the_reap_stops() {
+    for (dialled, reaped) in [(2, 1), (3, 0)] {
+        let rig = Rig::new();
+        let (_, held) = lost_with(&rig, &[("s", entry(0, T0))]).await;
+        let name = |n: u128| format!("n{n}");
+        let records = (1..=10).map(|n| node_record(&name(n), n, true));
+        let registry = Registry::from_records(records.collect());
+        {
+            let now = rig.clock.now_ms();
+            let mut facts = rig.facts.state.lock();
+            let silent = (2..2 + dialled).map(|n| (identity(&name(n), n), Dialled::Silent));
+            facts.dials = silent.collect();
+            facts.views = (2 + dialled..=10).map(|n| view(&name(n), n, now)).collect();
+        }
+        assert_eq!(round(&rig, &registry, held).await.unwrap(), reaped);
+        let halts = rig.ctx.metrics.reap_halts_total.value();
+        assert_eq!((halts, reaped), (u64::from(dialled == 3), reaped));
+    }
+}
+
+/// The node rounds its deadline up to 600 s and the mirror to its interval: the reap acts after
+/// the real deadline, and at most both roundings and one interval after it.
+#[test]
+fn no_rounding_brings_the_reap_before_the_real_deadline() {
+    const NODE_BUCKET: i64 = 600_000;
+    const INTERVAL: i64 = 30_000;
+    for secs in [1_i64, 599, 600, 601, 1_756_203_630] {
+        let real = secs * 1_000;
+        let stated = real.div_euclid(NODE_BUCKET) * NODE_BUCKET;
+        let stated = if stated < real {
+            stated + NODE_BUCKET
+        } else {
+            stated
+        };
+        let mirrored = agentrun_cp_derived::deadlines::bucket(stated, INTERVAL);
+        let rows: AHashMap<_, _> = [("s".to_owned(), entry(0, mirrored))].into();
+        let is_due = |now_ms| !due(&rows, now_ms, INTERVAL).is_empty();
+        let first = mirrored + INTERVAL;
+        assert!(is_due(first) && !is_due(first - 1), "{secs}");
+        assert!(
+            (real + 1..=real + NODE_BUCKET + INTERVAL).contains(&first),
+            "{secs}: {first}"
+        );
+    }
+}

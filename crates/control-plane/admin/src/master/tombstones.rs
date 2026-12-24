@@ -55,3 +55,7 @@ pub async fn run<P: Ports>(ctx: &Context<P>, memory: &mut PruneMemory, held: Hel
     }
     Ok(pruned)
 }
+
+#[cfg(test)]
+#[path = "tombstones.test.rs"]
+mod tests;

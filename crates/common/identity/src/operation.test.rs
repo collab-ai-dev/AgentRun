@@ -78,6 +78,13 @@ fn an_evacuation_key_names_its_window() {
             sandbox()
         )
     );
+    let key = |instance, secs| OperationId::evacuation_key(instance, sandbox(), secs);
+    assert_eq!(key(instance, 60), key(instance, 119));
+    assert_ne!(key(instance, 119), key(instance, 120));
+    let next = InstanceId::parse("0190f000aaaa7bbb8ccc0dddeeeefff1").unwrap();
+    for secs in [60, 120] {
+        assert_ne!(key(instance, secs), key(next, secs));
+    }
 }
 
 #[test]

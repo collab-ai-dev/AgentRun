@@ -275,3 +275,66 @@ async fn the_store_is_asked_about_the_runs_that_may_have_left_and_no_others() {
     let ended = some.iter().map(|row| row.sandbox_id.clone()).collect();
     assert_eq!(count(ended).await, (0, 1));
 }
+
+/// A stream counts while its node is admitted, its roster is here, and its last frame is at most
+/// three beats old. A sandbox whose anchor names a node that is out of view counts again once the
+/// node is back.
+#[tokio::test]
+async fn a_node_counts_while_it_is_admitted_complete_and_heard_within_three_beats() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let now = rig.clock.now_ms();
+    let registry = Registry::from_records(vec![
+        node_record("n1", 1, true),
+        node_record("n2", 2, true),
+        node_record("n3", 3, false),
+    ]);
+    let holds = |n: u128, heard_ago: i64| {
+        let mut v = view(&format!("n{n}"), n, now - heard_ago);
+        let id = sid("tenant01", n);
+        let row = sandbox(&id, "tenant01", RosterState::Running, None);
+        v.roster = Some(Arc::new(vec![row]));
+        v
+    };
+    let used = async |views: Vec<crate::facts::NodeView>| {
+        rig.facts.state.lock().views = views;
+        let facts = RoundFacts::of(&rig.ctx);
+        let policies = policies(&[("tenant01", QuotaMode::Approx)]);
+        let mut memory = QuotaMemory::default();
+        run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
+            .await
+            .unwrap();
+        rig.backend.quota(&rig.quota.key("tenant01")).unwrap().used
+    };
+    let mut without_roster = holds(2, 0);
+    without_roster.roster = None;
+    let speaks = holds(1, 0);
+    assert_eq!(
+        used(vec![speaks.clone(), without_roster, holds(3, 0)]).await,
+        1
+    );
+    assert_eq!(used(vec![speaks.clone(), holds(2, 15_000)]).await, 2);
+    assert_eq!(used(vec![speaks, holds(2, 15_001)]).await, 1);
+}
+
+/// Idle stock holds a slot and its memory like any other sandbox of its tenant, so the take that
+/// hands it over adds nothing.
+#[tokio::test]
+async fn idle_warm_stock_counts_for_its_tenant() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let policies = policies(&[("tenant01", QuotaMode::Approx)]);
+    for idle in [RosterState::Warm, RosterState::Running] {
+        let mut v = view("n1", 1, rig.clock.now_ms());
+        let row = |n, state| sandbox(&sid("tenant01", n), "tenant01", state, None);
+        v.roster = Some(Arc::new(vec![row(1, RosterState::Running), row(2, idle)]));
+        rig.facts.state.lock().views = vec![v];
+        let (facts, mut memory) = (RoundFacts::of(&rig.ctx), QuotaMemory::default());
+        run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
+            .await
+            .unwrap();
+        let written = rig.backend.quota(&rig.quota.key("tenant01")).unwrap();
+        assert_eq!(written.used, 2, "{idle:?}");
+    }
+}

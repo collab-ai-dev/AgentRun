@@ -27,3 +27,20 @@ async fn the_registry_follows_the_feed_and_starts_over_where_it_went_back() {
     let after = feed.refresh(&rig.store).await.unwrap();
     assert!(Arc::ptr_eq(&restored, &after));
 }
+
+#[test]
+fn a_node_is_its_newest_incarnation_that_is_admitted() {
+    let newest = |records: &[(u128, bool)]| {
+        let row = |(instance, admitted): &(u128, bool)| node_record("n1", *instance, *admitted);
+        let mut records: Vec<_> = records.iter().map(row).collect();
+        records.push(node_record("n2", 9, true));
+        let registry = Registry::from_records(records);
+        let found = registry.newest_admitted("n1");
+        found.map(|record| record.instance.instance_uid)
+    };
+    let uid = |n: u128| Some(agentrun_identity::Uuid::from_bytes(n.to_be_bytes()));
+    assert_eq!(newest(&[(1, true), (2, true), (3, false)]), uid(2));
+    assert_eq!(newest(&[(3, false), (2, true), (1, true)]), uid(2));
+    assert_eq!(newest(&[(1, false), (2, false)]), None);
+    assert_eq!(newest(&[]), None);
+}

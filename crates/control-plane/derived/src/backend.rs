@@ -325,7 +325,7 @@ pub struct MemoryBackend {
     calls: Arc<AtomicUsize>,
     /// Keys whose writes are refused, as one that holds another type is.
     refused: Arc<Mutex<Vec<String>>>,
-    /// The directory rounds that may be answered, where they are held back.
+    /// The rounds that may be answered, where they are held back.
     answers: Arc<Mutex<Option<Arc<Semaphore>>>>,
 }
 
@@ -363,8 +363,8 @@ impl MemoryBackend {
         self.refused.lock().push(key);
     }
 
-    /// Takes directory rounds and answers none, as a store that hangs does: one for each permit
-    /// that is added to the semaphore it answers.
+    /// Takes directory rounds and writes of deadlines and answers none, as a store that hangs does:
+    /// one for each permit that is added to the semaphore it answers.
     pub fn hold_rounds(&self) -> Arc<Semaphore> {
         let answers = Arc::new(Semaphore::new(0));
         *self.answers.lock() = Some(Arc::clone(&answers));
@@ -415,6 +415,16 @@ impl MemoryBackend {
         Ok(())
     }
 
+    /// Waits for the permit of a round, where rounds are held back.
+    async fn may_answer(&self) {
+        let answers = self.answers.lock().clone();
+        if let Some(answers) = answers
+            && let Ok(answer) = answers.acquire().await
+        {
+            answer.forget();
+        }
+    }
+
     fn live<'a>(stored: &'a Stored, key: &str, now: i64) -> Option<&'a Entry> {
         stored
             .entries
@@ -431,12 +441,7 @@ impl DerivedBackend for MemoryBackend {
         ttl_secs: u64,
     ) -> Result<Vec<Result<Answer>>> {
         self.gate()?;
-        let answers = self.answers.lock().clone();
-        if let Some(answers) = answers
-            && let Ok(answer) = answers.acquire().await
-        {
-            answer.forget();
-        }
+        self.may_answer().await;
         let now = self.clock.load(Ordering::SeqCst);
         let ttl_ms = i64::try_from(ttl_secs)
             .unwrap_or(i64::MAX)
@@ -466,6 +471,7 @@ impl DerivedBackend for MemoryBackend {
 
     async fn write_deadlines(&self, key: &str, write: &DeadlineWrite) -> Result<DeadlineAnswer> {
         self.gate()?;
+        self.may_answer().await;
         let mut stored = self.stored.lock();
         let (held, rows) = stored.deadlines.get(key).map_or((0, 0), fence_and_rows);
         if write.fence < held {

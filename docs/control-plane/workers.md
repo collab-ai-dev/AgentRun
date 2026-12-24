@@ -242,7 +242,7 @@ evacuation, eight nodes at a time, with the node's complete and fresh roster and
 2. A draining node that holds nothing but idle warm stock ends the row `completed`, also as its deadline passes, unless an
 unfinished handoff left there: the node still serves its checkpoint. A page of handoffs that was not read counts as one.
 
-3. A row past its deadline ends `incomplete`, and names each sandbox that is left: with the reason its last move failed for, else `deadline`.
+3. A row past its deadline ends `incomplete`, and names each sandbox that is left: with the reason its last move failed for, else `deadline`, and with the migration that still runs, where there is one.
 
 4. With no complete, fresh look at the node, or with its open migrations unread, nothing starts.
 

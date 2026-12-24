@@ -191,6 +191,8 @@ pub struct StoreState {
     pub registry_takes: Duration,
     /// The registry the feed last answered.
     pub registry_told: Vec<NodeRecord>,
+    /// The writes of contacts that were sent.
+    pub contact_calls: usize,
     /// Every contact written, with its fence.
     pub contacts: Vec<(u64, NodeContact)>,
     /// The last contact the store holds of a node; `T0` where it is not set.
@@ -201,6 +203,9 @@ pub struct StoreState {
     /// How long a write of an operation takes.
     pub update_takes: Duration,
     pub leases: BTreeMap<agentrun_identity::Uuid, (String, u64, i64)>,
+    /// How long the next answers about operation leases are under way after the store stamped
+    /// them; the later ones none.
+    pub lease_answers_take: VecDeque<Duration>,
     pub failed: Vec<(agentrun_identity::Uuid, OperationFailureRequest)>,
     pub updates: Vec<OperationUpdateRequest>,
     pub pending_anchors: Vec<SandboxAnchor>,
@@ -218,6 +223,8 @@ pub struct StoreState {
     pub archived_counts: Vec<TenantArchivedCount>,
     pub anchor_states: AnchorStates,
     pub prune_answers: Vec<u64>,
+    /// How long a prune takes.
+    pub prunes_take: Duration,
     pub prunes: usize,
     pub handoffs: Vec<HandoffRecovery>,
     pub evacuations: Vec<Evacuation>,
@@ -415,6 +422,8 @@ impl StoreApi for FakeStore {
     }
 
     async fn record_contacts(&self, request: &NodeContacts) -> CallResult<NodeContactsRecorded> {
+        self.state.lock().contact_calls += 1;
+        self.gate("record_contacts")?;
         self.fenced(request.fence)?;
         let mut state = self.state.lock();
         for contact in &request.contacts {
@@ -583,20 +592,26 @@ impl StoreApi for FakeStore {
         self.life.call().await;
         self.gate("lease_operation")?;
         let now = self.now();
-        let mut s = self.state.lock();
-        if let Some(view) = s.operations.get(&id)
-            && crate::reconcile::terminal(view.status)
-        {
-            return Err(refused(InternalErrorCode::LifecycleConflict, 409));
-        }
-        let until = now + request.ttl_secs as i64 * 1000;
-        let next = match s.leases.get(&id).cloned() {
-            Some((h, f, u)) if u > now && h != request.holder => (h, f, u),
-            Some((h, f, u)) if u > now => (h, f, until.max(u)),
-            Some((_, f, _)) => (request.holder.clone(), f + 1, until),
-            None => (request.holder.clone(), 1, until),
+        let (next, takes) = {
+            let mut s = self.state.lock();
+            if let Some(view) = s.operations.get(&id)
+                && crate::reconcile::terminal(view.status)
+            {
+                return Err(refused(InternalErrorCode::LifecycleConflict, 409));
+            }
+            let until = now + request.ttl_secs as i64 * 1000;
+            let next = match s.leases.get(&id).cloned() {
+                Some((h, f, u)) if u > now && h != request.holder => (h, f, u),
+                Some((h, f, u)) if u > now => (h, f, until.max(u)),
+                Some((_, f, _)) => (request.holder.clone(), f + 1, until),
+                None => (request.holder.clone(), 1, until),
+            };
+            s.leases.insert(id, next.clone());
+            (next, s.lease_answers_take.pop_front())
         };
-        s.leases.insert(id, next.clone());
+        if let Some(takes) = takes {
+            tokio::time::sleep(takes).await;
+        }
         Ok(OperationLease {
             operation_id: id,
             granted: next.0 == request.holder,
@@ -729,6 +744,10 @@ impl StoreApi for FakeStore {
     }
 
     async fn prune(&self, request: &AnchorPruneRequest) -> CallResult<AnchorPruneAnswer> {
+        let takes = self.state.lock().prunes_take;
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
         let mut s = self.state.lock();
         s.prunes += 1;
         let pruned = if s.prune_answers.is_empty() {
@@ -1415,6 +1434,8 @@ pub struct ApiState {
     pub made: Vec<(String, String, String)>,
     pub create_error: Option<(InternalErrorCode, u16)>,
     pub create_unknown: bool,
+    /// How the next creates of a warm key are answered, before the settings above.
+    pub create_answers: BTreeMap<String, VecDeque<CallResult<WarmCreated>>>,
     /// The tags of the nodes that take creates, in turn.
     pub makers: Vec<agentrun_identity::NodeTag>,
     /// How long a create of a tenant takes, and any other warm call.
@@ -1444,6 +1465,8 @@ pub struct ApiState {
     pub answers_take: Duration,
     /// What the start of a migration is refused with.
     pub migrate_refused: Option<InternalErrorCode>,
+    /// How the next starts of a migration of a sandbox are answered, before the setting above.
+    pub migrate_answers: BTreeMap<String, VecDeque<CallResult<MigrationView>>>,
     pub migrations: BTreeMap<agentrun_identity::Uuid, MigrationView>,
     pub started: Vec<(MigrationRequest, String)>,
 }
@@ -1525,6 +1548,10 @@ impl WarmApi for FakeApi {
         };
         self.warm_call("create", &request.tenant_id, &[2]).await;
         let mut s = self.state.lock();
+        let script = s.create_answers.get_mut(&request.key);
+        if let Some(answer) = script.and_then(VecDeque::pop_front) {
+            return answer;
+        }
         if s.create_unknown {
             return Err(unanswered());
         }
@@ -1585,6 +1612,13 @@ impl MigratorApi for FakeApi {
     async fn migrate(&self, request: &MigrationRequest, key: &str) -> CallResult<MigrationView> {
         let mut s = self.state.lock();
         s.started.push((request.clone(), key.to_owned()));
+        let script = s.migrate_answers.get_mut(&request.sandbox_id);
+        if let Some(answer) = script.and_then(VecDeque::pop_front) {
+            if let Ok(view) = &answer {
+                s.migrations.insert(view.migration_id, view.clone());
+            }
+            return answer;
+        }
         if let Some(code) = s.migrate_refused {
             return Err(retryable(code));
         }

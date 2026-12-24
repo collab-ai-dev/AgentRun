@@ -79,6 +79,30 @@ fn another_incarnation_cancels_the_row() {
         now_ms: NOW,
     });
     assert_eq!(decision, Decision::End(EvacuationState::Cancelled, vec![]));
+    let decision = decide(Look {
+        row: &row(NOW + 1),
+        admitted: None,
+        view: None,
+        moves: &none(),
+        now_ms: NOW,
+    });
+    assert_eq!(decision, Decision::End(EvacuationState::Cancelled, vec![]));
+}
+
+/// A drain that still holds a reservation for a create, or a node that takes work again, may hold
+/// a sandbox in the next second.
+#[test]
+fn an_empty_node_that_may_still_receive_a_sandbox_keeps_the_row_open() {
+    for (drain, admission_open_since) in [(Drain::Open, Some(NOW)), (Drain::Draining, None)] {
+        let observed = Decision::Observe {
+            start: Vec::new(),
+            remaining: 0,
+            failures: Vec::new(),
+            admission_open_since,
+        };
+        let v = node(drain, Vec::new());
+        assert_eq!(decided(&row(NOW + 1), Some(&v), &none()), observed);
+    }
 }
 
 #[test]
@@ -155,6 +179,52 @@ fn each_state_has_one_rule() {
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].reason, MigrationReason::Unmovable);
     assert_eq!(failures[0].state, NodeSandboxLifecycle::Quarantined);
+}
+
+/// Every state has its word here, so that a new one cannot come without a rule.
+#[test]
+fn every_state_of_a_roster_is_moved_waited_for_named_or_left() {
+    use RosterState as State;
+
+    let expected = |state| match state {
+        State::Running | State::Paused => Rule::Move,
+        State::Pausing | State::Archiving => Rule::InFlight,
+        State::Quarantined => Rule::Unmovable,
+        State::Warm => Rule::Stays,
+        State::Creating
+        | State::Restoring
+        | State::Resuming
+        | State::Snapshotting
+        | State::Forking
+        | State::RollingBack
+        | State::Killing
+        | State::Other(_) => Rule::Wait,
+    };
+    let mut seen = BTreeSet::new();
+    for state in (0..=u8::MAX).map(State::of) {
+        let v = node(Drain::Draining, vec![held("s", state)]);
+        let (start, remaining, failures) = match decided(&row(NOW + 1), Some(&v), &none()) {
+            Decision::Observe {
+                start,
+                remaining,
+                failures,
+                ..
+            } => (start.len(), remaining, failures.len()),
+            // Nothing else is on the node, and this one never leaves it.
+            Decision::End(EvacuationState::Incomplete, failures) => (0, 1, failures.len()),
+            other => panic!("{state:?}: {other:?}"),
+        };
+        let rule = expected(state);
+        seen.insert(format!("{rule:?}"));
+        let is = |wanted| usize::from(rule == wanted);
+        let did = (start, remaining as usize, failures);
+        assert_eq!(
+            did,
+            (is(Rule::Move), 1 - is(Rule::Stays), is(Rule::Unmovable)),
+            "{state:?}"
+        );
+    }
+    assert_eq!(seen.len(), 5, "{seen:?}");
 }
 
 /// Every reason has its word here, so that a new one cannot come without a decision.
@@ -242,6 +312,28 @@ fn every_sandbox_failed_for_good_ends_incomplete() {
         decided(&r, Some(&v), &moves),
         Decision::End(EvacuationState::Incomplete, vec![])
     );
+}
+
+/// What already moves takes its place whoever moves it: a pause or an archive on the node, and a
+/// migration that the store says is open.
+#[test]
+fn a_pause_and_an_open_move_each_take_a_place() {
+    let left_over = |leaving: usize, moving: usize| {
+        let state = |n| match n {
+            n if n < leaving && n % 2 == 0 => RosterState::Pausing,
+            n if n < leaving => RosterState::Archiving,
+            _ => RosterState::Running,
+        };
+        let roster = (0..60).map(|n| held(&format!("s{n:02}"), state(n)));
+        let v = node(Drain::Draining, roster.collect());
+        let mut moves = none();
+        let open = leaving..leaving + moving;
+        moves.in_flight = open.map(|n| format!("s{n:02}")).collect();
+        started(decided(&row(NOW + 1), Some(&v), &moves))
+    };
+    assert_eq!(left_over(10, 5), ["s15"]);
+    assert_eq!(left_over(10, 6), Vec::<String>::new());
+    assert_eq!(left_over(20, 0), Vec::<String>::new());
 }
 
 #[test]
@@ -640,4 +732,247 @@ async fn a_sandbox_that_is_being_killed_does_not_end_the_row() {
     }
     sweep.round().await;
     assert_eq!(sweep.row().state, EvacuationState::Completed);
+}
+
+fn migration(sweep: &Sweep, sandbox: u128) -> Vec<(MigrationRequest, String)> {
+    let id = sid("tenant01", sandbox);
+    let started = sweep.rig.api.state.lock().started.clone();
+    started
+        .into_iter()
+        .filter(|(r, _)| r.sandbox_id == id)
+        .collect()
+}
+
+/// The states of the node's sandboxes, by their number.
+fn states(sweep: &Sweep, states: &[(u128, RosterState)]) {
+    let row =
+        |(n, state): &(u128, RosterState)| sandbox(&sid("tenant01", *n), "tenant01", *state, None);
+    let roster = Some(Arc::new(states.iter().map(row).collect()));
+    sweep.rig.facts.state.lock().views[0].roster = roster;
+}
+
+/// Its host came back as another incarnation, or did not come back.
+#[tokio::test]
+async fn the_row_of_an_incarnation_that_is_gone_is_cancelled_and_nothing_moves() {
+    for records in [
+        vec![node_record("n1", 1, false), node_record("n1", 8, true)],
+        vec![node_record("n1", 1, false)],
+    ] {
+        let mut sweep = Sweep::of(2).await;
+        sweep.registry = Registry::from_records(records);
+        assert_eq!(sweep.round().await, 0);
+        assert_eq!(sweep.row().state, EvacuationState::Cancelled);
+        assert!(sweep.rig.api.state.lock().started.is_empty());
+    }
+}
+
+/// An operator acts on each by its ID, and on one whose move still runs by the move's.
+#[tokio::test]
+async fn at_the_deadline_the_row_names_the_move_that_still_runs() {
+    let mut sweep = Sweep::of(1).await;
+    assert_eq!(sweep.round().await, 1);
+    states(
+        &sweep,
+        &[
+            (1, RosterState::Running),
+            (2, RosterState::Quarantined),
+            (3, RosterState::Resuming),
+        ],
+    );
+    sweep.wait(600_000);
+    sweep.round().await;
+    let row = sweep.row();
+    assert_eq!(row.state, EvacuationState::Incomplete);
+    let of = |n| sid("tenant01", n);
+    let named = |f: &EvacuationFailure| (f.sandbox_id.clone(), f.reason, f.migration_id);
+    assert_eq!(
+        row.failures.iter().map(named).collect::<Vec<_>>(),
+        [
+            (of(1), MigrationReason::Deadline, Some(uuid(1_001))),
+            (of(2), MigrationReason::Unmovable, None),
+            (of(3), MigrationReason::Deadline, None),
+        ]
+    );
+}
+
+/// One failed for good and one is quarantined: the row ends long before its deadline, and says
+/// what became of each. The state is the one that the sandbox was in.
+#[tokio::test]
+async fn a_node_with_nothing_left_to_move_ends_the_row_with_every_reason() {
+    use agentrun_internal_api::models::HandoffOutcome;
+
+    let mut sweep = Sweep::of(1).await;
+    states(&sweep, &[(1, RosterState::Paused)]);
+    assert_eq!(sweep.round().await, 1);
+    sweep.ends(1, Some(MigrationReason::SandboxEnded));
+    let outcome = Some(HandoffOutcome::PausedOnSource);
+    let id = uuid(1_001);
+    {
+        let mut api = sweep.rig.api.state.lock();
+        api.migrations.get_mut(&id).unwrap().outcome = outcome;
+    }
+    states(
+        &sweep,
+        &[(1, RosterState::Paused), (2, RosterState::Quarantined)],
+    );
+    sweep.round().await;
+    let row = sweep.row();
+    assert_eq!(row.state, EvacuationState::Incomplete);
+    let now = sweep.rig.clock.now_ms();
+    assert_eq!(
+        row.failures,
+        [
+            EvacuationFailure {
+                state: NodeSandboxLifecycle::PausedLocalReady,
+                migration_id: Some(id),
+                outcome,
+                ..failure(&sid("tenant01", 1), MigrationReason::SandboxEnded, now)
+            },
+            EvacuationFailure {
+                state: NodeSandboxLifecycle::Quarantined,
+                ..failure(&sid("tenant01", 2), MigrationReason::Unmovable, now)
+            },
+        ]
+    );
+}
+
+/// The row says since when a node takes work, and no more once it does not.
+#[tokio::test]
+async fn nothing_moves_until_the_node_is_closed() {
+    let mut sweep = Sweep::of(1).await;
+    let drain = |sweep: &Sweep, drain| sweep.rig.facts.state.lock().views[0].drain = drain;
+    drain(&sweep, Drain::Open);
+    let first = sweep.rig.clock.now_ms();
+    for _ in 0..3 {
+        assert_eq!(sweep.round().await, 0);
+        assert_eq!(sweep.row().admission_open_since, Some(first));
+        sweep.wait(5_000);
+    }
+    drain(&sweep, Drain::Draining);
+    assert_eq!(sweep.round().await, 1);
+    assert_eq!(sweep.row().admission_open_since, None);
+}
+
+#[tokio::test]
+async fn the_sixteen_lowest_ids_go_first_and_the_next_when_they_are_through() {
+    let mut sweep = Sweep::of(40).await;
+    assert_eq!(sweep.round().await, 16);
+    let sandboxes = |sweep: &Sweep| {
+        let api = sweep.rig.api.state.lock();
+        let mut all: Vec<_> = api
+            .started
+            .iter()
+            .map(|(r, _)| r.sandbox_id.clone())
+            .collect();
+        all.sort();
+        all
+    };
+    let mut all: Vec<String> = (1..=40).map(|n| sid("tenant01", n)).collect();
+    all.sort();
+    assert_eq!(sandboxes(&sweep), all[..16]);
+    assert_eq!(sweep.round().await, 0);
+    assert_eq!(sandboxes(&sweep).len(), 16);
+}
+
+/// A sandbox that another node, or an earlier life of this one, handed on is not read from here.
+#[tokio::test]
+async fn only_a_handoff_out_of_the_evacuated_incarnation_keeps_the_row_open() {
+    for (node, instance, state, remaining) in [
+        ("n1", 1, EvacuationState::Running, 1),
+        ("n1", 9, EvacuationState::Completed, 0),
+        ("n2", 2, EvacuationState::Completed, 0),
+    ] {
+        let mut sweep = Sweep::of(0).await;
+        sweep.rig.facts.state.lock().views[0].drain = Drain::Empty;
+        sweep.rig.store.state.lock().handoffs = vec![HandoffRecovery {
+            sandbox_id: sid("tenant01", 1),
+            source: NodeInstanceKey {
+                node_id: node.to_owned(),
+                instance_uid: uuid(instance),
+            },
+            ..HandoffRecovery::default()
+        }];
+        sweep.round().await;
+        let row = sweep.row();
+        assert_eq!(
+            (row.state, row.remaining),
+            (state, Some(remaining)),
+            "{node}"
+        );
+    }
+}
+
+/// Whether a start without an answer began is not known: it is asked for again under its key, and
+/// is then the same one. A refusal is an answer, and its sandbox waits.
+#[tokio::test]
+async fn a_start_without_an_answer_is_asked_again_at_once_and_a_refused_one_waits() {
+    use crate::testkit::{retryable, unanswered};
+
+    let mut sweep = Sweep::of(2).await;
+    let refused = retryable(InternalErrorCode::CapacityUnavailable);
+    let answers = [(1, Err(refused)), (2, Err(unanswered()))];
+    let answers = answers.map(|(n, answer)| (sid("tenant01", n), [answer].into()));
+    sweep.rig.api.state.lock().migrate_answers = answers.into();
+    assert_eq!(sweep.round().await, 0);
+    let calls = |sweep: &Sweep| [1, 2].map(|n| migration(sweep, n).len());
+    assert_eq!(calls(&sweep), [1, 1]);
+    let failures = sweep.row().failures;
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0].sandbox_id, sid("tenant01", 1));
+    assert_eq!(failures[0].reason, MigrationReason::NoTarget);
+    sweep.wait(5_000);
+    assert_eq!(sweep.round().await, 1);
+    assert_eq!(calls(&sweep), [1, 2]);
+    let asked = migration(&sweep, 2);
+    assert_eq!(asked[0], asked[1], "the same request under the same key");
+    sweep.wait(54_999);
+    assert_eq!(sweep.round().await, 0);
+    sweep.wait(1);
+    assert_eq!(sweep.round().await, 1);
+    assert_eq!(calls(&sweep), [2, 2]);
+}
+
+/// One moves, one is refused, one is quarantined, and one had failed when its start was answered:
+/// after that round the row says why the last three did not go.
+#[tokio::test]
+async fn the_round_that_asked_names_every_sandbox_that_does_not_move() {
+    use crate::testkit::retryable;
+
+    let mut sweep = Sweep::of(0).await;
+    let running = RosterState::Running;
+    states(
+        &sweep,
+        &[
+            (1, running),
+            (2, running),
+            (3, running),
+            (4, RosterState::Quarantined),
+        ],
+    );
+    let failed = MigrationView {
+        migration_id: uuid(77),
+        sandbox_id: sid("tenant01", 3),
+        status: OperationStatus::Failed,
+        error: Some(MigrationError {
+            reason: MigrationReason::SourceFailed,
+            ..MigrationError::default()
+        }),
+        ..MigrationView::default()
+    };
+    let refused = Err(retryable(InternalErrorCode::CapacityUnavailable));
+    sweep.rig.api.state.lock().migrate_answers = [(2, refused), (3, Ok(failed))]
+        .map(|(n, answer)| (sid("tenant01", n), [answer].into()))
+        .into();
+    assert_eq!(sweep.round().await, 1);
+    let row = sweep.row();
+    let named = |f: &EvacuationFailure| (f.sandbox_id.clone(), f.reason, f.migration_id);
+    let of = |n| sid("tenant01", n);
+    let mut wanted = [
+        (of(2), MigrationReason::NoTarget, None),
+        (of(3), MigrationReason::SourceFailed, Some(uuid(77))),
+        (of(4), MigrationReason::Unmovable, None),
+    ];
+    wanted.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(row.failures.iter().map(named).collect::<Vec<_>>(), wanted);
+    assert_eq!(row.started, 1);
 }

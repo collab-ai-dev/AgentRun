@@ -24,7 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use agentrun_identity::{InstanceId, OperationId, SandboxId, Uuid};
 use agentrun_internal_api::models::{
     Evacuation, EvacuationFailure, EvacuationProgress, EvacuationState, HandoffOnTimeout,
-    InternalErrorCode, MigrationReason, MigrationRequest, NodeSandboxLifecycle, OperationStatus,
+    InternalErrorCode, MigrationReason, MigrationRequest, MigrationView, NodeSandboxLifecycle,
+    OperationStatus,
 };
 
 use crate::api::MigratorApi;
@@ -528,7 +529,11 @@ impl<P: Ports> Step<'_, P> {
             Decision::Nothing if remembered.failures.is_empty() => return 0,
             Decision::Nothing => {}
             // The row ends with what the look that ended it saw left.
-            Decision::End(state, left_behind) => {
+            Decision::End(state, mut left_behind) => {
+                for failure in &mut left_behind {
+                    let open = remembered.open.get(&failure.sandbox_id);
+                    failure.migration_id = open.copied();
+                }
                 remembered.learned(left_behind);
                 progress.state = state;
                 let left = roster.map(|roster| remaining(roster, &moves.handed_off));
@@ -595,11 +600,7 @@ impl<P: Ports> Step<'_, P> {
         for (sandbox_id, id, read) in read {
             match read {
                 Ok(m) if m.status == OperationStatus::Failed => {
-                    let reason = m.error.as_ref();
-                    let reason = reason.map_or(MigrationReason::TargetFailed, |error| error.reason);
-                    let mut failure = self.failure(&sandbox_id, reason, now);
-                    (failure.migration_id, failure.outcome) = (Some(id), m.outcome);
-                    remembered.failed(failure);
+                    remembered.failed(self.failure_of(&sandbox_id, &m, now));
                 }
                 Ok(m) if m.status == OperationStatus::Completed => {
                     remembered.tries.remove(&sandbox_id);
@@ -610,6 +611,22 @@ impl<P: Ports> Step<'_, P> {
                     remembered.open.entry(sandbox_id).or_insert(id);
                 }
             }
+        }
+    }
+
+    /// The failure of `sandbox_id` that `migration`, which failed, says.
+    fn failure_of(
+        &self,
+        sandbox_id: &str,
+        migration: &MigrationView,
+        now: i64,
+    ) -> EvacuationFailure {
+        let error = migration.error.as_ref();
+        let reason = error.map_or(MigrationReason::TargetFailed, |error| error.reason);
+        EvacuationFailure {
+            migration_id: Some(migration.migration_id),
+            outcome: migration.outcome,
+            ..self.failure(sandbox_id, reason, now)
         }
     }
 
@@ -655,6 +672,10 @@ impl<P: Ports> Step<'_, P> {
         let mut started = 0;
         each(calls, MAX_IN_FLIGHT, |answer| match answer {
             None => {}
+            // It ended before its answer.
+            Some((sandbox_id, Ok(view))) if view.status == OperationStatus::Failed => {
+                remembered.failed(self.failure_of(&sandbox_id, &view, now));
+            }
             Some((sandbox_id, Ok(view))) => {
                 self.ctx.metrics.evacuation_starts_total.inc();
                 remembered.open.insert(sandbox_id, view.migration_id);

@@ -512,3 +512,75 @@ async fn a_round_that_is_cut_goes_on_behind_the_last_one_it_came_to() {
         "{asked:?}"
     );
 }
+
+/// The server that wrote an attempt drives it for its first ten seconds: nobody is asked before.
+#[tokio::test]
+async fn an_attempt_is_asked_about_from_its_tenth_second_on() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let now = rig.clock.now_ms();
+    rig.store.state.lock().pending_anchors = vec![pending("a", "n1", 1, now - 9_999, now + 60_000)];
+    let runs = [("a".to_owned(), NodeRestoreState::Running)];
+    rig.nodes.state.lock().restore_status = runs.into();
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let facts = RoundFacts::default();
+    assert_eq!(settled(&rig, &registry, &facts, held).await, 0);
+    assert!(rig.nodes.state.lock().asked.is_empty());
+    rig.clock.advance(1);
+    assert_eq!(settled(&rig, &registry, &facts, held).await, 1);
+    assert_eq!(rig.nodes.state.lock().asked["n1"], 1);
+}
+
+/// Only the registry says that a target has left. Its restore is taken back without a question,
+/// and by its exact attempt: another one that began meanwhile is not touched. A target that the
+/// registry has no row of is waited for.
+#[tokio::test]
+async fn the_restore_of_a_withdrawn_target_is_taken_back_unasked_by_its_exact_attempt() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let now = rig.clock.now_ms();
+    let old = now - 60_000;
+    let lost = pending("a-withdrawn", "n1", 1, old, now + 60_000);
+    let unknown = pending("b-unknown", "n1", 9, old, now + 60_000);
+    rig.store.state.lock().pending_anchors = vec![lost.clone(), unknown];
+    let registry = Registry::from_records(vec![
+        node_record("n1", 1, false),
+        node_record("n1", 2, true),
+    ]);
+    let facts = RoundFacts::default();
+    assert_eq!(settled(&rig, &registry, &facts, held).await, 1);
+    let nodes = rig.nodes.state.lock();
+    assert!(nodes.asked.is_empty() && nodes.fences.is_empty());
+    let writes = rig.store.state.lock().anchor_writes.clone();
+    let [(id, AnchorCommand::RevertAnchorCommand(revert))] = writes.as_slice() else {
+        panic!("{writes:?}");
+    };
+    let SandboxAnchor::ActiveAnchor(anchor) = lost else {
+        panic!("{lost:?}");
+    };
+    assert_eq!(id, "a-withdrawn");
+    assert_eq!(revert.owner, anchor.owner);
+    assert_eq!(revert.tenancy, anchor.tenancy);
+    assert_eq!(revert.operation_id, anchor.pending.unwrap().operation_id);
+}
+
+/// More than one page wait after a whole API server is lost.
+#[tokio::test]
+async fn a_round_settles_what_stands_behind_the_first_page() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let now = rig.clock.now_ms();
+    let id = |n: usize| format!("s{n:03}");
+    assert!(300 > PAGE as usize);
+    let anchor = |n| pending(&id(n), "n1", 1, now - 60_000, now + 60_000);
+    rig.store.state.lock().pending_anchors = (0..300).map(anchor).collect();
+    let runs = |n| (id(n), NodeRestoreState::Running);
+    rig.nodes.state.lock().restore_status = (0..300).map(runs).collect();
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let facts = RoundFacts::default();
+    assert_eq!(settled(&rig, &registry, &facts, held).await, 300);
+    let mut confirmed = kinds(&rig);
+    confirmed.sort();
+    let all: Vec<_> = (0..300).map(|n| (id(n), "confirm")).collect();
+    assert_eq!(confirmed, all, "each once");
+}

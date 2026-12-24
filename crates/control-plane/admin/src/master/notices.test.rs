@@ -23,6 +23,7 @@ fn a_release_goes_to_the_newest_admitted_incarnation() {
     let registry = Registry::from_records(vec![
         node_record("n1", 1, false),
         node_record("n1", 5, true),
+        node_record("n1", 7, false),
         node_record("n1", 3, true),
     ]);
     let Route::Send(t) = route(
@@ -120,6 +121,36 @@ async fn an_unanswered_release_is_kept() {
         0
     );
     assert!(rig.store.state.lock().forgotten.is_empty());
+}
+
+/// A node that is down heard neither kind of notice, and one whose answer was lost may not have.
+#[tokio::test]
+async fn a_notice_is_kept_until_its_node_answers_it() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let owed = vec![
+        notice(1, NodeNoticeKind::ReleaseKeptCopy, "n1", None),
+        notice(2, NodeNoticeKind::CancelForkChild, "n1", Some(1)),
+    ];
+    rig.store.state.lock().notices = owed;
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let round = async || {
+        let facts = speaking(&rig, &registry);
+        let mut memory = NoticeMemory::default();
+        run(&rig.ctx, &registry, &facts, &mut memory, held)
+            .await
+            .unwrap()
+    };
+    rig.nodes.state.lock().silent.insert("n1".to_owned());
+    assert_eq!(round().await, 0);
+    assert!(rig.store.state.lock().forgotten.is_empty());
+    {
+        let mut nodes = rig.nodes.state.lock();
+        nodes.silent.clear();
+        nodes.cancel_answer.insert("subject-2".to_owned(), None);
+    }
+    assert_eq!(round().await, 1);
+    assert_eq!(rig.store.state.lock().forgotten, [1]);
 }
 
 #[tokio::test]

@@ -118,17 +118,22 @@ async fn a_refusal_reads_its_error_body_and_retry_after() {
 
 #[tokio::test]
 async fn an_answer_that_breaks_its_model_does_not_read() {
-    let (base, _task) =
-        serve_once(response("200 OK", "", r#"{"tenants":[{"tenant_id":1}]}"#)).await;
-    let store = HttpStore::new(
-        HttpClient::new(None),
-        &base,
-        Token::parse("token-of-the-worker").unwrap(),
-        Duration::from_secs(5),
-    );
-    let e = store.archived_counts().await.unwrap_err();
-    assert!(e.unknown());
-    assert!(matches!(e, CallError::Decode { .. }));
+    // The second names no tenant, and the first and the count beside it are not used either.
+    for broken in [
+        r#"{"tenants":[{"tenant_id":1}]}"#,
+        r#"{"tenants":[{"tenant_id":"tenant01","archived":2},{"tenant_id":"No Tenant","archived":1}]}"#,
+    ] {
+        let (base, _task) = serve_once(response("200 OK", "", broken)).await;
+        let store = HttpStore::new(
+            HttpClient::new(None),
+            &base,
+            Token::parse("token-of-the-worker").unwrap(),
+            Duration::from_secs(5),
+        );
+        let e = store.archived_counts().await.unwrap_err();
+        assert!(e.unknown());
+        assert!(matches!(e, CallError::Decode { .. }), "{broken}: {e:?}");
+    }
 }
 
 #[tokio::test]
