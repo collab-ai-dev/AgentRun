@@ -113,9 +113,14 @@ checks again, inside its transaction: the tenure is current, the probe at most 5
 
 ### Pending-resume settler
 
-A pending anchor whose resume nobody finished: read pending anchors 256 at a time; skip an attempt younger than 10 s; ask each target's `restore-status`, 16 at a time;
-confirm a run the target reports restored, revert a failed or fenced attempt, fence an attempt with no record only after its lease passed, and pass over a target only
-when the registry withdrew it or this round's probe found it unreachable. Confirm and revert are exact compare-and-sets on owner, tenancy and operation.
+A pending anchor whose resume nobody finished: read pending anchors 256 at a time; skip an attempt younger than 10 s, and one of a move whose handoff is not finished: its
+[handoff round](#handoff-round) settles it. While that list cannot be read, no attempt is settled. Ask each target's `restore-status`, 16 at a time, and decide by the rule
+that a resume uses ([lifecycle/archive.md](../lifecycle/archive.md#settling-a-pending-restore)): confirm a run that the target reports restored, or that a roster or the
+mirrored deadlines showed past its start; revert a failed attempt; fence one that the target does not know, and revert once it is fenced; pass over a target that is lost.
+
+A target is lost when the registry withdrew it, when this round's probe found it unreachable, or when it is silent to this worker: its stream went stale and a question
+stayed unanswered, or it has no stream here and left three questions in a row over 10 s unanswered. A lost target to whose run the [directory](anchors.md#the-directory) already led callers is waited for: what the run did since is only there. Where so many nodes are silent that the reap would stop (criterion 4),
+the worker itself is taken for cut off and passes nobody over for silence. Confirm and revert are exact compare-and-sets on owner, tenancy and operation.
 
 ### Node notices
 
@@ -133,6 +138,8 @@ admits such an archived resume only while the owner's incarnation is withdrawn, 
 
 For each handoff whose recovery is unfinished and whose current attempt has waited 10 s, ask an API server to `advance` the migration
 (`POST /internal/v1/migrations/{id}:advance`): the API server holds what placing a restore needs, so the admin worker decides nothing about where a sandbox goes.
+The 10 s count from when the store assigned the attempt, or from when this worker last had it advanced. A recovery with no attempt under way is advanced at once: its guest
+is stopped everywhere.
 
 ### Evacuation sweep
 

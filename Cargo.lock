@@ -283,6 +283,7 @@ version = "0.1.0"
 dependencies = [
  "agentrun-allocator",
  "agentrun-cp-derived",
+ "agentrun-cp-rules",
  "agentrun-cp-store",
  "agentrun-domain",
  "agentrun-error",

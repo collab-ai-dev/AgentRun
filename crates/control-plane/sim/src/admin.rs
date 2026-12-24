@@ -13,6 +13,7 @@ use agentrun_cp_admin::CallResult;
 use agentrun_cp_admin::api::{MigratorApi, WarmApi};
 use agentrun_cp_admin::config::Settings;
 use agentrun_cp_admin::context::{Context, Ports};
+use agentrun_cp_admin::directory::DirectoryReader;
 use agentrun_cp_admin::facts::{
     Drain, FactView, NodeIdentity, NodeView, Probe, RosterSandbox, WarmHolding,
 };
@@ -566,7 +567,8 @@ impl AdminProcess {
             },
         )?;
         let quota = SimQuotaSink::new(quota, parts.quota_log, parts.clock.clone());
-        let deadlines = DeadlineMirror::new(Arc::clone(&parts.derived), config);
+        let deadlines = DeadlineMirror::new(Arc::clone(&parts.derived), config.clone());
+        let directory = DirectoryReader::new(Arc::clone(&parts.derived), config);
         let clock: Arc<dyn agentrun_cp_admin::clock::Clock> = Arc::new(parts.clock.clone());
         let tenure = Tenure::new(
             parts.settings.cell_id.clone(),
@@ -584,6 +586,7 @@ impl AdminProcess {
             facts: facts.clone(),
             quota,
             deadlines,
+            directory,
             clock,
             tenure,
             metrics: &METRICS,

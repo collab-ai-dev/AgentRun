@@ -214,7 +214,6 @@ pub async fn run<P: Ports>(
                     .probes_total
                     .with(ProbeOutcome::Unreachable)
                     .inc();
-                facts.unreachable.insert(node);
                 failed.push((suspect.clone(), probed_at_ms));
             }
             Probe::NoStream => {
@@ -238,6 +237,10 @@ pub async fn run<P: Ports>(
         );
         return Ok(0);
     }
+    // Only now is a failed probe evidence about its node: where too many fail at once, it is the
+    // worker that is cut off, and no step of the round may act on what it cannot reach.
+    let lost = failed.iter().map(|(s, _)| NodeIdentity::of(&s.record));
+    facts.unreachable.extend(lost);
     let snapshot_ms = i64::try_from(s.snapshot_interval.as_millis()).unwrap_or(30_000);
     let mut written = 0usize;
     'nodes: for (suspect, probed_at_ms) in failed {

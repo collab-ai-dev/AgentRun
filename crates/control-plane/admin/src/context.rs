@@ -9,6 +9,7 @@ use agentrun_internal_api::seal::SealKeys;
 use crate::api::{MigratorApi, WarmApi};
 use crate::clock::Clock;
 use crate::config::Settings;
+use crate::directory::DirectoryReader;
 use crate::facts::FactView;
 use crate::metrics::AdminMetrics;
 use crate::nodes::NodeApi;
@@ -55,6 +56,8 @@ pub struct Context<P: Ports> {
     pub quota: P::Quota,
     /// The deadline mirror.
     pub deadlines: DeadlineMirror<P::Derived>,
+    /// The directory that the API servers write.
+    pub directory: DirectoryReader<P::Derived>,
     /// The clocks.
     pub clock: Arc<dyn Clock>,
     /// The cell tenure.

@@ -19,6 +19,7 @@ pub mod api;
 pub mod clock;
 pub mod config;
 pub mod context;
+pub mod directory;
 mod error;
 pub mod facts;
 pub mod http;

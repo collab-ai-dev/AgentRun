@@ -1,23 +1,9 @@
-use agentrun_internal_api::models::{
-    AnchorCommand, NodeRestoreFenceOutcome, NodeRestoreState, PendingRestore,
-};
+use agentrun_internal_api::models::{AnchorCommand, HandoffRecovery, NodeRestoreState};
 
 use super::*;
 use crate::clock::Clock;
 use crate::facts::RosterState;
 use crate::testkit::{Rig, identity, node_record, sandbox, view};
-
-#[test]
-fn a_status_asks_its_action() {
-    assert_eq!(on_status(NodeRestoreState::Running, 0, 1), Action::Confirm);
-    assert_eq!(on_status(NodeRestoreState::Restoring, 0, 1), Action::Wait);
-    assert_eq!(on_status(NodeRestoreState::Failed, 0, 1), Action::Revert);
-    assert_eq!(on_status(NodeRestoreState::Unknown, 10, 5), Action::Wait);
-    assert_eq!(on_status(NodeRestoreState::Unknown, 10, 11), Action::Fence);
-    assert_eq!(on_fence(NodeRestoreFenceOutcome::Fenced), Action::Revert);
-    assert_eq!(on_fence(NodeRestoreFenceOutcome::Running), Action::Confirm);
-    assert_eq!(on_fence(NodeRestoreFenceOutcome::Restoring), Action::Wait);
-}
 
 fn pending(
     id: &str,
@@ -57,6 +43,13 @@ fn kinds(rig: &Rig) -> Vec<(String, &'static str)> {
         .collect()
 }
 
+/// One round of a worker that remembers nothing.
+async fn settled(rig: &Rig, registry: &Registry, facts: &RoundFacts, held: Held) -> usize {
+    let mut memory = SettleMemory::default();
+    let done = run(&rig.ctx, registry, facts, &mut memory, held).await;
+    done.unwrap()
+}
+
 #[tokio::test]
 async fn pending_resumes_settle_by_their_target_s_answer() {
     let rig = Rig::new();
@@ -67,7 +60,7 @@ async fn pending_resumes_settle_by_their_target_s_answer() {
         pending("a-young", "n1", 1, now - 1_000, now + 60_000),
         pending("b-running", "n1", 1, old, now + 60_000),
         pending("c-failed", "n1", 1, old, now + 60_000),
-        pending("d-unknown-leased", "n1", 1, old, now + 60_000),
+        pending("d-unknown", "n1", 1, old, now + 60_000),
         pending("e-unknown-expired", "n1", 1, old, now - 1),
         pending("f-withdrawn", "n2", 2, old, now + 60_000),
         pending("g-unreachable", "n3", 3, old, now + 60_000),
@@ -80,7 +73,8 @@ async fn pending_resumes_settle_by_their_target_s_answer() {
         n.restore_status
             .insert("c-failed".to_owned(), NodeRestoreState::Failed);
         n.restore_status
-            .insert("d-unknown-leased".to_owned(), NodeRestoreState::Unknown);
+            .insert("d-unknown".to_owned(), NodeRestoreState::Unknown);
+
         n.restore_status
             .insert("e-unknown-expired".to_owned(), NodeRestoreState::Unknown);
     }
@@ -91,12 +85,13 @@ async fn pending_resumes_settle_by_their_target_s_answer() {
     ]);
     let mut facts = RoundFacts::default();
     facts.unreachable.insert(identity("n3", 3));
-    assert_eq!(run(&rig.ctx, &registry, &facts, held).await.unwrap(), 5);
+    assert_eq!(settled(&rig, &registry, &facts, held).await, 6);
     assert_eq!(
         kinds(&rig),
         vec![
             ("b-running".to_owned(), "confirm"),
             ("c-failed".to_owned(), "revert"),
+            ("d-unknown".to_owned(), "revert"),
             ("e-unknown-expired".to_owned(), "revert"),
             ("f-withdrawn".to_owned(), "revert"),
             ("g-unreachable".to_owned(), "revert"),
@@ -104,7 +99,7 @@ async fn pending_resumes_settle_by_their_target_s_answer() {
     );
     assert_eq!(
         rig.nodes.state.lock().fences,
-        vec!["e-unknown-expired".to_owned()]
+        vec!["d-unknown".to_owned(), "e-unknown-expired".to_owned()]
     );
 }
 
@@ -136,7 +131,7 @@ async fn a_run_its_target_s_roster_shows_finished_is_confirmed_and_never_reverte
         let mut v = view(name, instance, now);
         v.roster = Some(rows);
         // How old the roster is does not matter for what it proves.
-        v.last_frame_ms = Some(now - 600_000);
+        v.last_frame_ms = Some(if name == "n1" { now } else { now - 600_000 });
         v
     };
     rig.facts.state.lock().views = vec![
@@ -166,7 +161,7 @@ async fn a_run_its_target_s_roster_shows_finished_is_confirmed_and_never_reverte
     ]);
     let mut facts = RoundFacts::default();
     facts.unreachable.insert(identity("n2", 2));
-    assert_eq!(run(&rig.ctx, &registry, &facts, held).await.unwrap(), 3);
+    assert_eq!(settled(&rig, &registry, &facts, held).await, 3);
     assert_eq!(
         kinds(&rig),
         vec![
@@ -187,4 +182,175 @@ fn the_states_of_a_finished_restore_are_the_roster_s() {
             "{number}"
         );
     }
+}
+
+/// Nodes `n1` to `n{count}`, all admitted, and what the worker last heard of each.
+fn cell(rig: &Rig, count: u128, silent: &[u128]) -> Registry {
+    let now = rig.clock.now_ms();
+    let name = |n| format!("n{n}");
+    rig.facts.state.lock().views = (1..=count)
+        .map(|n| {
+            let quiet = if silent.contains(&n) { 60_000 } else { 0 };
+            view(&name(n), n, now - quiet)
+        })
+        .collect();
+    Registry::from_records(
+        (1..=count)
+            .map(|n| node_record(&name(n), n, true))
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn a_target_that_fell_silent_is_passed_over_and_one_that_speaks_is_not() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let now = rig.clock.now_ms();
+    rig.store.state.lock().pending_anchors = vec![
+        pending("a-dead", "n1", 1, now - 20_000, now + 800_000),
+        pending("b-speaks", "n2", 2, now - 20_000, now + 800_000),
+    ];
+    let registry = cell(&rig, 5, &[1]);
+    let facts = RoundFacts::default();
+    // Both calls have no answer. The host of one is gone; to the other the way is broken.
+    assert_eq!(settled(&rig, &registry, &facts, held).await, 1);
+    assert_eq!(kinds(&rig), vec![("a-dead".to_owned(), "revert")]);
+}
+
+#[tokio::test]
+async fn a_target_never_heard_is_asked_for_a_while_before_it_is_passed_over() {
+    let rig = Rig::new();
+    let now = rig.clock.now_ms();
+    let anchors = vec![pending("a", "n6", 6, now - 20_000, now + 800_000)];
+    rig.store.state.lock().pending_anchors = anchors;
+    let mut memory = SettleMemory::default();
+    let facts = RoundFacts::default();
+    let mut rounds = Vec::new();
+    for round in 0..7 {
+        let held = rig.hold().await;
+        cell(&rig, 5, &[]);
+        let mut records: Vec<_> = (1..=5)
+            .map(|n| node_record(&format!("n{n}"), n, true))
+            .collect();
+        records.push(node_record("n6", 6, true));
+        let registry = Registry::from_records(records);
+        // Once in between it answers.
+        let word = (round == 1).then_some(NodeRestoreState::Restoring);
+        rig.nodes.state.lock().restore_status =
+            word.map(|w| ("a".to_owned(), w)).into_iter().collect();
+        let done = run(&rig.ctx, &registry, &facts, &mut memory, held).await;
+        rounds.push(done.unwrap());
+        rig.clock.advance(4_000);
+    }
+    // Three questions and ten seconds after the answer.
+    assert_eq!(rounds, [0, 0, 0, 0, 0, 1, 1]);
+}
+
+#[tokio::test]
+async fn a_worker_that_is_cut_off_passes_nobody_over() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let now = rig.clock.now_ms();
+    rig.store.state.lock().pending_anchors =
+        vec![pending("a", "n1", 1, now - 20_000, now + 800_000)];
+    let facts = RoundFacts::default();
+    let registry = cell(&rig, 10, &[1, 2, 3, 4]);
+    assert_eq!(settled(&rig, &registry, &facts, held).await, 0);
+    let registry = cell(&rig, 14, &[1, 2, 3, 4]);
+    assert_eq!(settled(&rig, &registry, &facts, held).await, 1);
+}
+
+#[tokio::test]
+async fn the_restore_of_a_move_is_left_to_its_driver() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let now = rig.clock.now_ms();
+    {
+        let mut store = rig.store.state.lock();
+        store.pending_anchors = vec![
+            pending("a-moves", "n1", 1, now - 20_000, now - 1),
+            pending("b-resumes", "n1", 1, now - 20_000, now - 1),
+        ];
+        store.handoffs = vec![HandoffRecovery {
+            sandbox_id: "a-moves".to_owned(),
+            ..HandoffRecovery::default()
+        }];
+        store.unavailable.insert("handoffs");
+    }
+    let unknown = |id: &str| (id.to_owned(), NodeRestoreState::Unknown);
+    rig.nodes.state.lock().restore_status = ["a-moves", "b-resumes"].map(unknown).into();
+    let registry = cell(&rig, 5, &[]);
+    let facts = RoundFacts::default();
+    // Which of them moves is not known: neither is touched.
+    assert_eq!(settled(&rig, &registry, &facts, held).await, 0);
+    rig.store.state.lock().unavailable.clear();
+    assert_eq!(settled(&rig, &registry, &facts, held).await, 1);
+    assert_eq!(kinds(&rig), vec![("b-resumes".to_owned(), "revert")]);
+}
+
+#[tokio::test]
+async fn a_run_that_an_earlier_worker_mirrored_is_confirmed_though_its_node_is_silent() {
+    for (state, kind) in [("running", "confirm"), ("restoring", "revert")] {
+        let rig = Rig::new();
+        let held = rig.hold().await;
+        let now = rig.clock.now_ms();
+        rig.store.state.lock().pending_anchors =
+            vec![pending("a", "n1", 1, now - 20_000, now + 800_000)];
+        let row = agentrun_cp_derived::DeadlineEntry {
+            tenancy: 2,
+            execution: String::new(),
+            state: state.to_owned(),
+            expiry_bucket_ms: now + 3_600_000,
+        };
+        let instance = identity("n1", 1).instance_uid.to_string();
+        let rows = [("a".to_owned(), row)].into_iter().collect();
+        let mirror = rig.ctx.deadlines.reset("n1", &instance, held.fence, &rows);
+        mirror.await.unwrap();
+        let registry = cell(&rig, 5, &[1]);
+        let facts = RoundFacts::default();
+        assert_eq!(settled(&rig, &registry, &facts, held).await, 1);
+        assert_eq!(kinds(&rig), vec![("a".to_owned(), kind)]);
+    }
+}
+
+#[tokio::test]
+async fn a_lost_target_whose_run_was_handed_out_is_waited_for() {
+    use agentrun_cp_derived::{Change, DerivedBackend, Entry, HintState, Owner, Version};
+
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let now = rig.clock.now_ms();
+    let entry = |id: &str, state, tenancy| {
+        let entry = Entry {
+            sandbox_id: id.to_owned(),
+            data_plane_address: "10.0.0.1:7443".to_owned(),
+            state,
+            warm: None,
+            version: Version {
+                tenancy,
+                owner: Owner {
+                    node_id: "n1".to_owned(),
+                    instance: identity("n1", 1).instance_uid.to_string(),
+                },
+                seq: 1,
+            },
+        };
+        let key = agentrun_cp_derived::DerivedConfig::admin_worker("cp").sandbox_key(id);
+        (key, Change::Publish(entry))
+    };
+    let changes = [
+        entry("a-served", HintState::Running, 2),
+        entry("b-restores", HintState::Restoring, 2),
+        entry("c-served-before", HintState::Running, 1),
+    ];
+    let written = rig.backend.write_directory(&changes, 60).await.unwrap();
+    assert!(written.iter().all(Result::is_ok));
+    rig.store.state.lock().pending_anchors = ["a-served", "b-restores", "c-served-before"]
+        .map(|id| pending(id, "n1", 1, now - 20_000, now + 800_000))
+        .to_vec();
+    let registry = cell(&rig, 5, &[1]);
+    let facts = RoundFacts::default();
+    assert_eq!(settled(&rig, &registry, &facts, held).await, 2);
+    let reverted = ["b-restores", "c-served-before"].map(|id| (id.to_owned(), "revert"));
+    assert_eq!(kinds(&rig), reverted.to_vec());
 }

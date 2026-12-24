@@ -88,6 +88,7 @@ pub struct Memory {
     targets: targets::TargetsMemory,
     tombstones: tombstones::PruneMemory,
     quota: quota::QuotaMemory,
+    settle: settle::SettleMemory,
     handoffs: handoffs::HandoffMemory,
     evacuation: evacuation::EvacuationMemory,
 }
@@ -199,7 +200,13 @@ impl<P: Ports> MasterRound<P> {
             held
         ));
         step!("reap", |held| reap::run(ctx, &registry, &mut facts, held));
-        step!("settle", |held| settle::run(ctx, &registry, &facts, held));
+        step!("settle", |held| settle::run(
+            ctx,
+            &registry,
+            &facts,
+            &mut memory.settle,
+            held
+        ));
         step!("notices", |held| notices::run(ctx, &registry, held));
         if let Some(migrator) = &ctx.migrator {
             step!("replicas", |held| replicas::run(

@@ -14,6 +14,7 @@ use crate::api::HttpApiServers;
 use crate::clock::{Clock, SystemClock};
 use crate::config::{Flags, Settings, Tokens};
 use crate::context::{Context, Ports};
+use crate::directory::DirectoryReader;
 use crate::error::{ConfigSnafu, DerivedSnafu, Result};
 use crate::facts::stream::StreamFacts;
 use crate::http::HttpClient;
@@ -170,7 +171,8 @@ pub fn build(
     let backend = Arc::new(backend);
     let quota = QuotaCounter::new(Arc::clone(&backend), derived.clone())
         .map_err(|source| DerivedSnafu.into_error(source))?;
-    let deadlines = DeadlineMirror::new(backend, derived);
+    let deadlines = DeadlineMirror::new(Arc::clone(&backend), derived.clone());
+    let directory = DirectoryReader::new(backend, derived);
     let tenure = Tenure::new(
         settings.cell_id.clone(),
         format!("{}/{}", settings.worker_id, epoch),
@@ -187,6 +189,7 @@ pub fn build(
         migrator,
         facts,
         deadlines,
+        directory,
         clock,
         tenure,
         metrics: &METRICS,

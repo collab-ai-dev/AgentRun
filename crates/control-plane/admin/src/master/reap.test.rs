@@ -257,13 +257,11 @@ async fn too_many_failed_probes_stop_the_reap() {
         .lock()
         .probes
         .insert(identity("n2", 2), Probe::Unreachable { probed_at_ms: 0 });
-    assert_eq!(
-        run(&rig.ctx, &registry, &mut RoundFacts::default(), held)
-            .await
-            .unwrap(),
-        0
-    );
+    let mut facts = RoundFacts::default();
+    assert_eq!(run(&rig.ctx, &registry, &mut facts, held).await.unwrap(), 0);
     assert!(rig.store.state.lock().anchor_writes.is_empty());
+    // It is the worker that is cut off: no later step takes these nodes for lost.
+    assert_eq!(facts.unreachable, std::collections::BTreeSet::new());
 }
 
 #[tokio::test]

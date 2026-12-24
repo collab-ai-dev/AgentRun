@@ -17,6 +17,7 @@ use crate::api::{MigratorApi, WarmApi};
 use crate::clock::Clock;
 use crate::config::Settings;
 use crate::context::{Context, Ports};
+use crate::directory::DirectoryReader;
 use crate::error::{CallError, CallResult};
 use crate::facts::{
     Drain, FactView, NodeIdentity, NodeView, Probe, RosterSandbox, RosterState, WarmHolding,
@@ -562,10 +563,20 @@ impl StoreApi for FakeStore {
         Ok(AnchorPruneAnswer { pruned, more })
     }
 
-    async fn handoffs(&self, _after: Option<&str>, _limit: u32) -> CallResult<HandoffRecoveryPage> {
+    async fn handoffs(&self, after: Option<&str>, limit: u32) -> CallResult<HandoffRecoveryPage> {
+        self.gate("handoffs")?;
+        let s = self.state.lock();
+        let mut recoveries: Vec<HandoffRecovery> = (s.handoffs.iter())
+            .filter(|h| after.is_none_or(|after| h.sandbox_id.as_str() > after))
+            .cloned()
+            .collect();
+        recoveries.sort_by(|a, b| a.sandbox_id.cmp(&b.sandbox_id));
+        let more = recoveries.len() > limit as usize;
+        recoveries.truncate(limit as usize);
+        let next = recoveries.last().filter(|_| more);
         Ok(HandoffRecoveryPage {
-            recoveries: self.state.lock().handoffs.clone(),
-            next: None,
+            next: next.map(|h| h.sandbox_id.clone()),
+            recoveries,
         })
     }
 
@@ -1235,6 +1246,10 @@ impl Rig {
             facts: facts.clone(),
             quota: quota.clone(),
             deadlines,
+            directory: DirectoryReader::new(
+                Arc::clone(&backend),
+                DerivedConfig::admin_worker("cp"),
+            ),
             clock: dyn_clock,
             tenure,
             // A rig counts for itself: tests run beside each other.
