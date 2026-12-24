@@ -495,6 +495,8 @@ pub struct Options {
     pub identity: Option<agentrun_tls::HopIdentity>,
     pub connection: ConnectionBounds,
     pub browser_domain: Option<String>,
+    /// Where it listens.
+    pub bind: SocketAddr,
 }
 
 impl Default for Options {
@@ -518,6 +520,7 @@ impl Default for Options {
                 silence: None,
             },
             browser_domain: None,
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
         }
     }
 }
@@ -565,7 +568,7 @@ pub async fn start(control: FakeControl, options: Options) -> Harness {
         owners,
         Arc::clone(&drain),
     ));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind(options.bind).await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(serve(listener, Arc::clone(&ingress)));
     Harness {
