@@ -861,7 +861,24 @@ refused_upgrade() {
 ingress_status() { # <capability URL>: what the public ingress answers
   curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$1" 2>/dev/null || true
 }
-through() { [[ "$(ingress_status "$1")" =~ ^5[0-9][0-9]$ ]]; }   # both hops let it pass
+guest_put() { # <id> <guest path> <local file>: copies a file into the guest
+  guest "$1" "python3 -c 'import base64, sys; open(sys.argv[1], \"wb\").write(base64.b64decode(sys.argv[2]))' '$2' '$(base64 -w0 < "$3")'"
+}
+serve_http() { # <id>: starts the guest's HTTP server on port 8080, whose answers name themselves
+  guest_put "$1" /tmp/public-path.py scripts/public-path.py > /dev/null
+  guest "$1" 'nohup python3 /tmp/public-path.py serve --port 8080 > /tmp/public-path.log 2>&1 < /dev/null &' > /dev/null
+  mc_until 30 eval "guest '$1' 'cat /tmp/public-path.log' | grep -q ready" \
+    || acc_fail "the HTTP server of $1 did not start: $(guest "$1" 'cat /tmp/public-path.log' | tr '\r\n' '  ')"
+}
+guest_get() { python3 scripts/public-path.py get "$1" 2>/dev/null; }
+through() { [[ "$(guest_get "$1")" == "200 guest" ]]; }   # the guest itself answered
+unavailable() { [[ "$(ingress_status "$1")" == 503 ]]; }
+proxy_count() { # <series>: its value at the proxy; 0 when it was never counted
+  mc_http "${work}/proxy-count.prom" GET "http://127.0.0.1:${proxy_metrics_port}/metrics" - > /dev/null
+  local value
+  value="$(series_in "${work}/proxy-count.prom" "$1")"
+  echo "${value:-0}"
+}
 stopped() { [[ "$(ingress_status "$1")" =~ ^(401|403)$ ]]; }
 gone() { [[ "$(ingress_status "$1")" == 410 ]]; }
 
@@ -2685,8 +2702,49 @@ section_tickets() {
   check "a tampered connect ticket is refused" refused_upgrade "${k}" "${first}" "$(tamper "${minted}")"
   url="$(mint_ingress "${first}")"
   [[ -n "${url}" ]] || acc_fail "the ingress route answered no URL"
-  check "an ingress ticket passes the proxy and the node (the guest's 5xx)" through "${url}"
+  serve_http "${first}"
+  check "an ingress ticket reaches the guest through the proxy and the node" through "${url}"
   check "a tampered ingress ticket is stopped (401 or 403)" stopped "$(tamper "${url}")"
+}
+
+section_public_path() {
+  acc_note "a guest's HTTP server through the public ingress"
+  local url line
+  url="$(mint_ingress "${first}")"
+  while IFS= read -r line; do
+    case "${line}" in
+      PASS*) acc_pass "public path: ${line#PASS }" ;;
+      *) acc_fail "public path: ${line#FAIL }" ;;
+    esac
+  done < <(python3 scripts/public-path.py check "${url}" --client 127.0.0.1 2>&1)
+}
+
+section_public_path_moved() { # <id> <capability URL minted before its move> <capability URL of a sandbox that never moved>
+  acc_note "a moved sandbox through the public ingress"
+  local asked
+  asked="$(proxy_count 'agentrun_ingress_api_calls_total{outcome="ok"}')"
+  check "after the move the old ticket reaches the guest" through "$2"
+  check "and again" through "$2"
+  # The node table is read with the same calls, so the owner questions are counted at the lookup.
+  acc_note "API calls for the moved sandbox and the node table: $(( $(proxy_count 'agentrun_ingress_api_calls_total{outcome="ok"}') - asked ))"
+  asked="$(proxy_count 'agentrun_ingress_lookups_total{source="api"}')"
+  check "a third request" through "$2"
+  acc_expect "asks no API server" "${asked}" "$(proxy_count 'agentrun_ingress_lookups_total{source="api"}')"
+  stop_api 1
+  (( api_replicas )) && stop_api 2
+  check "with every API server down the moved sandbox answers" through "$2"
+  check "and so does one that never moved" through "$3"
+  stop_proxy
+  start_proxy
+  check "an ingress started with every API server down reaches a sandbox on its first node" through "$3"
+  check "and answers 503 for the moved one, whose owner only an API server knows" unavailable "$2"
+  start_api 1
+  (( api_replicas )) && start_api 2
+  if mc_until 30 through "$2"; then
+    acc_pass "the moved sandbox answers once an API server is back"
+  else
+    acc_fail "the moved sandbox answers $(ingress_status "$2") with the API servers back"
+  fi
 }
 
 section_control_restart() {
@@ -2765,7 +2823,13 @@ reload_nets() {
   done
 }
 
-restart_proxy() { stop_proxy; start_proxy; }
+reload_proxy() { # the ingress takes its new file under open connections
+  local reloads
+  reloads="$(proxy_count 'agentrun_ingress_reloads_total{result="ok"}')"
+  acc_reload proxy
+  mc_until 10 eval "[[ \"\$(proxy_count 'agentrun_ingress_reloads_total{result=\"ok\"}')\" != '${reloads}' ]]" \
+    || acc_fail "the ingress did not reload: $(tail -2 "${report_dir}/proxy.log" | tr '\n' ' ')"
+}
 restart_apis() {
   stop_api 1
   (( api_replicas )) && stop_api 2
@@ -2780,7 +2844,7 @@ section_rotation() {
   k="${k:-0}"
   configure ticket-1 ticket-1,ticket-2 ticket-1,ticket-2
   reload_nets
-  restart_proxy
+  reload_proxy
   old_connect="$(mint_connect "${first}")"
   old_ingress="$(mint_ingress "${first}")"
   acc_expect "a ticket minted before the rotation names ticket-1" ticket-1 "$(kid_of "${old_connect}")"
@@ -3709,6 +3773,10 @@ section_kill() {
   # A ticket names the sandbox and no run, so it is still a good one: it reaches nothing because
   # the sandbox ended.
   if mc_until 30 gone "${url}"; then acc_pass "the ingress ticket answers 410 after the kill"; else acc_fail "the ingress ticket answers $(ingress_status "${url}") after the kill"; fi
+  local asked
+  asked="$(proxy_count 'agentrun_ingress_api_calls_total{outcome="final"}')"
+  check "it answers 410 again" gone "${url}"
+  acc_expect "and asks no API server for it" "${asked}" "$(proxy_count 'agentrun_ingress_api_calls_total{outcome="final"}')"
   errors="$(cat "${report_dir}"/*.log 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -c ' ERROR ' || true)"
   acc_note "ERROR lines across every log: ${errors}"
 }
@@ -3843,6 +3911,13 @@ section_migration() {
   if wait_state "${id}" running 60; then acc_pass "the sandbox runs on the source"; else acc_fail "the sandbox is $(state_of "${id}") after the failed move"; fi
   acc_expect "the source's control API says running" running "$(node_record_state "${k}" "${id}")"
   check "a ticket upgrades at the source" upgraded "${k}" "${id}" "$(mint_connect "${id}")"
+  # A server in the guest that moves, and one in a guest that stays.
+  local moving_url staying_url
+  serve_http "${id}"
+  serve_http "${first}"
+  moving_url="$(mint_ingress "${id}")"
+  staying_url="$(mint_ingress "${first}")"
+  check "the guest answers through the public ingress before its move" through "${moving_url}"
   if mc_until 20 eval "(( \$(roots_count ${k}) <= ${before} ))"; then
     acc_pass "the source keeps no root it laid out for the failed move"
   else
@@ -3898,8 +3973,17 @@ section_migration() {
   fi
   migrate "${id}" "${node_ids[t]}" "" "${key}" > /dev/null
   acc_expect "a repeat under the same key answers the same migration" "${mid}" "$(field migration_id)"
+  section_public_path_moved "${id}" "${moving_url}" "${staying_url}"
   read -r status outcome <<< "$(move "${id}" "${k}")"
   acc_expect "the move back completes" completed "${status}"
+  # No request came in between, so the ingress still names the node it left.
+  local once
+  once="$(python3 scripts/public-path.py once "${moving_url}" 2>&1)"
+  if [[ "${once}" =~ ^[12]\ 1$ ]]; then
+    acc_pass "a body sent after the second move arrives once (tries and arrivals: ${once})"
+  else
+    acc_fail "a body sent after the second move: ${once}"
+  fi
   anchor "${id}" > /dev/null
   acc_expect "the anchor is back at the first node" "${node_ids[k]}" "$(field owner.node_id)"
   acc_expect "the anchor's tenancy is 2" 2 "$(field tenancy)"
@@ -4449,10 +4533,6 @@ delete_toolkit() {
   local status
   status="$(api DELETE "/v1/toolkits/$1")"
   [[ "${status}" == 200 ]] || acc_fail "$2: the deletion of toolkit $1 answered ${status}, not 200: $(head -c 300 "${last}")"
-}
-
-guest_put() { # <id> <guest path> <local file>: copies a file into the guest
-  guest "$1" "python3 -c 'import base64, sys; open(sys.argv[1], \"wb\").write(base64.b64decode(sys.argv[2]))' '$2' '$(base64 -w0 < "$3")'"
 }
 
 toolkit_mounts() { # <harness id> [skills id]: the create's mounts, the harness rw and the skill ro
@@ -5916,6 +5996,7 @@ section_recorded_after_end
 section_silent_node
 section_tag_twice
 section_tickets
+section_public_path
 section_control_restart
 section_node_restart_plane_down
 section_rotation
