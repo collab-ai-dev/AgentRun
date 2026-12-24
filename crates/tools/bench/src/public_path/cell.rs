@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_dp_ingress::{
-    ApiError, ControlPlane, Drain, IngressSettings, LookupSettings, OwnerClients, OwnerLookup,
+    ApiError, ControlPlane, Domains, Drain, IngressSettings, LookupSettings, OwnerClients, OwnerLookup,
     PublicIngress, TableAnswer, TrustedProxies,
 };
 use agentrun_identity::{ExecutionId, NodeTag, RequestId, SandboxId, Uuid};
@@ -304,7 +304,7 @@ async fn ingress(origin: String, identity: Option<HopIdentity>) -> Result<Socket
     let ingress = Arc::new(PublicIngress::new(
         IngressSettings {
             scheme: ForwardedScheme::Https,
-            sdk_domain: None,
+            domains: Domains::default(),
             head_bounds: example.head_bounds(),
             max_connections: 1024,
             connection: example.connection_bounds(),

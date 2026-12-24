@@ -59,7 +59,7 @@ pub use owners::{
 };
 pub use peers::{PeerHealth, PeerMark, SILENT_MEMORY, UNREACHABLE_MEMORY};
 pub use proxy::{CAPABILITY_HEADER, IngressSettings, ProxyBody, PublicIngress, unix_now};
-pub use route::{IngressOrigin, Route, SDK_DAEMON_PORT};
+pub use route::{Domains, IngressOrigin, Route, SDK_DAEMON_PORT};
 pub use server::{
     CLIENT_KEEPALIVE_IDLE, CLIENT_KEEPALIVE_INTERVAL, CLIENT_KEEPALIVE_PROBES, HEAD_TIMEOUT,
     MAX_HEADERS, READ_BUFFER_BYTES, serve,

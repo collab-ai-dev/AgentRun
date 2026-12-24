@@ -97,6 +97,9 @@ fn unknown_keys_and_bad_values_are_refused() {
         "sdk_domain = \"SDK.Example.com\"",
         "sdk_domain = \"bad..domain\"",
         "sdk_domain = \"\"",
+        "sdk_domain = \"localhost\"",
+        "browser_domain = \"apps\"",
+        "sdk_domain = \"a.example\"\nbrowser_domain = \"a.example\"",
         "metrics = { exit_file = \"exit.prom\" }",
         "metrics = { periodic = { file = \"/run/now.prom\", interval_secs = 9 } }",
     ];

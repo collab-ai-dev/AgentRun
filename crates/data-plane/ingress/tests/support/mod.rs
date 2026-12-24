@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentrun_dp_ingress::{
-    ApiError, ConnectionBounds, ControlPlane, Drain, IngressSettings, LookupSettings, OwnerClients,
-    OwnerLookup, PublicIngress, TableAnswer, TrustedProxies, serve,
+    ApiError, ConnectionBounds, ControlPlane, Domains, Drain, IngressSettings, LookupSettings,
+    OwnerClients, OwnerLookup, PublicIngress, TableAnswer, TrustedProxies, serve,
 };
 use agentrun_identity::{NodeTag, RequestId, SandboxId};
 use agentrun_internal_api::models::{DataPlaneNode, DataPlaneNodeTable, DataPlaneOwner};
@@ -455,6 +455,7 @@ pub struct Options {
     pub trusted: Vec<ipnet::IpNet>,
     pub identity: Option<agentrun_tls::HopIdentity>,
     pub connection: ConnectionBounds,
+    pub browser_domain: Option<String>,
 }
 
 impl Default for Options {
@@ -473,6 +474,7 @@ impl Default for Options {
                 idle: Duration::from_secs(75),
                 silence: None,
             },
+            browser_domain: None,
         }
     }
 }
@@ -501,7 +503,10 @@ pub async fn start(control: FakeControl, options: Options) -> Harness {
     let ingress = Arc::new(PublicIngress::new(
         IngressSettings {
             scheme: ForwardedScheme::Https,
-            sdk_domain: Some(SDK_DOMAIN.to_owned()),
+            domains: Domains {
+                sdk: Some(SDK_DOMAIN.to_owned()),
+                browser: options.browser_domain,
+            },
             head_bounds: options.head_bounds,
             max_connections: options.max_connections,
             connection: options.connection,

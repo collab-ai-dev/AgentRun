@@ -162,3 +162,18 @@ fn from_the_guest_cookies_markers_and_hop_by_hop_go_and_referrer_policy_comes() 
         "only the SDK route strips the daemon's token"
     );
 }
+
+/// Every sandbox of the path origin shares one browser origin.
+#[test]
+fn a_guest_sends_no_header_that_acts_on_the_whole_origin() {
+    let mut headers = map(&[("x-app", "1")]);
+    for name in ORIGIN_WIDE {
+        headers.append(name, HeaderValue::from_static("1"));
+    }
+    for (upgrade, sdk) in [(false, false), (true, false), (false, true)] {
+        let mut answer = headers.clone();
+        from_guest(&mut answer, upgrade, sdk);
+        let names: Vec<_> = answer.keys().map(HeaderName::as_str).collect();
+        assert_eq!(names, ["x-app", "referrer-policy"]);
+    }
+}

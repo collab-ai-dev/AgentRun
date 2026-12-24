@@ -36,8 +36,8 @@ use agentrun_ticket::{
 };
 use bytes::Bytes;
 use http::header::{
-    CONNECTION, CONTENT_LENGTH, COOKIE, SEC_WEBSOCKET_ACCEPT, SET_COOKIE, TRANSFER_ENCODING,
-    UPGRADE,
+    CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, COOKIE, LOCATION, REFERRER_POLICY,
+    SEC_WEBSOCKET_ACCEPT, SET_COOKIE, TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::combinators::UnsyncBoxBody;
@@ -58,7 +58,7 @@ use crate::metrics::{AnswerCode, EVENTS, ForwardOutcome, METRICS, REQUESTS, coun
 use crate::owner_client::{OwnerClients, Sent};
 use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLookup};
 use crate::route::{
-    self, ACCESS_TOKEN_HEADER, IngressOrigin, Route, SDK_DAEMON_PORT, host_name, sdk_label,
+    self, ACCESS_TOKEN_HEADER, Domains, IngressOrigin, Redirect, Route, SDK_DAEMON_PORT, host_name,
 };
 use crate::streams::OwnerStream;
 
@@ -104,8 +104,8 @@ fn empty() -> ProxyBody {
 pub struct IngressSettings {
     /// The scheme sealed into the forwarded metadata.
     pub scheme: ForwardedScheme,
-    /// The SDK origin's domain, if served.
-    pub sdk_domain: Option<String>,
+    /// The domains with a host for each port of a sandbox.
+    pub domains: Domains,
     /// The bounds of an owner's response head, restarted by body progress.
     pub head_bounds: HeadBounds,
     /// Relays at once.
@@ -283,6 +283,27 @@ pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
+/// Sends a browser to another URL. No cache keeps the answer: it names a ticket.
+fn see_other(
+    redirect: &Redirect,
+    cookie: Option<&str>,
+) -> Result<Response<ProxyBody>, RequestError> {
+    let value = |text: &str| {
+        HeaderValue::from_str(text)
+            .map_err(|_| RequestError::malformed("the URL cannot be named in a header"))
+    };
+    let mut response = Response::new(empty());
+    *response.status_mut() = StatusCode::SEE_OTHER;
+    let headers = response.headers_mut();
+    headers.insert(LOCATION, value(&redirect.location)?);
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    if let Some(cookie) = cookie {
+        headers.insert(SET_COOKIE, value(cookie)?);
+    }
+    Ok(response)
+}
+
 /// The status of a guest that did not switch protocols, as an owner names it over HTTP/2.
 fn not_switched(headers: &HeaderMap) -> Option<StatusCode> {
     StatusCode::from_bytes(headers.get(NOT_SWITCHED_HEADER)?.as_bytes()).ok()
@@ -380,9 +401,7 @@ impl<C: ControlPlane> PublicIngress<C> {
         if !matches!(parts.method, Method::GET | Method::HEAD) {
             return None;
         }
-        if let Some(domain) = &self.settings.sdk_domain
-            && sdk_label(&host_name(host), domain).is_some()
-        {
+        if self.settings.domains.label(&host_name(host)).is_some() {
             return None;
         }
         match parts.uri.path() {
@@ -414,11 +433,13 @@ impl<C: ControlPlane> PublicIngress<C> {
             parts.uri.path(),
             parts.uri.query(),
             &shape.host,
-            self.settings.sdk_domain.as_deref(),
+            &self.settings.domains,
         )?;
         if route.port == SDK_DAEMON_PORT {
             match route.origin {
-                IngressOrigin::Path => return SdkPortSnafu { port: route.port }.fail(),
+                IngressOrigin::Path | IngressOrigin::Browser => {
+                    return SdkPortSnafu { port: route.port }.fail();
+                }
                 IngressOrigin::Sdk if shape.upgrade.is_some() => {
                     return Err(RequestError::malformed("an upgrade on the SDK route"));
                 }
@@ -436,6 +457,21 @@ impl<C: ControlPlane> PublicIngress<C> {
                 Access::Ingress(route.port),
             )
             .context(TicketSnafu)?;
+        let redirect = route::redirect(
+            &route,
+            &parts.method,
+            &parts.headers,
+            &shape.host,
+            self.settings.scheme,
+            &self.settings.domains,
+            &token,
+        );
+        if let Some(redirect) = redirect {
+            let cookie = redirect
+                .keep
+                .then(|| route::set_cookie(&route, &token, ticket.remaining_secs(now)));
+            return see_other(&redirect, cookie.as_deref());
+        }
         let permit = Arc::clone(&self.permits)
             .try_acquire_owned()
             .map_err(|_| ConnectionLimitSnafu.build())?;

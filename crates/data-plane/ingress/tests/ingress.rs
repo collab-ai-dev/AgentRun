@@ -941,3 +941,79 @@ async fn an_upgrade_is_relayed_end_to_end() {
     }
     drop(stream);
 }
+
+/// A `GET` as a browser sends it when a person opens the URL.
+async fn open(address: std::net::SocketAddr, host: &str, target: &str) -> Raw {
+    get(address, host, target, &["Sec-Fetch-Mode: navigate"]).await
+}
+
+#[tokio::test]
+async fn a_browser_gets_an_origin_for_each_port_and_keeps_no_ticket_in_its_address_bar() {
+    let (h, owner) = one_owner(Options {
+        browser_domain: Some("apps.example.net".to_owned()),
+        ..Options::default()
+    })
+    .await;
+    let cap = ticket(ID, 8080);
+    let host = format!("8080-{ID}.apps.example.net");
+
+    let first = open(h.address, &host, &format!("/?cap={cap}&a=1")).await;
+    assert_eq!(first.status, 303, "{first:?}");
+    assert_eq!(first.header("location"), Some("/?a=1"));
+    assert_eq!(first.header("cache-control"), Some("no-store"));
+    let cookie = first.header("set-cookie").unwrap().to_owned();
+    assert!(
+        cookie.starts_with(&format!("__Host-agentrun-cap={cap}; Path=/; ")),
+        "{cookie}"
+    );
+    assert!(!cookie.contains("Domain"), "{cookie}");
+    assert_eq!(owner.count(), 0);
+
+    // The page itself, and what a program sends without a redirect.
+    let kept = format!("Cookie: {}", cookie.split(';').next().unwrap());
+    let page = get(
+        h.address,
+        &host,
+        "/?a=1",
+        &["Sec-Fetch-Mode: navigate", &kept],
+    )
+    .await;
+    assert_eq!(page.status, 200);
+    let program = get(h.address, &host, &format!("/?cap={cap}&a=2"), &[]).await;
+    assert_eq!(program.status, 200);
+    let seen: Vec<_> = owner
+        .seen
+        .lock()
+        .iter()
+        .map(|seen| seen.target.clone())
+        .collect();
+    assert_eq!(
+        seen,
+        [1, 2].map(|a| format!("/internal/v1/ingress/{ID}/8080/?a={a}"))
+    );
+
+    // Neither another port's ticket nor the daemon's port is served there.
+    let other = format!("8081-{ID}.apps.example.net");
+    let refused = open(h.address, &other, &format!("/?cap={cap}")).await;
+    assert_refusal(&refused, 403, "capability_scope_denied");
+    let daemon = format!("49983-{ID}.apps.example.net");
+    let refused = open(h.address, &daemon, "/").await;
+    assert_refusal(&refused, 403, "sdk_port_needs_sdk_origin");
+
+    // A URL of the path origin leads a browser there, and only with a valid ticket.
+    let moved = open(h.address, HOST, &path_target(8080, "/x", &cap)).await;
+    assert_eq!(moved.status, 303, "{moved:?}");
+    assert_eq!(
+        moved.header("location"),
+        Some(format!("https://{host}/x?cap={cap}").as_str())
+    );
+    assert_eq!(moved.header("set-cookie"), None);
+    let expired = open(
+        h.address,
+        HOST,
+        &path_target(8080, "/x", &expired_ticket(8080)),
+    )
+    .await;
+    assert_refusal(&expired, 401, "capability_expired");
+    assert_eq!(owner.count(), 2);
+}

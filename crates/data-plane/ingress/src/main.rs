@@ -150,7 +150,7 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
     let ingress = Arc::new(PublicIngress::new(
         IngressSettings {
             scheme: config.scheme().map_err(|e| e.to_string())?,
-            sdk_domain: config.sdk_domain.clone(),
+            domains: config.domains(),
             head_bounds: config.head_bounds(),
             max_connections: config.max_connections,
             connection: config.connection_bounds(),

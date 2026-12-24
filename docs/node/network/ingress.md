@@ -84,7 +84,9 @@ request went, answers 503 `owner_unavailable`. Once the request went, no answer 
 **Responses.** Every answer from a guest, plain HTTP or the head of an upgrade, has its hop-by-hop headers removed with every
 header its `Connection` field names (except `Upgrade` on an upgrade), `Set-Cookie` removed, `x-agentrun-owner-not-here` and `x-agentrun-not-switched` removed
 (a guest cannot speak for the node that serves it, so only the owner's own `not_here` carries the marker, set to `1`), and
-`Referrer-Policy: no-referrer` added. `Sec-WebSocket-Accept` belongs to the key: a request that carries `Sec-WebSocket-Key`, over
+`Referrer-Policy: no-referrer` added. Headers that act on a whole browser origin are removed too, because sandboxes share one on the path origin
+([control-plane/ingress.md](../../control-plane/ingress.md#origins)): `Service-Worker-Allowed`, `Clear-Site-Data`, `Strict-Transport-Security`, `Alt-Svc`,
+`Public-Key-Pins`, `Public-Key-Pins-Report-Only`, `NEL`, `Report-To`, `Reporting-Endpoints` and `Origin-Agent-Cluster`. `Sec-WebSocket-Accept` belongs to the key: a request that carries `Sec-WebSocket-Key`, over
 HTTP/2 too, gets the guest's value, and one without a key gets none, because the owner made the key the guest answered.
 
 ## The route table

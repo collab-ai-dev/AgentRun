@@ -29,11 +29,27 @@ A client that holds a connect ticket dials the owner's data-plane address direct
 | Origin | Request form | Ticket carrier |
 |---|---|---|
 | Path origin | `/sandbox/{sandbox_id}/{port}/{path}` | A `cap` query parameter once, then the `__Secure-agentrun-cap` cookie |
+| Browser origin | Host `<port>-<sandbox_id>.<browser_domain>`, any path | A `cap` query parameter once, then the `__Host-agentrun-cap` cookie |
 | SDK origin | Host `<port>-<sandbox_id>.<sdk_domain>`, any path | `X-Access-Token`, exactly one |
 
-A request with `cap` gets a cookie scoped to `/sandbox/{id}/{port}/` (`HttpOnly`, `Secure`, `SameSite=Lax`, the ticket's remaining lifetime), and `cap` is removed
-from the forwarded path. **The path origin refuses the SDK daemon's port (49983)**: a cookie a browser attaches by itself must never reach a root daemon. The SDK
-origin refuses a `cap` query. The request log omits the query.
+A request with `cap` gets a cookie (`HttpOnly`, `Secure`, `SameSite=Lax`, the ticket's remaining lifetime) for `/sandbox/{id}/{port}/` on the path origin and for the
+whole host on the browser origin, and `cap` is removed from the forwarded path. **Both refuse the SDK daemon's port (49983)**: a cookie a browser attaches by itself must
+never reach a root daemon. The SDK origin refuses a `cap` query. The request log omits the query.
+
+**A path URL is for the tools of one tenant; a host URL is for browsers.** A browser isolates by origin, and every sandbox of the path origin has the same one: a page of one
+sandbox reads the answers of another that the person opened, with that sandbox's cookie, and they share storage, caches and service workers. On the browser origin each port of
+each sandbox is an origin of its own. A cell that lets people open sandboxes sets `browser_domain`, here and in the API servers' `api_server.browser_domain`, which then name
+host URLs. The domain needs a wildcard DNS name and certificate, serves nothing else, and is best on the public suffix list, so that two of its hosts are not one site to a
+browser.
+
+With `browser_domain` set, a browser that opens a URL (`GET` with `Sec-Fetch-Mode: navigate`) with a valid ticket is redirected with `303` and `Cache-Control: no-store`:
+
+| It opens | It goes to |
+|---|---|
+| A path URL | The same path on the browser origin, the ticket in its `cap` |
+| A host URL with `cap` | The same URL without `cap`, the ticket in the cookie: it leaves the address bar and the history |
+
+Any other client is served without a redirect.
 
 ## Request flow
 
@@ -266,7 +282,8 @@ replicas stand in for each other. Metrics are served on a second listener (`--me
 | `owner_connect_timeout_ms`, `request_idle_timeout_ms`, `response_header_timeout_ms` | 300 (1 to 5,000), 620,000 and 120,000 (100 to 3,600,000); [Waits](#waits). The first is below the third |
 | `client_idle_timeout_secs`, `relay_idle_timeout_secs` | 75 (1 to 3,600) and 620 (60 to 86,400, or 0 for no bound); [Connections of clients](#connections-of-clients) |
 | `max_connections`, `drain_secs`, `clock_skew_secs` | Bounds |
-| `sdk_domain` | Serve the E2B SDK origin under this domain |
+| `browser_domain` | Serve the browser origin under this domain; [Origins](#origins) |
+| `sdk_domain` | Serve the E2B SDK origin under this domain, another than `browser_domain` |
 | `control_plane.endpoints`, `service_token_file` | API server origins and the one service token |
 | `control_plane.node_table_file` | Required: a path on storage that outlives the process |
 | `control_plane.node_table_refresh_secs`, `unknown_tag_refresh_ms`, `route_cache_entries`, `lookup_timeout_ms` | Owner finding: 30 s, 1,000 ms, 65,536 entries, 2,000 ms (100 to 30,000) for a whole question |

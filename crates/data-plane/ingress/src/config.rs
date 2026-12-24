@@ -18,6 +18,7 @@ use snafu::ResultExt;
 
 use crate::connection::ConnectionBounds;
 use crate::error::{IngressError, InvalidConfigSnafu, KeySnafu, ParseConfigSnafu, ReadConfigSnafu};
+use crate::route::Domains;
 use crate::server::HEAD_TIMEOUT;
 
 /// The configuration file.
@@ -67,6 +68,11 @@ pub struct IngressConfig {
     /// The domain of the SDK origin, `<port>-<sandbox_id>.<sdk_domain>`; none serves no SDK origin.
     #[serde(default)]
     pub sdk_domain: Option<String>,
+    /// The domain of the browser origin, `<port>-<sandbox_id>.<browser_domain>`, which gives each
+    /// port of each sandbox a browser origin of its own. A browser that opens a path URL is sent
+    /// there. None serves no such origin, and the pages of all sandboxes share one.
+    #[serde(default)]
+    pub browser_domain: Option<String>,
     /// The control plane the owners are read from.
     pub control_plane: ControlPlaneConfig,
     /// The transport identity for `https` API servers and TLS owners.
@@ -277,23 +283,20 @@ impl IngressConfig {
                 self.clock_skew_secs
             ));
         }
-        if let Some(domain) = &self.sdk_domain {
-            let ok = !domain.is_empty()
-                && domain.len() <= 253
-                && domain.split('.').all(|label| {
-                    !label.is_empty()
-                        && label.len() <= 63
-                        && label
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                        && !label.starts_with('-')
-                        && !label.ends_with('-')
-                });
-            if !ok {
+        for (name, domain) in [
+            ("sdk_domain", &self.sdk_domain),
+            ("browser_domain", &self.browser_domain),
+        ] {
+            if let Some(domain) = domain
+                && !is_domain(domain)
+            {
                 return refuse(format!(
-                    "sdk_domain {domain:?} is not a lower-case DNS name"
+                    "{name} {domain:?} is not a lower-case DNS name of two labels or more"
                 ));
             }
+        }
+        if self.browser_domain.is_some() && self.browser_domain == self.sdk_domain {
+            return refuse("browser_domain and sdk_domain are not the same domain".to_owned());
         }
         let cp = &self.control_plane;
         if cp.endpoints.is_empty() {
@@ -334,6 +337,14 @@ impl IngressConfig {
             head: HEAD_TIMEOUT,
             idle: Duration::from_secs(self.client_idle_timeout_secs),
             silence: (!silence.is_zero()).then(|| silence.max(waits.head).max(waits.body_idle)),
+        }
+    }
+
+    /// The domains with a host for each port of a sandbox.
+    pub fn domains(&self) -> Domains {
+        Domains {
+            browser: self.browser_domain.clone(),
+            sdk: self.sdk_domain.clone(),
         }
     }
 
@@ -396,6 +407,22 @@ impl IngressConfig {
     pub fn drain(&self) -> Duration {
         Duration::from_secs(self.drain_secs)
     }
+}
+
+/// Whether `domain` is a lower-case DNS name of two labels or more, short enough for the label
+/// `<port>-<sandbox_id>` before it.
+fn is_domain(domain: &str) -> bool {
+    domain.len() <= 253 - 64
+        && domain.contains('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
 }
 
 #[cfg(test)]

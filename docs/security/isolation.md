@@ -150,4 +150,5 @@ route, and a ticket never on a control route.
 | The two hardware threads of a core are shared between VMs | The host's SMT setting is the operator's |
 | A hardened or sandboxed process has no Landlock ruleset in the guest; a workspace view is reachable to a guest user who knows its ID | Known |
 | The nodes of a cluster trust each other for artifact reads | Known ([contracts/peer-transport.md](../contracts/peer-transport.md#provider-authorization)) |
+| Sandboxes that one person opens by path URLs share a browser origin: a page of one reads what another answers, and uses its ticket | `browser_domain` gives each port of each sandbox an origin of its own ([control-plane/ingress.md](../control-plane/ingress.md#origins)) |
 | No security review of the sentry or its kernel patch | The VM remains the boundary |

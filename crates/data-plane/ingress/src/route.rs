@@ -1,18 +1,24 @@
-//! The two origins a request comes by, and the route each names: the sandbox, the port, the
-//! path the guest sees, and where the ticket is.
+//! The origins a request comes by, and the route each names: the sandbox, the port, the path the
+//! guest sees, and where the ticket is.
 //!
 //! | Origin | Request form | Ticket carrier |
 //! |---|---|---|
 //! | Path | `/sandbox/{sandbox_id}/{port}/{path}` | `cap` query parameter once, then the cookie |
+//! | Browser | Host `<port>-<sandbox_id>.<browser_domain>`, any path | `cap` query parameter once, then the cookie |
 //! | SDK | Host `<port>-<sandbox_id>.<sdk_domain>`, any path | `X-Access-Token`, exactly one |
 //!
-//! The path origin removes `cap` from the path it forwards and refuses the SDK daemon's port; the
-//! SDK origin refuses a `cap` query. Neither forwards a `.` or `..` path segment, so a path can
+//! To a browser the path origin is one origin for every sandbox: a page of one reads the answers
+//! of another. So where the browser origin is served, a browser that navigates to the path origin
+//! is sent there, and each port of each sandbox has storage, workers and cookies of its own.
+//!
+//! The path and the browser origin remove `cap` from the path they forward and refuse the SDK
+//! daemon's port; the SDK origin refuses a `cap` query. None forwards a `.` or `..` path segment, so a path can
 //! never leave the ingress route on the owner.
 
 use agentrun_identity::SandboxId;
-use http::HeaderMap;
+use agentrun_ticket::ForwardedScheme;
 use http::header::COOKIE;
+use http::{HeaderMap, Method};
 
 use crate::error::RequestError;
 
@@ -25,6 +31,10 @@ pub const CAP_QUERY: &str = "cap";
 /// The cookie that carries the ticket on the path origin after its first request.
 pub const CAP_COOKIE: &str = "__Secure-agentrun-cap";
 
+/// The cookie that carries it on the browser origin. The prefix makes the browser refuse one that
+/// another host set for the whole domain.
+pub const HOST_CAP_COOKIE: &str = "__Host-agentrun-cap";
+
 /// The header that carries the ticket on the SDK origin.
 pub const ACCESS_TOKEN_HEADER: &str = "x-access-token";
 
@@ -36,8 +46,31 @@ pub const PATH_PREFIX: &str = "/sandbox/";
 pub enum IngressOrigin {
     /// `/sandbox/{id}/{port}/{path}` on any host.
     Path,
+    /// `<port>-<id>.<browser_domain>`.
+    Browser,
     /// `<port>-<id>.<sdk_domain>`.
     Sdk,
+}
+
+/// The domains under which each port of a sandbox has a host of its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Domains {
+    /// For browsers; none serves no such origin.
+    pub browser: Option<String>,
+    /// For the SDK; none serves no such origin.
+    pub sdk: Option<String>,
+}
+
+impl Domains {
+    /// The origin and the label (`<port>-<sandbox_id>`) of a host under one of the domains.
+    pub fn label<'a>(&self, host: &'a str) -> Option<(IngressOrigin, &'a str)> {
+        [
+            (IngressOrigin::Sdk, &self.sdk),
+            (IngressOrigin::Browser, &self.browser),
+        ]
+        .into_iter()
+        .find_map(|(origin, domain)| Some((origin, host_label(host, domain.as_deref()?)?)))
+    }
 }
 
 /// What a request reaches.
@@ -58,9 +91,15 @@ pub struct Route {
 }
 
 impl Route {
-    /// The cookie path of the path origin: `/sandbox/{id}/{port}/`.
-    pub fn cookie_path(&self) -> String {
-        format!("{PATH_PREFIX}{}/{}/", self.sandbox_text, self.port)
+    /// The cookie that keeps the ticket on this origin, and its path.
+    fn cookie(&self) -> (&'static str, String) {
+        match self.origin {
+            IngressOrigin::Browser => (HOST_CAP_COOKIE, "/".to_owned()),
+            IngressOrigin::Path | IngressOrigin::Sdk => (
+                CAP_COOKIE,
+                format!("{PATH_PREFIX}{}/{}/", self.sandbox_text, self.port),
+            ),
+        }
     }
 }
 
@@ -98,9 +137,9 @@ pub fn host_name(host: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// The label of an SDK origin host (`<port>-<sandbox_id>`), when `host` is one.
-pub fn sdk_label<'a>(host: &'a str, sdk_domain: &str) -> Option<&'a str> {
-    let label = host.strip_suffix(sdk_domain)?.strip_suffix('.')?;
+/// The one label of `host` below `domain`.
+fn host_label<'a>(host: &'a str, domain: &str) -> Option<&'a str> {
+    let label = host.strip_suffix(domain)?.strip_suffix('.')?;
     (!label.is_empty() && !label.contains('.')).then_some(label)
 }
 
@@ -158,35 +197,39 @@ fn sandbox(text: &str) -> Result<SandboxId, RequestError> {
     SandboxId::parse(text).map_err(|_| malformed("the sandbox ID does not parse"))
 }
 
-/// The route of a request: by the SDK origin when its host is under `sdk_domain`, else by the
-/// path origin.
+/// The route of a request: by its host when that is under one of `domains`, else by its path.
 pub fn parse(
     path: &str,
     query: Option<&str>,
     host: &str,
-    sdk_domain: Option<&str>,
+    domains: &Domains,
 ) -> Result<Route, RequestError> {
-    let name = host_name(host);
-    if let Some(domain) = sdk_domain
-        && let Some(label) = sdk_label(&name, domain)
-    {
-        return parse_sdk(label, path, query);
+    match domains.label(&host_name(host)) {
+        Some((origin, label)) => parse_host(origin, label, path, query),
+        None => parse_path(path, query),
     }
-    parse_path(path, query)
 }
 
-fn parse_sdk(label: &str, path: &str, query: Option<&str>) -> Result<Route, RequestError> {
+fn parse_host(
+    origin: IngressOrigin,
+    label: &str,
+    path: &str,
+    query: Option<&str>,
+) -> Result<Route, RequestError> {
     let (port, id) = label
         .split_once('-')
-        .ok_or_else(|| malformed("an SDK host is <port>-<sandbox_id>"))?;
-    let port = parse_port(port).ok_or_else(|| malformed("an SDK host's port does not parse"))?;
+        .ok_or_else(|| malformed("the host is not <port>-<sandbox_id>"))?;
+    let port = parse_port(port).ok_or_else(|| malformed("the host's port does not parse"))?;
     let sandbox_id = sandbox(id)?;
     if !path.starts_with('/') {
         return Err(malformed("the path is not absolute"));
     }
     check_segments(path)?;
     let mut guest_path = path.to_owned();
-    if let Some(query) = query {
+    let mut cap = None;
+    if origin == IngressOrigin::Browser {
+        cap = take_cap(query, &mut guest_path)?;
+    } else if let Some(query) = query {
         let (caps, _) = split_query(query);
         if !caps.is_empty() {
             return Err(malformed("the SDK origin takes no cap query"));
@@ -197,12 +240,12 @@ fn parse_sdk(label: &str, path: &str, query: Option<&str>) -> Result<Route, Requ
         }
     }
     Ok(Route {
-        origin: IngressOrigin::Sdk,
+        origin,
         sandbox: sandbox_id,
         sandbox_text: id.to_owned(),
         port,
         guest_path,
-        cap: None,
+        cap,
     })
 }
 
@@ -225,26 +268,7 @@ fn parse_path(path: &str, query: Option<&str>) -> Result<Route, RequestError> {
         remainder.to_owned()
     };
     check_segments(&guest_path)?;
-    let mut cap = None;
-    if let Some(query) = query {
-        let (caps, rest) = split_query(query);
-        match caps.as_slice() {
-            [] => {}
-            [value] => {
-                let value = decode_percent(value)
-                    .ok_or_else(|| malformed("the cap query does not decode"))?;
-                if value.is_empty() {
-                    return Err(malformed("the cap query is empty"));
-                }
-                cap = Some(value);
-            }
-            _ => return Err(malformed("the cap query is given more than once")),
-        }
-        if !rest.is_empty() {
-            guest_path.push('?');
-            guest_path.push_str(&rest.join("&"));
-        }
-    }
+    let cap = take_cap(query, &mut guest_path)?;
     Ok(Route {
         origin: IngressOrigin::Path,
         sandbox: sandbox_id,
@@ -255,15 +279,38 @@ fn parse_path(path: &str, query: Option<&str>) -> Result<Route, RequestError> {
     })
 }
 
-/// The value of the first `__Secure-agentrun-cap` cookie.
-pub fn cap_cookie(headers: &HeaderMap) -> Option<String> {
+/// The ticket of the one `cap` of a query; the rest of the query goes to `guest_path`.
+fn take_cap(query: Option<&str>, guest_path: &mut String) -> Result<Option<String>, RequestError> {
+    let Some(query) = query else { return Ok(None) };
+    let (caps, rest) = split_query(query);
+    let cap = match caps.as_slice() {
+        [] => None,
+        [value] => {
+            let value =
+                decode_percent(value).ok_or_else(|| malformed("the cap query does not decode"))?;
+            if value.is_empty() {
+                return Err(malformed("the cap query is empty"));
+            }
+            Some(value)
+        }
+        _ => return Err(malformed("the cap query is given more than once")),
+    };
+    if !rest.is_empty() {
+        guest_path.push('?');
+        guest_path.push_str(&rest.join("&"));
+    }
+    Ok(cap)
+}
+
+/// The value of the first cookie `name`.
+fn cap_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     for value in headers.get_all(COOKIE) {
         let Ok(text) = value.to_str() else {
             continue;
         };
         for pair in text.split(';') {
-            if let Some((name, value)) = pair.trim().split_once('=')
-                && name.trim() == CAP_COOKIE
+            if let Some((other, value)) = pair.trim().split_once('=')
+                && other.trim() == name
             {
                 let value = value.trim().trim_matches('"');
                 if !value.is_empty() {
@@ -278,9 +325,10 @@ pub fn cap_cookie(headers: &HeaderMap) -> Option<String> {
 /// The ticket a request carries on its origin.
 pub fn ticket(route: &Route, headers: &HeaderMap) -> Result<String, RequestError> {
     match route.origin {
-        IngressOrigin::Path => match &route.cap {
+        IngressOrigin::Path | IngressOrigin::Browser => match &route.cap {
             Some(cap) => Ok(cap.clone()),
-            None => cap_cookie(headers).ok_or_else(|| crate::error::NoTicketSnafu.build()),
+            None => cap_cookie(headers, route.cookie().0)
+                .ok_or_else(|| crate::error::NoTicketSnafu.build()),
         },
         IngressOrigin::Sdk => {
             let mut tokens = headers.get_all(ACCESS_TOKEN_HEADER).iter();
@@ -300,10 +348,86 @@ pub fn ticket(route: &Route, headers: &HeaderMap) -> Result<String, RequestError
 
 /// The `Set-Cookie` value that keeps a `cap` query's ticket for its route.
 pub fn set_cookie(route: &Route, ticket: &str, max_age_secs: u64) -> String {
-    format!(
-        "{CAP_COOKIE}={ticket}; Path={}; Max-Age={max_age_secs}; HttpOnly; Secure; SameSite=Lax",
-        route.cookie_path()
-    )
+    let (name, path) = route.cookie();
+    format!("{name}={ticket}; Path={path}; Max-Age={max_age_secs}; HttpOnly; Secure; SameSite=Lax")
+}
+
+/// Whether a browser opens the request's URL as a page. Only a browser sends the header, and no
+/// script can.
+fn is_navigation(method: &Method, headers: &HeaderMap) -> bool {
+    method == Method::GET
+        && headers
+            .get("sec-fetch-mode")
+            .is_some_and(|mode| mode == "navigate")
+}
+
+/// Where a browser that opens this URL goes instead, once `ticket` passed its check: from the
+/// path origin to the browser origin; there, to the same URL without its `cap`, so that the
+/// ticket leaves the address bar and the history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Redirect {
+    /// The `Location`.
+    pub location: String,
+    /// Whether the answer keeps the ticket in the origin's cookie.
+    pub keep: bool,
+}
+
+/// The redirect of a request to `host`, if it gets one.
+pub fn redirect(
+    route: &Route,
+    method: &Method,
+    headers: &HeaderMap,
+    host: &str,
+    scheme: ForwardedScheme,
+    domains: &Domains,
+    ticket: &str,
+) -> Option<Redirect> {
+    if !is_navigation(method, headers) {
+        return None;
+    }
+    let scheme = scheme.as_str();
+    match route.origin {
+        IngressOrigin::Sdk => None,
+        IngressOrigin::Browser => {
+            route.cap.as_ref()?;
+            let path = &route.guest_path;
+            // A second slash would make the path the name of another host.
+            let another_host = path
+                .strip_prefix('/')
+                .is_some_and(|rest| rest.starts_with(['/', '\\']));
+            let location = if another_host {
+                format!("{scheme}://{host}{path}")
+            } else {
+                path.clone()
+            };
+            Some(Redirect {
+                location,
+                keep: true,
+            })
+        }
+        IngressOrigin::Path => {
+            let domain = domains.browser.as_deref()?;
+            let port = match host.rsplit_once(':') {
+                Some((_, port)) if parse_port(port).is_some() => format!(":{port}"),
+                _ => String::new(),
+            };
+            let (path, join) = (
+                &route.guest_path,
+                if route.guest_path.contains('?') {
+                    '&'
+                } else {
+                    '?'
+                },
+            );
+            Some(Redirect {
+                location: format!(
+                    "{scheme}://{}-{}.{domain}{port}{path}{join}{CAP_QUERY}={ticket}",
+                    route.port, route.sandbox_text
+                ),
+                keep: false,
+            })
+        }
+    }
 }
 
 #[cfg(test)]

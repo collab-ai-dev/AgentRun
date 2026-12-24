@@ -25,6 +25,10 @@ request_idle_timeout_ms = 620000
 # before and after a wake, the dial of the guest, its forwarder's answer), 60 s for the wake, and
 # its `response_header_timeout_ms`. That is 110 s with the values nodes ship with.
 response_header_timeout_ms = 120000
+# Where browsers reach a sandbox: `<port>-<sandbox_id>.<browser_domain>`, a site of its own for each
+# port. Needs a wildcard DNS name and certificate, and a domain that serves nothing else. Without it
+# a browser takes the pages of all sandboxes for one site, and one reads what another shows.
+# browser_domain = "apps.cell-a.example.net"
 # How long a client's connection stays open between two requests. A balancer or proxy in front keeps
 # its idle connections to the ingress for less, or it sends requests into closed ones.
 client_idle_timeout_secs = 75

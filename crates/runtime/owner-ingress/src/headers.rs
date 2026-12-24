@@ -162,12 +162,31 @@ fn quoted(text: &str) -> String {
     out
 }
 
+/// Headers of an answer that act on the whole origin in the browser, beyond the path that was
+/// asked: they widen a service worker, clear the storage, or pin transport and reporting for the
+/// host. A path URL shares its host with every sandbox, so no guest sends them.
+const ORIGIN_WIDE: [&str; 10] = [
+    "service-worker-allowed",
+    "clear-site-data",
+    "strict-transport-security",
+    "alt-svc",
+    "public-key-pins",
+    "public-key-pins-report-only",
+    "nel",
+    "report-to",
+    "reporting-endpoints",
+    "origin-agent-cluster",
+];
+
 /// The headers of a guest's answer, plain or the head of an upgrade.
 pub fn from_guest(headers: &mut HeaderMap, upgrade: bool, sdk: bool) {
     remove_hop_by_hop(headers, upgrade);
     headers.remove(SET_COOKIE);
     headers.remove(NOT_HERE_HEADER);
     headers.remove(NOT_SWITCHED_HEADER);
+    for name in ORIGIN_WIDE {
+        headers.remove(name);
+    }
     if sdk {
         headers.remove(ACCESS_TOKEN_HEADER);
     }
