@@ -1478,7 +1478,7 @@
   {
    "path": "/internal/v1/toolkits",
    "method": "GET",
-   "summary": "Read every toolkit and the hosts a publication may fetch from",
+   "summary": "Read every toolkit and the hosts a publication may fetch from; 304 where If-None-Match names its revision",
    "credential": [
     "internalBearer"
    ],
@@ -2977,7 +2977,8 @@
    "additionalProperties": false,
    "required": [
     "tenant_id",
-    "kind"
+    "kind",
+    "limit"
    ],
    "properties": {
     "tenant_id": {
@@ -2992,6 +2993,17 @@
        "type": "null"
       }
      ]
+    },
+    "after": {
+     "description": "The artifact after which the page starts, in the order of the IDs.",
+     "type": "string",
+     "maxLength": 128
+    },
+    "limit": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1,
+     "maximum": 1024
     }
    }
   },
@@ -4475,6 +4487,13 @@
     "pause"
    ]
   },
+  "FeedEpoch": {
+   "type": "string",
+   "minLength": 1,
+   "maxLength": 64,
+   "pattern": "^[0-9a-f-]+$",
+   "description": "One history of the store's database. The revisions of two epochs do not compare. A database that was loaded from a backup, and one that went on after a failover, have another epoch than before."
+  },
   "GuestDiagnosticCpu": {
    "type": "object",
    "additionalProperties": false,
@@ -5102,6 +5121,10 @@
     "lease_until": {
      "type": "integer",
      "format": "int64"
+    },
+    "source_closed": {
+     "type": "boolean",
+     "description": "The handoff's source takes no attempt: it drains, or answers no peer. Another node may then have the last attempt, which is the source's otherwise."
     }
    }
   },
@@ -5711,9 +5734,17 @@
    "type": "object",
    "additionalProperties": false,
    "required": [
-    "artifacts"
+    "artifacts",
+    "next"
    ],
    "properties": {
+    "next": {
+     "description": "The `after` of the page that follows; null where this page is the last.",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
     "artifacts": {
      "type": "array",
      "items": {
@@ -6437,6 +6468,10 @@
     "message"
    ],
    "properties": {
+    "caller": {
+     "$ref": "#/$defs/NodeInstanceKey",
+     "description": "The node that says so: the one that holds the sandbox, or the target the migration accepted. Absent where the cell itself ends the migration."
+    },
     "reason": {
      "$ref": "#/$defs/MigrationReason"
     },
@@ -9708,10 +9743,14 @@
    "type": "object",
    "additionalProperties": false,
    "required": [
+    "epoch",
     "revision",
     "nodes"
    ],
    "properties": {
+    "epoch": {
+     "$ref": "#/$defs/FeedEpoch"
+    },
     "revision": {
      "type": "integer",
      "format": "int64",
@@ -11406,11 +11445,25 @@
    "type": "object",
    "additionalProperties": false,
    "required": [
+    "epoch",
+    "reset",
     "requested_after",
     "current_revision",
+    "more",
     "events"
    ],
    "properties": {
+    "epoch": {
+     "$ref": "#/$defs/FeedEpoch"
+    },
+    "reset": {
+     "description": "The revision asked after is of another history of the database than `epoch`. The answer holds no row, and the feed is read again from its beginning.",
+     "type": "boolean"
+    },
+    "more": {
+     "description": "The page was cut at its limit. The next one starts after `current_revision`.",
+     "type": "boolean"
+    },
     "requested_after": {
      "type": "integer",
      "format": "int64",
@@ -11778,6 +11831,10 @@
    "properties": {
     "error": {
      "$ref": "#/$defs/InternalError"
+    },
+    "caller": {
+     "$ref": "#/$defs/NodeInstanceKey",
+     "description": "The node that says so, which must hold the operation's sandbox. Absent where the cell itself ends the operation."
     }
    }
   },
@@ -11820,6 +11877,7 @@
    "additionalProperties": false,
    "required": [
     "operation_id",
+    "granted",
     "holder",
     "fence",
     "lease_until"
@@ -11827,6 +11885,10 @@
    "properties": {
     "operation_id": {
      "$ref": "#/$defs/OperationId"
+    },
+    "granted": {
+     "type": "boolean",
+     "description": "Whether the lease is the caller's. The rest of the answer is of whoever holds it."
     },
     "holder": {
      "type": "string"
@@ -12637,6 +12699,7 @@
    "additionalProperties": false,
    "required": [
     "cell_id",
+    "granted",
     "holder",
     "fence",
     "lease_until",
@@ -12645,6 +12708,10 @@
    "properties": {
     "cell_id": {
      "type": "string"
+    },
+    "granted": {
+     "type": "boolean",
+     "description": "Whether the tenure is the caller's. The rest of the answer is of whoever holds it."
     },
     "holder": {
      "type": "string"
@@ -14710,11 +14777,15 @@
    "type": "object",
    "additionalProperties": false,
    "required": [
+    "epoch",
     "revision",
     "toolkits",
     "hosts"
    ],
    "properties": {
+    "epoch": {
+     "$ref": "#/$defs/FeedEpoch"
+    },
     "revision": {
      "type": "integer",
      "format": "int64",
@@ -14879,11 +14950,20 @@
    "type": "object",
    "additionalProperties": false,
    "required": [
+    "epoch",
+    "reset",
     "generation",
     "entries",
     "complete"
    ],
    "properties": {
+    "epoch": {
+     "$ref": "#/$defs/FeedEpoch"
+    },
+    "reset": {
+     "description": "The generation asked after is of another history of the database than `epoch`. The answer holds no entry, and the catalog is read again.",
+     "type": "boolean"
+    },
     "generation": {
      "type": "integer",
      "format": "int64",
@@ -14935,11 +15015,15 @@
    "type": "object",
    "additionalProperties": false,
    "required": [
+    "epoch",
     "generation",
     "entries",
     "next"
    ],
    "properties": {
+    "epoch": {
+     "$ref": "#/$defs/FeedEpoch"
+    },
     "generation": {
      "type": "integer",
      "format": "int64",
@@ -16953,6 +17037,7 @@
    "type": "object",
    "additionalProperties": false,
    "required": [
+    "epoch",
     "revision",
     "template_generation",
     "policies",
@@ -16960,6 +17045,9 @@
     "warm_templates"
    ],
    "properties": {
+    "epoch": {
+     "$ref": "#/$defs/FeedEpoch"
+    },
     "revision": {
      "type": "integer",
      "minimum": 0
@@ -16987,7 +17075,7 @@
      }
     }
    },
-   "description": "Answered with ETag \"<revision>\"; a matching If-None-Match answers 304 with no body. The revision moves when a policy or a warm profile changes and when a template record a profile needs changes."
+   "description": "Answered with ETag \"<epoch>.<revision>\"; a matching If-None-Match answers 304 with no body. The revision moves when a policy or a warm profile changes and when a template record a profile needs changes."
   }
  }
 }
