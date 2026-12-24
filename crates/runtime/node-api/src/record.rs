@@ -280,6 +280,13 @@ pub(crate) fn node_record(
             )
         })
         .transpose()?;
+    let (mounts, live_fs) = agentrun_node::row_live_mounts(entry)
+        .map(|kept| crate::start::kept_mounts(&kept))
+        .transpose()?
+        .unzip();
+    let toolkits = agentrun_node::row_toolkits(entry)
+        .map(|kept| crate::start::kept_toolkits(&kept))
+        .unwrap_or_default();
     Ok(internal::NodeSandboxRecord {
         sandbox_id: entry.sandbox_id.to_string(),
         execution_id: view.execution_id().map(|id| id.uuid()),
@@ -324,11 +331,11 @@ pub(crate) fn node_record(
         end_reason: record.end_reason.as_deref().and_then(spelled),
         ended_here: record.ended_here,
         archive_in_flight: record.commit_may_land.then_some(true),
-        mounts: None,
-        live_fs: None,
-        toolkit_mounts: None,
-        export_path: None,
-        exports: None,
+        mounts,
+        live_fs,
+        toolkit_mounts: toolkits.mounts,
+        export_path: toolkits.export_path,
+        exports: toolkits.exports,
         replica_period_secs: record.replica_period_secs,
         created_at: entry.updated_at_ms,
         updated_at: entry.updated_at_ms,

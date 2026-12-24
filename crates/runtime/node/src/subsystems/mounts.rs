@@ -29,11 +29,8 @@ use snafu::ResultExt;
 
 use crate::engine::{Core, Engine};
 use crate::error::{HaltedSnafu, StoreSnafu};
+use crate::subsystems::planes::DEFAULT_LIVE_FS;
 use crate::subsystems::{CaptureUnmounts, LiveMounts, MountPlane, MountRefusal, MountedLive};
-
-/// The capture policy of live filesystems a start that names none takes, and the policy of a
-/// sandbox whose mounts were read back from the ledger.
-const DEFAULT_LIVE_FS: LiveFsCapture = LiveFsCapture::DetachOnPause;
 
 fn refusal(error: MountError) -> MountRefusal {
     match error {
@@ -500,7 +497,7 @@ impl MountPlane for PlaneMounts {
     }
 
     fn restore(&self, sandbox: SandboxId, mounts: &LiveMounts) {
-        let policy = mounts.live_fs.unwrap_or(DEFAULT_LIVE_FS);
+        let policy = mounts.capture();
         let mut mounted = self.mounted.lock();
         // A scratch disk the ledger holds no row of is one a restore's checkpoint carried.
         let carried = |known: Option<&MountSet>| -> Vec<Declaration> {

@@ -205,13 +205,62 @@ pub(crate) fn restored_toolkits(
                     name: export.name.clone(),
                     digest: export.digest.clone(),
                     size_bytes: export.size_bytes,
-                    copy: None,
+                    copy: export.copy.clone(),
                     index: export.index,
                 })
                 .collect()
         })
         .unwrap_or_default();
     start
+}
+
+/// The toolkit mounts, export path and exports of a row as its record states them:
+/// [`restored_toolkits`] reads them back.
+pub(crate) fn kept_toolkits(start: &agentrun_node::ToolkitStart) -> KeptToolkits {
+    let mounts = start.mounts.iter().map(|mount| internal::NodeToolkitMount {
+        toolkit: mount.toolkit.clone(),
+        digest: mount.digest.clone(),
+        size_bytes: mount.size_bytes,
+        path: mount.path.clone(),
+        mode: match mount.mode {
+            agentrun_node::ToolkitMode::Rw => internal::NodeToolkitMountMode::Rw,
+            agentrun_node::ToolkitMode::Ro => internal::NodeToolkitMountMode::Ro,
+        },
+        index: mount.index,
+        copy: mount.copy.clone(),
+    });
+    KeptToolkits {
+        mounts: some_of(mounts.collect()),
+        export_path: start.export_path.clone(),
+        exports: some_of(start.exports.iter().map(node_export).collect()),
+    }
+}
+
+/// What a record states of its sandbox's toolkits.
+#[derive(Debug, Default)]
+pub(crate) struct KeptToolkits {
+    /// The toolkit mounts.
+    pub(crate) mounts: Option<Vec<internal::NodeToolkitMount>>,
+    /// The guest path exports land under.
+    pub(crate) export_path: Option<String>,
+    /// The exports.
+    pub(crate) exports: Option<Vec<internal::NodeExport>>,
+}
+
+fn some_of<T>(items: Vec<T>) -> Option<Vec<T>> {
+    (!items.is_empty()).then_some(items)
+}
+
+/// An export as the wire names it.
+fn node_export(export: &agentrun_node::ExportEntry) -> internal::NodeExport {
+    internal::NodeExport {
+        toolkit: export.toolkit.clone(),
+        name: export.name.clone(),
+        digest: export.digest.clone(),
+        size_bytes: export.size_bytes,
+        index: export.index,
+        copy: export.copy.clone(),
+    }
 }
 
 /// The lifecycle policy of the wire's effective lifecycle.
@@ -385,6 +434,24 @@ pub(crate) fn live_mounts(
         live_fs,
         hold_budget_ms,
     })
+}
+
+/// The live mounts of a row as its record states them, with their capture policy: [`live_mounts`]
+/// reads them back.
+pub(crate) fn kept_mounts(
+    kept: &LiveMounts,
+) -> Result<(Vec<internal::NodeMountDeclaration>, internal::NodeLiveFs)> {
+    let mounts = kept
+        .mounts
+        .iter()
+        .map(|mount| same_shape("a mount declaration", mount))
+        .collect::<Result<Vec<_>>>()?;
+    let live_fs = internal::NodeLiveFs {
+        delivery: internal::NodeLiveFsDelivery::Nfs,
+        capture: same_shape("a live filesystem capture", &kept.capture())?,
+        hold_budget_ms: kept.hold_budget_ms,
+    };
+    Ok((mounts, live_fs))
 }
 
 /// What a start's network is bound with: whether the node runs a native network, and the

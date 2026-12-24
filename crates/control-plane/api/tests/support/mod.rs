@@ -496,6 +496,7 @@ async fn node_export(
                 digest: e.digest.clone(),
                 size_bytes: e.size_bytes,
                 index: u32::try_from(index).unwrap(),
+                copy: None,
             })
             .collect(),
     };

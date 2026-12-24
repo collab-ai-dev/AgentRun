@@ -127,9 +127,10 @@ pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk
 pub use replica::{ReplicaReport, ReplicaStage};
 pub use resume::{ResumeRequest, resume_size};
 pub use rootfs_cut::{RootfsAccepted, RootfsDisposition, RootfsSettings};
+pub use slots::row_live_mounts;
 pub use startup::{BuildImages, ImageFacts, StartupBuildSettings, StartupCheckpoint, node_tenant};
 pub use sweep::SweepReport;
-pub use toolkits::{ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart};
+pub use toolkits::{ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart, row_toolkits};
 pub use unarchive::{DiscardOutcome, FenceOutcome, RestoreStatus};
 pub use warm::{
     StockBuild, TakeRequest, WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport,

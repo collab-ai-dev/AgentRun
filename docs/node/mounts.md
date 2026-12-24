@@ -176,7 +176,7 @@ mounts each live mount.
 | Restore of a startup checkpoint or a checkpoint | Yes | Live mounts alone; a device mount is `unsupported_combination` |
 | Warm stock build | Yes | Refused: stock is built with none |
 | Take of warm stock | As built | Live mounts alone, which the take mounts |
-| Cross-node or archived restore | Yes | The record's live mounts alone; a checkpoint whose device mounts differ fails the compatibility check |
+| Cross-node or archived restore | Yes | The record's live mounts alone, as the sandbox's record and its restore specification state them: each declaration, the capture policy and the hold budget (the scratch disks go with the checkpoint); a checkpoint whose device mounts differ fails the compatibility check |
 
 The compatibility fingerprint pins each virtio-fs device's tag, export identity, read-only flag, DAX setting and
 queue shape.

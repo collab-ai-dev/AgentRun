@@ -847,6 +847,7 @@ fn a_restore_s_specification_carries_its_toolkit_mounts_and_exports() {
         digest: digest.clone(),
         size_bytes: 11,
         index: 1,
+        copy: Some("0190d0b1000070008000000000000003".to_owned()),
     }];
     let path = "/exports".to_owned();
     let start = restored_toolkits(Some(&mounts), Some(&path), Some(&exports));
@@ -864,6 +865,62 @@ fn a_restore_s_specification_carries_its_toolkit_mounts_and_exports() {
     );
     assert!(start.check(std::iter::empty()).is_ok());
     assert!(restored_toolkits(None, None, None).is_empty());
+    // The record of the sandbox so started states the same.
+    let kept = kept_toolkits(&start);
+    assert_eq!(kept.mounts, Some(mounts));
+    assert_eq!(kept.export_path, Some(path));
+    assert_eq!(kept.exports, Some(exports));
+    let none = kept_toolkits(&agentrun_node::ToolkitStart::default());
+    assert!(none.mounts.is_none() && none.export_path.is_none() && none.exports.is_none());
+}
+
+/// What a record states of its live mounts is what a restore of it binds again.
+#[test]
+fn a_record_s_live_mounts_are_read_back_as_they_were_bound() {
+    let declared: Vec<internal::NodeMountDeclaration> = serde_json::from_value(json!([
+        {
+            "name": "data",
+            "guest_path": "/data",
+            "source": {
+                "kind": "provider",
+                "provider": "objects",
+                "volume": "vol-a",
+                "subpath": "in",
+                "access": "read_only",
+                "secret_ref": "s3",
+            },
+            "snapshot_policy": "excluded",
+            "cache_secs": 60,
+            "cache_lookups": "positive",
+        },
+        {
+            "name": "work",
+            "guest_path": "/work",
+            "source": {
+                "kind": "provider",
+                "provider": "objects",
+                "volume": "vol-b",
+                "access": "exclusive",
+            },
+            "snapshot_policy": "excluded",
+        },
+    ]))
+    .unwrap();
+    for capture in ["no_capture", "detach_on_pause", "remount_on_resume"] {
+        let live_fs: internal::NodeLiveFs = serde_json::from_value(
+            json!({"delivery": "nfs", "capture": capture, "hold_budget_ms": 5_000}),
+        )
+        .unwrap();
+        let bound = live_mounts(Some(&declared), Some(&live_fs)).unwrap();
+        let (mounts, policy) = kept_mounts(&bound).unwrap();
+        assert_eq!(live_mounts(Some(&mounts), Some(&policy)).unwrap(), bound);
+        assert_eq!(policy, live_fs);
+    }
+    // A start that names no policy took the default one, which the record states.
+    let bound = live_mounts(Some(&declared), None).unwrap();
+    let (_, policy) = kept_mounts(&bound).unwrap();
+    assert_eq!(policy.capture, internal::NodeLiveFsCapture::DetachOnPause);
+    assert_eq!(policy.hold_budget_ms, None);
 }
 
 #[test]

@@ -399,6 +399,10 @@ impl NetworkPlane for NoNetwork {
     }
 }
 
+/// The capture policy of the live mounts of a start that names none, and of a sandbox whose mounts
+/// were read back from the ledger.
+pub(crate) const DEFAULT_LIVE_FS: LiveFsCapture = LiveFsCapture::DetachOnPause;
+
 /// The live mounts a start or a take binds: the request's declarations and the capture policy of
 /// its live filesystems.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -415,6 +419,11 @@ pub struct LiveMounts {
 }
 
 impl LiveMounts {
+    /// The capture policy: the one named, else the plane's default.
+    pub fn capture(&self) -> LiveFsCapture {
+        self.live_fs.unwrap_or(DEFAULT_LIVE_FS)
+    }
+
     /// Whether the start binds no live mount.
     pub fn is_empty(&self) -> bool {
         self.mounts.is_empty()

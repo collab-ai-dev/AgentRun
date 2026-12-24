@@ -7,7 +7,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::{DiscardOutcome, FenceOutcome, RestoreStatus};
-use crate::testing::{FakeNode, mutation, sandbox};
+use crate::subsystems::TemplateHooks;
+use crate::testing::{FakeNode, live_mount, live_mounts, mounted, mutation, sandbox};
 use crate::{
     ArchivedLease, Clock, EngineError, KillOutcome, PauseRequest, StartOptions, StartSource,
 };
@@ -93,6 +94,44 @@ fn an_archived_sandbox_is_restored_at_its_tenancy_from_the_kept_copy() {
     assert_eq!(
         node.engine().fence_restore(id, Tenancy(1)).unwrap(),
         FenceOutcome::Restored
+    );
+}
+
+/// The checkpoint of a sandbox holds none of its live mounts: a restore binds those that its
+/// specification names, which are the ones its row stated.
+#[test]
+fn an_archived_sandbox_is_restored_with_the_live_mounts_its_row_stated() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::with_mounts(TemplateHooks::default(), live_mounts(dir.path(), 4) as _);
+    let id = sandbox();
+    let mut options = mounted(vec![live_mount("data", "/data", "vol-a")]);
+    options.mounts.hold_budget_ms = Some(5_000);
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    let artifact = archive(&node, id);
+    let stated = crate::row_live_mounts(node.engine().get(id).unwrap().entry()).unwrap();
+    assert_eq!(stated.mounts, vec![live_mount("data", "/data", "vol-a")]);
+    assert_eq!(stated.hold_budget_ms, Some(5_000));
+    assert_eq!(node.guest.script.lock().mounted.len(), 1);
+
+    let restored = node
+        .engine()
+        .restore_archived(
+            restore_request(&node, id, artifact),
+            lease(&node, 1),
+            None,
+            StartOptions {
+                mounts: stated.clone(),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(node.guest.script.lock().mounted.len(), 2);
+    // The next restore finds them again.
+    assert_eq!(
+        crate::row_live_mounts(restored.sandbox.entry()),
+        Some(stated)
     );
 }
 

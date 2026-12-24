@@ -109,6 +109,7 @@ pub(crate) fn exports_status(view: &ExportsView) -> internal::NodeSandboxExports
                 digest: export.digest.clone(),
                 size_bytes: export.size_bytes,
                 index: export.index,
+                copy: None,
             })
             .collect(),
     }

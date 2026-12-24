@@ -5448,6 +5448,7 @@ components:
         digest: {$ref: "#/components/schemas/NodeImageDigest"}
         size_bytes: {type: integer, format: int64, minimum: 1}
         index: {type: integer, format: int32, minimum: 0, maximum: 23}
+        copy: {type: string, pattern: "^[0-9a-f]{32}$", description: "The physical copy of the toolkit's image at the cell's durable origin (`objects/<digest>.<copy>`): a node that restores the sandbox and does not hold the image fetches it there before the start's admission. A sandbox record and a restore specification state it; the list of a sandbox's exports does not."}
     NodeExportRequest:
       type: object
       additionalProperties: false

@@ -6,8 +6,8 @@ use agentrun_internal_api::models as internal;
 use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt};
 
 use super::{
-    Held, abandon_answer, archive_abandon, archive_fail, commit_answer, committed_expiry,
-    handoff_root, restore_spec,
+    Held, SPEC_KEYS, abandon_answer, archive_abandon, archive_fail, commit_answer,
+    committed_expiry, handoff_root, restore_spec,
 };
 
 fn attempt(operation: Option<OperationId>) -> ArchiveAttempt {
@@ -156,6 +156,35 @@ fn a_restore_specification_keeps_the_record_s_start_and_nothing_of_its_run() {
         spec.diagnostics,
         Some(internal::SandboxDiagnosticsRequest::new(true))
     );
+}
+
+/// The next node sees nothing of the old run but the specification: every field that both have is
+/// in it, and nothing of the run.
+#[test]
+fn a_restore_specification_has_every_field_that_it_shares_with_the_record() {
+    let fields = |schema: &str| -> std::collections::BTreeSet<String> {
+        let contract = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../specs/openapi/internal.yaml"
+        ));
+        let from = contract.find(&format!("\n    {schema}:\n")).unwrap();
+        let schema = &contract[from + 1..];
+        let schema = schema.split_once("      properties:\n").unwrap().1;
+        let of_schema = schema.lines().take_while(|line| line.starts_with("      "));
+        of_schema
+            .filter_map(|line| line.strip_prefix("        "))
+            .filter(|line| line.starts_with(|c: char| c.is_ascii_lowercase()))
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, _)| name.to_owned())
+            .collect()
+    };
+    let record = fields("NodeSandboxRecord");
+    let specification = fields("SandboxRestoreSpec");
+    assert!(record.contains("tenancy") && specification.contains("env"));
+    let shared: Vec<&String> = record.intersection(&specification).collect();
+    let mut kept: Vec<String> = SPEC_KEYS.map(str::to_owned).to_vec();
+    kept.sort();
+    assert_eq!(kept.iter().collect::<Vec<_>>(), shared);
 }
 
 #[test]

@@ -152,7 +152,7 @@ holds until the guest acknowledges the one before, and a guest delays that ackno
 | Event | What happens |
 |---|---|
 | Pause, snapshot, fork | The checkpoint's row keeps the toolkit mounts, export path and exports; a publication names each image in its objects and in the root, and the checkpoint's store row indexes each image |
-| Resume, restore elsewhere, fork child, create from a checkpoint | The start takes the checkpoint's toolkit mounts and exports, holds each image before its guest runs, and serves the same indexes |
+| Resume, restore elsewhere, fork child, create from a checkpoint | The start takes the checkpoint's toolkit mounts and exports, holds each image before its guest runs, and serves the same indexes. A sandbox's record and its restore specification state them too, each with the copy of its image, and a restore of a specification takes those |
 | Template publication | Refused for a sandbox with a toolkit mount or an export path |
 | Collection | The node claims each image a local sandbox or checkpoint names, so a running sandbox keeps a deleted toolkit's image in the origin |
 

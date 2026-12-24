@@ -326,8 +326,6 @@ recording nothing: a drain and a read then answer `unsupported_combination`, and
 taken**: the row's `diagnostics` section records whether the boot's template runs the sentry, and only then does a drain ask for
 `sentry`; a restore records no sentry (its checkpoint names none), so a restored sentry guest's reports are not drained. A batch the
 writer's full queue drops leaves its offer unconfirmed; the offers of runs no longer drained are forgotten at the next listing.
-**Meanwhile**: the node record answers no `diagnostics` (the field stays absent), so a restore specification carried to another node
-does not carry the recording.
 
 ### Who checks an application's readiness at a boot
 

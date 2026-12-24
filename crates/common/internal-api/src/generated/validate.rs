@@ -13133,6 +13133,10 @@ fn check_node_export(v: &Value, at: &At<'_>) -> R {
                 refuse(below(x574, 0), at575, "below 0")?;
                 refuse(above(x574, 23), at575, "above 23")?;
             }
+            "copy" => {
+                refuse(!(x574.is_string()), at575, "not string")?;
+                refuse(!fits(&RE_4, x574), at575, "does not match ^[0-9a-f]{32}$")?;
+            }
             _ => {
                 return at575.fail("unknown field");
             }

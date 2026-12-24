@@ -76,8 +76,8 @@ pub use entry::{
     StatedNetwork, StockBuild, SweepReport, TakeRequest, TemplateDisk, TemplateIdentity,
     TemplatePull, TemplateRegistration, WarmBuildRequest, WarmFailure, WarmKillOutcome,
     WarmProbeReport, WarmProfile, accepts, check_template_name, configured_registrations,
-    hold_registered_files, is_stock, row_diagnostics, row_network, standing_bindings,
-    standing_slots,
+    hold_registered_files, is_stock, row_diagnostics, row_live_mounts, row_network, row_toolkits,
+    standing_bindings, standing_slots,
 };
 pub use entry::{
     ApplicationRestartRequest, ApplicationView, BindingPhase, BindingView, BuildImages,

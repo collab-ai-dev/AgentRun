@@ -141,6 +141,9 @@ fn a_snapshot_parks_each_scratch_disk_and_the_guest_mounts_it_again_after() {
         node.guest.script.lock().blocks,
         vec![(id, "cache".to_owned())]
     );
+    // It goes with the sandbox's checkpoint: no restore declares it again.
+    let row = node.engine().get(id).unwrap();
+    assert_eq!(crate::row_live_mounts(row.entry()), None);
     node.engine()
         .snapshot(
             id,
