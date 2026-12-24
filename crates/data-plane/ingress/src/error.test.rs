@@ -82,7 +82,11 @@ async fn an_unknown_outcome_may_be_asked_for_again_only_for_a_safe_method() {
 
 #[test]
 fn an_api_refusal_keeps_its_code_and_wait() {
-    let error = ApiError::refused("restoring", 503, Some(Duration::from_secs(3)));
+    let error = ApiError::refused(
+        InternalErrorCode::Restoring,
+        503,
+        Some(Duration::from_secs(3)),
+    );
     assert_eq!(error.retry_after(), Some(Duration::from_secs(3)));
     assert!(error.to_string().contains("restoring"));
     let error = ApiError::unavailable("timed out");

@@ -20,6 +20,7 @@ ticket_keys = [{{ kid = "k1", public_key = "{}" }}]
 [control_plane]
 endpoints = ["http://api-1.cell:2700"]
 service_token_file = "/etc/agentrun-ingress/service.token"
+node_table_file = "/var/lib/agentrun-ingress/nodes.json"
 {extra_cp}
 "#,
         public_key()
@@ -41,10 +42,10 @@ fn the_defaults_hold() {
     assert_eq!(config.drain().as_secs(), 10);
     assert_eq!(config.clock_skew_secs, 30);
     assert_eq!(config.sdk_domain, None);
-    assert_eq!(config.control_plane.node_table_refresh_secs, 10);
+    assert_eq!(config.control_plane.node_table_refresh_secs, 30);
     assert_eq!(config.control_plane.unknown_tag_refresh_ms, 1_000);
     assert_eq!(config.control_plane.route_cache_entries, 65_536);
-    assert_eq!(config.control_plane.lookup_timeout_ms, 1_000);
+    assert_eq!(config.control_plane.lookup_timeout_ms, 2_000);
     assert_eq!(config.key_set().unwrap().len(), 1);
     assert!(config.trusted_proxies().unwrap().is_empty());
 }
@@ -62,8 +63,7 @@ drain_secs = 3
 clock_skew_secs = 5
 metrics = { exit_file = "/run/agentrun-ingress/exit.prom" }
 sdk_domain = "sdk.example.com""#,
-        r#"node_table_file = "/var/lib/agentrun-ingress/nodes.json"
-node_table_refresh_secs = 30
+        r#"node_table_refresh_secs = 20
 unknown_tag_refresh_ms = 250
 route_cache_entries = 128
 lookup_timeout_ms = 700"#,
@@ -73,7 +73,7 @@ lookup_timeout_ms = 700"#,
     assert_eq!(config.trusted_proxies().unwrap().len(), 2);
     assert_eq!(config.sdk_domain.as_deref(), Some("sdk.example.com"));
     assert_eq!(config.control_plane.route_cache_entries, 128);
-    assert!(config.control_plane.node_table_file.is_some());
+    assert_eq!(config.control_plane.node_table_refresh_secs, 20);
     let export = config.metrics.settings().unwrap().unwrap();
     assert!(export.exit_snapshot && export.periodic.is_none());
 }
@@ -106,12 +106,20 @@ fn unknown_keys_and_bad_values_are_refused() {
     let bad_cp = [
         "node_table_refresh_secs = 0",
         "route_cache_entries = 0",
-        "lookup_timeout_ms = 0",
+        "lookup_timeout_ms = 99",
+        "lookup_timeout_ms = 30001",
         "surprise = true",
     ];
     for line in bad_cp {
         assert!(parse(&text("", line)).is_err(), "{line} is refused");
     }
+}
+
+#[test]
+fn a_replica_needs_a_place_for_its_node_table() {
+    let without = text("", "").replace("node_table_file", "# node_table_file");
+    let refused = format!("{:?}", parse(&without).unwrap_err());
+    assert!(refused.contains("node_table_file"), "{refused}");
 }
 
 #[test]

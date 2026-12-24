@@ -31,10 +31,13 @@ clock_skew_secs = 30
 [control_plane]
 endpoints = ["https://api-0.cell-a.example.net:8443", "https://api-1.cell-a.example.net:8443"]
 service_token_file = "/etc/agentrun-ingress/service.token"
-node_table_refresh_secs = 10
+# The last node table: a replica that restarts while no API server answers routes by it. Required.
+node_table_file = "/var/lib/agentrun-ingress/nodes.json"
+node_table_refresh_secs = 30
 unknown_tag_refresh_ms = 1000
 route_cache_entries = 65536
-lookup_timeout_ms = 1000
+# One question to the API servers, however many of them it asks.
+lookup_timeout_ms = 2000
 
 # Where the ingress writes its metrics beside serving them on `--metrics-listen`: once when it
 # stops, to `exit_file`, whose last text is kept with `.last` added to its name; and, where

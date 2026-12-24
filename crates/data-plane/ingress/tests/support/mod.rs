@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use agentrun_dp_ingress::{
     ApiError, ControlPlane, Drain, IngressSettings, LookupSettings, OwnerClients, OwnerLookup,
-    PublicIngress, TrustedProxies, serve,
+    PublicIngress, TableAnswer, TrustedProxies, serve,
 };
-use agentrun_identity::{NodeTag, SandboxId};
+use agentrun_identity::{NodeTag, RequestId, SandboxId};
 use agentrun_internal_api::models::{DataPlaneNode, DataPlaneNodeTable, DataPlaneOwner};
 use agentrun_relay::HeadBounds;
 use agentrun_ticket::{
@@ -346,6 +346,7 @@ pub struct FakeControl {
     pub table: Mutex<Vec<(String, String)>>,
     pub owner: Mutex<Option<(String, Option<u16>)>>,
     pub refusal: Mutex<Option<(&'static str, u16)>>,
+    pub retry_after: Mutex<Option<Duration>>,
     pub asked: AtomicUsize,
 }
 
@@ -371,24 +372,31 @@ impl FakeControl {
 }
 
 impl ControlPlane for FakeControl {
-    async fn node_table(&self) -> Result<DataPlaneNodeTable, ApiError> {
-        Ok(DataPlaneNodeTable::new(
+    fn endpoints(&self) -> usize {
+        1
+    }
+
+    async fn node_table(&self, _passed: &[usize]) -> Result<TableAnswer, ApiError> {
+        let table = DataPlaneNodeTable::new(
             self.table
                 .lock()
                 .iter()
                 .map(|(t, a)| DataPlaneNode::new(t.clone(), a.clone()))
                 .collect(),
-        ))
+        );
+        Ok(TableAnswer { table, endpoint: 0 })
     }
 
     async fn owner(
         &self,
         sandbox: &SandboxId,
         _not_here: &[NodeTag],
+        _request_id: Option<RequestId>,
     ) -> Result<DataPlaneOwner, ApiError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         if let Some((code, status)) = *self.refusal.lock() {
-            return Err(ApiError::refused(code, status, None));
+            let code = serde_json::from_value(code.into()).unwrap();
+            return Err(ApiError::refused(code, status, *self.retry_after.lock()));
         }
         match self.owner.lock().clone() {
             Some((origin, _)) => Ok(DataPlaneOwner::new(sandbox.to_string(), origin)),

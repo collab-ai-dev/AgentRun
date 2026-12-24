@@ -38,7 +38,7 @@ fn bounds(body_idle: u64, head: u64) -> agentrun_relay::HeadBounds {
 fn assert_refusal(raw: &Raw, status: u16, code: &str) {
     let retryable = matches!(
         code,
-        "connection_limit" | "owner_unavailable" | "route_closed"
+        "connection_limit" | "restoring" | "owner_unavailable" | "route_closed"
     );
     assert_refused(raw, status, code, retryable);
 }
@@ -328,7 +328,7 @@ async fn api_refusals_answer_their_codes_and_are_remembered() {
         ("attempt_cancelled", 404, "not_found", 404),
         ("explicit_resume_required", 409, "owner_unresolved", 409),
         ("gone", 410, "gone", 410),
-        ("restoring", 503, "owner_unavailable", 503),
+        ("restoring", 503, "restoring", 503),
         ("owner_unavailable", 503, "owner_unavailable", 503),
     ] {
         // No node holds the tag: the API server is asked.
@@ -531,6 +531,26 @@ async fn a_settled_refusal_after_the_body_went_is_the_answer() {
         assert_refused(&raw, status, answered, false);
         assert_eq!((birth.count(), h.control.asked()), (1, 1), "{code}");
     }
+}
+
+#[tokio::test]
+async fn a_client_hears_that_its_sandbox_is_being_restored_and_how_long_to_wait() {
+    let control = FakeControl::default();
+    control.refuse("restoring", 503);
+    *control.retry_after.lock() = Some(Duration::from_secs(5));
+    let h = start(control, Options::default()).await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_eq!((raw.status, raw.code().as_str()), (503, "restoring"));
+    assert_eq!(raw.header("retry-after"), Some("5"));
+    assert_eq!(raw.json()["retry_after_ms"], 5_000);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_eq!(
+        (raw.code().as_str(), raw.header("retry-after")),
+        ("restoring", Some("4"))
+    );
+    assert_eq!(h.control.asked(), 1);
 }
 
 /// An owner that took a request and never answered it.

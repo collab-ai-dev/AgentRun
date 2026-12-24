@@ -33,10 +33,11 @@ mod owner_client;
 mod owners;
 mod peers;
 pub mod proxy;
+mod refresh;
 pub mod route;
 mod server;
 
-pub use api::{ApiClient, MAX_API_ANSWER_BYTES};
+pub use api::{AnswerClass, ApiClient, MAX_API_ANSWER_BYTES};
 pub use body::{BodySlot, ClientBody, LentBody, client_body};
 pub use cache::{Cache, SHARDS};
 pub use client::{TrustedProxies, X_FORWARDED_FOR};
@@ -44,14 +45,14 @@ pub use config::{ControlPlaneConfig, IngressConfig, TicketKeyConfig, TlsConfig};
 pub use drain::{Drain, DrainGuard, END_WAIT, Phase, Stopped, wait_phase};
 pub use error::{ApiError, IngressError, RequestError};
 pub use metrics::{
-    AnswerCode, EVENTS, ForwardOutcome, IngressEvent, IngressMetrics, LookupSource, METRICS,
-    REQUESTS, register_metrics,
+    AnswerCode, ApiOutcome, EVENTS, ForwardOutcome, IngressEvent, IngressMetrics, LookupSource,
+    METRICS, REQUESTS, register_metrics,
 };
 pub use node_table::{NodeTable, NodeTableFile, normalize_origin};
 pub use owner_client::{IDLE_PER_OWNER, IDLE_TIMEOUT, OwnerClients, POOLS, Sent};
 pub use owners::{
-    ABSENT_MEMORY, Attempts, Candidate, ControlPlane, GONE_MEMORY, LookupSettings, MAX_CANDIDATES,
-    OwnerLookup, Refusal,
+    ABSENT_MEMORY, Attempts, Candidate, ControlPlane, GONE_MEMORY, LONGEST_MEMORY, LookupSettings,
+    MAX_CANDIDATES, OwnerLookup, Refusal, TableAnswer,
 };
 pub use peers::{PeerHealth, PeerMark, SILENT_MEMORY, UNREACHABLE_MEMORY};
 pub use proxy::{

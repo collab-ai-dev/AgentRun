@@ -65,6 +65,7 @@ data_plane_codes! {
     Unsupported => "unsupported", 409, false;
     Gone => "gone", 410, false;
     ConnectionLimit => "connection_limit", 429, true;
+    Restoring => "restoring", 503, true;
     OwnerUnavailable => "owner_unavailable", 503, true;
     RouteClosed => "route_closed", 503, true;
     OutcomeUnknown => "outcome_unknown", 504, false;

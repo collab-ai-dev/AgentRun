@@ -46,7 +46,18 @@ impl NodeTable {
             out.by_origin.insert(shared, tag);
             out.nodes.push(DataPlaneNode::new(tag.to_string(), origin));
         }
+        out.nodes.sort_by(|a, b| a.node_tag.cmp(&b.node_tag));
         out
+    }
+
+    /// Whether `other` names the same nodes at the same origins, in whatever order it was read.
+    pub fn same_nodes(&self, other: &NodeTable) -> bool {
+        self.nodes == other.nodes
+    }
+
+    /// The nodes' origins.
+    pub fn origins(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.by_origin.keys()
     }
 
     /// The origin of the node with `tag`.

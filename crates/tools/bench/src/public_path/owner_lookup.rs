@@ -16,10 +16,12 @@ use std::time::Duration;
 
 use agentrun_allocator as _;
 use agentrun_dp_ingress::{
-    ApiError, Attempts, Candidate, ControlPlane, LookupSettings, OwnerLookup,
+    ApiError, Attempts, Candidate, ControlPlane, LookupSettings, OwnerLookup, TableAnswer,
 };
-use agentrun_identity::{NodeTag, SandboxId, TenantId};
-use agentrun_internal_api::models::{DataPlaneNode, DataPlaneNodeTable, DataPlaneOwner};
+use agentrun_identity::{NodeTag, RequestId, SandboxId, TenantId};
+use agentrun_internal_api::models::{
+    DataPlaneNode, DataPlaneNodeTable, DataPlaneOwner, InternalErrorCode,
+};
 use clap::Parser;
 
 mod record;
@@ -57,23 +59,30 @@ fn tag(node: u64) -> Option<NodeTag> {
 }
 
 impl ControlPlane for Double {
-    async fn node_table(&self) -> Result<DataPlaneNodeTable, ApiError> {
-        Ok(DataPlaneNodeTable::new(
-            (0..NODES)
-                .filter_map(|node| Some(DataPlaneNode::new(tag(node)?.to_string(), origin(node))))
-                .collect(),
-        ))
+    fn endpoints(&self) -> usize {
+        1
+    }
+
+    async fn node_table(&self, _passed: &[usize]) -> Result<TableAnswer, ApiError> {
+        let nodes = (0..NODES)
+            .filter_map(|node| Some(DataPlaneNode::new(tag(node)?.to_string(), origin(node))))
+            .collect();
+        Ok(TableAnswer {
+            table: DataPlaneNodeTable::new(nodes),
+            endpoint: 0,
+        })
     }
 
     async fn owner(
         &self,
         sandbox: &SandboxId,
         _not_here: &[NodeTag],
+        _request_id: Option<RequestId>,
     ) -> Result<DataPlaneOwner, ApiError> {
         self.asked.fetch_add(1, Ordering::Relaxed);
         let number = number(sandbox);
         if number.is_multiple_of(100) {
-            return Err(ApiError::refused("gone", 410, None));
+            return Err(ApiError::refused(InternalErrorCode::Gone, 410, None));
         }
         Ok(DataPlaneOwner::new(sandbox.to_string(), origin(number + 1)))
     }

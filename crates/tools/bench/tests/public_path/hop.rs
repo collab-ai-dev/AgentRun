@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use agentrun_dp_ingress::{
     ApiError, ControlPlane, Drain, IngressSettings, LookupSettings, OwnerClients, OwnerLookup,
-    PublicIngress, TrustedProxies,
+    PublicIngress, TableAnswer, TrustedProxies,
 };
-use agentrun_identity::{ExecutionId, NodeTag, SandboxId, Uuid};
+use agentrun_identity::{ExecutionId, NodeTag, RequestId, SandboxId, Uuid};
 use agentrun_internal_api::models::{DataPlaneNode, DataPlaneNodeTable, DataPlaneOwner};
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_channel::{ContractVersion, encode_frame};
@@ -67,17 +67,23 @@ pub struct OneNode {
 }
 
 impl ControlPlane for OneNode {
-    async fn node_table(&self) -> Result<DataPlaneNodeTable, ApiError> {
-        Ok(DataPlaneNodeTable::new(vec![DataPlaneNode::new(
-            sandbox().tag().to_string(),
-            self.origin.clone(),
-        )]))
+    fn endpoints(&self) -> usize {
+        1
+    }
+
+    async fn node_table(&self, _passed: &[usize]) -> Result<TableAnswer, ApiError> {
+        let node = DataPlaneNode::new(sandbox().tag().to_string(), self.origin.clone());
+        Ok(TableAnswer {
+            table: DataPlaneNodeTable::new(vec![node]),
+            endpoint: 0,
+        })
     }
 
     async fn owner(
         &self,
         sandbox: &SandboxId,
         _not_here: &[NodeTag],
+        _request_id: Option<RequestId>,
     ) -> Result<DataPlaneOwner, ApiError> {
         Ok(DataPlaneOwner::new(
             sandbox.to_string(),

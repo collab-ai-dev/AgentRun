@@ -25,19 +25,25 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
-use agentrun_identity::{NodeTag, SandboxId};
+use agentrun_error::ErrorExt;
+use agentrun_identity::{NodeTag, RequestId, SandboxId};
 use agentrun_internal_api::models::{DataPlaneNodeTable, DataPlaneOwner};
 use agentrun_singleflight::FlightGroup;
 use arc_swap::ArcSwapOption;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
+use crate::api::AnswerClass;
 use crate::cache::Cache;
-use crate::error::{ApiError, GoneSnafu, NotFoundSnafu, OwnerUnresolvedSnafu, RequestError};
+use crate::error::{
+    ApiError, GoneSnafu, NotFoundSnafu, OwnerUnavailableSnafu, OwnerUnresolvedSnafu, RequestError,
+    RestoringSnafu, SHORTEST_WAIT,
+};
 use crate::metrics::{ForwardOutcome, LookupSource, METRICS};
-use crate::node_table::{NodeTable, NodeTableFile, normalize_origin};
+use crate::node_table::{NodeTable, normalize_origin};
 use crate::peers::{PeerHealth, PeerMark, SILENT_MEMORY, UNREACHABLE_MEMORY};
 
 /// Owners a request is sent to at most.
@@ -49,16 +55,36 @@ pub const GONE_MEMORY: Duration = Duration::from_secs(60);
 /// How long an absent, cancelled or archived answer is remembered.
 pub const ABSENT_MEMORY: Duration = Duration::from_secs(2);
 
+/// The longest a `Retry-After` is remembered: a wrong one must not hide a sandbox.
+pub const LONGEST_MEMORY: Duration = Duration::from_secs(60);
+
+/// A node table, and which API server answered it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableAnswer {
+    /// The table.
+    pub table: DataPlaneNodeTable,
+    /// The index of the API server.
+    pub endpoint: usize,
+}
+
 /// The control plane's two read-only routes.
 pub trait ControlPlane: Send + Sync + 'static {
-    /// The node table.
-    fn node_table(&self) -> impl Future<Output = Result<DataPlaneNodeTable, ApiError>> + Send;
+    /// The API servers.
+    fn endpoints(&self) -> usize;
 
-    /// The owner of `sandbox`, given the nodes that answered `not_here`.
+    /// The node table of an API server outside `passed`.
+    fn node_table(
+        &self,
+        passed: &[usize],
+    ) -> impl Future<Output = Result<TableAnswer, ApiError>> + Send;
+
+    /// The owner of `sandbox`, given the nodes that answered `not_here`, asked for the request
+    /// `request_id`.
     fn owner(
         &self,
         sandbox: &SandboxId,
         not_here: &[NodeTag],
+        request_id: Option<RequestId>,
     ) -> impl Future<Output = Result<DataPlaneOwner, ApiError>> + Send;
 }
 
@@ -71,20 +97,44 @@ pub enum Refusal {
     OwnerUnresolved,
     /// Deleted.
     Gone,
-    /// Restoring, unreachable, or no answer.
+    /// A restore of it is on its way.
+    Restoring,
+    /// No owner answers, or no API server did.
     OwnerUnavailable,
 }
 
 impl Refusal {
-    /// The answer.
-    pub fn error(self) -> RequestError {
+    /// How long the refusal is remembered; `retry_after` is what the API server said.
+    fn memory(self, retry_after: Option<Duration>) -> Duration {
+        match self {
+            Refusal::NotFound | Refusal::OwnerUnresolved => ABSENT_MEMORY,
+            Refusal::Gone => GONE_MEMORY,
+            Refusal::Restoring | Refusal::OwnerUnavailable => {
+                retry_after.unwrap_or(SHORTEST_WAIT).min(LONGEST_MEMORY)
+            }
+        }
+    }
+
+    /// Whether the same request cannot succeed before somebody changes the sandbox.
+    pub fn is_settled(self) -> bool {
+        match self {
+            Refusal::NotFound | Refusal::OwnerUnresolved | Refusal::Gone => true,
+            Refusal::Restoring | Refusal::OwnerUnavailable => false,
+        }
+    }
+
+    /// The answer, with the wait before the next try where one helps.
+    pub fn error(self, retry_after: Duration) -> RequestError {
         match self {
             Refusal::NotFound => NotFoundSnafu.build(),
             Refusal::OwnerUnresolved => OwnerUnresolvedSnafu.build(),
             Refusal::Gone => GoneSnafu.build(),
-            Refusal::OwnerUnavailable => {
-                RequestError::owner_unavailable("no owner of the sandbox answered")
+            Refusal::Restoring => RestoringSnafu { retry_after }.build(),
+            Refusal::OwnerUnavailable => OwnerUnavailableSnafu {
+                reason: "no owner of the sandbox answered",
+                retry_after,
             }
+            .build(),
         }
     }
 }
@@ -100,7 +150,12 @@ pub enum Candidate {
         source: LookupSource,
     },
     /// Nowhere: the client is answered.
-    Refuse(Refusal),
+    Refuse {
+        /// Why.
+        refusal: Refusal,
+        /// How long the answer stands.
+        retry_after: Duration,
+    },
 }
 
 /// The candidates one request has passed.
@@ -109,9 +164,18 @@ pub struct Attempts {
     passed: Vec<Arc<str>>,
     not_here: Vec<Arc<str>>,
     unreachable: Option<Arc<str>>,
+    request_id: Option<RequestId>,
 }
 
 impl Attempts {
+    /// Those of the request `request_id`, which passed none yet.
+    pub fn of(request_id: RequestId) -> Self {
+        Attempts {
+            request_id: Some(request_id),
+            ..Attempts::default()
+        }
+    }
+
     /// `origin` answered a marked `not_here`.
     pub fn not_here(&mut self, origin: &Arc<str>) {
         self.passed.push(Arc::clone(origin));
@@ -135,6 +199,16 @@ impl Attempts {
     }
 }
 
+impl Candidate {
+    /// No owner is known now.
+    fn no_owner() -> Self {
+        Candidate::Refuse {
+            refusal: Refusal::OwnerUnavailable,
+            retry_after: SHORTEST_WAIT,
+        }
+    }
+}
+
 /// A refusal as it is remembered.
 #[derive(Clone, Debug)]
 struct Remembered {
@@ -143,6 +217,16 @@ struct Remembered {
     /// The unreachable node behind an `owner_unavailable`: the refusal stands while that node is
     /// marked, no longer.
     because: Option<Arc<str>>,
+}
+
+impl Remembered {
+    /// The refusal, for the time that is left of it.
+    fn answer(&self) -> Candidate {
+        Candidate::Refuse {
+            refusal: self.refusal,
+            retry_after: self.until.saturating_duration_since(Instant::now()),
+        }
+    }
 }
 
 /// An API resolution, shared by every request that asks the same question at once.
@@ -154,25 +238,20 @@ enum Resolution {
 }
 
 fn classify(error: &ApiError) -> Resolution {
-    match error {
-        ApiError::Refused {
-            code, retry_after, ..
-        } => match code.as_str() {
-            "not_found" | "attempt_cancelled" => {
-                Resolution::Refused(Refusal::NotFound, ABSENT_MEMORY)
-            }
-            "explicit_resume_required" => {
-                Resolution::Refused(Refusal::OwnerUnresolved, ABSENT_MEMORY)
-            }
-            "gone" => Resolution::Refused(Refusal::Gone, GONE_MEMORY),
-            "restoring" | "owner_unavailable" => Resolution::Refused(
-                Refusal::OwnerUnavailable,
-                retry_after.unwrap_or(Duration::from_secs(1)),
-            ),
-            _ => Resolution::Unavailable,
-        },
-        ApiError::Unavailable { .. } => Resolution::Unavailable,
+    match error.class() {
+        AnswerClass::Sandbox(refusal) => {
+            Resolution::Refused(refusal, refusal.memory(error.retry_after()))
+        }
+        AnswerClass::Credential | AnswerClass::Unanswered => Resolution::Unavailable,
     }
+}
+
+/// An owner an API server named.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedRoute {
+    pub(crate) origin: Arc<str>,
+    /// The refreshes of the node table before it was written.
+    pub(crate) seen: u64,
 }
 
 /// The bounds of owner resolution.
@@ -191,13 +270,18 @@ pub struct OwnerLookup<C> {
     control: Arc<C>,
     settings: LookupSettings,
     table: ArcSwapOption<NodeTable>,
-    file: Option<NodeTableFile>,
-    routes: Cache<Arc<str>>,
+    /// The newest table, for the task that keeps it.
+    newest: watch::Sender<Option<Arc<NodeTable>>>,
+    /// The successful refreshes.
+    refreshes: AtomicU64,
+    /// The answers without a node in a row.
+    empty_answers: AtomicU32,
+    routes: Cache<CachedRoute>,
     refusals: Cache<Remembered>,
     /// When an API server was last asked about a sandbox because its known owner is marked.
     asked: Cache<Instant>,
     peers: PeerHealth,
-    flights: FlightGroup<(SandboxId, Vec<NodeTag>), Resolution>,
+    flights: FlightGroup<(SandboxId, Vec<NodeTag>), (Resolution, Option<RequestId>)>,
     refresh_wanted: Notify,
 }
 
@@ -211,9 +295,8 @@ impl<C> std::fmt::Debug for OwnerLookup<C> {
 }
 
 impl<C: ControlPlane> OwnerLookup<C> {
-    /// A lookup asking `control`, starting from the table kept in `file`, if it reads.
-    pub fn new(control: Arc<C>, settings: LookupSettings, file: Option<NodeTableFile>) -> Self {
-        let kept = file.as_ref().and_then(NodeTableFile::load);
+    /// A lookup asking `control`, starting from the table `kept` by an earlier process.
+    pub fn new(control: Arc<C>, settings: LookupSettings, kept: Option<NodeTable>) -> Self {
         if let Some(table) = &kept {
             METRICS
                 .node_table_nodes
@@ -223,7 +306,9 @@ impl<C: ControlPlane> OwnerLookup<C> {
             control,
             settings,
             table: ArcSwapOption::new(kept.map(Arc::new)),
-            file,
+            newest: watch::Sender::new(None),
+            refreshes: AtomicU64::new(0),
+            empty_answers: AtomicU32::new(0),
             routes: Cache::new(settings.route_cache_entries),
             refusals: Cache::new(settings.route_cache_entries),
             asked: Cache::new(settings.route_cache_entries),
@@ -243,9 +328,9 @@ impl<C: ControlPlane> OwnerLookup<C> {
         self.table.load_full()
     }
 
-    /// The route cache.
-    pub fn routes(&self) -> &Cache<Arc<str>> {
-        &self.routes
+    /// The owners the route cache holds.
+    pub fn cached_routes(&self) -> usize {
+        self.routes.len()
     }
 
     /// What is held against the owners.
@@ -253,58 +338,42 @@ impl<C: ControlPlane> OwnerLookup<C> {
         &self.peers
     }
 
-    /// Installs a table and keeps it in the file.
-    pub fn install(&self, table: NodeTable) {
+    /// Each new table, for the task that keeps it.
+    pub fn tables(&self) -> watch::Receiver<Option<Arc<NodeTable>>> {
+        self.newest.subscribe()
+    }
+
+    pub(crate) fn control(&self) -> &C {
+        &self.control
+    }
+
+    pub(crate) fn settings(&self) -> &LookupSettings {
+        &self.settings
+    }
+
+    pub(crate) fn refreshes(&self) -> &AtomicU64 {
+        &self.refreshes
+    }
+
+    pub(crate) fn empty_answers(&self) -> &AtomicU32 {
+        &self.empty_answers
+    }
+
+    pub(crate) fn refresh_wanted(&self) -> &Notify {
+        &self.refresh_wanted
+    }
+
+    pub(crate) fn store_table(&self, table: &Arc<NodeTable>) {
+        self.table.store(Some(Arc::clone(table)));
+        self.newest.send_replace(Some(Arc::clone(table)));
+    }
+
+    /// Drops the routes `gone` holds of.
+    pub(crate) fn drop_routes(&self, gone: impl Fn(&CachedRoute) -> bool) {
+        let dropped = self.routes.retain(|route| !gone(route));
         METRICS
-            .node_table_nodes
-            .set(i64::try_from(table.len()).unwrap_or(i64::MAX));
-        if let Some(file) = &self.file
-            && let Err(error) = file.store(&table)
-        {
-            tracing::warn!(path = %file.path().display(), error = %error, "cannot keep the node table");
-        }
-        self.peers.sweep(|origin| table.tag(origin).is_some());
-        self.table.store(Some(Arc::new(table)));
-    }
-
-    /// Reads the node table from an API server and installs it.
-    pub async fn refresh(&self) -> Result<usize, ApiError> {
-        let answer = self.control.node_table().await?;
-        let table = NodeTable::new(&answer);
-        if table.skipped() > 0 {
-            tracing::warn!(skipped = table.skipped(), "node table entries do not parse");
-        }
-        let nodes = table.len();
-        self.install(table);
-        Ok(nodes)
-    }
-
-    /// Refreshes the table every period, and soon after an unknown tag, until `stop` is set.
-    pub async fn run_refresh(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
-        loop {
-            if *stop.borrow() {
-                return;
-            }
-            match self.refresh().await {
-                Ok(nodes) => tracing::debug!(nodes, "refreshed the node table"),
-                Err(error) => {
-                    METRICS.node_table_refresh_failures_total.inc();
-                    tracing::warn!(error = %error, "cannot refresh the node table");
-                }
-            }
-            let refreshed = Instant::now();
-            tokio::select! {
-                _ = tokio::time::sleep(self.settings.refresh_period) => {}
-                _ = self.refresh_wanted.notified() => {
-                    // An unknown tag asks for a refresh, at most every `unknown_tag_refresh`.
-                    tokio::select! {
-                        _ = tokio::time::sleep_until(refreshed + self.settings.unknown_tag_refresh) => {}
-                        _ = stop.changed() => return,
-                    }
-                }
-                _ = stop.changed() => return,
-            }
-        }
+            .routes_dropped_total
+            .add(u64::try_from(dropped).unwrap_or(u64::MAX));
     }
 
     /// The next candidate for a request of `sandbox` that has passed `attempts`.
@@ -312,19 +381,21 @@ impl<C: ControlPlane> OwnerLookup<C> {
         let cached = self
             .routes
             .get(sandbox)
-            .filter(|origin| !attempts.passed(origin));
-        let (origin, source) = if let Some(origin) = cached {
-            (origin, LookupSource::Cache)
+            .filter(|route| !attempts.passed(&route.origin));
+        let (origin, source) = if let Some(route) = cached {
+            (route.origin, LookupSource::Cache)
         } else {
             let remembered = self.remembered(sandbox);
-            if remembered == Some(Refusal::Gone) {
-                return Candidate::Refuse(Refusal::Gone);
+            if let Some(refused) = &remembered
+                && refused.refusal == Refusal::Gone
+            {
+                return refused.answer();
             }
             match self.birth_node(sandbox, attempts) {
                 Some(origin) => (origin, LookupSource::Tag),
                 None => {
                     return match remembered {
-                        Some(refusal) => Candidate::Refuse(refusal),
+                        Some(refused) => refused.answer(),
                         None => self.resolve(sandbox, attempts).await,
                     };
                 }
@@ -353,7 +424,7 @@ impl<C: ControlPlane> OwnerLookup<C> {
     }
 
     /// The refusal remembered for `sandbox`; one that ended goes.
-    fn remembered(&self, sandbox: &SandboxId) -> Option<Refusal> {
+    fn remembered(&self, sandbox: &SandboxId) -> Option<Remembered> {
         let held = self.refusals.get(sandbox)?;
         let stands = held.until > Instant::now()
             && held
@@ -365,7 +436,7 @@ impl<C: ControlPlane> OwnerLookup<C> {
                 .remove_if(sandbox, |other| other.until == held.until);
             return None;
         }
-        Some(held.refusal)
+        Some(held)
     }
 
     /// What to do instead of using `known`, an owner with a `mark`; `None` to use it.
@@ -376,8 +447,8 @@ impl<C: ControlPlane> OwnerLookup<C> {
         known: &Arc<str>,
         mark: PeerMark,
     ) -> Option<Candidate> {
-        if let Some(refusal) = self.remembered(sandbox) {
-            return Some(Candidate::Refuse(refusal));
+        if let Some(refused) = self.remembered(sandbox) {
+            return Some(refused.answer());
         }
         // An answer that named another node is in the route cache, and one that refused is
         // remembered: a question asked lately found nothing better than the known owner.
@@ -400,7 +471,10 @@ impl<C: ControlPlane> OwnerLookup<C> {
             Resolution::Refused(refusal, memory) => {
                 let unreachable = (mark == PeerMark::Unreachable).then_some(known);
                 self.remember(sandbox, refusal, memory, unreachable);
-                Some(Candidate::Refuse(refusal))
+                Some(Candidate::Refuse {
+                    refusal,
+                    retry_after: memory,
+                })
             }
             Resolution::Unavailable => None,
         }
@@ -415,20 +489,27 @@ impl<C: ControlPlane> OwnerLookup<C> {
                     // The sandbox exists, so no refusal stands; its route is one this request
                     // found wrong, so none is kept.
                     self.refusals.remove_if(sandbox, |_| true);
-                    return Candidate::Refuse(Refusal::OwnerUnavailable);
+                    return Candidate::no_owner();
                 }
                 self.moved_to(sandbox, origin)
             }
             Resolution::Refused(refusal, memory) => {
                 self.remember(sandbox, refusal, memory, attempts.unreachable.as_ref());
-                Candidate::Refuse(refusal)
+                Candidate::Refuse {
+                    refusal,
+                    retry_after: memory,
+                }
             }
-            Resolution::Unavailable => Candidate::Refuse(Refusal::OwnerUnavailable),
+            Resolution::Unavailable => Candidate::no_owner(),
         }
     }
 
     fn moved_to(&self, sandbox: &SandboxId, origin: Arc<str>) -> Candidate {
-        self.routes.insert(*sandbox, Arc::clone(&origin));
+        let route = CachedRoute {
+            origin: Arc::clone(&origin),
+            seen: self.refreshes.load(Ordering::Relaxed),
+        };
+        self.routes.insert(*sandbox, route);
         self.refusals.remove_if(sandbox, |_| true);
         Candidate::Owner {
             origin,
@@ -449,7 +530,7 @@ impl<C: ControlPlane> OwnerLookup<C> {
         let memory = match (unreachable, refusal) {
             (None, _) => memory,
             (Some(_), Refusal::OwnerUnavailable) => memory.min(UNREACHABLE_MEMORY),
-            (Some(_), Refusal::NotFound | Refusal::OwnerUnresolved | Refusal::Gone) => return,
+            (Some(_), _) => return,
         };
         self.refusals.insert(
             *sandbox,
@@ -467,17 +548,26 @@ impl<C: ControlPlane> OwnerLookup<C> {
         let mut not_here: Vec<NodeTag> = attempts
             .not_here
             .iter()
-            .filter_map(|origin| table.as_ref().and_then(|t| t.tag(origin)))
+            .filter_map(|origin| {
+                let tag = table.as_ref().and_then(|t| t.tag(origin));
+                if tag.is_none() {
+                    // The question can name nodes by their tags only, and is a hint.
+                    tracing::debug!(sandbox = %sandbox, origin = %origin, "a passed node is not in the node table");
+                }
+                tag
+            })
             .collect();
         not_here.sort();
         not_here.dedup();
         let sandbox = *sandbox;
         let control = Arc::clone(&self.control);
         let tags = not_here.clone();
-        self.flights
+        let request_id = attempts.request_id;
+        let (resolution, asked_by) = self
+            .flights
             .run((sandbox, not_here), move || async move {
                 METRICS.lookups_total.with(LookupSource::Api).inc();
-                match control.owner(&sandbox, &tags).await {
+                let resolution = match control.owner(&sandbox, &tags, request_id).await {
                     Ok(owner) => match normalize_origin(&owner.data_plane_address) {
                         Some(origin) if owner.sandbox_id == sandbox.to_string() => {
                             Resolution::Owner(Arc::from(origin))
@@ -488,14 +578,22 @@ impl<C: ControlPlane> OwnerLookup<C> {
                         tracing::debug!(sandbox = %sandbox, error = %error, "owner resolution refused");
                         classify(&error)
                     }
-                }
+                };
+                (resolution, request_id)
             })
-            .await
+            .await;
+        if asked_by != request_id
+            && let (Some(asked_by), Some(request_id)) = (asked_by, request_id)
+        {
+            tracing::debug!(sandbox = %sandbox, request_id = %request_id, asked_by = %asked_by, "shared another request's owner resolution");
+        }
+        resolution
     }
 
     /// `origin` was passed for `sandbox`: its route cache entry goes.
     pub fn passed(&self, sandbox: &SandboxId, origin: &str) {
-        self.routes.remove_if(sandbox, |cached| **cached == *origin);
+        self.routes
+            .remove_if(sandbox, |route| *route.origin == *origin);
     }
 }
 

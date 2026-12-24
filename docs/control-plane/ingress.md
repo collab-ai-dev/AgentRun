@@ -95,13 +95,14 @@ would also end an upload to a living guest that pauses.
 
 | Source | Content | Kept |
 |---|---|---|
-| Route cache | Owners an API server named for sandboxes that left their birth node | Bounded; an entry goes when its node is passed |
-| Node table | Node tag → data-plane address of the admitted node with that tag | Refreshed every `node_table_refresh_secs`, and for an unknown tag at most every `unknown_tag_refresh_ms`; written to `node_table_file` with no durability barrier |
-| API owner resolution | `GET /internal/v1/data-plane/sandboxes/{id}/owner?not_here=...` | Into the route cache |
+| Route cache | Owners an API server named for sandboxes that left their birth node | Bounded; an entry goes when its node is passed or leaves the node table |
+| Node table | Node tag → data-plane address of the admitted node with that tag | [The node table](#the-node-table) |
+| API owner resolution | `GET /internal/v1/data-plane/sandboxes/{id}/owner?not_here={tag}&not_here={tag}` | Into the route cache |
 
 Order: the cached owner (if not tried); a remembered tombstone; the node the ID's tag names; any other remembered refusal; an API server, naming the nodes that answered
 `not_here` (one question per sandbox and candidate set at a time). A node an API server names that this request already passed is no candidate and is not kept.
-The proxy remembers `gone` for 60 s, absent, attempt-cancelled and explicit-resume-required for 2 s, `restoring` and `owner_unavailable` for the given `Retry-After`.
+The proxy remembers `gone` for 60 s, absent, attempt-cancelled and explicit-resume-required for 2 s, `restoring` and `owner_unavailable` for the given `Retry-After`, at
+most 60 s; a client that asks meanwhile hears the time that is left.
 Given while an unreachable node was among the candidates, only `owner_unavailable` is remembered, for at most 1 s and while that node stays marked
 ([below](#owners-that-do-not-answer)): the cut may be this replica's own. **The node tag is a hint and never decides the owner.**
 
@@ -122,6 +123,34 @@ upload marks nobody. **A mark changes the order of the steps and never refuses a
 
 A sandbox is asked about once in the time of its owner's mark. So a hung network process costs a restored sandbox one request, and a dead node one dial a second for each
 replica, not one for each request.
+
+### Questions to the API servers
+
+`lookup_timeout_ms` bounds a question as a whole. The server that answered last is asked first, and each server gets an equal share of the time that is left, so a dead one
+costs its share once. The answer is read by its code, never by its status:
+
+| Class | Codes | Then |
+|---|---|---|
+| The sandbox | `not_found`, `attempt_cancelled`, `gone`, `explicit_resume_required`, `restoring`, `owner_unavailable` | It is the answer |
+| The proxy's token | `unauthenticated`, `forbidden` | The next server, which may hold the new token already. When none answers: `503 owner_unavailable`, an error line at most once in 60 s and `agentrun_ingress_api_calls_total{outcome="credential"}` |
+| No answer | Every other code, a body outside the contract, a connect error, a timeout | The next server |
+
+A question carries the `x-agentrun-request-id` of the request that asked. `not_here` names at most 8 passed nodes by their tags and is a hint: when the node an API server
+resolves is among them, its control process and its network process disagree about the sandbox, and the server answers `503 owner_unavailable` with `Retry-After: 1`, logs the
+node and counts `agentrun_api_not_here_disagreements_total`. It drops no directory entry: the node's control process is the authority.
+
+### The node table
+
+A replica reads the table every `node_table_refresh_secs` (30, plus up to a tenth so that replicas do not ask together) and, for an unknown tag, at most every
+`unknown_tag_refresh_ms`. Without a table it is not ready, and it asks again after 250 ms, 500 ms and then every second.
+
+- A table that equals the held one, in whatever order, changes nothing. A new one is used at once and written to `node_table_file` by a task of its own, with no durability
+  barrier: a lost file costs one read at the next start. **The file is required**: with it a replica that starts while no API server answers is ready and routes by it.
+- A table without nodes replaces one with nodes only when a second API server answers it too, or the only one three times in a row.
+- **A node that leaves the table takes its routes with it**: at the refresh that shows it, and at the second one for a route that an older view wrote back. So a withdrawn node
+  gets no request by the route cache after two periods.
+
+`agentrun_ingress_node_table_refreshed_timestamp_seconds` is the time of the last read; its age is what to alert on.
 
 ## Forwarded metadata
 
@@ -154,7 +183,8 @@ is more than `forwarded_metadata_max_age_secs` (30) from its own clock in either
 | No ticket, bad signature, unknown key, expired, another claims version | `401 invalid_capability`, `capability_expired`, `unsupported_capability_version` |
 | A ticket of another profile, sandbox or port; the SDK port on the path origin | `403 capability_scope_denied`, `sdk_port_needs_sdk_origin` |
 | The replica's connection limit | `429 connection_limit` |
-| Absent, archived, deleted or restoring, as an API server answered | `404 not_found`, `409 owner_unresolved`, `410 gone` or `503 owner_unavailable` |
+| Absent, archived or deleted, as an API server answered | `404 not_found`, `409 owner_unresolved` or `410 gone` |
+| A restore of the sandbox is on its way, as an API server answered | `503 restoring`, with the server's `Retry-After` or what is left of it |
 | No reachable owner, draining, API unreachable or misconfigured | `503 owner_unavailable`, `Retry-After: 1` |
 | The request went to an owner and no answer head came | `504 outcome_unknown` ([contracts/errors.md](../contracts/errors.md#data-plane-errors)) |
 
@@ -191,9 +221,11 @@ replicas stand in for each other. Metrics are served on a second listener (`--me
 
 | Failure | Behavior |
 |---|---|
-| No API server answers | Route by the node table and route cache; a sandbox that left its birth node and is not cached answers `503` |
-| No node table yet | Every request asks an API server; `/readyz` answers `503` |
+| No API server answers | Route by the node table and route cache; a sandbox that left its birth node and is not cached answers `503`. A restarted replica routes by its kept table |
+| An API server that is dead, still starting or refuses the token | The next one is asked |
+| No node table yet | Every request asks an API server; `/readyz` answers `503`; the table is asked for again within a second |
 | The kept table file unreadable | Start without it and read one |
+| The kept table file not writable | Log it at most once in 60 s; write it again at the next change |
 | An owner node down | Passed over, and left aside while [marked](#owners-that-do-not-answer); an API server is asked for the next candidate |
 | An owner that takes requests and never answers | The request ends at its bound; the next one asks an API server first |
 | An owner restarting its network process | The owner answers a retryable `503`, which reaches the client |
@@ -209,4 +241,5 @@ replicas stand in for each other. Metrics are served on a second listener (`--me
 | `max_connections`, `drain_secs`, `clock_skew_secs` | Bounds |
 | `sdk_domain` | Serve the E2B SDK origin under this domain |
 | `control_plane.endpoints`, `service_token_file` | API server origins and the one service token |
-| `control_plane.node_table_file`, `node_table_refresh_secs`, `unknown_tag_refresh_ms`, `route_cache_entries`, `lookup_timeout_ms` | Owner finding |
+| `control_plane.node_table_file` | Required: a path on storage that outlives the process |
+| `control_plane.node_table_refresh_secs`, `unknown_tag_refresh_ms`, `route_cache_entries`, `lookup_timeout_ms` | Owner finding: 30 s, 1,000 ms, 65,536 entries, 2,000 ms (100 to 30,000) for a whole question |

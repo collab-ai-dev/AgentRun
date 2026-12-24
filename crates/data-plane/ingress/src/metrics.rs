@@ -20,6 +20,7 @@ pub enum AnswerCode {
     Unsupported,
     Gone,
     ConnectionLimit,
+    Restoring,
     OwnerUnavailable,
     RouteClosed,
     OutcomeUnknown,
@@ -40,6 +41,7 @@ impl From<DataPlaneCode> for AnswerCode {
             DataPlaneCode::Unsupported => AnswerCode::Unsupported,
             DataPlaneCode::Gone => AnswerCode::Gone,
             DataPlaneCode::ConnectionLimit => AnswerCode::ConnectionLimit,
+            DataPlaneCode::Restoring => AnswerCode::Restoring,
             DataPlaneCode::OwnerUnavailable => AnswerCode::OwnerUnavailable,
             DataPlaneCode::RouteClosed => AnswerCode::RouteClosed,
             DataPlaneCode::OutcomeUnknown => AnswerCode::OutcomeUnknown,
@@ -65,6 +67,20 @@ pub enum ForwardOutcome {
     TimedOut,
     /// A known owner that lately did not answer was left aside for what an API server said.
     Skipped,
+}
+
+/// How one call to the API servers ended, whatever the number of servers it asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum ApiOutcome {
+    /// A server answered.
+    Ok,
+    /// A server refused the sandbox.
+    Final,
+    /// No server answered, and one refused the ingress's token.
+    Credential,
+    /// No server answered.
+    Unanswered,
 }
 
 /// Where an owner was found.
@@ -103,6 +119,14 @@ pub struct IngressMetrics {
     pub node_table_nodes: Gauge,
     /// Node table refreshes that failed.
     pub node_table_refresh_failures_total: Counter,
+    /// When the node table was last read, in Unix seconds: its age is the time since.
+    pub node_table_refreshed_timestamp_seconds: Gauge,
+    /// Answers without a node while the held table names some.
+    pub node_table_empty_total: Counter,
+    /// Routes dropped because their node left the node table.
+    pub routes_dropped_total: Counter,
+    /// Calls to the API servers, by how they ended.
+    pub api_calls_total: Counter<ApiOutcome, { ApiOutcome::CARDINALITY }>,
 }
 
 impl std::fmt::Debug for IngressMetrics {

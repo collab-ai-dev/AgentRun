@@ -10,6 +10,7 @@ use agentrun_error::{
     PublicAnswer, PublicCode, StatusCode, stack_trace_debug,
 };
 use agentrun_identity::RequestId;
+use agentrun_internal_api::models::InternalErrorCode;
 use agentrun_telemetry::REQUEST_ID_HEADER;
 use agentrun_ticket::{KeyError, TicketError};
 use bytes::Bytes;
@@ -17,6 +18,11 @@ use http::header::{CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderValue, Method, Response};
 use http_body_util::Full;
 use snafu::{Location, Snafu};
+
+use crate::api::AnswerClass;
+
+/// The wait an answer names when nothing says better.
+pub(crate) const SHORTEST_WAIT: Duration = Duration::from_secs(1);
 
 /// A request the ingress answers itself, with one of the data-plane codes.
 #[stack_trace_debug]
@@ -74,9 +80,17 @@ pub enum RequestError {
         location: Location,
     },
 
+    #[snafu(display("the sandbox is being restored; it is reachable once its restore ends"))]
+    Restoring {
+        retry_after: Duration,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the sandbox's owner cannot be reached now: {reason}"))]
     OwnerUnavailable {
         reason: &'static str,
+        retry_after: Duration,
         #[snafu(implicit)]
         location: Location,
     },
@@ -99,7 +113,11 @@ impl RequestError {
 
     /// An owner that cannot be reached now.
     pub fn owner_unavailable(reason: &'static str) -> Self {
-        OwnerUnavailableSnafu { reason }.build()
+        OwnerUnavailableSnafu {
+            reason,
+            retry_after: SHORTEST_WAIT,
+        }
+        .build()
     }
 
     /// A request with `method` that went to an owner, and got no answer.
@@ -134,27 +152,36 @@ impl RequestError {
             RequestError::NotFound { .. } => DataPlaneCode::NotFound,
             RequestError::OwnerUnresolved { .. } => DataPlaneCode::OwnerUnresolved,
             RequestError::Gone { .. } => DataPlaneCode::Gone,
+            RequestError::Restoring { .. } => DataPlaneCode::Restoring,
             RequestError::OwnerUnavailable { .. } => DataPlaneCode::OwnerUnavailable,
             RequestError::OutcomeUnknown { .. } => DataPlaneCode::OutcomeUnknown,
         }
     }
 
-    /// The error body and headers of this answer: `Retry-After: 1` on every retryable one.
+    /// How long the client waits before it asks again, in whole seconds, at least one; none for
+    /// an answer that is not retryable.
+    fn retry_after_secs(&self) -> Option<u64> {
+        let wait = match self {
+            RequestError::Restoring { retry_after, .. }
+            | RequestError::OwnerUnavailable { retry_after, .. } => *retry_after,
+            _ if self.retryable() => SHORTEST_WAIT,
+            _ => return None,
+        };
+        let whole = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+        Some(whole.max(SHORTEST_WAIT.as_secs()))
+    }
+
+    /// The error body and headers of this answer: a `Retry-After` on every retryable one.
     pub fn answer(&self, request_id: RequestId) -> Response<Full<Bytes>> {
         let code = self.data_plane_code();
-        let retryable = self.retryable();
-        let retry_after_secs = if retryable {
-            Some(code.fixed_retry_after_secs().unwrap_or(1))
-        } else {
-            None
-        };
+        let retry_after_secs = self.retry_after_secs();
         let body = ErrorBody {
             code: BodyCode::DataPlane(code),
             message: self.to_string(),
-            retryable,
+            retryable: self.retryable(),
             request_id: request_id.to_string(),
             sandbox_ids: None,
-            retry_after_ms: retry_after_secs.map(|s| u64::from(s) * 1000),
+            retry_after_ms: retry_after_secs.map(|s| s * 1000),
         };
         let bytes = serde_json::to_vec(&body).unwrap_or_default();
         let mut response = Response::new(Full::new(Bytes::from(bytes)));
@@ -192,6 +219,7 @@ impl ErrorExt for RequestError {
             DataPlaneCode::OwnerUnavailable | DataPlaneCode::RouteClosed => {
                 PublicCode::OwnerUnavailable.answer()
             }
+            DataPlaneCode::Restoring => PublicCode::Restoring.answer(),
             DataPlaneCode::OutcomeUnknown => PublicAnswer {
                 retryable: self.retryable(),
                 ..PublicCode::OperationOutcomeAmbiguous.answer()
@@ -201,7 +229,7 @@ impl ErrorExt for RequestError {
     }
 
     fn retry_after(&self) -> Option<Duration> {
-        self.retryable().then_some(Duration::from_secs(1))
+        self.retry_after_secs().map(Duration::from_secs)
     }
 
     fn http_status(&self) -> HttpStatus {
@@ -220,7 +248,7 @@ impl ErrorExt for RequestError {
 pub enum ApiError {
     #[snafu(display("the API server answered {status} {code}"))]
     Refused {
-        code: String,
+        code: InternalErrorCode,
         status: u16,
         retry_after: Option<Duration>,
         #[snafu(implicit)]
@@ -237,13 +265,21 @@ pub enum ApiError {
 
 impl ApiError {
     /// A refusal with an internal code.
-    pub fn refused(code: &str, status: u16, retry_after: Option<Duration>) -> Self {
+    pub fn refused(code: InternalErrorCode, status: u16, retry_after: Option<Duration>) -> Self {
         RefusedSnafu {
             code,
             status,
             retry_after,
         }
         .build()
+    }
+
+    /// What the error speaks of.
+    pub fn class(&self) -> AnswerClass {
+        match self {
+            ApiError::Refused { code, .. } => AnswerClass::of(*code),
+            ApiError::Unavailable { .. } => AnswerClass::Unanswered,
+        }
     }
 
     /// A read that got no answer.
@@ -258,13 +294,14 @@ impl ApiError {
 impl ErrorExt for ApiError {
     fn status_code(&self) -> StatusCode {
         match self {
-            ApiError::Refused { code, .. } => match code.parse::<InternalCode>() {
-                Ok(code) => StatusCode::Internal(code),
-                Err(_) => match code.parse::<PublicCode>() {
-                    Ok(code) => StatusCode::Public(code.answer()),
-                    Err(_) => StatusCode::Public(PublicCode::Internal.answer()),
-                },
-            },
+            ApiError::Refused { code, .. } => {
+                let code = code.to_string();
+                match (code.parse::<InternalCode>(), code.parse::<PublicCode>()) {
+                    (Ok(code), _) => StatusCode::Internal(code),
+                    (Err(_), Ok(code)) => StatusCode::Public(code.answer()),
+                    (Err(_), Err(_)) => StatusCode::Public(PublicCode::Internal.answer()),
+                }
+            }
             ApiError::Unavailable { .. } => {
                 StatusCode::Public(PublicCode::Internal.answer_when(Condition::RetryableDependency))
             }

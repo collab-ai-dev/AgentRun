@@ -136,6 +136,7 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
         Duration::from_millis(cp.lookup_timeout_ms),
         identity.clone(),
     ));
+    let table_file = NodeTableFile::new(cp.node_table_file.clone());
     let owners = Arc::new(OwnerLookup::new(
         api,
         LookupSettings {
@@ -143,7 +144,7 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
             refresh_period: Duration::from_secs(cp.node_table_refresh_secs),
             unknown_tag_refresh: Duration::from_millis(cp.unknown_tag_refresh_ms),
         },
-        cp.node_table_file.clone().map(NodeTableFile::new),
+        table_file.load(),
     ));
     let drain = Drain::new();
     let ingress = Arc::new(PublicIngress::new(
@@ -183,6 +184,7 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
         }
     });
     let refresh = tokio::spawn(Arc::clone(&owners).run_refresh(stop_rx.clone()));
+    let kept = tokio::spawn(table_file.keep(owners.tables(), stop_rx.clone()));
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", config.listen))?;
@@ -199,6 +201,7 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
     let _ = stop_tx.send(true);
     let _ = serving.await;
     let _ = refresh.await;
+    let _ = kept.await;
     let _ = metrics_task.await;
     agentrun_telemetry::finish_export(exporter);
     Ok(())

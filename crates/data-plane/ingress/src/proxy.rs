@@ -53,7 +53,7 @@ use crate::drain::{Drain, wait_phase};
 use crate::error::{ConnectionLimitSnafu, RequestError, SdkPortSnafu, TicketSnafu};
 use crate::metrics::{AnswerCode, EVENTS, ForwardOutcome, METRICS, REQUESTS};
 use crate::owner_client::{OwnerClients, Sent};
-use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLookup, Refusal};
+use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLookup};
 use crate::route::{
     self, ACCESS_TOKEN_HEADER, IngressOrigin, Route, SDK_DAEMON_PORT, host_name, sdk_label,
 };
@@ -198,6 +198,7 @@ impl Drop for Tunnel {
 
 /// One request on its way to an owner.
 struct Forward {
+    request_id: RequestId,
     method: Method,
     headers: HeaderMap,
     route: Route,
@@ -389,6 +390,7 @@ impl<C: ControlPlane> PublicIngress<C> {
             .as_ref()
             .map(|_| route::set_cookie(&route, &token, ticket.remaining_secs(now)));
         let forward = Forward {
+            request_id,
             method: parts.method,
             headers,
             route,
@@ -505,7 +507,7 @@ impl<C: ControlPlane> PublicIngress<C> {
 
     async fn forward(&self, mut forward: Forward) -> Result<Response<ProxyBody>, RequestError> {
         let sandbox = forward.route.sandbox;
-        let mut attempts = Attempts::default();
+        let mut attempts = Attempts::of(forward.request_id);
         let mut redial: Option<Arc<str>> = None;
         let mut redialed = false;
         let mut tried = false;
@@ -514,7 +516,10 @@ impl<C: ControlPlane> PublicIngress<C> {
                 Some(origin) => origin,
                 None => match self.owners.next(&sandbox, &attempts).await {
                     Candidate::Owner { origin, .. } => origin,
-                    Candidate::Refuse(refusal) => return Err(refusal.error()),
+                    Candidate::Refuse {
+                        refusal,
+                        retry_after,
+                    } => return Err(refusal.error(retry_after)),
                 },
             };
             if std::mem::replace(&mut tried, true) && !forward.slot.take_back() {
@@ -535,12 +540,13 @@ impl<C: ControlPlane> PublicIngress<C> {
                     if forward.slot.was_sent() {
                         // This request is not sent again. An owner found now serves the client's
                         // retry; a settled refusal spares it one.
-                        if let Candidate::Refuse(
-                            refusal
-                            @ (Refusal::NotFound | Refusal::Gone | Refusal::OwnerUnresolved),
-                        ) = self.owners.resolve(&sandbox, &attempts).await
+                        if let Candidate::Refuse {
+                            refusal,
+                            retry_after,
+                        } = self.owners.resolve(&sandbox, &attempts).await
+                            && refusal.is_settled()
                         {
-                            return Err(refusal.error());
+                            return Err(refusal.error(retry_after));
                         }
                         return Err(RequestError::owner_unavailable(
                             "the sandbox moved after the request's body went",

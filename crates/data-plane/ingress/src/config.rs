@@ -85,9 +85,9 @@ pub struct ControlPlaneConfig {
     pub endpoints: Vec<String>,
     /// The data plane role's token: a secret file.
     pub service_token_file: PathBuf,
-    /// Where the last node table is kept.
-    #[serde(default)]
-    pub node_table_file: Option<PathBuf>,
+    /// Where the last node table is kept: a replica that starts while no API server answers routes
+    /// by it.
+    pub node_table_file: PathBuf,
     /// The node table's refresh period.
     #[serde(default = "default_node_table_refresh_secs")]
     pub node_table_refresh_secs: u64,
@@ -97,7 +97,7 @@ pub struct ControlPlaneConfig {
     /// Owners the route cache keeps at most.
     #[serde(default = "default_route_cache_entries")]
     pub route_cache_entries: usize,
-    /// The bound of each control-plane read.
+    /// The bound of a control-plane read, however many API servers it asks.
     #[serde(default = "default_lookup_timeout_ms")]
     pub lookup_timeout_ms: u64,
 }
@@ -149,7 +149,8 @@ fn default_clock_skew_secs() -> u32 {
     agentrun_ticket::DEFAULT_CLOCK_SKEW_SECS
 }
 fn default_node_table_refresh_secs() -> u64 {
-    10
+    // A new node does not wait for it: its tag is unknown and asks for a refresh.
+    30
 }
 fn default_unknown_tag_refresh_ms() -> u64 {
     1_000
@@ -158,7 +159,7 @@ fn default_route_cache_entries() -> usize {
     65_536
 }
 fn default_lookup_timeout_ms() -> u64 {
-    1_000
+    2_000
 }
 
 fn refuse<T>(reason: String) -> Result<T, IngressError> {
@@ -284,9 +285,11 @@ impl IngressConfig {
         if cp.route_cache_entries == 0 {
             return refuse("control_plane.route_cache_entries is above 0".to_owned());
         }
-        if cp.lookup_timeout_ms == 0 {
-            return refuse("control_plane.lookup_timeout_ms is above 0".to_owned());
-        }
+        in_range(
+            "control_plane.lookup_timeout_ms",
+            cp.lookup_timeout_ms,
+            100..=30_000,
+        )?;
         if let Err(error) = self.metrics.settings() {
             return refuse(format!("[metrics]: {error:?}"));
         }
