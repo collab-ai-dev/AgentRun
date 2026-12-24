@@ -11,8 +11,10 @@
 
 use std::future::Future;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use agentrun_desktop_protocol::{
@@ -22,9 +24,10 @@ use agentrun_identity::RequestId;
 use agentrun_metrics::LabelSet;
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use bytes::{BufMut, BytesMut};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::{Instant, MissedTickBehavior, timeout, timeout_at};
 use tokio_rustls::client::TlsStream;
 
@@ -42,8 +45,14 @@ use crate::x224::{self, ConnectionRequest, X224Refusal};
 /// the owner's port forwarder reaches.
 pub const GUEST_ADDRESS: &str = "127.0.0.1:3389";
 
-/// The most bytes one read of the guest relays as one message: a TLS record.
-const RELAY_CHUNK: usize = 16 << 10;
+/// What one read of the guest's port takes: two TLS records.
+const READ_BYTES: usize = 32 << 10;
+
+/// The most bytes of the guest that go to the browser as one message.
+const BATCH_BYTES: usize = 64 << 10;
+
+/// What a session relays before it lets the others of its thread run.
+const TURN_BYTES: u64 = 256 << 10;
 
 /// How a relay ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -161,11 +170,15 @@ impl Failure {
     }
 }
 
+/// The guest's TLS. Its bound on a handshake counts what the TLS took, so the buffer below it is
+/// inside that bound too.
+type GuestTls<S> = TlsStream<HandshakeBudget<BufReader<S>>>;
+
 /// The negotiated session, ready to relay.
 struct Established<S> {
     sandbox: String,
     session: Session,
-    guest: TlsStream<HandshakeBudget<S>>,
+    guest: GuestTls<S>,
     answer: Vec<u8>,
 }
 
@@ -368,6 +381,7 @@ async fn open_guest<C: PortConnector>(
 
     let deadline = Instant::now() + limits.negotiation.saturating_sub(spent);
     let began = Instant::now();
+    let port = BufReader::with_capacity(READ_BYTES, port);
     let mut guest = HandshakeBudget::new(port, limits.handshake_bytes);
     let exchanged = timeout_at(deadline, async {
         guest.write_all(&request.x224_connection_request).await?;
@@ -427,6 +441,15 @@ fn step<T>(outcome: Result<std::io::Result<T>, tokio::time::error::Elapsed>) -> 
     }
 }
 
+/// Whether the connection to the guest ended, rather than the guest's TLS failed in it.
+fn is_cut(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    matches!(
+        error.kind(),
+        UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe
+    )
+}
+
 /// What an error of the browser's socket means, by the type of the WebSocket library's error.
 fn browser_error(error: axum::Error) -> RelayEnd {
     match error.into_inner().downcast_ref::<tungstenite::Error>() {
@@ -451,12 +474,36 @@ struct Ends<'a, F> {
     stop: F,
 }
 
+/// Reads what the guest has ready, at most [`BATCH_BYTES`]. It waits for the first byte alone, so a
+/// small answer leaves at once. An end or an error behind some bytes comes with the next call.
+async fn batch<R: AsyncRead + Unpin>(
+    guest: &mut R,
+    buffer: &mut BytesMut,
+) -> std::io::Result<usize> {
+    buffer.reserve(BATCH_BYTES);
+    std::future::poll_fn(|cx| {
+        loop {
+            let room = BATCH_BYTES.saturating_sub(buffer.len());
+            if room == 0 {
+                return Poll::Ready(Ok(buffer.len()));
+            }
+            let mut space = (&mut *buffer).limit(room);
+            match tokio_util::io::poll_read_buf(Pin::new(&mut *guest), cx, &mut space) {
+                Poll::Ready(Ok(read)) if read > 0 => {}
+                _ if !buffer.is_empty() => return Poll::Ready(Ok(buffer.len())),
+                other => return other,
+            }
+        }
+    })
+    .await
+}
+
 /// Sends the RDCleanPath response, then relays both ways until one side ends. Answers how it
 /// ended and the bytes relayed each way.
 async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
     sink: &mut Sink,
     stream: &mut Stream,
-    guest: TlsStream<HandshakeBudget<S>>,
+    guest: GuestTls<S>,
     answer: Vec<u8>,
     ends: Ends<'_, impl Future<Output = ()>>,
 ) -> (RelayEnd, u64, u64) {
@@ -501,6 +548,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
                     .await;
                     match written {
                         Err(_) => return RelayEnd::WriteStalled,
+                        Ok(Err(error)) if is_cut(&error) => return RelayEnd::TransportEnded,
                         Ok(Err(_)) => return RelayEnd::GuestFailed,
                         Ok(Ok(())) => {
                             let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -516,24 +564,23 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     let down = async {
-        let mut buffer = vec![0u8; RELAY_CHUNK];
+        let mut buffer = BytesMut::new();
+        let mut turn = 0u64;
         let mut heartbeat =
             tokio::time::interval_at(Instant::now() + limits.heartbeat, limits.heartbeat);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                read = guest_read.read(&mut buffer) => {
+                read = batch(&mut guest_read, &mut buffer) => {
                     let read = match read {
                         Ok(0) => return RelayEnd::GuestClosed,
                         // The guest closes its TLS when it ends a session. A stream that ends
                         // without was cut on its way: by the node's bound on silence, by a pause.
-                        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                            return RelayEnd::TransportEnded;
-                        }
+                        Err(error) if is_cut(&error) => return RelayEnd::TransportEnded,
                         Err(_) => return RelayEnd::GuestFailed,
                         Ok(read) => read,
                     };
-                    let message = Message::Binary(Bytes::copy_from_slice(&buffer[..read]));
+                    let message = Message::Binary(buffer.split().freeze());
                     match timeout(limits.io_timeout, sink.send(message)).await {
                         Err(_) => return RelayEnd::WriteStalled,
                         Ok(Err(_)) => return RelayEnd::BrowserClosed,
@@ -541,6 +588,11 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
                             let len = u64::try_from(read).unwrap_or(u64::MAX);
                             to_browser += len;
                             METRICS.relay_bytes_total.with(Direction::ToBrowser).add(len);
+                            turn += len;
+                            if turn >= TURN_BYTES {
+                                turn = 0;
+                                tokio::task::yield_now().await;
+                            }
                         }
                     }
                 }

@@ -177,3 +177,14 @@ async fn the_budget_bounds_reads_until_it_is_lifted() {
     budget.flush().await.unwrap();
     budget.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_buffer_below_the_bound_does_not_widen_it() {
+    let (mut writer, reader) = duplex(64 << 10);
+    writer.write_all(&[7u8; 17 << 10]).await.unwrap();
+    let port = tokio::io::BufReader::with_capacity(32 << 10, reader);
+    let mut budget = HandshakeBudget::new(port, 16 << 10);
+    let mut all = vec![0u8; 17 << 10];
+    let error = budget.read_exact(&mut all).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}

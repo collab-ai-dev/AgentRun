@@ -61,6 +61,11 @@ path = "src/public_path/head_limit.rs"
 name = "agentrun-bench-hop"
 path = "src/public_path/hop.rs"
 
+# What a desktop session costs its gateway: screen data, one event of a mouse, its memory.
+[[bin]]
+name = "agentrun-bench-desktop"
+path = "src/public_path/desktop.rs"
+
 [features]
 # The scheduling bench's `--virtual-time`: a paused clock, which only tokio's test utilities have.
 virtual-time = ["tokio/test-util"]
@@ -71,11 +76,16 @@ ahash.workspace = true
 agentrun-allocator.workspace = true
 # The scheduling bench runs the production placement worker.
 agentrun-cp-placement.workspace = true
+# The desktop bench runs the production gateway between stubs that speak its protocol.
+agentrun-desktop-protocol.workspace = true
+agentrun-dp-desktop-gateway.workspace = true
 # The public path's benches run the production ingress's lookup and proxy.
 agentrun-dp-ingress.workspace = true
 agentrun-error.workspace = true
 # The cold-cell bench's placed creates ask their resources as a scheduler replica does.
 agentrun-fact-wire.workspace = true
+# The desktop bench serves the gateway as its process does.
+agentrun-http-server.workspace = true
 # The cold-cell bench names checkpoints, sandboxes and digests as the node does.
 agentrun-identity.workspace = true
 # The cold-cell bench shapes its control requests by the node's internal models.
@@ -121,13 +131,18 @@ prost.workspace = true
 rcgen.workspace = true
 # The processor time of each hop's threads.
 rustix = { workspace = true, features = ["time"] }
+# The desktop bench's guest: the RDP listener's TLS.
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 snafu.workspace = true
 # The levels bench's runtime and its bare metrics exchange; the cold cell's commands.
 tokio = { workspace = true, features = ["process"] }
+tokio-rustls.workspace = true
 tokio-stream.workspace = true
+# The desktop bench's browsers.
+tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 # The placed creates' gRPC client and the service its channel implements.
 tonic.workspace = true
@@ -188,8 +203,6 @@ tar.workspace = true
 tempfile.workspace = true
 # `test-util`: the scheduling bench's cells in virtual time.
 tokio = { workspace = true, features = ["process", "fs", "test-util"] }
-# The public path's WebSocket client and guest: the client checks the accept value.
-tokio-tungstenite.workspace = true
 # Scenario node-file lines merge over the harness's own tables.
 toml.workspace = true
 tonic.workspace = true

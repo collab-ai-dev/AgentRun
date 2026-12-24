@@ -243,7 +243,7 @@ and then one line with the count of the others; every other line is `debug`.
 | `agentrun_desktop_gateway_negotiation_seconds{step}` (`first_frame`, `owner`, `x224`, `tls`, `total`) | What a desktop's start waits for; `owner` holds the wake of a paused sandbox |
 | `agentrun_desktop_gateway_session_seconds` | How long sessions lasted |
 | `agentrun_desktop_gateway_refusals_total{reason}`, `agentrun_desktop_gateway_relay_ends_total{cause}` | Sockets refused and sessions ended, by the [reason](../control-plane/desktop-gateway.md#refusals) and the [cause](../control-plane/desktop-gateway.md#close-codes) |
-| `agentrun_desktop_gateway_relayed_bytes_total{direction}` | Bytes of the desktop's stream |
+| `agentrun_desktop_gateway_relay_bytes_total{direction}` | Bytes of the desktop's stream |
 | `agentrun_desktop_gateway_reloads_total{result}` (`ok`, `refused`) | Reads of the owner endpoints after a change or a `SIGHUP` |
 
 ## Small listeners
