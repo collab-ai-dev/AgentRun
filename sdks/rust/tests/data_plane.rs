@@ -57,6 +57,10 @@ async fn node(upgrade: impl Fn(usize) -> Reply + Send + Sync + 'static) -> Mock 
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", _) => ok(record(&seen_endpoint.lock())),
             ("POST", path) if path.ends_with("/connect") => ok(ticket(SANDBOX)),
+            ("POST", path) if path.ends_with("/ports/22/ticket") => ok(json!({
+                "sandbox_id": SANDBOX, "port": 22, "ticket": "atk1.port.ticket",
+                "expires_at_ms": u64::MAX / 2
+            })),
             _ => error(404, "not_found", false),
         }
     })
@@ -225,6 +229,31 @@ async fn an_expired_ticket_is_renewed_and_the_upgrade_retried() {
     assert_eq!(
         requests[2].header("authorization"),
         Some("Bearer atk1.renewed.ticket")
+    );
+}
+
+/// A renewal never opens more than the first ticket did.
+#[tokio::test]
+async fn a_port_s_ticket_is_renewed_by_its_own_route() {
+    let mock = node(|attempt| match attempt {
+        1 => error(401, "capability_expired", false),
+        _ => Reply::Echo,
+    })
+    .await;
+    let client = client(mock.endpoint());
+    let mut target = client.data_plane_port(&id(), 22, Some(60)).await.unwrap();
+    client.connect_port(&mut target, 22).await.unwrap();
+    let requests = mock.requests();
+    let asked: Vec<&str> = requests
+        .iter()
+        .filter(|request| request.method == "POST")
+        .map(|request| request.path.as_str())
+        .collect();
+    let route = format!("/v1/sandboxes/{SANDBOX}/ports/22/ticket");
+    assert_eq!(asked, [&route, &route]);
+    assert_eq!(
+        requests.last().unwrap().header("authorization"),
+        Some("Bearer atk1.port.ticket")
     );
 }
 

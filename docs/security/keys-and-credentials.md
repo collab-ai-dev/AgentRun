@@ -18,7 +18,7 @@
 | `nodeControl` | API servers, the admin worker, the collector | A node | Node verbs, the fact stream and the placement channel: what the cell asks of a node |
 | Service tokens | The public ingress, the warm controller, the migrator, a metrics scraper | API servers | Their own routes only |
 | Store role tokens | API servers, the admin worker, the collector, a scraper | The control store | The store routes of the caller's role only |
-| Capability ticket | A client | The public ingress, owner ingress | One sandbox's data plane ([contracts/tickets.md](../contracts/tickets.md)) |
+| Capability ticket | A client | The public ingress, owner ingress | One sandbox's data plane: all of it (`connect`), or one port of it (`ingress` over HTTP, `port` as a raw stream). A link for a browser never carries a `connect` ticket ([contracts/tickets.md](../contracts/tickets.md)) |
 | Forwarded metadata key | The public ingress | Owner ingress | That this request, client address and scheme passed a public ingress |
 | SDK daemon credential | Owner ingress | The guest's SDK daemon | The daemon's calls; never seen by a client |
 | Toolkit source key | A tenant, in a build request; the admin worker, sending a build again | The building node | Reading the toolkit's source objects |
