@@ -20,6 +20,9 @@ ca_file = "/etc/agentrun/tls/ca.crt"
 replica_id = "api-0"
 public_endpoint = "https://api.cell-a.example.net"
 ingress_endpoint = "https://ingress.cell-a.example.net"
+# The ingress's `browser_domain`: ingress URLs then name a host below it, one for each port of each
+# sandbox. Without it they are paths of `ingress_endpoint`, which a browser takes for one site.
+# browser_domain = "apps.cell-a.example.net"
 default_vcpus = 2
 default_mem_mib = 2048
 default_disk_mib = 4096

@@ -86,7 +86,7 @@ the network process's keys without cutting a connection.
 
 ## Issue routes
 
-A create's and a take's answers carry the first `connect` ticket; `POST /v1/sandboxes/{id}/connect` answers a renewed `connect` ticket and no endpoint; `POST /v1/sandboxes/{id}/ingress {port, ttl_secs}` answers an `ingress` ticket and the public ingress URL `<ingress endpoint>/sandbox/{id}/{port}/?cap=<ticket>` ([contracts/api/sandboxes.md](api/sandboxes.md#tickets)). Both check that the
+A create's and a take's answers carry the first `connect` ticket; `POST /v1/sandboxes/{id}/connect` answers a renewed `connect` ticket and no endpoint; `POST /v1/sandboxes/{id}/ingress {port, ttl_secs}` answers an `ingress` ticket and the public ingress URL that carries it, `https://<port>-<id>.<browser domain>/?cap=<ticket>` where the cell has a browser domain, else `<ingress endpoint>/sandbox/{id}/{port}/?cap=<ticket>`, which is for programs and not for browsers ([contracts/api/sandboxes.md](api/sandboxes.md#tickets)). Both check that the
 caller's tenant owns the sandbox from the ID alone; neither reads the owner, and resume and rollback issue none.
 
 ## Vectors
