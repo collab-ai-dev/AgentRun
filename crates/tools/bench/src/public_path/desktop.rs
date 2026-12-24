@@ -228,9 +228,7 @@ async fn input(browser: &mut Browser, events: usize) -> Result<Vec<f64>, Failure
 
 /// The resident memory of this process, in KiB.
 fn resident_kib() -> Result<f64, Failure> {
-    let pid = std::process::id().to_string();
-    let shown = agentrun_bench::host::command_output("ps", &["-o", "rss=", "-p", &pid]);
-    Ok(shown.ok_or("ps says nothing")?.trim().parse()?)
+    Ok(agentrun_bench::host::resident_kib().ok_or("ps says nothing")?)
 }
 
 async fn path(gateway_runtime: &Metered, page: &std::path::Path) -> Result<Path, Failure> {

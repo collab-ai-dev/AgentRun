@@ -19,10 +19,9 @@ use prost::Message as _;
 use serde::Serialize;
 
 use crate::cli::FactsArgs;
-use crate::error::{IoSnafu, Result, refuse};
+use crate::error::{Result, refuse};
 use crate::parts::{NOW, Source, failed};
 use crate::report::{Quantiles, times};
-use snafu::ResultExt;
 
 /// What each tenant holds: some of everything a node sells.
 const HELD: Charge = Charge::new(1, 100, 1_024, 1_024, 1);
@@ -44,16 +43,8 @@ pub(crate) struct Shaped {
 
 /// The resident memory of this process, in KiB.
 fn resident_kib() -> Result<f64> {
-    let shown = std::process::Command::new("ps")
-        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-        .output()
-        .context(IoSnafu {
-            what: "asking for the process's memory",
-        })?;
-    let text = String::from_utf8_lossy(&shown.stdout);
-    text.trim()
-        .parse()
-        .or_else(|_| refuse("the process's memory", format!("ps answered {text:?}")))
+    agentrun_bench::host::resident_kib()
+        .map_or_else(|| refuse("the process's memory", "ps does not say"), Ok)
 }
 
 /// The bytes of a payload on the wire, before it is compressed.

@@ -36,7 +36,8 @@ path = "src/crc.rs"
 name = "agentrun-bench-scheduling"
 path = "src/scheduling/main.rs"
 
-# What the control plane's own parts cost: the control store's calls over loopback.
+# What the control plane's own parts cost: the control store, a replica's view, the stock rule, a
+# metric.
 [[bin]]
 name = "agentrun-bench-control"
 path = "src/control/main.rs"
@@ -79,8 +80,12 @@ virtual-time = ["tokio/test-util"]
 # The scheduling bench's maps of a mock node, on the path of every create.
 ahash.workspace = true
 agentrun-allocator.workspace = true
+# The control bench plays patterns of takes against the warm controller's rule.
+agentrun-cp-admin.workspace = true
 # The control bench calls the production control store with the API server's own client.
 agentrun-cp-api.workspace = true
+# The control bench's view: a replica's hints of where sandboxes run.
+agentrun-cp-derived.workspace = true
 agentrun-cp-store.workspace = true
 # The scheduling bench runs the production placement worker.
 agentrun-cp-placement.workspace = true
@@ -173,9 +178,7 @@ agentrun-agent-core.workspace = true
 agentrun-artifact-format = { workspace = true, features = ["test-support"] }
 agentrun-image-builder.workspace = true
 agentrun-agent-state.workspace = true
-agentrun-cp-admin.workspace = true
 agentrun-cp-collector.workspace = true
-agentrun-cp-derived.workspace = true
 agentrun-cp-placement.workspace = true
 # v05's engine cases run the copy-on-write engine in a child the harness kills.
 agentrun-cow.workspace = true

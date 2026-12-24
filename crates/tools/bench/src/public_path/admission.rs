@@ -15,12 +15,11 @@ use std::sync::Arc;
 
 use agentrun_allocator as _;
 use agentrun_bench::head::Head;
+use agentrun_bench::steps;
 use agentrun_dp_ingress::{Admission, AdmissionBounds};
 use agentrun_identity::{NodeTag, SandboxId, TenantId};
 use clap::Parser;
 use tokio::sync::Semaphore;
-
-mod steps;
 
 const RELAYS: usize = 16_384;
 const SANDBOXES: usize = 1_024;

@@ -217,8 +217,10 @@ source's runs, and AgentRun's own where a row names its commit.
 | Desktop (`agentrun-bench-desktop`) | The desktop gateway between a fake browser and a fake guest over loopback, on a runtime of its own whose processor time is counted: screen data of 1 and 16 sessions, input events alone and beside screen data at full speed, and the memory of 128 sessions | The buffers of the relay |
 | Admission (`agentrun-bench-admission`) | A relay's place in a replica, taken and given back: the replica's bound alone, many tenants, one tenant, one sandbox; 1 to 64 threads | A count for each tenant and sandbox in padded shards: 0.15 µs a request |
 | Head limit (`agentrun-bench-head-limit`) | The HTTP/1.1 server alone, without a socket: the library's own bound of headers and bounds of 128 to 512 | The bound of 256 headers on every hop: 0.2 µs a request, whatever the bound |
-| Metrics | The registry's cost at 1 and 16 threads | The metrics layout |
-| Stock replay | The stock rule against an arrival-rate rule | The stock rule stays |
+| Control store load (`agentrun-bench-control store-load`) | The store's logic in the bench's process, over a store that is filled first: time, statements and reruns of each call, by callers ([below](#control-store)) | M-1, M-22, tombstone retention |
+| View (`agentrun-bench-control view`) | A replica's view of where every sandbox runs, at 10,000, 100,000 and 1,000,000 of them: its bytes for one, and the time to take in a change, to renew, find and remove one, and to walk over one | The view's memory (M-100) |
+| Metrics (`agentrun-bench-control metrics`) | An increment of a counter, of a family by thread, of a sharded counter and of a histogram; 1 to 64 threads | The metrics layout |
+| Stock replay (`agentrun-bench-control stock`) | Patterns of takes against the product's rule, which keeps a count, and a rule that follows the arrival rate: misses and idle unit-seconds. The patterns are generated from a seed, or read from a file of recorded takes; nothing else is random, so the figures are the same on every host | The stock rule stays |
 | Template publish and start | Publication; a start from a snapshot or a boot; origin directory, S3 or external | Overlay roots, playback, the startup settle (M-60) |
 
 ### Network
@@ -327,8 +329,25 @@ starts a server of its own there with the server's own durability and stops it a
 runs. A call is timed from its sending to its decoded answer. **A refused call is counted and never timed**: a store that refuses more
 would look faster. Every round sends the same calls, so both databases must accept and refuse the same numbers, and the run ends with
 1 when an answer is not the one its call must get. `--tombstones 0,100000` measures the same calls in stores that remember so many
-ended sandboxes. `--planted-us` holds each call in the store, which shows that the timed interval contains it. Operations, the ready
-transition and condemnations are not in it yet.
+ended sandboxes. `--planted-us` holds each call in the store, which shows that the timed interval contains it.
+
+`agentrun-bench-control store-load` takes the same databases and drives the store's logic in its own process, so a call is one
+transaction and nothing of HTTP. `--tombstones`, `--active`, `--archived`, `--objects`, `--templates` and `--nodes` fill the store
+first; the size to report for a cell is 1,000,000 tombstones, 200,000 active and 50,000 archived anchors, 10,000 templates and 5,000
+nodes. The report names each call with its rate, p50, p99, p999 and maximum, the fewest and the most **statements** of a transaction
+(each is a round trip, so a server further away costs a call that many of them), and the transactions that ran again. A call that
+fails makes the run unsound.
+
+| Case | What one caller repeats |
+|---|---|
+| `anchor-read` | Reads the anchor of a sandbox that runs |
+| `anchor-write` | Kills a sandbox that was never archived: one tombstone |
+| `life` | A pause's operation, its archive, a resume on another node, the confirm, the kill |
+| `archive-sizes` | The archive commit of 1, 30, 200 and 1,000 objects in turn |
+| `template-read` | Reads a template by its name |
+| `polls` | What API servers and workers ask all the time while nothing changes: the place of the policies, the node watch, the open operations |
+| `collection` | One caller: the tenure, a condemnation of `--candidates` objects (1,000), its decision after the nodes claimed half, the purge |
+| `mixed` | 4 callers of `life`, 16 readers, 10 pollers and a collector at once |
 
 ## The head of a report
 

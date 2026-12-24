@@ -17,11 +17,10 @@ use std::process::ExitCode;
 
 use agentrun_allocator as _;
 use agentrun_bench::head::Head;
+use agentrun_bench::steps;
 use agentrun_identity::{NodeTag, SandboxId, TenantId};
 use agentrun_ticket::{KeyId, KeySet, OfflineVerifier, TicketIssuer};
 use clap::Parser;
-
-mod steps;
 
 const NOW: i64 = 1_800_000_000;
 const MANY: usize = 16_384;

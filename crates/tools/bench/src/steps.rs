@@ -1,12 +1,13 @@
-//! Threads that repeat one step for a time, by case and number of threads.
+//! Threads that repeat one step for a time, by case and number of threads: what the benches of one
+//! in-process part share.
 
 use std::process::ExitCode;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use agentrun_bench::head::{Figures, Head, Metrics};
-use agentrun_bench::stats::Summary;
+use crate::head::{Figures, Head, Metrics};
+use crate::stats::Summary;
 use clap::Args;
 use serde::Serialize;
 

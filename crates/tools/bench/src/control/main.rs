@@ -1,10 +1,16 @@
 //! `agentrun-bench-control`: what the control plane's own parts cost, without a node, a guest or a
-//! cell. `store-calls` sends the calls of the API server to the production store over loopback, on
-//! SQLite or on PostgreSQL. It writes its report as JSON (to `--output`, else standard output) and
-//! in a few lines to standard error.
+//! cell. It writes its report as JSON (to `--output`, else standard output) and in a few lines to
+//! standard error.
 //!
-//! `--check` runs a small load and judges what the calls answered, never how long they took: a
-//! test runs it, so that the bench measures a call that works.
+//! - `store-calls`: the API server's calls of the production store over loopback, on SQLite or on
+//!   PostgreSQL.
+//! - `store-load`: the store's logic in this process, over a store that holds a cell's rows.
+//! - `view`: a replica's view of where every sandbox runs, by how many it holds.
+//! - `stock`: patterns of takes against the warm stock's rule and one that follows the arrival rate.
+//! - `metrics`: an increment of a metric, by threads.
+//!
+//! `--check` runs a small load and judges what was answered, never how long it took: a test runs
+//! it, so that the bench measures what works.
 //!
 //! Exit codes: 0 the run is sound; 1 a call answered what it should not; 2 the flags were refused;
 //! 3 the run failed.
@@ -14,7 +20,11 @@
 mod database;
 mod error;
 mod life;
+mod load;
+mod metrics;
+mod stock;
 mod store_calls;
+mod view;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -46,6 +56,14 @@ enum Command {
     /// The control store's calls over loopback: a sandbox's archive, resume, confirm and end, and
     /// the reads of its anchor.
     StoreCalls(store_calls::Args),
+    /// The control store's logic in this process, over a store that holds a cell's rows already.
+    StoreLoad(load::Args),
+    /// A replica's view of where every sandbox runs: its bytes and its times for one of them.
+    View(view::Args),
+    /// Patterns of takes against two rules that refill warm stock: misses and idle stock.
+    Stock(stock::Args),
+    /// An increment of a metric, by threads.
+    Metrics(metrics::Args),
 }
 
 fn main() -> ExitCode {
@@ -63,13 +81,42 @@ fn main() -> ExitCode {
 
 /// Runs the bench; whether it is sound.
 fn run(cli: &Cli) -> Result<bool> {
+    let open = |bench: &str| Head::open(bench, cli.exclusive_host);
     match &cli.command {
         Command::StoreCalls(args) => {
-            let head = Head::open("control store-calls", cli.exclusive_host);
+            let head = open("control store-calls");
             let report = store_calls::run(args)?;
-            finish(cli, head, report, store_calls::Report::text, |report| {
-                &report.unsound
-            })
+            finish(cli, head, report, store_calls::Report::text, |r| &r.unsound)
+        }
+        Command::StoreLoad(args) => {
+            let head = open("control store-load");
+            let report = load::run(args)?;
+            finish(cli, head, report, load::Report::text, |r| &r.unsound)
+        }
+        Command::View(args) if args.cell => {
+            let cell = view::cell(args)?;
+            println!(
+                "{}",
+                serde_json::to_string(&cell).context(JsonSnafu {
+                    what: "encoding a cell",
+                })?
+            );
+            Ok(true)
+        }
+        Command::View(args) => {
+            let head = open("control view");
+            let report = view::run(args)?;
+            finish(cli, head, report, view::Report::text, |r| &r.unsound)
+        }
+        Command::Stock(args) => {
+            let head = open("control stock");
+            let report = stock::run(args)?;
+            finish(cli, head, report, stock::Report::text, |r| &r.unsound)
+        }
+        Command::Metrics(args) => {
+            let head = open("control metrics");
+            let report = metrics::run(args)?;
+            finish(cli, head, report, metrics::Report::text, |r| &r.unsound)
         }
     }
 }

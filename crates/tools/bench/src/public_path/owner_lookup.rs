@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use agentrun_allocator as _;
 use agentrun_bench::head::Head;
+use agentrun_bench::steps;
 use agentrun_dp_ingress::{
     ApiError, Attempts, Candidate, ControlPlane, LookupSettings, OwnerLookup, TableAnswer,
 };
@@ -24,8 +25,6 @@ use agentrun_internal_api::models::{
     DataPlaneNode, DataPlaneNodeTable, DataPlaneOwner, InternalErrorCode,
 };
 use clap::Parser;
-
-mod steps;
 
 const NODES: u64 = 64;
 const SANDBOXES: u64 = 65_536;
