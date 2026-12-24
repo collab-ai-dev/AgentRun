@@ -1126,6 +1126,7 @@ impl Resources {
                 .transpose()?,
             tools_release: request.tools_release.clone(),
             verified: None,
+            source_artifact_id: None,
         };
         let (status, record, mark) = match self.send_registration(&body).await? {
             Registered::Version(status, record, mark) => (status, record, mark),

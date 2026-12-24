@@ -3,6 +3,7 @@
 use crate::models;
 use serde::{Deserialize, Serialize};
 
+/// StoreTemplateRegistration : A version to register. source_artifact_id names the version that the sandbox booted which became this one, and where that is another tenant's, the readers of the new version must be among its readers.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreTemplateRegistration {
@@ -45,11 +46,14 @@ pub struct StoreTemplateRegistration {
     /// The objects whose copy, new with this registration, a node read whole and found to hold the bytes the name states. The API server alone sends it.
     #[serde(rename = "verified", skip_serializing_if = "Option::is_none")]
     pub verified: Option<Vec<String>>,
+    #[serde(rename = "source_artifact_id", skip_serializing_if = "Option::is_none")]
+    pub source_artifact_id: Option<String>,
     #[serde(rename = "tools_release", skip_serializing_if = "Option::is_none")]
     pub tools_release: Option<String>,
 }
 
 impl StoreTemplateRegistration {
+    /// A version to register. source_artifact_id names the version that the sandbox booted which became this one, and where that is another tenant's, the readers of the new version must be among its readers.
     pub fn new(
         artifact_id: String,
         owner: String,
@@ -82,6 +86,7 @@ impl StoreTemplateRegistration {
             startup: None,
             mount_slots: None,
             verified: None,
+            source_artifact_id: None,
             tools_release: None,
         }
     }

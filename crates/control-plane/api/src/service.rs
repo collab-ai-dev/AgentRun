@@ -1889,92 +1889,28 @@ pub fn merge_lifecycle(
     })
 }
 
-/// The most names of an owner a publication reads to find the version its sandbox booted.
-const SOURCE_SEARCH_NAMES: usize = 1_024;
-
 impl ApiService {
-    /// The registered version whose artifact is `artifact`, as `caller` may read it: first among
-    /// the versions of `hint` (the name the publication registers, where its sandbox booted an
-    /// earlier version of it), then among every name of the version's owner.
+    /// The registered version whose artifact is `artifact`, as `caller` may read it.
     async fn source_version(
         &self,
         caller: &TenantCaller,
         artifact: &str,
-        hint: &str,
     ) -> Result<internal::StoreTemplateRecord> {
-        let missing = || {
+        let found = match agentrun_identity::ArtifactId::parse(artifact) {
+            Ok(artifact) => {
+                let path = InternalPath::new("/internal/v1/template-versions")
+                    .segment(artifact)
+                    .query("reader", caller.tenant);
+                self.store.find(&path).await?
+            }
+            Err(_) => None,
+        };
+        found.ok_or_else(|| {
             ApiError::refused(
                 PublicCode::UnsupportedCombination,
                 "the sandbox booted no registered template the caller may read",
             )
-        };
-        let owner = agentrun_identity::ArtifactId::parse(artifact)
-            .map_err(|_| missing())?
-            .tenant();
-        let versions_of = async |name: &str| -> Result<Option<internal::StoreTemplateRecord>> {
-            let mut after: Option<String> = None;
-            loop {
-                let mut path = InternalPath::new("/internal/v1/templates")
-                    .segment(owner)
-                    .segment(name)
-                    .fixed("versions")
-                    .query("reader", caller.tenant)
-                    .query("limit", 256);
-                if let Some(after) = &after {
-                    path = path.query("after", after);
-                }
-                let Some(page) = self
-                    .store
-                    .find::<internal::StoreTemplatePage>(&path)
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                if let Some(found) = page
-                    .templates
-                    .into_iter()
-                    .find(|v| v.artifact_id == artifact)
-                {
-                    return Ok(Some(found));
-                }
-                match page.next {
-                    Some(next) => after = Some(next),
-                    None => return Ok(None),
-                }
-            }
-        };
-        if owner == caller.tenant
-            && let Some(found) = versions_of(hint).await?
-        {
-            return Ok(found);
-        }
-        let mut after: Option<String> = None;
-        let mut read = 0usize;
-        loop {
-            let mut path = InternalPath::new("/internal/v1/templates")
-                .query("owner", owner)
-                .query("limit", 256);
-            if let Some(after) = &after {
-                path = path.query("after", after);
-            }
-            let Some(page) = self
-                .store
-                .find::<internal::StoreTemplatePage>(&path)
-                .await?
-            else {
-                return Err(missing());
-            };
-            for name in &page.templates {
-                read += 1;
-                if let Some(found) = versions_of(&name.name).await? {
-                    return Ok(found);
-                }
-            }
-            match page.next {
-                Some(next) if read < SOURCE_SEARCH_NAMES => after = Some(next),
-                _ => return Err(missing()),
-            }
-        }
+        })
     }
 
     /// `POST /v1/sandboxes/{id}:template`: stages a `template_publish` operation whose
@@ -2030,9 +1966,7 @@ impl ApiService {
                 "a sandbox with a toolkit mount or an export path publishes no template",
             ));
         }
-        let source = self
-            .source_version(caller, &record.template_ref, &request.name)
-            .await?;
+        let source = self.source_version(caller, &record.template_ref).await?;
         if source.origin != request.origin {
             return Err(unsupported(
                 "the origin does not hold the source version's objects",

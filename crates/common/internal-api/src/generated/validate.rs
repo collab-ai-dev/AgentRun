@@ -21626,6 +21626,9 @@ fn check_store_template_registration(v: &Value, at: &At<'_>) -> R {
                     check_origin_object_name(x1305, at1306)?;
                 }
             }
+            "source_artifact_id" => {
+                check_artifact_id(x1293, at1294)?;
+            }
             "tools_release" => {
                 check_tools_release_name(x1293, at1294)?;
             }

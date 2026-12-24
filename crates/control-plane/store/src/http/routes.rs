@@ -93,6 +93,12 @@ struct ArtifactQuery {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ReaderQuery {
+    reader: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TemplateQuery {
     reader: String,
     version: Option<i64>,
@@ -753,6 +759,12 @@ pub(super) fn get_template(c: &Call<'_>) -> Result<Reply> {
     let q: TemplateQuery = c.query()?;
     let kind = q.kind.unwrap_or(models::WarmTemplateKind::Latest);
     c.read(|tx| templates::read(tx, Some(&q.reader), owner, name, q.version, kind))
+}
+
+pub(super) fn get_template_version(c: &Call<'_>) -> Result<Reply> {
+    let artifact = c.param("artifact_id")?;
+    let q: ReaderQuery = c.query()?;
+    c.read(|tx| templates::by_artifact(tx, &q.reader, artifact))
 }
 
 pub(super) fn delete_template(c: &Call<'_>) -> Result<Reply> {

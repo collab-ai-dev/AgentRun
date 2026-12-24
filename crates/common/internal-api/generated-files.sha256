@@ -1,5 +1,5 @@
 a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../package-lock.json
-4276d7c935ce0f7617b045da0d739ad74d26c7063f7099632ed82508f283a26a  ../../../specs/openapi/internal.yaml
+1a39f0301e9d5b90e12669cd036cb055d4ebe5c29ec143855242bc5f1f2a3916  ../../../specs/openapi/internal.yaml
 d6ec93bd1339b6babc867391ae50927ab4eac938264bd065853f75df6a9404aa  ../../../tools/codegen/lib/checks.mjs
 432aa99afb4734daf31c08bfd8cd73569530749e153c16141e61d3e52e71b1c0  ../../../tools/codegen/lib/document.mjs
 c565ecbf7b93a3a1db75f36c9c5e187fcfed6e349f39e2f2af2446ff5b4995b8  ../../../tools/codegen/lib/generate.mjs
@@ -425,7 +425,7 @@ d4ce3e77af7d8feac8aa73779d698ca4240772751df98076a34da41bec5aa9fd  src/generated/
 3c4f2644ecdbc02a5a1646cde9f53911391c23b9b580c825c47318109cae0f79  src/generated/models/store_template_page.rs
 fa3140dfb4814fc7ace9a141f446e7df1cf9e065ef1f77631981284c68d2d59e  src/generated/models/store_template_proofs.rs
 cf1e860c32f33b502953471fb32dc853c292422b450628e948fd4fcecf5b4bf5  src/generated/models/store_template_record.rs
-3b1f2174a889bc1973fe32a9170942ebb7e406e987db18733d18639b844e5439  src/generated/models/store_template_registration.rs
+2bf6f5d4cb7135c82af11307bfa406bcf1775dd6dbda20711c183c852ce5d31e  src/generated/models/store_template_registration.rs
 2e2a25d3dfc53ef844221399bc2d4666183d0dabe8f353f3062282e10553f5eb  src/generated/models/store_template_startup_record.rs
 bab9be851f020e3d8ad343b628a8dd36ed991fbe843e96a3f3ca50c7d1e8400b  src/generated/models/store_toolkit.rs
 5c9662a5556309670f2405d17b7dbf06d4a3e6d8d6a51b92791e63c4b72557e7  src/generated/models/store_toolkit_body.rs
@@ -506,4 +506,4 @@ beed2036d4a7847c068a9850e7a7c93df80919ea66d48c8be2442bde76dd3de6  src/generated/
 1bf1eaf2c418a7b3ff02f7bd7307e5dd0ad5caca1e27b11bb418757b643c3098  src/generated/models/warm_stock_listed.rs
 1aca10db665f9b7b9f1d2dc9f513d49287e54a0a9b391af31eb45891fd98390f  src/generated/models/warm_template_kind.rs
 80819dc3c04a5073a3c7752ce494f4c58fbfb335435fd5bff9ba9ad374a8f1f2  src/generated/models/warm_template_view.rs
-63178ca0d619a1de23ad0daa03ac53126be21686dddfe1c6aeff8e6d119f14ef  src/generated/validate.rs
+37f7d6ecf47cf810ba2427f0da881446b803899a708c2be62fcd0be33448f616  src/generated/validate.rs

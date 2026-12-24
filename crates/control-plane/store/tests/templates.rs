@@ -213,6 +213,139 @@ async fn a_deleted_version_is_not_answered_again_by_a_registration_of_its_conten
     assert_eq!(h.get(&read, API).await.expect(200)["version"], 3);
 }
 
+/// Three tenants that may share as they like, and one that nobody shares with.
+async fn sharers(h: &Harness) -> [String; 4] {
+    let mut tenants = Vec::new();
+    for name in ["maker", "given", "also-given", "stranger"] {
+        let t = tenant(h, name).await;
+        let policy = tenant_policy(&t, "publish");
+        h.post("/internal/v1/tenants/policies", API, policy)
+            .await
+            .expect(200);
+        tenants.push(t);
+    }
+    tenants.try_into().unwrap()
+}
+
+/// Registers a version of `owner` that its sandbox of `source` became.
+async fn publish(
+    h: &Harness,
+    owner: &str,
+    source: Option<&str>,
+    n: u128,
+    (published, grants): (bool, &[&String]),
+) -> Result<String, String> {
+    let id = template_artifact(owner, n);
+    let id = if published {
+        id.replace("art1-", "art1-pub-")
+    } else {
+        id
+    };
+    let mut body = registration(owner, &format!("n{n}"), &id, "o1");
+    if !grants.is_empty() {
+        body["grants"] = json!(grants);
+    }
+    if let Some(source) = source {
+        body["source_artifact_id"] = json!(source);
+    }
+    let reply = h.post("/internal/v1/templates", ADMIN, body).await;
+    match reply.status.as_u16() {
+        201 => Ok(id),
+        _ => Err(reply.body["code"].as_str().unwrap().to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn a_version_made_of_another_tenant_s_is_read_by_no_more_than_that_one() {
+    let h = Harness::new();
+    let [maker, given, also, stranger] = sharers(&h).await;
+    let own = (false, &[][..]);
+    let open = publish(&h, &maker, None, 1, (true, &[])).await.unwrap();
+    let to = [&given, &also];
+    let shared = publish(&h, &maker, None, 2, (false, &to)).await.unwrap();
+    let mine = publish(&h, &given, None, 3, own).await.unwrap();
+    // What the tenant made of the shared one, for itself: it hides nothing.
+    let made = publish(&h, &given, Some(&shared), 4, own).await.unwrap();
+    let again = publish(&h, &given, Some(&made), 5, own).await.unwrap();
+
+    let audiences: [(bool, Vec<&String>); 5] = [
+        (false, vec![]),
+        (false, vec![&maker]),
+        (false, vec![&also]),
+        (false, vec![&also, &stranger]),
+        (true, vec![]),
+    ];
+    let anything = [true; 5];
+    let narrower = [true, true, true, false, false];
+    let cases = [
+        ("everybody's", &given, &open, anything),
+        ("a shared one", &given, &shared, narrower),
+        ("its own", &given, &mine, anything),
+        ("its own of a shared one", &given, &made, narrower),
+        ("its own of that", &given, &again, narrower),
+        ("a shared one, by its owner", &maker, &shared, anything),
+        ("one that it may not read", &stranger, &shared, [false; 5]),
+    ];
+    let mut n = 100;
+    for (case, publisher, source, allowed) in cases {
+        for ((published, grants), allowed) in audiences.iter().zip(allowed) {
+            // An owner is not in its own grants.
+            let grants: Vec<&String> = grants.iter().copied().filter(|g| *g != publisher).collect();
+            n += 1;
+            let answer = publish(&h, publisher, Some(source), n, (*published, &grants)).await;
+            let case = format!("{case}: published {published}, grants {}", grants.len());
+            match answer {
+                Ok(_) => assert!(allowed, "{case}"),
+                Err(code) => {
+                    assert!(!allowed, "{case}: {code}");
+                    assert_eq!(code, "forbidden", "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_version_that_its_owner_took_back_is_handed_on_by_nobody() {
+    let h = Harness::new();
+    let [maker, given, also, _] = sharers(&h).await;
+    let to = [&given, &also];
+    let own = (false, &[][..]);
+    let shared = publish(&h, &maker, None, 1, (false, &to)).await.unwrap();
+    let made = publish(&h, &given, Some(&shared), 2, own).await.unwrap();
+    // The latest version of a name is not deleted: a newer one takes its place first.
+    let newer = registration(&maker, "n1", &template_artifact(&maker, 9), "o9");
+    assert_eq!(registered(&h, newer).await, 2);
+    let path = format!("/internal/v1/templates/{maker}/n1?version=1");
+    h.delete(&path, API).await.expect(200);
+    // The build ran meanwhile: its registration is refused, for the tenant itself too.
+    let late = publish(&h, &given, Some(&shared), 3, own).await;
+    assert_eq!(late.unwrap_err(), "forbidden");
+    // What the tenant made in time it keeps, for itself.
+    publish(&h, &given, Some(&made), 4, own).await.unwrap();
+    let handed = publish(&h, &given, Some(&made), 5, (false, &[&also])).await;
+    assert_eq!(handed.unwrap_err(), "forbidden");
+}
+
+#[tokio::test]
+async fn a_version_is_found_by_its_artifact_in_one_read() {
+    let h = Harness::new();
+    let [maker, given, _, stranger] = sharers(&h).await;
+    let shared = publish(&h, &maker, None, 1, (false, &[&given]))
+        .await
+        .unwrap();
+    let path = |reader: &str| format!("/internal/v1/template-versions/{shared}?reader={reader}");
+    for reader in [&maker, &given] {
+        let found = h.get(&path(reader), API).await.expect(200).clone();
+        assert_eq!(found["artifact_id"], json!(shared));
+        assert_eq!(found["name"], "n1");
+    }
+    let hidden = h.get(&path(&stranger), API).await;
+    assert_eq!(hidden.expect(404)["code"], "not_found");
+    let (_, cost) = counted(&h, |tx| templates::by_artifact(tx, &given, &shared));
+    assert_eq!(cost.rows["templates"], 1);
+}
+
 #[tokio::test]
 async fn a_version_keeps_its_mount_slots_and_none_that_do_not_hold_together() {
     let h = Harness::new();

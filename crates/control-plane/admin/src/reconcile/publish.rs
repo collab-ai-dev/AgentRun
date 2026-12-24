@@ -115,6 +115,7 @@ pub fn registration(
         // What the source version's creates bind, the new version's do.
         mount_slots: plan.request.source.mount_slots.clone(),
         verified: None,
+        source_artifact_id: Some(plan.request.source.artifact_id.clone()),
         tools_release: plan
             .request
             .startup

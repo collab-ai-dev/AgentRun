@@ -14,7 +14,7 @@ use agentrun_internal_api::models::{
     RegisteredStartupRef, RegisteredTemplateRef, StoreDistributedTemplates,
     StoreTemplateDistribution, StoreTemplatePage, StoreTemplateRecord, StoreTemplateRegistration,
     StoreTemplateStartupRecord, TemplateCatalogChanges, TemplateCatalogEntry, TemplateCatalogPage,
-    TemplateCatalogVersion, TemplateStart, TemplateStartup, WarmTemplateKind,
+    TemplateCatalogVersion, TemplatePublishPlan, TemplateStart, TemplateStartup, WarmTemplateKind,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -46,6 +46,10 @@ struct VersionBody {
     record: StoreTemplateRecord,
     grants: Vec<String>,
     published: bool,
+    /// The version of another tenant whose bytes this one holds, where not everybody may read
+    /// them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_from: Option<String>,
 }
 
 fn level_text(level: DistributionLevel) -> &'static str {
@@ -248,6 +252,14 @@ fn version_of(tx: &mut dyn Tx, owner: &str, name: &str, version: i64) -> Result<
     }
 }
 
+/// The version that `artifact` is; `None` for one its owner deleted.
+fn live(tx: &mut dyn Tx, artifact: &str) -> Result<Option<Version>> {
+    let of = Select::from(Table::Templates)
+        .when(Cond::Eq("artifact_id", Value::text(artifact)))
+        .when(Cond::IsNull("deleted_at"));
+    tx.select(&of)?.first().map(Version::of).transpose()
+}
+
 /// The versions of these artifacts, by artifact.
 fn versions_of(tx: &mut dyn Tx, artifacts: Vec<Value>) -> Result<HashMap<String, Version>> {
     if artifacts.is_empty() {
@@ -411,6 +423,59 @@ fn sharing_allows(tx: &mut dyn Tx, owner: &str, published: bool, grants: &[Strin
             "the owner's sharing policy does not allow this audience",
         )
     }
+}
+
+/// Whose bytes a version holds that `publisher` makes from `source`: the version of another
+/// tenant, unless everybody may read that one. A tenant that was given a version gives it to
+/// nobody else, so the readers of the new one must be among the readers of the other.
+fn shared_from(
+    tx: &mut dyn Tx,
+    source: &str,
+    publisher: &str,
+    published: bool,
+    grants: &[String],
+) -> Result<Option<String>> {
+    let Some(source) = live(tx, source)?.filter(|v| readable(&v.body, publisher)) else {
+        return tell(
+            Refusal::Forbidden,
+            "the publisher may not read the version that the sandbox booted any more",
+        );
+    };
+    // What the publisher made of another tenant's version is that tenant's all the same.
+    let from = if source.body.record.owner != publisher {
+        Some(source)
+    } else if let Some(from) = &source.body.shared_from {
+        let live = live(tx, from)?;
+        if live.is_none() && !published && grants.is_empty() {
+            // Its owner took it back: the publisher keeps what it made, for itself.
+            return Ok(Some(from.clone()));
+        }
+        live
+    } else {
+        return Ok(None);
+    };
+    match from {
+        Some(from) if from.body.published => Ok(None),
+        Some(from) if !published && grants.iter().all(|g| readable(&from.body, g)) => {
+            Ok(Some(from.artifact().to_owned()))
+        }
+        _ => tell(
+            Refusal::Forbidden,
+            "the version holds the bytes of another tenant's, which not all its readers may read",
+        ),
+    }
+}
+
+/// Refuses a publication that its registration would refuse, before anything is made for it.
+pub fn check_publication(
+    tx: &mut dyn Tx,
+    publisher: &str,
+    plan: &TemplatePublishPlan,
+) -> Result<()> {
+    let published = plan.artifact_id.starts_with("art1-pub-");
+    sharing_allows(tx, publisher, published, &plan.grants)?;
+    let source = &plan.request.source.artifact_id;
+    shared_from(tx, source, publisher, published, &plan.grants).map(drop)
 }
 
 /// A registration's answer: whether it made a new version.
@@ -597,6 +662,10 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         return refuse(Refusal::NotFound, format!("no tenant {owner}"));
     }
     sharing_allows(tx, owner, published, &grants)?;
+    let shared_from = match &request.source_artifact_id {
+        Some(source) => shared_from(tx, source, owner, published, &grants)?,
+        None => None,
+    };
     let start = request.start.as_ref();
     let tools = tools::pin(
         tx,
@@ -742,6 +811,7 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         record,
         grants,
         published,
+        shared_from,
     };
     tx.insert(&Row::new(
         Table::Templates,
@@ -1005,6 +1075,18 @@ pub fn read(
         Some(record) => Ok(record),
         None => refuse(Refusal::NotFound, format!("no template {owner}/{name}")),
     }
+}
+
+/// The version that `artifact` is, as `reader` may see it.
+pub fn by_artifact(tx: &mut dyn Tx, reader: &str, artifact: &str) -> Result<StoreTemplateRecord> {
+    let found = live(tx, artifact)?.filter(|v| readable(&v.body, reader));
+    if let Some(version) = found {
+        let of = &version.body.record;
+        if let Some(name) = Name::load(tx, &of.owner, &of.name, Lock::None)? {
+            return record_of(tx, &name, &version);
+        }
+    }
+    refuse(Refusal::NotFound, "no template version is that artifact")
 }
 
 /// The versions of a template a reader may read, oldest first.

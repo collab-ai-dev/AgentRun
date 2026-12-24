@@ -14,7 +14,7 @@ use agentrun_internal_api::models::{
 };
 use serde_json::Value as Json;
 
-use super::{admitted, anchors, artifacts, from_json, readable, ruled, to_json};
+use super::{admitted, anchors, artifacts, from_json, readable, ruled, templates, to_json};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, refuse, tell};
 use crate::schema::Table;
@@ -224,6 +224,10 @@ pub fn create(tx: &mut dyn Tx, request: &OperationCreateRequest, max_open: i64) 
     ruled(operation::check_create(request))?;
     if asked_by_tenant(request.kind) {
         check_open(tx, &request.tenant_id, max_open)?;
+    }
+    let plan = request.coordinator_plan.as_ref();
+    if let Some(plan) = plan.and_then(|plan| plan.template_publish.as_ref()) {
+        templates::check_publication(tx, &request.tenant_id, plan)?;
     }
     let now = tx.now_ms()?;
     let stamp = tx.stamp()?;

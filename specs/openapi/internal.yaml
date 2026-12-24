@@ -507,6 +507,24 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/StoreTemplatePage"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/template-versions/{artifact_id}:
+    get:
+      operationId: getInternalTemplateVersionsArtifactId
+      summary: The template version that an artifact is, as a reader may read it
+      security:
+        - {internalBearer: []}
+      parameters:
+        - name: artifact_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/ArtifactId"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/StoreTemplateRecord"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/templates:startup:
     post:
       operationId: postInternalTemplatesStartup
@@ -7872,6 +7890,7 @@ components:
     StoreTemplateRegistration:
       type: object
       additionalProperties: false
+      description: A version to register. source_artifact_id names the version that the sandbox booted which became this one, and where that is another tenant's, the readers of the new version must be among its readers.
       required: [artifact_id, owner, name, created_by, backend, manifest_digest, origin, durable_location, object_digests, copies, virtual_size]
       properties:
         runtime: {$ref: "#/components/schemas/TemplateRuntime"}
@@ -7916,6 +7935,7 @@ components:
           uniqueItems: true
           description: The objects whose copy, new with this registration, a node read whole and found to hold the bytes the name states. The API server alone sends it.
           items: {$ref: "#/components/schemas/OriginObjectName"}
+        source_artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         tools_release: {$ref: "#/components/schemas/ToolsReleaseName"}
     StoreTemplateStartupRecord:
       type: object

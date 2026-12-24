@@ -62,6 +62,21 @@ them again under new copies.
 slots and the tools pin belong to the version, so the same image with another start, other slots, or registered after another release
 became active is another version.
 
+### A version that holds another tenant's bytes
+
+A version made from a sandbox keeps the layers of the version that the sandbox booted. Where another tenant owns that one and not
+everybody may read it, the new version's readers must be among its readers: a tenant that was given a template gives it to nobody
+else.
+
+| The sandbox booted | What it makes may be |
+|---|---|
+| A published version, or one of the caller's own | Anything its sharing policy allows |
+| A version granted to the caller | Private, or granted to tenants that may read that version, its owner included; never published |
+| The caller's own version that was made from one granted to it | The same: the rule follows the bytes, not the name |
+
+The API server's operation and the registration are both refused `forbidden` otherwise: a grant may be revoked while the version is
+built. A caller whose grant was revoked meanwhile keeps, for itself, what it had made before.
+
 ### An object another tenant holds
 
 Two tenants that convert one public image make the same files under the same names, and neither may learn from a digest alone what
@@ -245,7 +260,9 @@ checkpoint carries its source's memory has no other; a prepare of it, a `boot` o
 
 A startup restore takes one of the version's ready checkpoints under the guest network shape the create asks and of the kind of node the
 tenant's policy names. One alone is taken as it is; of several, the one that the most nodes that take creates now restore, the newest among
-equals. A node counts by the same constraints the placement then uses, so what is chosen is what can be placed. Where nodes take creates and
+equals. The hardware class that the tenant's warm stock was built of is kept while at least three quarters as many nodes restore it as the
+first one: one node more or less in a cell of two kinds would otherwise have all stock of every restore profile built again. Every API
+server judges by the stock the nodes report, for a create, a take and a build alike. A node counts by the same constraints the placement then uses, so what is chosen is what can be placed. Where nodes take creates and
 none restores the checkpoint, a restore fails `snapshot_not_restorable` (`503`, retryable) before anything is charged; where no node takes
 creates, it waits for one like a boot. A version whose ready checkpoints were built under another guest network alone is refused with
 `unsupported_combination`, which names both networks: another preparation would help nobody. **A source never becomes another source**: a

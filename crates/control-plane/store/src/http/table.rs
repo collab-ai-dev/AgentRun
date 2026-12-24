@@ -146,6 +146,7 @@ pub const ROUTES: &[Route] = routes! {
     GET "/internal/v1/template-catalog/changes" => get_catalog_changes [ApiServer];
     GET "/internal/v1/templates/{owner}/{name}" => get_template [ApiServer];
     DELETE "/internal/v1/templates/{owner}/{name}" => delete_template [ApiServer];
+    GET "/internal/v1/template-versions/{artifact_id}" => get_template_version [ApiServer];
     GET "/internal/v1/templates/{owner}/{name}/versions" => get_template_versions [ApiServer];
     PUT "/internal/v1/templates/{owner}/{name}/distribution" => put_template_distribution [ApiServer] Record;
     GET "/internal/v1/toolkits" => get_toolkits [ApiServer];

@@ -172,7 +172,9 @@ runs at is `200` and changes nothing ([lifecycle/resize.md](../../lifecycle/resi
 ## Template publication
 
 `POST /v1/sandboxes/{id}:template {name, origin, start?, object_compression?, published?, grants?, memory?: none|source, memory_compression?, tools_release?, drop_page_cache?}` answers `202` with an operation that registers the next version of the caller's template `name`
-([artifacts/template-images.md](../../artifacts/template-images.md#layers-from-a-sandbox)).
+([artifacts/template-images.md](../../artifacts/template-images.md#layers-from-a-sandbox)). `published` and `grants` name nobody who may
+not read the version that the sandbox booted, where that is another tenant's (`403`;
+[control-plane/templates.md](../../control-plane/templates.md#a-version-that-holds-another-tenants-bytes)).
 
 ## Environment
 
