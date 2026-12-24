@@ -155,8 +155,8 @@ pub(crate) fn wire_major(text: &str) -> Option<u32> {
 
 /// The origin a durable location, `origin://<origin>/<key>`, lies at.
 fn origin_in(location: &str) -> Option<&str> {
-    let (origin, _) = location.strip_prefix("origin://")?.split_once('/')?;
-    Some(origin)
+    let (origin, key) = location.strip_prefix("origin://")?.split_once('/')?;
+    (!origin.is_empty() && !key.is_empty()).then_some(origin)
 }
 
 /// The origin a start reads: where its checkpoint lies, or its template. A node reads one origin,

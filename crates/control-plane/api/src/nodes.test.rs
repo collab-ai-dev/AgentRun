@@ -163,3 +163,31 @@ async fn a_dead_control_address_costs_the_opening_two_seconds_at_most() {
     client.open(&node).await;
     assert!(before.elapsed() < Duration::from_secs(4));
 }
+
+#[test]
+fn both_contracts_bound_an_application_restart_as_the_server_does() {
+    let longest = u64::try_from(APPLICATION_RESTART_MAX.as_millis()).unwrap();
+    let id = "0190f1e2d3c47a5b8c6d00000001b13f";
+    let request = |timeout_ms: u64| {
+        serde_json::json!({
+            "expected_epoch": id, "expected_revision": 1, "expected_generation": 1,
+            "timeout_ms": timeout_ms
+        })
+    };
+    let taken = |timeout_ms: u64| {
+        let public = request(timeout_ms);
+        let mut internal = public.clone();
+        internal["operation_id"] = id.into();
+        let schema = "RestartApplicationRequest";
+        let public = agentrun_api::validate::validate(schema, &public).unwrap();
+        let internal = agentrun_internal_api::validate::validate(schema, &internal).unwrap();
+        [public.is_ok(), internal.is_ok()]
+    };
+    assert_eq!(taken(longest), [true, true]);
+    assert_eq!(taken(longest + 1), [false, false]);
+    // It restarts what the sandbox runs: the caller names no command.
+    let mut other = request(1_000);
+    other["argv"] = serde_json::json!(["/bin/sh"]);
+    let refused = agentrun_api::validate::validate("RestartApplicationRequest", &other).unwrap();
+    refused.unwrap_err();
+}

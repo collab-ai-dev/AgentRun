@@ -697,3 +697,77 @@ async fn a_checkpoint_whose_every_holder_is_gone_is_gone() {
     assert_eq!(refused.body["retryable"], false);
     assert_eq!(cell.anchor(&id).await["state"], "archived");
 }
+
+/// The operator of a cell says how a tenant's guests read their memory and their root: no verb
+/// that starts one takes more, and what it refuses it names.
+#[tokio::test]
+async fn no_verb_widens_the_root_realizations_of_its_tenant() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let of = Checkpoint {
+        n: 1,
+        vcpus: 1,
+        mem_mib: 512,
+        revision: 1,
+    };
+    let snapshot = ready_checkpoint(&cell.store, cell.tenant(), of).await;
+    let text = config_text(cell.dir.path(), "").replace(
+        "e2b_key_file = \"/s/acme-e2b\"",
+        "e2b_key_file = \"/s/acme-e2b\"\nrootfs = [\"assembled\"]",
+    );
+    let way = Faulty::new(&cell);
+    let replica = cell.replica_of(&way, &text).await.router();
+    let ask = async |path: &str, body: &Value, root: Value, name: &str| {
+        let mut body = body.clone();
+        match body.get_mut("source") {
+            Some(source) => source["root"] = root,
+            None => body["root"] = root,
+        }
+        let headers = [("idempotency-key", name)];
+        let token = Some(TENANT_TOKEN);
+        call_at(&replica, Method::POST, path, token, Some(body), &headers).await
+    };
+    let from = json!({"kind": "snapshot", "snapshot": snapshot});
+    let create = json!({"source": {"kind": "restore", "from": from, "template": "base"}});
+    let verbs = [
+        ("/v1/sandboxes".to_owned(), create.clone()),
+        (format!("/v1/sandboxes/{id}:resume"), json!({})),
+        (
+            format!("/v1/sandboxes/{id}:rollback"),
+            json!({"snapshot_id": snapshot}),
+        ),
+        (format!("/v1/sandboxes/{id}:fork"), json!({"count": 1})),
+    ];
+    let before = cell.placer.requests.lock().len();
+    way.take();
+    for (path, body) in &verbs {
+        let wide = ask(path, body, json!(["served", "assembled"]), "k-1").await;
+        assert_eq!(
+            wide.status,
+            StatusCode::BAD_REQUEST,
+            "{path}: {}",
+            wide.body
+        );
+        assert_eq!(wide.body["code"], "invalid_request", "{path}");
+        let said = wide.body["message"].as_str().unwrap();
+        assert!(said.contains("root \"served\""), "{path}: {said}");
+        let none = ask(path, body, json!([]), "k-2").await;
+        assert_eq!(
+            none.status,
+            StatusCode::BAD_REQUEST,
+            "{path}: {}",
+            none.body
+        );
+    }
+    assert_eq!(cell.placer.requests.lock().len(), before);
+    // A node may be read before the refusal, and is asked for nothing.
+    let calls = way.take();
+    let asks = |call: &String| call.starts_with("node") && !call.contains(" GET ");
+    assert!(!calls.iter().any(asks), "{calls:?}");
+
+    let made = ask("/v1/sandboxes", &create, json!(["assembled"]), "k-3").await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let request = cell.placer.requests.lock().last().unwrap().clone();
+    let workload: Value = serde_json::from_slice(&request.workload).unwrap();
+    assert_eq!(workload["rootfs"], json!(["assembled"]));
+}

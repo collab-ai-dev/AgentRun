@@ -487,3 +487,84 @@ fn platform_callers_need_a_certificate_where_the_listener_is_tls() {
         api(refused).unwrap_err();
     }
 }
+
+/// Each bound at its edge and one past it, from a set that holds.
+#[test]
+fn migration_settings_that_contradict_each_other_are_refused() {
+    let good: [(&str, u64); 10] = [
+        ("deadline_secs", 600),
+        ("stop_timeout_secs", 60),
+        ("restore_lease_secs", 60),
+        ("retry_attempts", 2),
+        ("retry_window_secs", 61),
+        ("rounds", 32),
+        ("round_residual_mib", 32),
+        ("round_residual_ms", 200),
+        ("rounds_secs", 539),
+        ("hold_margin_secs", 60),
+    ];
+    let settings = |change: &[(&str, Option<u64>)]| {
+        let mut section: serde_json::Map<String, serde_json::Value> = good
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).into()))
+            .collect();
+        section.insert("token_file".to_owned(), "/s/migrator".into());
+        for (name, value) in change {
+            match value {
+                Some(value) => section.insert((*name).to_owned(), (*value).into()),
+                None => section.remove(*name),
+            };
+        }
+        serde_json::from_value::<MigrationSection>(section.into())
+            .unwrap()
+            .settings()
+    };
+    let stated = settings(&[]).unwrap().unwrap();
+    assert_eq!((stated.rounds_secs, stated.hold_margin_secs), (539, 60));
+    for good in [
+        ("stop_timeout_secs", 1),
+        ("retry_attempts", 16),
+        ("retry_window_secs", 86_400),
+    ] {
+        settings(&[(good.0, Some(good.1))]).unwrap();
+    }
+    let long = [
+        ("restore_lease_secs", Some(3_600)),
+        ("hold_margin_secs", Some(3_600)),
+        ("retry_window_secs", Some(3_601)),
+    ];
+    settings(&long).unwrap();
+    for (name, bad, says) in [
+        ("rounds", 33, "rounds"),
+        ("rounds_secs", 540, "deadline_secs"),
+        ("deadline_secs", 599, "deadline_secs"),
+        ("rounds_secs", u64::MAX, "deadline_secs"),
+        ("hold_margin_secs", 59, "hold_margin_secs"),
+        ("restore_lease_secs", 59, "restore_lease_secs"),
+        ("stop_timeout_secs", 0, "stop_timeout_secs"),
+        ("retry_attempts", 1, "retry_attempts"),
+        ("retry_attempts", 17, "retry_attempts"),
+        ("retry_window_secs", 60, "retry_window_secs"),
+        ("retry_window_secs", 86_401, "retry_window_secs"),
+    ] {
+        let refused = settings(&[(name, Some(bad))]).unwrap_err().to_string();
+        assert!(refused.contains(says), "{name} = {bad}: {refused}");
+    }
+    let past = [
+        ("restore_lease_secs", Some(3_601)),
+        ("hold_margin_secs", Some(3_601)),
+        ("retry_window_secs", Some(3_602)),
+    ];
+    settings(&past).unwrap_err();
+    let slow = [
+        ("deadline_secs", Some(10_000)),
+        ("stop_timeout_secs", Some(3_601)),
+    ];
+    settings(&slow).unwrap_err();
+    // One that is left out is named by the refusal of the whole, and none at all is no migration.
+    for (name, _) in good {
+        settings(&[(name, None)]).unwrap_err();
+    }
+    let none: Vec<_> = good.iter().map(|(name, _)| (*name, None)).collect();
+    assert_eq!(settings(&none).unwrap(), None);
+}

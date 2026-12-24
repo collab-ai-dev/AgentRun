@@ -918,7 +918,10 @@ impl MigrationSection {
         if settings.rounds > 32 {
             return refuse("rounds is at most 32");
         }
-        if settings.rounds_secs + settings.stop_timeout_secs >= settings.deadline_secs {
+        let stopped = settings
+            .rounds_secs
+            .saturating_add(settings.stop_timeout_secs);
+        if stopped >= settings.deadline_secs {
             return refuse("rounds_secs + stop_timeout_secs is below deadline_secs");
         }
         if settings.hold_margin_secs < settings.restore_lease_secs {

@@ -513,6 +513,25 @@ fn a_start_no_node_takes_is_refused_before_it_is_charged() {
     assert_eq!(code(&restore("T2", 2), &[pvm(true)]), never);
 }
 
+#[test]
+fn a_location_that_names_no_origin_asks_for_none() {
+    let key = format!("roots/sha256:{}.01", "ab".repeat(32));
+    assert_eq!(origin_in(&format!("origin://lab/{key}")), Some("lab"));
+    for none in [
+        format!("/var/lib/node/{key}"),
+        format!("https://store.test/{key}"),
+        format!("origin:///{key}"),
+        "origin://lab".to_owned(),
+        "origin://lab/".to_owned(),
+        String::new(),
+    ] {
+        assert_eq!(origin_in(&none), None, "{none:?}");
+        let mut checkpoint = ready("origin://east/roots/sha256:ab.cd", None);
+        checkpoint.object_url.clone_from(&none);
+        assert_eq!(one_origin(Some(&checkpoint), None).unwrap(), None);
+    }
+}
+
 /// What the planner is given of a cell: equal nodes of 64 vCPUs and 1 TiB that `change` changes.
 fn cell_of(
     count: usize,

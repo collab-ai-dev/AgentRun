@@ -156,6 +156,66 @@ async fn refusals_keep_their_code_and_wait() {
     assert!(store.anchor(&id).await.unwrap_err().is_unreachable());
 }
 
+/// What stands between the two may answer in the peer's place: only the contract's own error body
+/// is the peer's word, whatever the status says.
+#[test]
+fn only_a_whole_error_body_is_a_peer_s_refusal() {
+    let answer = |status: u16, body: &[u8]| {
+        let reply = PeerReply {
+            status: http::StatusCode::from_u16(status).unwrap(),
+            headers: http::HeaderMap::new(),
+            body: body.to_vec().into(),
+        };
+        refusal_of(Peer::Store, &reply)
+    };
+    let id = "0190f1e2d3c47a5b8c6d00000001b13f";
+    let whole = json!({
+        "code": "attempt_cancelled", "message": "deleted", "retryable": false, "request_id": id
+    });
+    let refused = answer(409, whole.to_string().as_bytes());
+    assert!(!refused.is_unreachable());
+    assert_eq!(
+        refused.peer_code(),
+        Some(agentrun_internal_api::models::InternalErrorCode::AttemptCancelled)
+    );
+
+    let without = |field: &str| {
+        let mut body = whole.clone();
+        body.as_object_mut().unwrap().remove(field);
+        body.to_string()
+    };
+    let with = |field: &str, value: serde_json::Value| {
+        let mut body = whole.clone();
+        body[field] = value;
+        body.to_string()
+    };
+    for body in [
+        String::new(),
+        "<html><body><h1>502 Bad Gateway</h1></body></html>".to_owned(),
+        "not found".to_owned(),
+        "{}".to_owned(),
+        "null".to_owned(),
+        "[]".to_owned(),
+        without("code"),
+        without("message"),
+        without("retryable"),
+        without("request_id"),
+        with("code", json!("no_such_code")),
+        // A public error, as a gateway of the tenants' side answers it.
+        with("sandbox_ids", json!([])),
+        format!("{whole} and more"),
+    ] {
+        for status in [404, 409, 502] {
+            let read = answer(status, body.as_bytes());
+            assert!(read.is_unreachable(), "{status} {body}: {read}");
+        }
+    }
+    let mut broken = whole.to_string().into_bytes();
+    let at = broken.windows(7).position(|w| w == b"deleted").unwrap();
+    broken[at] = 0xff;
+    assert!(answer(404, &broken).is_unreachable());
+}
+
 #[tokio::test]
 async fn a_created_operation_is_told_from_a_replay() {
     let (store, scripted) = client();
