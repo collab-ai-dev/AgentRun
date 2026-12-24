@@ -63,7 +63,7 @@ once per shard. Because a create takes no idempotency key, **the label is how a 
 | Directory | Contents |
 |---|---|
 | `kubernetes/control-plane/` | The store (2 replicas over PostgreSQL, a disruption budget), the API servers (2, a disruption budget), the admin worker (2), the collector (2, `dry_run` as shipped; an operator moves each origin through `observe` to `enforce` as its rollout completes, [artifacts/collection.md](../artifacts/collection.md)) |
-| `kubernetes/data-plane/` | The public ingress (2 replicas, a disruption budget), its configuration and a Secret of its own |
+| `kubernetes/data-plane/` | The public ingress (2 replicas, a disruption budget), its configuration, a Secret of its own, the `Ingress` that ends TLS in front of it and a `NetworkPolicy` for its metrics |
 | `kubernetes/operator/` | The operator (1 replica, `Recreate`), and a `Role` that reads and patches `sandboxes` and `sandboxbatches` and their status |
 
 **No control-plane pod mounts a service account token, except the operator.** Nodes are not Kubernetes workloads: the supported node deployment is systemd

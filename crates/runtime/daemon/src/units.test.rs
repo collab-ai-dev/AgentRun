@@ -107,7 +107,12 @@ fn every_unit_and_drop_in_names_only_real_commands() {
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
                 .collect()
-        } else if path.extension().is_some_and(|e| e == "service") {
+        } else if path.extension().is_some_and(|e| e == "service")
+            // The units of other hosts than nodes are checked beside their own binaries.
+            && path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("agentrund"))
+        {
             vec![path]
         } else {
             continue;

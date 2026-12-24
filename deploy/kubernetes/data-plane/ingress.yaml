@@ -1,6 +1,15 @@
 # The public ingress: offline ticket checks, owner lookup by node tag, no store or Redis client.
-# Its configuration comes from the ConfigMap `agentrun-ingress`; its ticket keys and TLS files
-# mount from its own Secret `agentrun-ingress`, whose keys an operator fills.
+#
+# Before it starts, replace what the ingress refuses by name in the ConfigMap `agentrun-ingress`
+# (`ticket_keys`, `trusted_proxy_cidrs`), set the hosts of the Ingress, and fill the Secret
+# `agentrun-ingress` with:
+#
+#   forwarding.key   the key that seals the metadata forwarded to the nodes
+#   service.token    the token for the API servers
+#   ingress.crt, ingress.key, ca.crt   the identity for dials to API servers and nodes
+#
+# A changed Secret or ConfigMap needs a rollout: put a digest of both into the pod template's
+# annotation `agentrun.io/configuration`.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -14,8 +23,31 @@ metadata:
   name: agentrun-ingress
 data:
   ingress.toml: |
-    listen = "0.0.0.0:8443"
+    # Every setting and its reason: ingress.example.toml.
+    # Cleartext: the object that ends TLS for the clients stands in front.
+    listen = "0.0.0.0:8080"
     public_scheme = "https"
+    # The networks of the pods that end TLS. Without them every client has the address of that pod.
+    trusted_proxy_cidrs = ["REPLACE: the pod network of the ingress controller"]
+    # The public half of the API servers' ticket signing key. The all-zero key is refused at start.
+    ticket_keys = [{ kid = "cell-a-1", public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }]
+    metadata_key_file = "/run/agentrun-ingress/secrets/forwarding.key"
+    max_connections = 16384
+    # Where people open sandboxes in browsers: also the API servers' `api_server.browser_domain`, and
+    # a wildcard host of the Ingress below.
+    # browser_domain = "apps.cell-a.example.net"
+    lame_duck_secs = 5
+    drain_secs = 10
+
+    [control_plane]
+    endpoints = ["https://agentrun-api-server:8443"]
+    service_token_file = "/run/agentrun-ingress/secrets/service.token"
+    node_table_file = "/var/lib/agentrun-ingress/nodes.json"
+
+    [tls]
+    certificate = "/run/agentrun-ingress/secrets/ingress.crt"
+    key = "/run/agentrun-ingress/secrets/ingress.key"
+    ca = "/run/agentrun-ingress/secrets/ca.crt"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -23,6 +55,10 @@ metadata:
   name: agentrun-ingress
 spec:
   replicas: 2
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: agentrun-ingress
@@ -32,12 +68,47 @@ spec:
         app.kubernetes.io/name: agentrun-ingress
     spec:
       automountServiceAccountToken: false
+      # Longer than a whole stop: lame_duck_secs + drain_secs + 3 s.
+      terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentrun-ingress
+      initContainers:
+        # A mounted Secret is links that the pod's group may read, which no AgentRun process takes
+        # for a secret file. This copy, in memory, is files of the process's own account.
+        - name: secrets
+          image: agentrun/agentrun-ingress:latest
+          args:
+            - --install-secrets=/run/secrets-in
+            - --into=/run/agentrun-ingress/secrets
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: secrets-in
+              mountPath: /run/secrets-in
+              readOnly: true
+            - name: secrets
+              mountPath: /run/agentrun-ingress/secrets
       containers:
         - name: ingress
           image: agentrun/agentrun-ingress:latest
@@ -46,9 +117,26 @@ spec:
             - --metrics-listen=0.0.0.0:2681
           ports:
             - name: public
-              containerPort: 8443
+              containerPort: 8080
             - name: metrics
               containerPort: 2681
+          # Ready while it holds a node table; not ready from the first moment of a stop, in which it
+          # serves on for lame_duck_secs.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: public
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 2
+          # The listener is closed while the relays of a stop finish, so this waits longer.
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: public
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
           resources:
             requests:
               cpu: "1"
@@ -62,33 +150,89 @@ spec:
               drop: ["ALL"]
           volumeMounts:
             - name: config
-              mountPath: /etc/agentrun-ingress/ingress.toml
-              subPath: ingress.toml
+              mountPath: /etc/agentrun-ingress
               readOnly: true
             - name: secrets
-              mountPath: /etc/agentrun-ingress/secrets
+              mountPath: /run/agentrun-ingress/secrets
               readOnly: true
+            - name: state
+              mountPath: /var/lib/agentrun-ingress
       volumes:
         - name: config
           configMap:
             name: agentrun-ingress
-        - name: secrets
+        - name: secrets-in
           secret:
             secretName: agentrun-ingress
-            defaultMode: 0400
+            defaultMode: 0440
+        - name: secrets
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+        # The last node table: a container that starts again while no API server answers routes by it.
+        - name: state
+          emptyDir:
+            sizeLimit: 64Mi
 ---
+# Not a load balancer: the listener speaks cleartext HTTP, and tickets are in the requests.
 apiVersion: v1
 kind: Service
 metadata:
   name: agentrun-ingress
 spec:
-  type: LoadBalancer
+  type: ClusterIP
   selector:
     app.kubernetes.io/name: agentrun-ingress
   ports:
-    - name: public
-      port: 443
+    - name: http
+      port: 80
       targetPort: public
+---
+# Ends TLS for the clients, with the certificate of the Secret `agentrun-ingress-public-tls`. The
+# controller has to pass WebSockets, answers that stay open for 10 minutes, and uploads of any
+# size without storing them first; its annotations for that are its own.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: agentrun-ingress
+spec:
+  tls:
+    - secretName: agentrun-ingress-public-tls
+      hosts:
+        - ingress.cell-a.example.net
+        # - "*.apps.cell-a.example.net"
+  rules:
+    - host: ingress.cell-a.example.net
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: agentrun-ingress
+                port:
+                  name: http
+    # With `browser_domain`, a second rule with the same paths: host "*.apps.cell-a.example.net".
+---
+# The public port for everyone, the metrics for the scraper alone: they have no authentication.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentrun-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentrun-ingress
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: public
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: metrics
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

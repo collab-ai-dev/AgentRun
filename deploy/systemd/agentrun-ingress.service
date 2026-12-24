@@ -1,0 +1,53 @@
+# The public ingress: ticket checks, owner lookup and the relay to the nodes, on a host of its own
+# or beside a proxy that ends TLS. It holds no state that another replica lacks: run two or more.
+[Unit]
+Description=AgentRun: the public ingress
+After=network-online.target systemd-sysusers.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=agentrun-dp
+Group=agentrun-dp
+ExecStartPre=/usr/bin/agentrun-ingress --check --config /etc/agentrun-ingress/ingress.toml
+ExecStart=/usr/bin/agentrun-ingress --config /etc/agentrun-ingress/ingress.toml
+Restart=on-failure
+RestartSec=1s
+# Longer than a whole stop: lame_duck_secs + drain_secs + 3 s.
+TimeoutStopSec=30s
+# Two descriptors for each connection of a client that relays.
+LimitNOFILE=1048576
+TasksMax=infinity
+# The last node table, by which a start routes while no API server answers.
+StateDirectory=agentrun-ingress
+StateDirectoryMode=0700
+# The metrics it writes when it stops, which are read afterwards.
+RuntimeDirectory=agentrun-ingress
+RuntimeDirectoryPreserve=yes
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

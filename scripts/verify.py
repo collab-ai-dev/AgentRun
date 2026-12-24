@@ -611,7 +611,33 @@ def doc_reference_violations(files):
     return bad
 
 
+# A page names the test that pins a rule as (test `name`) or (tests `one`, `two`).
+PAGE_TESTS = re.compile(r"\(tests? ((?:`\w+`(?:, | and )?)+)\)")
+
+
+def missing_page_tests(pages, sources):
+    known = set(re.findall(r"\bfn (\w+)\(", "\n".join(sources)))
+    bad = []
+    for path, text in pages:
+        for i, line in enumerate(text.split("\n")):
+            for mark in PAGE_TESTS.finditer(line):
+                for name in re.findall(r"\w+", mark.group(1).replace(" and ", " ")):
+                    if name not in known:
+                        bad.append(f"{path}:{i + 1}: names a test that does not exist ({name})")
+    return bad
+
+
+def gate_page_tests():
+    planted = ([("x", "A rule (tests `it_holds`, `it_is_gone`).")], ["fn it_holds() {"])
+    prove(missing_page_tests, planted, "page tests")
+    pages = [(os.path.relpath(path, ROOT), read(path)) for path in text_files(["docs"]) if path.endswith(".md")]
+    bad = missing_page_tests(pages, [read(path) for path in text_files(["crates"]) if path.endswith(".rs")])
+    if bad:
+        raise GateFailure("; ".join(bad))
+
+
 def gate_doc_references():
+    gate_page_tests()
     prove(doc_reference_violations, ([("x.rs", "// see " + "docs" + "/contracts/identity." + "md")],), "doc references")
     files = []
     me = os.path.abspath(__file__)
@@ -1464,9 +1490,11 @@ def gate_deployment_configurations():
     # names files that exist, and parse each binary's flags with that binary's own parser.
     # The node's units under deploy/systemd: the daemon's tests parse each unit, check every
     # ExecStart with the binary's own parser, and compare the host files with what setup installs.
+    # The ingress's own test reads its example, its manifest's configuration and its unit.
     out = run(["cargo", "test", "--locked", "-p", "agentrun-cp-operator", "--lib", "manifests"], capture=True)
     for filter_ in ("units", "setup"):
         out += run(["cargo", "test", "--locked", "-p", "agentrun-daemon", "--lib", filter_], capture=True)
+    out += run(["cargo", "test", "--locked", "-p", "agentrun-dp-ingress", "--test", "deploy_example"], capture=True)
     passed = sum(int(m) for m in re.findall(r"test result: ok\. (\d+) passed", out))
     if passed == 0:
         raise GateFailure("the deployment configuration tests ran no test")

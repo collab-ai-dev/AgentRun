@@ -57,18 +57,38 @@ A node that needs more threads or descriptors than the host allows refuses to st
 | Store maintenance | A timer or a CronJob | Backups and the restore drill |
 | Admin worker | `agentrun-admin.service`, or the Deployment | 2 (one holds the tenure) |
 | Collector | `agentrun-collector.service`, or the Deployment | 2 (one holds each origin's tenure) |
-| Public ingress | `agentrun-ingress.service`, or the Deployment | 2 or more; a disruption budget |
+| Public ingress | `agentrun-ingress.service` ([below](#the-ingresss-unit)), or the Deployment | 2 or more; a disruption budget |
 | Desktop gateway | `agentrun-desktop-gateway.service` | Any number |
 | Operator | The Deployment | 1, `Recreate` |
+
+### The ingress's unit
+
+`agentrun-ingress.service` runs as `agentrun-dp`, an account of its own sysusers file, because a node's host never runs it. It checks its configuration before each start, starts again 1 s after a
+failure, and waits 30 s for a stop. It keeps the node table in `/var/lib/agentrun-ingress` and its last metrics in `/run/agentrun-ingress`, may open 1,048,576 descriptors, and has no
+capability, no writable system path, no namespace of its own and the system calls of a service. Its secret files under `/etc/agentrun-ingress` belong to
+`agentrun-dp` with mode 0400. It listens above port 1023 in cleartext; the proxy in front ends TLS.
 
 ## Kubernetes manifests
 
 `kubernetes/control-plane/`, `kubernetes/data-plane/`, `kubernetes/operator/` ([control-plane/operator.md](../control-plane/operator.md#manifests)). No control-plane pod mounts a
-service account token except the operator's. Secrets mount as files.
+service account token except the operator's.
+
+| Rule | Reason |
+|---|---|
+| A Secret mounts into an init container alone, which copies it into memory | [security/keys-and-credentials.md](../security/keys-and-credentials.md#secret-files-in-pods) |
+| Readiness is asked every 2 s and lost after 2 failures; a process that stops serves on for longer than that | No connection is refused while a Service still names the pod |
+| Liveness waits longer than the longest time the listener is closed while the process works | A stop that lets work finish is not a hang |
+| `terminationGracePeriodSeconds` is above the longest stop | Nothing is killed that would have ended |
+| `maxUnavailable: 0` where replicas serve | A rollout never has fewer replicas than it began with |
+| What a start needs while other processes are down is on a volume that outlives the container | The ingress's node table |
+| A metrics listener that is not loopback stands behind a `NetworkPolicy` that admits the scraper alone | It has no authentication |
+| A listener in cleartext has a `ClusterIP` Service, never a load balancer | Its requests carry credentials |
+
+The ingress's manifest shows each of them. It ships an `Ingress` object that ends TLS, whose pods' networks `trusted_proxy_cidrs` has to name, and placeholders that the binary refuses by name.
 
 ## Checks
 
-A check parses every shipped configuration with its binary's `--check`, and checks that every flag a unit or manifest passes is one its binary accepts; a drill starts the control and
+A check parses every shipped configuration, also those inside a manifest, with its binary's `--check`, checks that a manifest mounts every path its configuration names, and checks that every flag a unit or manifest passes is one its binary accepts; a drill starts the control and
 remote processes under exactly their unit's capability lines, so a capability a process uses and its unit drops fails the drill.
 The node's doctor reports a data directory that is not a mount point, and refuses a configuration whose node directories the
 network unit and the egress workers' units do not hide: the network unit mounts an empty read-only file system over the system

@@ -17,9 +17,10 @@ use agentrun_dp_ingress::{
     OwnerLookup, PublicIngress, TrustedProxies, register_metrics, serve,
 };
 use agentrun_metrics::{Exporter, Registry};
+use agentrun_secret_file::{install_secrets, read_secret_file};
 use agentrun_telemetry::{LogStyle, LogWriter, MetricsAddress, MetricsListener};
 use agentrun_ticket::{ForwardingKey, OfflineVerifier};
-use agentrun_tls::{HopIdentity, read_secret_file};
+use agentrun_tls::HopIdentity;
 use clap::Parser;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
@@ -39,6 +40,13 @@ struct Flags {
     /// Check the configuration and exit; reads no secret.
     #[arg(long)]
     check: bool,
+    /// Copy the secrets of a mounted Secret into `--into` as files this process takes, and exit;
+    /// reads no configuration. For the init container of a pod.
+    #[arg(long, value_name = "DIR", requires = "into")]
+    install_secrets: Option<PathBuf>,
+    /// Where `--install-secrets` puts them.
+    #[arg(long, value_name = "DIR", requires = "install_secrets")]
+    into: Option<PathBuf>,
     /// Where the metrics are served: never the public listener.
     #[arg(long, default_value = "127.0.0.1:2681")]
     metrics_listen: SocketAddr,
@@ -46,6 +54,18 @@ struct Flags {
 
 fn main() -> ExitCode {
     let flags = Flags::parse();
+    if let (Some(from), Some(into)) = (&flags.install_secrets, &flags.into) {
+        return match install_secrets(from, into) {
+            Ok(names) => {
+                println!("agentrun-ingress: installed {}", names.join(", "));
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("agentrun-ingress: {error}\n{error:?}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let config = match IngressConfig::load(&flags.config) {
         Ok(config) => config,
         Err(error) => {
