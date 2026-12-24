@@ -626,6 +626,38 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
 }
 
 #[test]
+fn a_handoff_s_commit_may_outlast_the_client_s_own_bound() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // The target imports the closure within the call.
+        let importing = post(|| async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Json(serde_json::json!({}))
+        });
+        let router = axum::Router::new().route("/commit", importing);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let bound = Duration::from_millis(50);
+        let client =
+            CellClient::new(&format!("http://{address}"), "t".into(), None, bound).unwrap();
+        let body = serde_json::json!({});
+        assert!(client.post("/commit", &body).await.is_err());
+        let within = Duration::from_secs(30);
+        let (status, _) = client.post_within("/commit", &body, within).await.unwrap();
+        assert!(status.is_success());
+    });
+    // The time left of an attempt, and none once its deadline passed.
+    assert_eq!(super::until(1_000), Duration::ZERO);
+    let left = super::until(super::now_ms() + 20_000);
+    assert!(left > Duration::from_secs(15) && left <= Duration::from_secs(20));
+}
+
+#[test]
 fn the_recorded_interests_are_posted_by_their_kind_and_the_answer_written_as_hints() {
     use agentrun_identity::{ArtifactId, ObjectDigest};
     use agentrun_node_channel::records::discovery::{INTERESTS_RECORD, Interest, InterestsRecord};

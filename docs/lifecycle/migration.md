@@ -183,7 +183,8 @@ store to abandon the attempt (`archives:abandon`, retried every second with the 
 copy and commits locally as step 7.3 says.
 
 5. A commit the API server does not answer is sent again every second (the guest is stopped for
-every wait). Past the attempt's deadline the source asks the store to abandon the attempt and
+every wait). The call holds the target's import, so it may last until the attempt's deadline, not only
+`node.control_request_timeout_secs`. Past the attempt's deadline the source asks the store to abandon the attempt and
 stops sending the commit.
 
 ### 7. Advance and confirm

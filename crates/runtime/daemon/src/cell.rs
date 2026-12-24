@@ -145,6 +145,19 @@ impl CellClient {
         self.post_bounded(path, body, MAX_ANSWER_BYTES).await
     }
 
+    /// [`CellClient::post`], bounded by `timeout` instead of the client's own.
+    pub async fn post_within<T: serde::Serialize>(
+        &self,
+        path: &str,
+        body: &T,
+        timeout: Duration,
+    ) -> std::result::Result<(StatusCode, Bytes), BoxError> {
+        let bytes = serde_json::to_vec(body).map_err(|error| unanswered(error.to_string()))?;
+        let json = Some(Bytes::from(bytes));
+        self.send_within(Method::POST, path, json, MAX_ANSWER_BYTES, timeout)
+            .await
+    }
+
     /// GETs `path`; answers the body of a success, at most [`MAX_ANSWER_BYTES`], and refuses
     /// any other status.
     pub async fn get(&self, path: &str) -> std::result::Result<Bytes, BoxError> {
@@ -177,6 +190,18 @@ impl CellClient {
         json: Option<Bytes>,
         limit: usize,
     ) -> std::result::Result<(StatusCode, Bytes), BoxError> {
+        self.send_within(method, path, json, limit, self.timeout)
+            .await
+    }
+
+    async fn send_within(
+        &self,
+        method: Method,
+        path: &str,
+        json: Option<Bytes>,
+        limit: usize,
+        timeout: Duration,
+    ) -> std::result::Result<(StatusCode, Bytes), BoxError> {
         let uri: Uri = format!("{}{path}", self.base)
             .parse()
             .map_err(|error: http::uri::InvalidUri| unanswered(error.to_string()))?;
@@ -205,9 +230,9 @@ impl CellClient {
                 .to_bytes();
             Ok((status, body))
         };
-        let (status, body) = tokio::time::timeout(self.timeout, exchange)
+        let (status, body) = tokio::time::timeout(timeout, exchange)
             .await
-            .map_err(|_| unanswered(format!("no answer within {:?}", self.timeout)))??;
+            .map_err(|_| unanswered(format!("no answer within {timeout:?}")))??;
         if let Some(registration) = &self.registration
             && registration_required(status, &body)
         {
@@ -313,7 +338,14 @@ impl<B: agentrun_vmm_driver::Driver + 'static> CellArchives<B> {
         path: &str,
         body: &T,
     ) -> std::result::Result<A, BoxError> {
-        let (status, bytes) = self.runtime.block_on(self.client.post(path, body))?;
+        self.answer(path, self.runtime.block_on(self.client.post(path, body))?)
+    }
+
+    fn answer<A: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        (status, bytes): (StatusCode, Bytes),
+    ) -> std::result::Result<A, BoxError> {
         if !status.is_success() {
             return Err(unanswered(format!(
                 "{path} answered {status}: {}",
@@ -323,6 +355,14 @@ impl<B: agentrun_vmm_driver::Driver + 'static> CellArchives<B> {
         serde_json::from_slice(&bytes)
             .map_err(|error| unanswered(format!("{path} answered an undecodable body: {error}")))
     }
+}
+
+/// The least time a handoff's commit is given for its answer.
+const LEAST_COMMIT: Duration = Duration::from_secs(1);
+
+/// The time until `at_ms`, Unix milliseconds: none once it passed.
+fn until(at_ms: i64) -> Duration {
+    Duration::from_millis(u64::try_from(at_ms.saturating_sub(now_ms())).unwrap_or(0))
 }
 
 impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives<B> {
@@ -375,8 +415,12 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
         let api = self.interfaces()?;
         let id = self.names.name(attempt)?;
         let request = api.handoff_commit(attempt, id).map_err(BoxError::new)?;
-        let answer: internal::ArchiveCommitAnswer =
-            self.call("/internal/v1/archives:handoff", &request)?;
+        // The target imports the closure within the call: it may last as long as the attempt,
+        // where the client's own bound would cut a large import off and send it again.
+        let path = "/internal/v1/archives:handoff";
+        let within = until(attempt.commit_not_after_ms).max(LEAST_COMMIT);
+        let answered = (self.runtime).block_on(self.client.post_within(path, &request, within))?;
+        let answer: internal::ArchiveCommitAnswer = self.answer(path, answered)?;
         // A refusal of a handoff is the target's refusal to hold: the node settles it by an
         // abandon under the same attempt.
         let decided = commit_answer(&answer).unwrap_or(ArchiveAnswer::Refused);
