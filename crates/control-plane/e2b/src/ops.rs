@@ -7,8 +7,8 @@ use agentrun_api::models::{
     self as native, ExpiryAction, IngressTicketRequest, LifecycleRequest, OperationState,
     PatchSandboxRequest, PauseKind, PauseRequest, ResumeRequest, SandboxState as NativeState,
 };
-use agentrun_domain::{IdempotencyKey, TTL_SECS_MAX, TemplatePin};
-use agentrun_error::{BoxError, OperationKind, PublicCode};
+use agentrun_domain::{IdempotencyKey, TTL_SECS_MAX};
+use agentrun_error::{BoxError, OperationKind};
 use agentrun_identity::{SandboxId, Uuid};
 use axum::http::HeaderMap;
 use snafu::IntoError;
@@ -31,6 +31,9 @@ use crate::wire::models::{
     ConnectSandbox, ListedSandbox, NewSandbox, PauseSandbox, Sandbox, SandboxDetail,
     SandboxLifecycle, SandboxMetric, SandboxOnTimeout, SandboxState, SandboxTimeout,
 };
+
+/// The release a list gives for a sandbox whose own is not known, or that runs no SDK daemon.
+const NO_RELEASE: &str = "0.0.0";
 
 /// The most bytes of a sandbox ID an answer echoes.
 const ECHOED_ID_MAX_BYTES: usize = 64;
@@ -165,8 +168,6 @@ impl<B: FacadeBackend> Facade<B> {
             .list(caller, query)
             .await
             .map_err(|e| FacadeError::native("list", OperationKind::Other, e))?;
-        // Each template of the page is resolved once.
-        let mut templates: Vec<(String, String)> = Vec::new();
         let mut listed = Vec::with_capacity(page.sandboxes.len());
         for record in page.sandboxes {
             let Some(state) = Shown::of(record.state).listed() else {
@@ -175,17 +176,12 @@ impl<B: FacadeBackend> Facade<B> {
             if !request.states.is_empty() && !request.states.contains(&state) {
                 continue;
             }
-            let envd_version = self.envd_version(&record)?;
-            let template_id = match templates.iter().find(|(t, _)| *t == record.template) {
-                Some((_, id)) => id.clone(),
-                None => {
-                    let id = self.template_id(caller, &record.template).await?;
-                    templates.push((record.template.clone(), id.clone()));
-                    id
-                }
-            };
+            // One sandbox whose release is not known hides no other of the page.
+            let envd_version = self
+                .envd_version(&record)
+                .unwrap_or_else(|_| NO_RELEASE.to_owned());
             listed.push(ListedSandbox::new(
-                template_id,
+                template_id(&record.template),
                 record.sandbox_id.clone(),
                 String::new(),
                 rfc3339_millis(record.created_at_ms),
@@ -209,7 +205,6 @@ impl<B: FacadeBackend> Facade<B> {
             return SandboxNotFoundSnafu { id: echoed(raw) }.fail();
         };
         let envd_version = self.envd_version(&record)?;
-        let template_id = self.template_id(caller, &record.template).await?;
         let token = self.ticket(caller, id).await?;
         let lifecycle = SandboxLifecycle::new(
             record.effective_lifecycle.auto_resume.unwrap_or(true),
@@ -219,7 +214,7 @@ impl<B: FacadeBackend> Facade<B> {
             },
         );
         Ok(SandboxDetail::new(
-            template_id,
+            template_id(&record.template),
             record.sandbox_id.clone(),
             String::new(),
             rfc3339_millis(record.created_at_ms),
@@ -363,12 +358,11 @@ impl<B: FacadeBackend> Facade<B> {
         };
         let record = self.extend(caller, id, record, body.timeout).await?;
         let envd_version = self.envd_version(&record)?;
-        let template_id = self.template_id(caller, &record.template).await?;
         let token = self.ticket(caller, id).await?;
         Ok((
             connected,
             Sandbox {
-                template_id,
+                template_id: template_id(&record.template),
                 sandbox_id: record.sandbox_id,
                 alias: None,
                 client_id: String::new(),
@@ -525,30 +519,14 @@ impl<B: FacadeBackend> Facade<B> {
                 .build()
             })
     }
+}
 
-    /// The `templateID` of a sandbox: its template version's artifact ID. A reference that names no exact
-    /// version, or a version the catalog no longer holds, answers as the record spells it.
-    async fn template_id(&self, caller: &Caller, template: &str) -> Result<String> {
-        let pin = match TemplatePin::parse(template) {
-            Ok(pin @ TemplatePin::Version(_)) => pin,
-            _ => return Ok(template.to_owned()),
-        };
-        match self.backend.resolve_template(caller, &pin).await {
-            Ok(resolved) => Ok(resolved.artifact_id),
-            Err(error)
-                if matches!(
-                    error.answer(OperationKind::Other).code,
-                    PublicCode::NotFound | PublicCode::Gone
-                ) =>
-            {
-                Ok(template.to_owned())
-            }
-            Err(error) => Err(FacadeError::native(
-                "template lookup",
-                OperationKind::Other,
-                error,
-            )),
-        }
+/// The `templateID` of a sandbox: the version its record names, as the SDK spells one. It asks nobody,
+/// so a sandbox that runs is read while the store is away.
+fn template_id(template: &str) -> String {
+    match template.rsplit_once('@') {
+        Some((name, version)) => format!("{name}:{version}"),
+        None => template.to_owned(),
     }
 }
 

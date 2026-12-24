@@ -161,7 +161,7 @@ def case_create():
     equal(info.state, SandboxState.RUNNING, "the state")
     equal(info.metadata, {"suite": "create"}, "the metadata")
     equal((info.cpu_count, info.memory_mb), (2, 2048), "the size")
-    check(info.template_id.startswith("art1-"), f"the template ID is not an artifact ID: {info.template_id}")
+    equal(info.template_id, "tenant01/base:2", "the template and its version")
     equal(seconds(info.end_at - now()), 120, "seconds to the deadline")
     create = last_create()
     equal(source_of(create), ("boot", "tenant01/base@2"), "the native source")

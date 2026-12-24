@@ -616,7 +616,7 @@ async fn list_answers_running_and_paused_sandboxes_with_their_fields() {
     );
 
     let first = &listed[0];
-    assert_eq!(first["templateID"], BASE_ARTIFACT);
+    assert_eq!(first["templateID"], "tenant01/base:2");
     assert_eq!(first["clientID"], "");
     assert_eq!(first["state"], "running");
     assert_eq!(first["startedAt"], "2026-05-28T20:26:40Z");
@@ -637,14 +637,10 @@ async fn list_answers_running_and_paused_sandboxes_with_their_fields() {
     assert_eq!(query.limit, PageLimit::new(100).unwrap());
     assert_eq!(query.states.len(), 8);
     assert!(!query.states.contains(&SandboxState::Creating));
-    // Templates resolve once per page.
     assert_eq!(
-        h.backend
-            .ops()
-            .iter()
-            .filter(|op| **op == "resolve_template")
-            .count(),
-        1
+        h.backend.ops(),
+        ["list"],
+        "one call, whatever the page holds"
     );
 }
 
@@ -748,11 +744,58 @@ async fn an_unknown_tools_release_answers_503_retry_after_1() {
     let h = Harness::new();
     let id = h.backend.insert(SandboxState::Running);
     h.backend.forget_release();
-    for path in ["/v2/sandboxes".to_owned(), format!("/sandboxes/{id}")] {
-        let reply = h.call("GET", &path, None).await;
-        assert_eq!(reply.status, 503, "{path}");
+    let connect = format!("/sandboxes/{id}/connect");
+    for reply in [
+        h.call("GET", &format!("/sandboxes/{id}"), None).await,
+        h.call("POST", &connect, Some(json!({"timeout": 0}))).await,
+    ] {
+        assert_eq!(reply.status, 503, "{reply:?}");
         assert_eq!(reply.header("retry-after"), Some("1"));
     }
+}
+
+#[tokio::test]
+async fn one_sandbox_of_an_unknown_release_hides_no_other() {
+    let h = Harness::new();
+    let ids: Vec<String> = (0..3)
+        .map(|_| h.backend.insert(SandboxState::Running))
+        .collect();
+    h.backend.update(&ids[0], |r| {
+        r.tools_image = Some(format!("sha256:{}", "f".repeat(64)));
+    });
+    // A native create of a template without the SDK daemon.
+    h.backend.update(&ids[1], |r| r.tools_image = None);
+    let reply = h.call("GET", "/v2/sandboxes", None).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let releases: Vec<&str> = reply
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["envdVersion"].as_str().unwrap())
+        .collect();
+    assert_eq!(releases, ["0.0.0", "0.0.0", ENVD_RELEASE]);
+}
+
+#[tokio::test]
+async fn a_sandbox_that_runs_is_read_while_no_template_is() {
+    let h = Harness::new();
+    let id = h.backend.insert(SandboxState::Running);
+    for call in [
+        h.call("GET", &format!("/sandboxes/{id}"), None).await,
+        h.call("GET", "/v2/sandboxes", None).await,
+        h.call(
+            "POST",
+            &format!("/sandboxes/{id}/connect"),
+            Some(json!({"timeout": 0})),
+        )
+        .await,
+    ] {
+        assert_eq!(call.status, 200, "{call:?}");
+        let body = call.body.get(0).unwrap_or(&call.body);
+        assert_eq!(body["templateID"], "tenant01/base:2");
+    }
+    assert!(!h.backend.ops().contains(&"resolve_template"));
 }
 
 // ---------------------------------------------------------------- get
@@ -768,7 +811,7 @@ async fn get_answers_the_detail_with_a_fresh_ticket_on_every_call() {
     assert_eq!(first.status, 200, "{first:?}");
     let body = &first.body;
     assert_eq!(body["sandboxID"], id);
-    assert_eq!(body["templateID"], BASE_ARTIFACT);
+    assert_eq!(body["templateID"], "tenant01/base:2");
     assert_eq!(body["clientID"], "");
     assert_eq!(body["state"], "running");
     assert_eq!(body["domain"], SDK_DOMAIN);
@@ -1028,7 +1071,7 @@ async fn connect_to_a_running_sandbox_extends_where_the_timeout_reaches_past_the
     assert!(h.backend.patches().is_empty());
     assert!(!h.backend.ops().contains(&"touch"));
     assert_eq!(reply.body["sandboxID"], id);
-    assert_eq!(reply.body["templateID"], BASE_ARTIFACT);
+    assert_eq!(reply.body["templateID"], "tenant01/base:2");
     assert_eq!(reply.body["envdAccessToken"], "ticket-1");
     assert_eq!(reply.body["domain"], SDK_DOMAIN);
     assert!(reply.body.get("alias").is_none());
@@ -1081,7 +1124,7 @@ async fn connect_resumes_a_paused_sandbox_whatever_its_auto_resume() {
     // The resume restarted the TTL of 300 s, which reaches past 30 s: no patch.
     assert!(h.backend.patches().is_empty());
     let ops = h.backend.ops();
-    assert_eq!(ops, ["get", "resume", "resolve_template", "issue_ticket"]);
+    assert_eq!(ops, ["get", "resume", "issue_ticket"]);
 }
 
 #[tokio::test(start_paused = true)]

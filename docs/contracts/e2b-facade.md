@@ -102,13 +102,14 @@ otherwise a boot. A failed restore never falls back to a boot.
 
 | Field | Value |
 |---|---|
-| `templateID`, `sandboxID`, `clientID` | As above; `clientID` is `""` |
+| `templateID` | The template that the sandbox's record names, `owner/name:N`. A read, a list and a connect look nothing up, so they need no control store. |
+| `sandboxID`, `clientID` | As above; `clientID` is `""` |
 | `startedAt` | The sandbox's creation time |
 | `endAt` | The running deadline; the last change time when paused; "never" is `9999-12-31T23:59:59Z` |
 | `cpuCount`, `memoryMB`, `diskSizeMB` | The size and the writable disk |
 | `metadata` | Every label |
 | `state` | `running` or `paused` ([State mapping](#state-mapping)) |
-| `envdVersion` | From the tools release the sandbox runs, read from the replica's in-memory tools catalog (refreshed every 5 s). An unknown release answers `503` with `Retry-After: 1`. |
+| `envdVersion` | From the tools release the sandbox runs, read from the replica's in-memory tools catalog (refreshed every 5 s). For a read and a connect, an unknown release answers `503` with `Retry-After: 1`. A list shows `0.0.0` for a sandbox whose release is not known or that runs no SDK daemon, and leaves none out. |
 | Detail only | `envdAccessToken`, `domain`, `lifecycle{autoResume (absent reads true), onTimeout}` |
 
 ### State mapping
