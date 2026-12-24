@@ -103,10 +103,7 @@ pub use metrics::{
     PhaseLabel, PolicyReadSource, ReplicaOutcome, ReportKind, RosterWrite, RowState,
     StartupFillState, TemplateTargetState, Timeline, timeline,
 };
-pub use placement::{
-    ActorEvent, ActorSettings, OfferClaim, OfferView, PlacementActor, PlacementRoom, TicketEnd,
-    TicketRequest,
-};
+pub use placement::TicketRequest;
 pub use recovery::{InventoryReport, SettleReport};
 pub use settings::{DiagnosticsSettings, EngineSettings, LaneBounds};
 

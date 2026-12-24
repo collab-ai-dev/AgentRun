@@ -263,7 +263,8 @@ against the node for that tenant alone; a policy the cell does not keep fails it
 
 A **wait ticket** reserves nothing and is judged as a create is, by what the node is. The ticket of an operation the node
 already holds is answered with it (`ticket_committed`). Tickets queue by scheduling class (the resource digest), ordered by
-(arrival, operation); in each turn the actor promotes the earliest head that fits (or that warm stock of its key serves),
+(arrival, operation). In each turn the actor first offers idle warm stock to the earliest ticket that names its key: stock takes no room,
+so its ticket waits behind no other. It then promotes the earliest head of a class that fits,
 reserves the room in the ledger (what the create will be charged: guest, overhead, disk, and the network slot when the
 ticket's resources ask for one) while the host's memory and disks would take the start, and sends the ticket's scheduler a
 **ready offer** with a fence and a TTL of 2 s ± 200 ms on the node's monotonic clock; the jitter follows from the operation.
@@ -348,7 +349,7 @@ its request said.
 | `node.placement_workers` | 0: as many as the starts lane, one for each CPU, from 32 to 256 |
 | `node.lanes.starts` | 0: one for each CPU, from 32 to 256 ([node/control-process.md](control-process.md#threads-and-bounds)) |
 | `node.lanes.reads`, `mutations`, `background` | 16, 64, 8 |
-| `node.placement.worker_queue_capacity`, `mailbox_capacity`, `event_capacity` | 256, 256, 1,024 |
+| `node.placement.worker_queue_capacity`, `event_capacity` | 256, 1,024 |
 | `node.placement.tickets`, `tickets_per_scheduler`, `tickets_per_tenant` | 256, 128, 64 |
 | `node.placement.live_offers`, `scheduling_classes` | 256, 256 |
 | `capacity.cpu.overcommit`, `reserved` | 20.0, 1 |

@@ -1,0 +1,19 @@
+[package]
+name = "agentrun-placement-actor"
+description = "The placement actor: a node's wait tickets and ready offers, over the room its caller gives it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-domain.workspace = true
+agentrun-identity.workspace = true
+agentrun-scheduling.workspace = true
+ahash.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

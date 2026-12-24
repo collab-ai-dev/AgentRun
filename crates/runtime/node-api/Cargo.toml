@@ -20,6 +20,7 @@ agentrun-metrics.workspace = true
 agentrun-mounts.workspace = true
 agentrun-node.workspace = true
 agentrun-node-store.workspace = true
+agentrun-placement-actor.workspace = true
 agentrun-placement-wire.workspace = true
 agentrun-scheduling.workspace = true
 agentrun-telemetry.workspace = true

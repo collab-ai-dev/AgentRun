@@ -198,7 +198,7 @@ impl Simulation {
         for node in self
             .nodes
             .iter()
-            .filter(|n| n.life == Life::Up && !n.draining)
+            .filter(|n| n.life == Life::Up && !n.draining())
         {
             capacity = capacity
                 .checked_add(&node.spec.allocatable())

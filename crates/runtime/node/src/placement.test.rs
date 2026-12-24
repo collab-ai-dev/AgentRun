@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 use agentrun_identity::{OperationId, Uuid};
 use agentrun_launch::{Charge, MemoryReading, RefusalCode};
 use agentrun_node_store::NodeState;
-
-use super::{
-    ActorEvent, ActorSettings, OfferClaim, OfferView, PlacementActor, TicketEnd, TicketRequest,
+use agentrun_placement_actor::{
+    ActorEvent, ActorSettings, OfferClaim, OfferView, PlacementActor, TicketEnd,
 };
+
+use super::TicketRequest;
 use crate::entry::warm::warm_request;
 use crate::testing::{FakeDriver, FakeNode, sandbox, tenant};
 
@@ -356,16 +357,27 @@ fn no_more_is_offered_than_the_host_s_memory_holds() {
         available_bytes: kept + 2 * one + one / 2,
         ..MemoryReading::default()
     });
-    let mut made = 0;
+    let mut made = Vec::new();
     for _ in 0..4 {
         let mut request = ticket(&node, op(), 1);
         request.charge = small(1);
-        made += offers(&actor.enqueue(request, now, 10).unwrap()).len();
+        made.extend(offers(&actor.enqueue(request, now, 10).unwrap()));
     }
-    assert_eq!(made, 2);
-    // A create that redeems its offer keeps the memory it was promised.
+    assert_eq!(made.len(), 2);
     let held = actor.held();
     assert_eq!(held, (4, 2));
+    // A create that redeems its offer has the memory it was promised, whatever was read since;
+    // the others are offered nothing more.
+    engine.record_memory(&MemoryReading {
+        total_bytes: 256 * GIB,
+        available_bytes: kept,
+        ..MemoryReading::default()
+    });
+    for offer in &made {
+        drop(actor.redeem(&claim(offer), now).unwrap());
+    }
+    assert!(offers(&actor.run(now)).is_empty());
+    assert_eq!(actor.held(), (2, 0));
 }
 
 #[test]
@@ -581,20 +593,6 @@ fn a_ticket_with_a_live_offer_takes_no_place_among_those_that_wait() {
         queue(ticket(&node, op(), 1)).unwrap_err().code(),
         RefusalCode::NodeBusy
     );
-}
-
-#[test]
-fn an_offer_s_ttl_differs_by_its_operation() {
-    let settings = ActorSettings::default();
-    let mut seen = std::collections::BTreeSet::new();
-    for _ in 0..64 {
-        let operation = op();
-        let ttl = super::offer_ttl(&settings, &operation);
-        assert!((1_800..=2_200).contains(&ttl.as_millis()));
-        assert_eq!(super::offer_ttl(&settings, &operation), ttl);
-        seen.insert(ttl);
-    }
-    assert!(seen.len() > 32);
 }
 
 #[test]

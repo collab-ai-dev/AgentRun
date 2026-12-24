@@ -154,7 +154,7 @@ commit whose CI and privileged Linux suites passed.
 
 The scheduling harness and the origin models are **diagnostic, never a ceiling**. The harness's mock nodes run the production
 placement actor with the production limits, not copies of them (tickets 256, 128 a scheduler and 64 a tenant; offers live
-2,000 ± 200 ms; the mailbox and event capacities), because a run with other bounds measures another system; its defaults are
+2,000 ± 200 ms; the event capacity), because a run with other bounds measures another system; its defaults are
 32 nodes, 3 schedulers and an oversubscription of 1.0 (at most 8), and a report names each bound a run widens. What still differs
 from production: the node ledger counts vCPU, memory and sandboxes only, and nodes answer from memory, with no VMM.
 

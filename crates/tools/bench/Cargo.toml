@@ -89,6 +89,7 @@ agentrun-node-api.workspace = true
 # The public path's bench: the node's owner ingress, fed as its control process feeds it.
 agentrun-node-channel.workspace = true
 agentrun-node-config.workspace = true
+agentrun-placement-actor.workspace = true
 agentrun-owner-ingress.workspace = true
 # The cold-cell bench's placed creates: the node's placement service's generated client.
 agentrun-placement-wire.workspace = true

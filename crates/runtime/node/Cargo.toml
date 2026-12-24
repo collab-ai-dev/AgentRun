@@ -27,6 +27,7 @@ agentrun-network-policy.workspace = true
 agentrun-node-channel.workspace = true
 agentrun-node-config.workspace = true
 agentrun-node-store.workspace = true
+agentrun-placement-actor.workspace = true
 agentrun-publication.workspace = true
 agentrun-remote-reads.workspace = true
 agentrun-telemetry.workspace = true

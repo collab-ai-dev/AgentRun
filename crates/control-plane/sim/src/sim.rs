@@ -1018,7 +1018,9 @@ impl Simulation {
         let generation = self.replicas[r].generation;
         self.replicas[r].up = false;
         self.checks.replica_ends.insert((r, generation), now);
-        self.reporters.retain(|(_, replica), _| *replica != r);
+        for n in 0..self.nodes.len() {
+            self.channel_let_go(n, r);
+        }
         self.lose_creates(r, generation, now);
     }
 

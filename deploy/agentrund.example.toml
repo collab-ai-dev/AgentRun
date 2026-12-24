@@ -70,8 +70,7 @@ background = 8
 # the creates admitted here that wait for one of `node.placement_workers` (at least that many): one
 # past it is refused as busy and placed on another node. A burst of N restores on one node
 # therefore needs `worker_queue_capacity` of at least N less the placement workers: 256 beside the
-# 240 workers of a 240-CPU host hold 496 of a burst of 1,000. `mailbox_capacity` is the commands
-# the placement actor holds unread; a sender waits while it is full. `event_capacity` is the
+# 240 workers of a 240-CPU host hold 496 of a burst of 1,000. `event_capacity` is the
 # offers and ticket ends kept for the slowest channel; a channel further behind is ended and
 # reopened. `tickets` is the wait tickets the node holds, and `tickets_per_scheduler`,
 # `tickets_per_tenant`, `live_offers` and `scheduling_classes` are each in 1 to `tickets`. One
@@ -79,7 +78,6 @@ background = 8
 # node of one replica or one tenant.
 [node.placement]
 worker_queue_capacity = 256
-mailbox_capacity = 256
 event_capacity = 1024
 tickets = 256
 tickets_per_scheduler = 128

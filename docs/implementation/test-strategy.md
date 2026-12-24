@@ -93,11 +93,11 @@ store, scheduling and warm workloads, each with faults (lost replies, silent nod
 
 | Part | In the simulator |
 |---|---|
-| Placement engine, node view, claims, fault board, fairness, warm controller, admin worker, the store's logic | The production code |
-| The node's placement actor, the placement worker with its channels and timers, the API server's create path | A model of each: a defect of the real one is found by its own tests, not here |
+| Placement engine, node view, claims, fault board, fairness, warm controller, admin worker, the store's logic; the node's placement actor (wait tickets, offers, their bounds, lives and refusals) | The production code |
+| The rest of a node (its ledger, how long a start takes and whether it fails, its idle stock), the placement worker with its channels and timers, the API server's create path, the network | A model of each: a defect of the real one is found by its own tests, not here |
 
-The model of a node reads its queue bounds, the lives of its offers and tickets, and its beat of 5 s from
-`agentrun-domain`, as the node does. Creates arrive in an open loop at the rate asked for, whatever the cell
+The actor runs over the ledger of the simulated node, with the settings a node starts with and the clock of the run. The
+node's beat of 5 s is that of `agentrun-domain`. Creates arrive in an open loop at the rate asked for, whatever the cell
 answers. Two settings change what a run measures:
 
 - `--reports-at-beat`: nodes state their state at their beat only, where they otherwise do so at every change too. Every

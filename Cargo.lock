@@ -124,6 +124,7 @@ dependencies = [
  "agentrun-node-store",
  "agentrun-origin",
  "agentrun-owner-ingress",
+ "agentrun-placement-actor",
  "agentrun-placement-wire",
  "agentrun-publication",
  "agentrun-scheduling",
@@ -514,6 +515,7 @@ dependencies = [
  "agentrun-fact-wire",
  "agentrun-identity",
  "agentrun-internal-api",
+ "agentrun-placement-actor",
  "agentrun-placement-wire",
  "agentrun-scheduling",
  "anyhow",
@@ -597,6 +599,7 @@ dependencies = [
  "agentrun-node-store",
  "agentrun-origin",
  "agentrun-owner-ingress",
+ "agentrun-placement-actor",
  "agentrun-publication",
  "agentrun-remote",
  "agentrun-telemetry",
@@ -1147,6 +1150,7 @@ dependencies = [
  "agentrun-node-channel",
  "agentrun-node-config",
  "agentrun-node-store",
+ "agentrun-placement-actor",
  "agentrun-publication",
  "agentrun-remote-reads",
  "agentrun-telemetry",
@@ -1185,6 +1189,7 @@ dependencies = [
  "agentrun-mounts",
  "agentrun-node",
  "agentrun-node-store",
+ "agentrun-placement-actor",
  "agentrun-placement-wire",
  "agentrun-scheduling",
  "agentrun-telemetry",
@@ -1343,6 +1348,18 @@ dependencies = [
  "snafu",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "agentrun-placement-actor"
+version = "0.1.0"
+dependencies = [
+ "agentrun-domain",
+ "agentrun-identity",
+ "agentrun-scheduling",
+ "ahash",
+ "parking_lot",
+ "tracing",
 ]
 
 [[package]]

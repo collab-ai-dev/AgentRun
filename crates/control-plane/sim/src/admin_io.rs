@@ -363,7 +363,7 @@ impl Simulation {
             at_ms: self.clock.now_i64(),
             roster,
             warm: warm.into_values().collect(),
-            drain: if node.draining {
+            drain: if node.draining() {
                 Drain::Draining
             } else {
                 Drain::Open

@@ -40,14 +40,7 @@ fn the_defaults_are_the_documented_ones_and_valid() {
         }
     );
     let p = node.placement;
-    assert_eq!(
-        (
-            p.worker_queue_capacity,
-            p.mailbox_capacity,
-            p.event_capacity
-        ),
-        (256, 256, 1_024)
-    );
+    assert_eq!((p.worker_queue_capacity, p.event_capacity), (256, 1_024));
     assert_eq!(
         (p.tickets, p.tickets_per_scheduler, p.tickets_per_tenant),
         (256, 128, 64)

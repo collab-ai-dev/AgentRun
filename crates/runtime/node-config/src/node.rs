@@ -171,7 +171,6 @@ impl NodeSettings {
             );
         }
         for (key, value) in [
-            ("node.placement.mailbox_capacity", p.mailbox_capacity),
             ("node.placement.event_capacity", p.event_capacity),
             ("node.placement.tickets", p.tickets),
             (
@@ -234,8 +233,6 @@ impl Default for LaneSettings {
 pub struct PlacementSettings {
     /// Creates queued for a placement worker; at least the workers.
     pub worker_queue_capacity: u64,
-    /// The actor's mailbox.
-    pub mailbox_capacity: u64,
     /// Events a channel holds unread.
     pub event_capacity: u64,
     /// Wait tickets in all.
@@ -255,7 +252,6 @@ impl Default for PlacementSettings {
         let of = agentrun_domain::TicketBounds::DEFAULT;
         PlacementSettings {
             worker_queue_capacity: 256,
-            mailbox_capacity: 256,
             event_capacity: 1_024,
             tickets: of.tickets.into(),
             tickets_per_scheduler: of.tickets_per_scheduler.into(),

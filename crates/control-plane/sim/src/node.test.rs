@@ -13,6 +13,7 @@ fn scheduler() -> SchedulerInstanceId {
     SchedulerInstanceId::from_uuid(Uuid::from_bytes([3; 16]))
 }
 
+/// A node to which the scheduler holds a channel.
 fn node(class: FailureClass) -> SimNode {
     let spec = NodeSpec {
         vcpus: 4,
@@ -20,7 +21,7 @@ fn node(class: FailureClass) -> SimNode {
         slots: 4,
         beat_secs: 1,
     };
-    SimNode::new(
+    let mut node = SimNode::new(
         0,
         NodeId::parse("node-0").unwrap(),
         NodeTag::from_value(1).unwrap(),
@@ -29,7 +30,9 @@ fn node(class: FailureClass) -> SimNode {
         class,
         SimRng::new(1),
         NOW,
-    )
+    );
+    node.subscribe(scheduler(), NOW);
+    node
 }
 
 fn op(n: u8) -> OperationId {
@@ -372,11 +375,16 @@ fn an_expired_or_declined_offer_frees_its_room_for_the_next_ticket() {
     let declined = n.decline_offer(op(1), OfferId::parse(&offer.offer_id).unwrap(), NOW.plus(5));
     let next = offer_of(&declined).expect("the declined room goes to the next ticket");
     assert_eq!(next.operation_id, op(2).to_string());
-    let expiry = NOW.plus(millis(BOUNDS.offer_ttl + BOUNDS.offer_jitter) + 1);
-    n.timer(
-        NodeTimer::OfferExpire(OfferId::parse(&next.offer_id).unwrap()),
-        expiry,
-    );
+    // The offer nobody redeemed ends with its ticket.
+    let bounds = ActorSettings::default();
+    let expiry = NOW.plus(millis(bounds.offer_ttl + bounds.offer_jitter) + 5);
+    let ended = n.timer(NodeTimer::Placement, expiry);
+    assert!(matches!(
+        ended[..],
+        [NodeOut::TicketTerminated { operation, reason: TicketTerminalReason::TicketExpired, .. }]
+            if operation == op(2)
+    ));
+    assert_eq!(n.offers_past(expiry), 0);
     let late = n.create_with_offer(1, &redeem(&next, NOW.plus(60_000)), expiry);
     let r = match &late[..] {
         [NodeOut::Reply { reply: r, .. }, ..] => {
@@ -390,6 +398,21 @@ fn an_expired_or_declined_offer_frees_its_room_for_the_next_ticket() {
 }
 
 #[test]
+fn a_scheduler_without_a_channel_is_offered_nothing_and_its_tickets_end() {
+    let mut n = node(slow());
+    let held = n.enqueue_ticket(ticket(&n, op(1), 512, NOW.plus(60_000)), NOW);
+    assert!(offer_of(&held).is_some());
+    n.unsubscribe(scheduler(), NOW.plus(10));
+    assert_eq!(n.report(NOW).offered.get(SANDBOX), 0, "its offer went");
+    let waits = n.enqueue_ticket(ticket(&n, op(2), 512, NOW.plus(60_000)), NOW.plus(20));
+    assert!(offer_of(&waits).is_none());
+    let life = millis(ActorSettings::default().offer_ttl);
+    let ended = n.timer(NodeTimer::Placement, NOW.plus(10 + life));
+    assert_eq!(ended.len(), 2, "{ended:?}");
+    assert_eq!(n.report(NOW).queued_tickets, 0);
+}
+
+#[test]
 fn a_ticket_ends_at_its_lateness_bound() {
     let mut n = node(slow());
     for i in 0..4 {
@@ -399,11 +422,9 @@ fn a_ticket_ends_at_its_lateness_bound() {
             NOW,
         );
     }
-    let t = ticket(&n, op(1), 512, NOW.plus(1_000));
-    let id = t.parts().ticket_id;
-    let out = n.enqueue_ticket(t, NOW);
+    let out = n.enqueue_ticket(ticket(&n, op(1), 512, NOW.plus(1_000)), NOW);
     assert!(offer_of(&out).is_none());
-    let ended = n.timer(NodeTimer::TicketExpire(id), NOW.plus(1_000));
+    let ended = n.timer(NodeTimer::Placement, NOW.plus(1_000));
     assert!(matches!(ended[..], [NodeOut::TicketTerminated { .. }]));
 }
 

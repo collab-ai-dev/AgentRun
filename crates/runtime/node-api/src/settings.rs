@@ -32,7 +32,7 @@ pub struct PlacementBounds {
     pub event_capacity: usize,
     /// The bounds of the wait queue: `node.placement`'s tickets, live offers and scheduling
     /// classes. The offers of a turn follow the workers.
-    pub queue: agentrun_node::ActorSettings,
+    pub queue: agentrun_placement_actor::ActorSettings,
 }
 
 impl Default for PlacementBounds {
@@ -41,7 +41,7 @@ impl Default for PlacementBounds {
             workers: 32,
             worker_queue_capacity: 256,
             event_capacity: 1_024,
-            queue: agentrun_node::ActorSettings::default(),
+            queue: agentrun_placement_actor::ActorSettings::default(),
         }
     }
 }

@@ -26,9 +26,7 @@ use agentrun_node::subsystems::{
     PublishedReader, RemoteBackings, RemoteChannel, RemoteHealth, RemotePublication, RoundEncoder,
     StartAssembly,
 };
-use agentrun_node::{
-    ActorSettings, Background, Engine, EngineParts, EngineSettings, LaneBounds, NodeIdentity,
-};
+use agentrun_node::{Background, Engine, EngineParts, EngineSettings, LaneBounds, NodeIdentity};
 use agentrun_node_api::{
     Credentials, NetworkReach, NodeApi, NodeApiSettings, PlacementBounds, PublishedResolver,
 };
@@ -727,13 +725,13 @@ fn placement_bounds(workers: u64, set: &PlacementSettings) -> PlacementBounds {
         workers: bound(workers),
         worker_queue_capacity: bound(set.worker_queue_capacity),
         event_capacity: bound(set.event_capacity),
-        queue: ActorSettings {
+        queue: agentrun_placement_actor::ActorSettings {
             tickets: bound(set.tickets),
             tickets_per_scheduler: bound(set.tickets_per_scheduler),
             tickets_per_tenant: bound(set.tickets_per_tenant),
             live_offers: bound(set.live_offers),
             scheduling_classes: bound(set.scheduling_classes),
-            ..ActorSettings::default()
+            ..agentrun_placement_actor::ActorSettings::default()
         },
     }
 }

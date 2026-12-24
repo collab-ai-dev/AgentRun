@@ -40,9 +40,10 @@ use agentrun_launch::{
 };
 use agentrun_node::{
     AcceptedCreate, CreateRefusal, Engine, EngineError, FactPlane, FenceReason, LaneKind, METRICS,
-    OfferClaim, PlacedCreate,
+    PlacedCreate,
 };
 use agentrun_node_store::{NodeState, SandboxEntry};
+use agentrun_placement_actor::OfferClaim;
 use agentrun_placement_wire::PLACEMENT;
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_placement_wire::placement::v1::node_placement_server::NodePlacement;

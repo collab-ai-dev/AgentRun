@@ -39,6 +39,7 @@ agentrun-node-channel.workspace = true
 agentrun-node-config.workspace = true
 agentrun-node-store.workspace = true
 agentrun-origin.workspace = true
+agentrun-placement-actor.workspace = true
 agentrun-owner-ingress.workspace = true
 agentrun-remote.workspace = true
 agentrun-ticket.workspace = true

@@ -39,6 +39,7 @@ agentrun-internal-api = { path = "crates/common/internal-api" }
 agentrun-metrics = { path = "crates/common/metrics" }
 agentrun-metrics-macro = { path = "crates/common/metrics-macro" }
 agentrun-network-policy = { path = "crates/common/network-policy" }
+agentrun-placement-actor = { path = "crates/common/placement-actor" }
 agentrun-placement-wire = { path = "crates/common/placement-wire" }
 agentrun-scheduling = { path = "crates/common/scheduling" }
 agentrun-ticket = { path = "crates/common/ticket" }

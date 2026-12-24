@@ -42,7 +42,6 @@ background = 8
 
 [node.placement]
 worker_queue_capacity = 256
-mailbox_capacity = 256
 event_capacity = 1024
 tickets = 256
 tickets_per_scheduler = 128

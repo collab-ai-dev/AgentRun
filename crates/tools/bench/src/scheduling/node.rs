@@ -15,11 +15,11 @@ use agentrun_launch::{
     AdmitConditions, CapacityLedger, Charge, LedgerView, OfferKind, PressureLevel, Refusal,
     RefusalCode,
 };
-use agentrun_node::{
-    ActorEvent, ActorSettings, HostStanding, OfferClaim, PlacementActor, PlacementRoom,
-    RoomStanding, RowTally, TicketEnd, TicketRequest,
-};
+use agentrun_node::{HostStanding, RoomStanding, RowTally, TicketRequest};
 use agentrun_node_api::{FeedState, FeedStream, PlacementBounds, StateFeed};
+use agentrun_placement_actor::{
+    ActorEvent, ActorSettings, OfferClaim, PlacementActor, PlacementRoom, Refused, TicketEnd,
+};
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_placement_wire::placement::v1::node_placement_server::NodePlacement;
 use agentrun_scheduling::NodeKey;
@@ -305,9 +305,18 @@ impl Room {
 pub(crate) struct ActorRoom(Arc<Room>);
 
 impl PlacementRoom for ActorRoom {
+    type Charge = Charge;
+    type Refusal = Refusal;
     /// The revision the create is accounted in.
     type Accepted = u64;
     type Stock = ();
+
+    fn refuse(&self, why: Refused) -> Refusal {
+        match why.retry_after_ms() {
+            Some(after) => Refusal::busy(why.detail(), after),
+            None => Refusal::new(why.code().into(), why.detail()),
+        }
+    }
 
     fn capacity_revision(&self) -> u64 {
         self.0.book.lock().revision
@@ -331,8 +340,22 @@ impl PlacementRoom for ActorRoom {
         ))
     }
 
-    fn room(&self) -> LedgerView {
-        self.0.view()
+    fn free(&self) -> Charge {
+        self.0.view().free()
+    }
+
+    fn rest(free: &Charge, charge: &Charge) -> Option<Charge> {
+        charge
+            .fits_within(free)
+            .then(|| free.saturating_sub(charge))
+    }
+
+    fn adds_up(&self) -> Result<(), String> {
+        let view = self.0.view();
+        if view.held_and_offered_fit() {
+            return Ok(());
+        }
+        Err(format!("{view:?}"))
     }
 
     fn pressure(&self) -> Result<PressureLevel, Refusal> {

@@ -24,9 +24,10 @@ use agentrun_fact_wire::{TENANT_ORDINALS, WARM_KEY_ORDINALS};
 use agentrun_identity::TenantId;
 use agentrun_launch::{Charge, PressureLevel};
 use agentrun_node::{
-    CHECKPOINT_KIND, DrainProgress, Engine, HostStanding, METRICS, PlacementActor, ReportKind,
-    RoomStanding, SNAPSHOT_KIND,
+    CHECKPOINT_KIND, DrainProgress, Engine, HostStanding, METRICS, ReportKind, RoomStanding,
+    SNAPSHOT_KIND,
 };
+use agentrun_placement_actor::PlacementActor;
 use agentrun_scheduling::{SharedMap, standard_catalog};
 use agentrun_vmm_driver::Driver;
 use ahash::AHashMap;

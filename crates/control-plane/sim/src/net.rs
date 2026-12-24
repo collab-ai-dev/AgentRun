@@ -637,8 +637,8 @@ impl Simulation {
         }
         let key = self.nodes[n].key();
         self.held.retain(|_, (stream, _)| stream.node() != n);
-        self.reporters.retain(|(node, _), _| *node != n);
         for r in 0..self.replicas.len() {
+            self.channel_let_go(n, r);
             if self.replicas[r].up && self.replicas[r].epoch(&key).is_some() {
                 self.stats.channels_ended += 1;
                 self.detached(r, &key);
@@ -991,7 +991,7 @@ impl Simulation {
                 self.stats.channels_ended += 1;
                 self.detached(r, key);
                 if let Some(n) = self.node_for(key) {
-                    self.reporters.remove(&(n, r));
+                    self.channel_let_go(n, r);
                 }
             }
         }
@@ -1027,7 +1027,7 @@ impl Simulation {
         for key in gone {
             self.waits_lose(r, &key);
             if let Some(n) = self.node_of_id(key.node_id.as_str()) {
-                self.reporters.remove(&(n, r));
+                self.channel_let_go(n, r);
             }
         }
         for key in membership {
@@ -1082,6 +1082,7 @@ impl Simulation {
         let mut reporter = ChannelReporter::new();
         let report = self.nodes[n].report(now);
         let full = reporter.full(&report, &self.catalog);
+        self.channel_let_go(n, r);
         self.reporters.insert((n, r), (epoch, reporter));
         let opening = inventory(&self.nodes[n].traits(), &self.catalog);
         let at = self.stream_at(Stream::ToReplica {
@@ -1100,6 +1101,19 @@ impl Simulation {
                 },
             );
         }
+        let outs = self.nodes[n].subscribe(self.replicas[r].scheduler, now);
+        self.node_outs(n, outs);
+    }
+
+    /// The channel of replica `r` to node `n` is over at the node, if it holds one.
+    pub(crate) fn channel_let_go(&mut self, n: usize, r: usize) {
+        if self.reporters.remove(&(n, r)).is_none() {
+            return;
+        }
+        let now = self.clock.now();
+        let outs = self.nodes[n].unsubscribe(self.replicas[r].scheduler, now);
+        self.node_outs(n, outs);
+        self.report_soon(n);
     }
 
     pub(crate) fn channel_ended(&mut self, r: usize, generation: u64, key: &NodeKey, epoch: u64) {

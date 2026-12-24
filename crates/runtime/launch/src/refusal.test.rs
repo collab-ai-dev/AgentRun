@@ -11,6 +11,13 @@ fn every_code_round_trips_its_text() {
 }
 
 #[test]
+fn a_code_of_the_scheduler_s_vocabulary_is_the_code_of_the_same_text() {
+    for code in agentrun_scheduling::RejectionCode::ALL {
+        assert_eq!(RefusalCode::from(code).as_str(), code.as_str());
+    }
+}
+
+#[test]
 fn the_legal_phases_follow_the_table() {
     use RefusalPhase::{CreateWithOffer as O, DirectCreate as D, TicketAdmission as T};
     let table: &[(RefusalCode, &[RefusalPhase])] = &[
