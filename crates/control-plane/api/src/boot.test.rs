@@ -56,6 +56,11 @@ fn a_snapshot_round_trips_and_only_its_owner_reads_it() {
     assert_eq!(kept.snapshot, boot());
     assert_eq!(kept.age(61_000), Duration::from_secs(60));
     assert_eq!(kept.age(0), Duration::ZERO, "a clock that went back");
+    let mut newer = boot();
+    newer.policies.revision += 1;
+    newer.tenants.clear();
+    newer.write(&path, "api-0", 2_000).unwrap();
+    assert_eq!(BootSnapshot::read(&path).unwrap().unwrap().snapshot, newer);
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     assert_eq!(

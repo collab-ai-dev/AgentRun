@@ -460,13 +460,23 @@ async fn refused_terms_change_no_token_and_no_other_tenant_s_terms() {
         .refuse_terms
         .store(true, std::sync::atomic::Ordering::SeqCst);
     cell.secrets.put("/s/acme", ROTATED);
-    cell.server.reload(acme_at(&cell, 2, "")).await.unwrap_err();
+    let changed = || acme_at(&cell, 2, "scheduling_weight = 7");
+    cell.server.reload(changed()).await.unwrap_err();
     assert_eq!(cell.placer.terms.lock().len(), terms);
     assert_eq!(list_as(&cell.router, TENANT_TOKEN).await, StatusCode::OK);
     assert_eq!(
         list_as(&cell.router, ROTATED).await,
         StatusCode::UNAUTHORIZED
     );
+    // Once they are taken, the same reload changes both.
+    cell.placer
+        .refuse_terms
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    cell.server.reload(changed()).await.unwrap();
+    assert_eq!(list_as(&cell.router, ROTATED).await, StatusCode::OK);
+    let last = cell.placer.terms.lock()[terms..].to_vec();
+    let last = last.iter().rfind(|(tenant, _)| *tenant == cell.tenant());
+    assert_eq!(last.unwrap().1.weight.get(), 7);
 }
 
 #[tokio::test(start_paused = true)]

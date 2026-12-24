@@ -46,6 +46,7 @@ fn a_minimal_file_takes_every_default() {
     assert_eq!(config.api_server.default_disk_mib, 4_096);
     assert_eq!(config.api_server.ticket_ttl_secs, 300);
     assert_eq!(config.api_server.tag_question_timeout_ms, 200);
+    assert_eq!(config.api_server.resizable_vcpus_max, 32);
     assert_eq!(config.placement.create_wait_timeout_secs, 60);
     assert_eq!(config.placement.replicas, 1);
     let connector = config.placement.connector();
@@ -100,6 +101,8 @@ fn every_placement_setting_has_a_key_that_reaches_the_scheduler() {
         ("ticket_fanout = 9", "ticket_fanout"),
         ("fill_low_percent = 95", "fill"),
         ("node_silent_beats = 1", "silent beats"),
+        // One that is gone, or never was, is named and not passed over.
+        ("fill_target = 1", "fill_target"),
     ] {
         let refused = placed(bad).unwrap_err().to_string();
         assert!(refused.contains(names), "{bad}: {refused}");
@@ -141,7 +144,7 @@ fn the_rules_of_a_start_refuse() {
         ),
         (
             MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\nlist = { rate = 0 }"),
-            "rate",
+            "tenant acme: rate_limits.list needs a rate",
         ),
         (
             MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\nlist = { rate = 1, burst = 0 }"),
@@ -149,7 +152,11 @@ fn the_rules_of_a_start_refuse() {
         ),
         (
             MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\nlist = { rate = 1, period_secs = 3601 }"),
-            "period",
+            "tenant acme: rate_limits.list",
+        ),
+        (
+            MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\nread = { rate = 1, period_secs = 0 }"),
+            "tenant acme: rate_limits.read",
         ),
         (
             MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\ncreates = { rate = 1 }"),
@@ -198,6 +205,13 @@ fn the_rules_of_a_start_refuse() {
             "evict_after_secs must be at least",
         ),
         (with("[e2b]\npath_prefix = \"/v1\"\n"), "prefix"),
+        (
+            MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\nquota_mode = \"approx\"")
+                + "\n[redis]\nurl = \"redis://x\"\nkey_prefix = \"cp\"\n",
+            "a quota_limit above 0",
+        ),
+        (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\nremote_memory = [\"device\", \"device\"]"), "a backend is named twice"),
+        (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\nwarm_ceiling = 5"), "unknown field `warm_ceiling`"),
         // With a limit, so Redis alone is what is missing.
         (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\nquota_mode = \"approx\"\nquota_limit = 5"), "[redis]"),
         (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\nrootfs = []"), "rootfs is empty"),
@@ -227,6 +241,18 @@ fn the_rules_of_a_start_refuse() {
         "lost_declare_after_secs = 300\nevict_after_secs = 600\nboot_snapshot_file",
     );
     ServerConfig::parse(&soonest).unwrap();
+}
+
+/// An address that others reach is served over TLS, or behind a proxy that ends it.
+#[test]
+fn a_listener_others_reach_has_a_certificate_or_a_proxy() {
+    let open = MINIMAL.replace("127.0.0.1:8443", "0.0.0.0:8443");
+    let files = "[tls]\ncertificate_file = \"/s/cert\"\nkey_file = \"/s/key\"\n\
+        ca_file = \"/s/ca\"\n";
+    for (transport, more) in [("tls", files), ("trusted-proxy", "")] {
+        let text = open.replace("loopback-cleartext", transport);
+        ServerConfig::parse(&format!("{text}\n{more}")).unwrap();
+    }
 }
 
 #[test]
