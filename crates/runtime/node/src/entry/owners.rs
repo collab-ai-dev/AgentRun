@@ -262,9 +262,9 @@ impl<D: Driver + 'static> Core<D> {
         );
         let mut served = BTreeSet::new();
         for row in &artifacts {
-            let Ok(record) = crate::entry::create::checkpoint_of_row(row) else {
-                continue;
-            };
+            let record = crate::entry::create::checkpoint_of_row(row).map_err(|error| {
+                unreadable(format!("the checkpoint {}", row.artifact_id), &error)
+            })?;
             let read = ServedClosure::read(Path::new(&record.directory));
             let who = || format!("the served closure of {}", row.artifact_id);
             let read = read.map_err(|error| unreadable(who(), &error))?;
@@ -291,12 +291,16 @@ impl<D: Driver + 'static> Core<D> {
             if Some(row.attempt_id.as_str()) == attempt {
                 continue;
             }
-            if let Ok(record) = row
+            let record: crate::entry::custody::CustodyRecord = row
                 .body
-                .decode::<crate::entry::custody::CustodyRecord>(crate::entry::custody::TABLE)
-            {
-                linked.extend(record.linked);
-            }
+                .decode(crate::entry::custody::TABLE)
+                .map_err(|error| {
+                    unreadable(
+                        format!("the custody of the import {}", row.attempt_id),
+                        &error,
+                    )
+                })?;
+            linked.extend(record.linked);
         }
         hold(Holder::Custody, linked);
         let imports = crate::entry::held::imports_dir(&self.settings.data_dir);
@@ -344,11 +348,15 @@ impl<D: Driver + 'static> Core<D> {
             Ok(rows)
         });
         let mut paths = BTreeSet::new();
-        for row in rows
-            .context(StoreSnafu)?
-            .iter()
-            .filter_map(RootfsRow::decode)
-        {
+        for stored in rows.context(StoreSnafu)? {
+            let read = RootfsRow::read(&stored);
+            let read = read.map_err(|error| {
+                unreadable(format!("the disk cut {}", stored.operation_id), &error)
+            })?;
+            // Another kind of cut stands on no chain of its own: its run names what it reads.
+            let Some(row) = read else {
+                continue;
+            };
             let (Some(hold), Some(HeldBase::Chain { document, .. })) =
                 (&row.capture.hold, &row.capture.base)
             else {

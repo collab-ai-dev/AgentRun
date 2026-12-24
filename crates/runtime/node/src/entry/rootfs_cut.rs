@@ -295,15 +295,29 @@ pub(crate) struct RootfsRow {
 }
 
 impl RootfsRow {
-    /// The row of a root-disk checkpoint; none for another kind of cut.
+    /// The row of a root-disk checkpoint; none for another kind of cut, and for one that does
+    /// not read.
     pub(crate) fn decode(row: &RootfsCutRow) -> Option<Self> {
-        let capture = row.body.decode::<RootfsCapture>(CUTS).ok()?;
-        (capture.kind == ROOTFS_CHECKPOINT).then(|| RootfsRow {
+        RootfsRow::read(row).ok().flatten()
+    }
+
+    /// The row of a root-disk checkpoint; none for another kind of cut. A row that does not read
+    /// is an error, for who asks what the cuts hold.
+    pub(crate) fn read(row: &RootfsCutRow) -> Result<Option<Self>> {
+        #[derive(Deserialize)]
+        struct Kind {
+            kind: String,
+        }
+        let of: Kind = row.body.decode(CUTS).context(StoreSnafu)?;
+        if of.kind != ROOTFS_CHECKPOINT {
+            return Ok(None);
+        }
+        Ok(Some(RootfsRow {
             operation: row.operation_id,
             sandbox: row.sandbox_id,
             phase: row.phase.clone(),
-            capture,
-        })
+            capture: row.body.decode(CUTS).context(StoreSnafu)?,
+        }))
     }
 
     pub(crate) fn encode(&self) -> Result<RootfsCutRow> {

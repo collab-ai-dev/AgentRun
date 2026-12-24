@@ -10,7 +10,7 @@ use agentrun_node_store::{NodeState, WriterUse};
 
 use super::{CondemnationMode, CondemnedObject};
 use crate::engine::{ObjectRead, OriginRead};
-use crate::entry::owners::{Except, object_path};
+use crate::entry::owners::{Except, Gathered, object_path};
 use crate::metrics::{Holder, METRICS};
 use crate::subsystems::{SERVED_CLOSURE, ServedChain, ServedClosure, ServedDisk};
 use crate::testing::{FakeNode, sandbox};
@@ -535,6 +535,80 @@ fn a_holder_that_does_not_read_ends_the_answer_and_nothing_is_held() {
     }
     fs::write(&record, whole).unwrap();
     assert_eq!(hold().unwrap(), condemned(&layer));
+}
+
+/// Writes the rows that say what `holder` holds again, each with a field that `later` adds or
+/// takes away: a record of a later build, which this one does not read.
+fn rewrite(node: &FakeNode, holder: Holder, later: bool) {
+    use agentrun_node_store::{BodyCodec, JsonBody};
+    let of = |body: &JsonBody, table| {
+        let mut value: serde_json::Value = body.decode(table).unwrap();
+        let fields = value.as_object_mut().unwrap();
+        if later {
+            fields.insert("of_a_later_build".to_owned(), true.into());
+        } else {
+            fields.remove("of_a_later_build").unwrap();
+        }
+        BodyCodec::json(table, &value).unwrap()
+    };
+    let store = node.engine().store().node();
+    let count = store
+        .write(WriterUse::Metadata, |txn| {
+            let mut rows = 0;
+            match holder {
+                Holder::Checkpoint => {
+                    for mut row in txn.artifacts()? {
+                        row.body = of(&row.body, "artifacts");
+                        txn.put_artifact(&row)?;
+                        rows += 1;
+                    }
+                }
+                Holder::Cut => {
+                    for phase in crate::entry::rootfs_cut::phase::PENDING {
+                        for mut row in txn.rootfs_cuts_in(phase)? {
+                            row.body = of(&row.body, "rootfs_cuts");
+                            txn.put_rootfs_cut(&row)?;
+                            rows += 1;
+                        }
+                    }
+                }
+                Holder::Custody => {
+                    for mut row in txn.custody_page("", 10)? {
+                        row.body = of(&row.body, crate::entry::custody::TABLE);
+                        txn.put_custody(&row)?;
+                        rows += 1;
+                    }
+                }
+                _ => unreachable!("no row of {holder:?}"),
+            }
+            Ok(rows)
+        })
+        .unwrap();
+    assert!(count > 0, "{holder:?}");
+}
+
+#[test]
+fn a_row_of_a_later_build_ends_the_answer_and_stops_a_reclaim() {
+    for holder in [Holder::Checkpoint, Holder::Cut, Holder::Custody] {
+        let node = FakeNode::served();
+        let engine = node.engine();
+        let (object, _read) = hold_by(&node, holder);
+        let candidates = condemned(&object);
+        let hold =
+            || engine.hold_condemnation("drill", 1, CondemnationMode::Enforce, candidates.clone());
+        rewrite(&node, holder, true);
+        let error = hold().unwrap_err();
+        assert!(
+            error.to_string().contains("does not read"),
+            "{holder:?}: {error}"
+        );
+        assert!(engine.condemnations().unwrap().is_empty(), "{holder:?}");
+        assert!(untrusted(&node, &[&object]).is_empty(), "{holder:?}");
+        let gathered = engine.core.gather_owners(Except::Nothing).unwrap();
+        assert!(matches!(gathered, Gathered::Waits(_)), "{holder:?}");
+        rewrite(&node, holder, false);
+        assert_eq!(hold().unwrap(), candidates, "{holder:?}");
+    }
 }
 
 #[test]
