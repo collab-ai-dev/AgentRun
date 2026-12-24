@@ -7,9 +7,10 @@ use std::collections::BTreeSet;
 
 use agentrun_error::PublicCode;
 use agentrun_internal_api::models::{
-    ArtifactProgress, ArtifactProgressState, CoordinatorPlan, InternalErrorCode,
-    InternalOperationChild, InternalOperationView, OperationChildState, OperationCreateRequest,
-    OperationKind, OperationPhase, OperationStatus, OperationUpdateRequest, RequestedCompletion,
+    ArtifactKind, ArtifactProgress, ArtifactProgressState, ArtifactStageRequest, CoordinatorPlan,
+    InternalErrorCode, InternalOperationChild, InternalOperationView, OperationChildState,
+    OperationCreateRequest, OperationKind, OperationPhase, OperationStatus, OperationUpdateRequest,
+    RequestedCompletion, TemplatePublishPlan,
 };
 
 use crate::error::{RefusedSnafu, Result};
@@ -104,10 +105,76 @@ pub fn check_create(request: &OperationCreateRequest) -> Result<()> {
         None if !stages => {}
         _ => return malformed("an operation stages an artifact where its kind makes one"),
     }
+    if request.deadline <= 0 {
+        return malformed("an operation has a time by which it ends");
+    }
+    if let (Some(plan), Some(stage)) = (plan, &request.artifact_stage) {
+        check_sent(request, plan, stage)?;
+    }
     if kind != Kind::Fork && !request.children.is_empty() {
         return malformed("only a fork has children");
     }
     check_children(&request.children)
+}
+
+/// Checks that what the plan sends to a node is of this operation, and makes the artifact that the
+/// operation stages. A worker sends it long after, and only then would the parts be seen to differ:
+/// by a node that makes one artifact while the operation waits for another.
+fn check_sent(
+    request: &OperationCreateRequest,
+    plan: &CoordinatorPlan,
+    stage: &ArtifactStageRequest,
+) -> Result<()> {
+    if (stage.kind == ArtifactKind::Toolkit) != (request.kind == OperationKind::ToolkitBuild) {
+        return malformed("the staged artifact is not of the kind that the operation makes");
+    }
+    let fork = plan.fork_source_request.as_ref();
+    let build = plan.template_prepare_request.as_ref();
+    let publish = plan.template_publish.as_ref();
+    let toolkit = plan.toolkit_build.as_ref().map(|plan| &plan.request);
+    let sent = [
+        fork.map(|r| (&r.mutation, &r.artifact_id)),
+        build.map(|r| (&r.mutation, &r.artifact_id)),
+        publish.map(|p| {
+            let checkpoint = p.startup.as_ref().map(|s| &s.snapshot_artifact_id);
+            (&p.request.mutation, checkpoint.unwrap_or(&p.artifact_id))
+        }),
+    ];
+    let mut sent = sent
+        .into_iter()
+        .flatten()
+        .map(|(mutation, artifact)| (mutation.operation_id, &mutation.tenant_id, artifact))
+        .chain(toolkit.map(|r| (r.operation_id, &r.tenant_id, &r.toolkit)));
+    if !sent.all(|of| of == (request.operation_id, &request.tenant_id, &stage.artifact_id)) {
+        return malformed("the plan's request names another operation, tenant or artifact");
+    }
+    publish.map_or(Ok(()), |plan| check_published(request, plan))
+}
+
+/// Checks that a publication asks its node for the version and the checkpoint that it registers.
+fn check_published(request: &OperationCreateRequest, plan: &TemplatePublishPlan) -> Result<()> {
+    if request.sandbox_id.as_ref() != Some(&plan.request.sandbox_id) {
+        return malformed("the publication's node is asked for another sandbox");
+    }
+    let asked = plan.request.startup.as_ref();
+    let told = asked.map(|s| {
+        (
+            &s.snapshot_artifact_id,
+            &s.version_artifact_id,
+            s.snapshot_of,
+        )
+    });
+    let recorded = plan.startup.as_ref();
+    let recorded = recorded.map(|s| (&s.snapshot_artifact_id, &plan.artifact_id, s.snapshot_of));
+    if told != recorded {
+        return malformed(
+            "the publication's node is asked for another checkpoint than is recorded",
+        );
+    }
+    if asked.is_some_and(|s| s.start != plan.start) {
+        return malformed("the publication's node is told another start than is registered");
+    }
+    Ok(())
 }
 
 /// Children are numbered from 0 without a gap, and no two share an operation on their nodes.

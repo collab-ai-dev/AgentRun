@@ -705,8 +705,10 @@ async fn made_by_a_publication(h: &Harness, owner: &str, n: u128) -> String {
     create.kind = OperationKind::TemplatePublish;
     create.requested_completion = RequestedCompletion::TemplateRegistered;
     let plan = create.coordinator_plan.as_mut().unwrap();
-    plan.fork_source_request = None;
     let mut publish = TemplatePublishPlan::default();
+    publish.request.mutation = plan.fork_source_request.take().unwrap().mutation;
+    publish.request.sandbox_id = create.sandbox_id.clone().unwrap();
+    publish.artifact_id = create.artifact_stage.as_ref().unwrap().artifact_id.clone();
     publish.request.source.artifact_id = template_artifact(owner, 1);
     plan.template_publish = Some(publish);
     h.write(|tx| operations::create(tx, &create, 100)).unwrap();

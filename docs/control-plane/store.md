@@ -216,6 +216,7 @@ The store checks each write of an operation itself, whoever asks: a coordinator 
 | Rule | A write that breaks it |
 |---|---|
 | A create carries what its kind needs to be carried out: a coordinated kind its plan and source node, a `fork` and a `toolkit_build` the artifact they stage, and each child that waits at least one node that may take it | `400` |
+| The parts of a create agree: the request that its plan sends to a node names this operation, its tenant, its sandbox and the artifact it stages, and a publication's node is asked for the version, the checkpoint and the start that the plan records | `400` |
 | The phase goes forward, and the status never leaves an end | `409 lifecycle_conflict` |
 | Children keep their number, their order and what each was asked to be; a child that has ended stays as it ended | `409 lifecycle_conflict` |
 | An operation completes only when its work is there: an artifact that it says is ready is `ready` in the registry, and every child has ended, or its outcome is unknown and its cancel is owed to its node | `409 lifecycle_conflict` |

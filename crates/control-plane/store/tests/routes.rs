@@ -1919,9 +1919,9 @@ async fn an_artifact_is_staged_sealed_made_ready_read_and_deleted() {
 #[tokio::test]
 async fn an_operation_stages_its_artifact_in_its_own_transaction() {
     let h = Harness::new();
-    let id = artifact_id(2);
-    let mut create = create_operation(op(1), TENANT, "fork", "f");
-    create["artifact_stage"] = stage(&id, op(1), "snapshot");
+    let create = create_operation(op(1), TENANT, "fork", "f");
+    let id = create["artifact_stage"]["artifact_id"].clone();
+    let id = id.as_str().unwrap();
     h.post("/internal/v1/operations", API, create)
         .await
         .expect(201);

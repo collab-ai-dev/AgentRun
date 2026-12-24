@@ -28,10 +28,10 @@ use agentrun_identity::{
 use agentrun_internal_api::models::{
     AnchorCommand, ArchiveCommitOutcome, ArtifactReadyRequest, ArtifactSealRequest,
     ArtifactStageRequest, CoordinatorPlan, NetworkPolicyDocument, NetworkPolicySyncRequest,
-    NodeForkSourceRequest, NodeInstanceKey, NodeRecord, ObjectCopyRef, OperationCreateRequest,
-    OperationLeaseRequest, OperationUpdateRequest, OriginCopiesRequest, StoreArchiveCommit,
-    StoreTemplateDistribution, StoreTemplateRegistration, StoreWarmProfileSet, TemplatePublishPlan,
-    TenantPolicy,
+    NodeForkSourceRequest, NodeInstanceKey, NodeMutationRequest, NodePublishStartup, NodeRecord,
+    ObjectCopyRef, OperationCreateRequest, OperationLeaseRequest, OperationUpdateRequest,
+    OriginCopiesRequest, PublishedStartupPlan, StoreArchiveCommit, StoreTemplateDistribution,
+    StoreTemplateRegistration, StoreWarmProfileSet, TemplatePublishPlan, TenantPolicy,
 };
 use agentrun_scheduling::UnixMs;
 use serde::Serialize;
@@ -535,7 +535,11 @@ fn fork_across_nodes(cell: &mut Cell, rounds: usize) -> Result<()> {
         }))?;
         create.coordinator_plan = Some(CoordinatorPlan {
             source_node: Some(cell.nodes[parent_node].clone()),
-            fork_source_request: Some(NodeForkSourceRequest::default()),
+            fork_source_request: Some(NodeForkSourceRequest {
+                mutation: mutation(operation),
+                artifact_id: source_id,
+                ..NodeForkSourceRequest::default()
+            }),
             ..CoordinatorPlan::default()
         });
         if let Err(error) =
@@ -1425,6 +1429,15 @@ fn policy_update(cell: &mut Cell, rounds: usize) -> Result<()> {
 
 // ---------------------------------------------------------------- template publication
 
+/// What names `operation` in the request that its plan sends to a node.
+fn mutation(operation: Uuid) -> NodeMutationRequest {
+    NodeMutationRequest {
+        operation_id: operation,
+        tenant_id: TENANT.to_owned(),
+        ..NodeMutationRequest::default()
+    }
+}
+
 fn template_publication(cell: &mut Cell, rounds: usize) -> Result<()> {
     let mut given: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
     // The version the published sandboxes booted.
@@ -1470,9 +1483,20 @@ fn template_publication(cell: &mut Cell, rounds: usize) -> Result<()> {
         }))?;
         let mut plan = TemplatePublishPlan {
             artifact_id: artifact_id.clone(),
+            startup: Some(PublishedStartupPlan {
+                snapshot_artifact_id: startup_id.clone(),
+                ..PublishedStartupPlan::default()
+            }),
             ..TemplatePublishPlan::default()
         };
+        plan.request.mutation = mutation(operation.uuid());
+        plan.request.sandbox_id.clone_from(&sandbox);
         plan.request.source.artifact_id.clone_from(&base);
+        plan.request.startup = Some(NodePublishStartup {
+            snapshot_artifact_id: startup_id.clone(),
+            version_artifact_id: artifact_id.clone(),
+            ..NodePublishStartup::default()
+        });
         create.coordinator_plan = Some(CoordinatorPlan {
             source_node: Some(cell.nodes[0].clone()),
             template_publish: Some(plan),

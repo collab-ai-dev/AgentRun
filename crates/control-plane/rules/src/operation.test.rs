@@ -1,8 +1,10 @@
 use agentrun_internal_api::models::{
-    ArtifactProgress, ArtifactProgressState, ArtifactStageRequest, CoordinatorPlan, InternalError,
-    InternalErrorCode, InternalOperationChild, InternalOperationView, NodeForkSourceRequest,
-    OperationChildState, OperationCreateRequest, OperationKind, OperationPhase, OperationStatus,
-    OperationUpdateRequest, RequestedCompletion, SandboxProgress,
+    ArtifactKind, ArtifactProgress, ArtifactProgressState, ArtifactStageRequest, CoordinatorPlan,
+    InternalError, InternalErrorCode, InternalOperationChild, InternalOperationView,
+    NodeForkSourceRequest, NodeMutationRequest, NodePublishStartup, NodeTemplatePrepareRequest,
+    NodeTemplatePublishRequest, OperationChildState, OperationCreateRequest, OperationKind,
+    OperationPhase, OperationStatus, OperationUpdateRequest, PublishedStartupPlan,
+    RequestedCompletion, SandboxProgress, StartupSnapshotOf, TemplatePublishPlan, TemplateStart,
 };
 
 use super::{check_create, check_step};
@@ -29,6 +31,25 @@ fn child(slot: u32, state: OperationChildState) -> InternalOperationChild {
     }
 }
 
+/// What a node is told of the operation it works for.
+fn mutation() -> NodeMutationRequest {
+    NodeMutationRequest {
+        operation_id: uuid(1),
+        tenant_id: "aaaaaaaa".to_owned(),
+        ..NodeMutationRequest::default()
+    }
+}
+
+fn staged(kind: ArtifactKind) -> Option<ArtifactStageRequest> {
+    Some(ArtifactStageRequest {
+        artifact_id: "checkpoint".to_owned(),
+        operation_id: uuid(1),
+        tenant_id: "aaaaaaaa".to_owned(),
+        kind,
+        ..ArtifactStageRequest::default()
+    })
+}
+
 fn fork() -> OperationCreateRequest {
     OperationCreateRequest {
         operation_id: uuid(1),
@@ -38,19 +59,77 @@ fn fork() -> OperationCreateRequest {
         requested_completion: RequestedCompletion::ChildrenTerminal,
         coordinator_plan: Some(CoordinatorPlan {
             source_node: Some(node("a", 1)),
-            fork_source_request: Some(NodeForkSourceRequest::default()),
+            fork_source_request: Some(NodeForkSourceRequest {
+                mutation: mutation(),
+                artifact_id: "checkpoint".to_owned(),
+                ..NodeForkSourceRequest::default()
+            }),
             ..CoordinatorPlan::default()
         }),
-        artifact_stage: Some(ArtifactStageRequest {
-            operation_id: uuid(1),
-            tenant_id: "aaaaaaaa".to_owned(),
-            ..ArtifactStageRequest::default()
-        }),
+        artifact_stage: staged(ArtifactKind::Snapshot),
+        deadline: 60_000,
         children: vec![
             child(0, OperationChildState::Pending),
             child(1, OperationChildState::Pending),
         ],
         ..OperationCreateRequest::default()
+    }
+}
+
+/// A build of a startup checkpoint.
+fn prepare() -> OperationCreateRequest {
+    let request = NodeTemplatePrepareRequest {
+        mutation: mutation(),
+        sandbox_id: "builder".to_owned(),
+        artifact_id: "checkpoint".to_owned(),
+        ..NodeTemplatePrepareRequest::default()
+    };
+    OperationCreateRequest {
+        sandbox_id: None,
+        kind: OperationKind::TemplatePrepare,
+        requested_completion: RequestedCompletion::ArtifactReady,
+        coordinator_plan: Some(CoordinatorPlan {
+            target_node: Some(node("a", 1)),
+            template_prepare_request: Some(request),
+            ..CoordinatorPlan::default()
+        }),
+        children: Vec::new(),
+        ..fork()
+    }
+}
+
+/// A publication of a sandbox, with a checkpoint of its version.
+fn publication() -> OperationCreateRequest {
+    let request = NodeTemplatePublishRequest {
+        mutation: mutation(),
+        sandbox_id: "sandbox".to_owned(),
+        startup: Some(NodePublishStartup {
+            snapshot_artifact_id: "checkpoint".to_owned(),
+            version_artifact_id: "version".to_owned(),
+            snapshot_of: StartupSnapshotOf::Source,
+            ..NodePublishStartup::default()
+        }),
+        ..NodeTemplatePublishRequest::default()
+    };
+    OperationCreateRequest {
+        kind: OperationKind::TemplatePublish,
+        requested_completion: RequestedCompletion::TemplateRegistered,
+        coordinator_plan: Some(CoordinatorPlan {
+            source_node: Some(node("a", 1)),
+            template_publish: Some(TemplatePublishPlan {
+                request,
+                artifact_id: "version".to_owned(),
+                startup: Some(PublishedStartupPlan {
+                    snapshot_artifact_id: "checkpoint".to_owned(),
+                    snapshot_of: StartupSnapshotOf::Source,
+                    ..PublishedStartupPlan::default()
+                }),
+                ..TemplatePublishPlan::default()
+            }),
+            ..CoordinatorPlan::default()
+        }),
+        children: Vec::new(),
+        ..fork()
     }
 }
 
@@ -133,6 +212,87 @@ fn an_operation_carries_what_its_kind_needs_and_nothing_else() {
     assert!(check_create(&pause).is_err());
     pause.children = Vec::new();
     assert!(check_create(&pause).is_ok());
+}
+
+/// The API server writes the parts of a build and of a publication together, and the worker acts on
+/// them long after, maybe as another build of the program.
+#[test]
+fn the_parts_of_an_operation_agree() {
+    fn plan(r: &mut OperationCreateRequest) -> &mut CoordinatorPlan {
+        r.coordinator_plan.as_mut().unwrap()
+    }
+    fn build(r: &mut OperationCreateRequest) -> &mut NodeTemplatePrepareRequest {
+        plan(r).template_prepare_request.as_mut().unwrap()
+    }
+    fn publish(r: &mut OperationCreateRequest) -> &mut TemplatePublishPlan {
+        plan(r).template_publish.as_mut().unwrap()
+    }
+    fn asked(r: &mut OperationCreateRequest) -> &mut NodePublishStartup {
+        publish(r).request.startup.as_mut().unwrap()
+    }
+    let refused = |good: OperationCreateRequest,
+                   breaks: &[(&str, Break<OperationCreateRequest>)]| {
+        assert!(check_create(&good).is_ok());
+        let of_any: [(&str, Break<OperationCreateRequest>); 5] = [
+            ("another completion", |r| {
+                r.requested_completion = RequestedCompletion::ChildrenTerminal;
+            }),
+            ("a toolkit", |r| {
+                r.artifact_stage = staged(ArtifactKind::Toolkit)
+            }),
+            ("another artifact", |r| {
+                r.artifact_stage.as_mut().unwrap().artifact_id = "other".to_owned();
+            }),
+            ("another tenant's artifact", |r| {
+                r.artifact_stage.as_mut().unwrap().tenant_id = "bbbbbbbb".to_owned();
+            }),
+            ("no deadline", |r| r.deadline = 0),
+        ];
+        for (what, change) in of_any.iter().chain(breaks) {
+            let mut request = good.clone();
+            change(&mut request);
+            assert!(check_create(&request).is_err(), "{:?}: {what}", good.kind);
+        }
+    };
+    refused(
+        prepare(),
+        &[
+            ("another operation", |r| {
+                build(r).mutation.operation_id = uuid(2)
+            }),
+            ("another tenant", |r| {
+                build(r).mutation.tenant_id = "bbbbbbbb".to_owned();
+            }),
+        ],
+    );
+    refused(
+        publication(),
+        &[
+            ("another operation", |r| {
+                publish(r).request.mutation.operation_id = uuid(2);
+            }),
+            ("another tenant", |r| {
+                publish(r).request.mutation.tenant_id = "bbbbbbbb".to_owned();
+            }),
+            ("another sandbox", |r| {
+                publish(r).request.sandbox_id = "other".to_owned();
+            }),
+            ("a build of the version", |r| {
+                asked(r).snapshot_of = StartupSnapshotOf::Version;
+            }),
+            ("another checkpoint", |r| {
+                asked(r).snapshot_artifact_id = "other".to_owned();
+            }),
+            ("another version", |r| {
+                asked(r).version_artifact_id = "other".to_owned();
+            }),
+            ("another start", |r| {
+                asked(r).start = Some(TemplateStart::default());
+            }),
+            ("no checkpoint", |r| publish(r).request.startup = None),
+            ("a checkpoint not recorded", |r| publish(r).startup = None),
+        ],
+    );
 }
 
 #[test]
