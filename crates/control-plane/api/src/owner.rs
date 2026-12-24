@@ -23,7 +23,7 @@ use agentrun_identity::{NodeTag, SandboxId, TenantId};
 use agentrun_internal_api::models::{
     ArchivedAnchor, InternalErrorCode, NodeSandboxLifecycle, NodeSandboxRecord, SandboxAnchor,
 };
-use agentrun_singleflight::FlightGroup;
+use agentrun_singleflight::{Flight, FlightGroup};
 use http::{Method, StatusCode};
 
 use crate::derived::Derived;
@@ -218,20 +218,27 @@ impl OwnerResolution {
         &self.nodes
     }
 
-    /// Reads the store's node registry and installs it; one read at a time.
+    /// Reads the store's node registry and installs it: the table then holds every registration
+    /// the store answered before this call. One read runs at a time, and callers share one.
     pub async fn refresh_nodes(&self) -> std::result::Result<u64, String> {
-        self.refreshes
-            .run((), || async {
-                let snapshot = self
-                    .store
-                    .nodes_snapshot()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let admissions: Arc<NodeAdmissions> = self.client.admissions();
-                self.nodes.install(&snapshot, &admissions);
-                Ok(self.nodes.view().generation())
-            })
+        // A read in flight may have left the store before what this caller must see. It waits
+        // for that one's end, then takes the answer of the next, which began after its call.
+        match self.refreshes.join(()) {
+            Flight::Leader(leader) => return leader.complete(self.read_nodes().await),
+            Flight::Follower(earlier) => drop(earlier.await),
+        }
+        self.refreshes.run((), || self.read_nodes()).await
+    }
+
+    async fn read_nodes(&self) -> std::result::Result<u64, String> {
+        let snapshot = self
+            .store
+            .nodes_snapshot()
             .await
+            .map_err(|e| e.to_string())?;
+        let admissions: Arc<NodeAdmissions> = self.client.admissions();
+        self.nodes.install(&snapshot, &admissions);
+        Ok(self.nodes.view().generation())
     }
 
     /// Publishes the run a node holds to the local view and the directory writer.

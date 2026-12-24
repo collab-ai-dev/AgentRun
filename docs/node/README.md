@@ -30,7 +30,8 @@ The control process talks to each other process over one Unix socket in the run 
 `<run_dir>/remote.sock` and `<run_dir>/net/net.sock`. Both channels carry the framed messages of
 [contracts/node-channels.md](../contracts/node-channels.md) under a `major.minor` version.
 
-Other command forms: `agentrund --dev` (the development profile and the simulated backend),
+Other command forms: `agentrund --dev` (the development profile and the simulated backend; its processes request no CPU, so
+it starts on a host of 2 CPUs),
 `agentrund --check` (validate the configuration), `agentrund --doctor` (qualify the host and print
 a JSON report), `agentrund --setup-host` (raise the host's kernel limits to what the configuration
 needs, never lower them, and exit), `agentrund remote-ask --socket <path> serving|close-backings`.

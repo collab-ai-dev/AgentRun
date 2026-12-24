@@ -1839,10 +1839,90 @@ def check_layers(files):
         assert dec(files[stem + ".bin"]) == files[stem + ".expected.json"], (stem, dec(files[stem + ".bin"]))
 
 
+# ---- Image-reads document (artifacts/formats.md) ----
+
+READ_BLOCK = 4096
+
+
+def validate_image_reads(d):
+    if not isinstance(d, dict) or next(iter(d), None) != "major" or d["major"] != 1:
+        raise ValueError("image-reads: major")
+    check_keys(d, ["major", "images"], ["major", "images"], "image-reads")
+    if not isinstance(d["images"], list) or not 1 <= len(d["images"]) <= 5:
+        raise ValueError("image-reads: images")
+    seen = set()
+    for one in d["images"]:
+        check_keys(one, ["image", "reads"], ["image", "reads"], "image-reads image")
+        if not isinstance(one["image"], str) or not re.fullmatch(r"[0-9a-f]{64}", one["image"]) or one["image"] in seen:
+            raise ValueError("image-reads: image")
+        seen.add(one["image"])
+        if not isinstance(one["reads"], list) or not 1 <= len(one["reads"]) <= 16384:
+            raise ValueError("image-reads: reads")
+        for run in one["reads"]:
+            check_keys(run, ["offset", "length"], ["offset", "length"], "image-reads run")
+            if any(type(run[k]) is not int or run[k] < 0 or run[k] % READ_BLOCK for k in run) or not run["length"]:
+                raise ValueError("image-reads: run")
+        ordered = sorted((run["offset"], run["length"]) for run in one["reads"])
+        if any(a + n > b for (a, n), (b, _) in zip(ordered, ordered[1:])):
+            raise ValueError("image-reads: overlap")
+
+
+def reads_of(d, image, virtual_size):
+    """How many runs a reader that holds the image's chain document takes; none where one ends past the image."""
+    runs = next((one["reads"] for one in d["images"] if one["image"] == image), [])
+    return len(runs) if all(run["offset"] + run["length"] <= virtual_size for run in runs) else 0
+
+
+def image_reads_vectors():
+    run = lambda offset, length: {"offset": offset, "length": length}
+    a, b = "2f795246934d952647733366777b712c7f8a0fa61d4639a407f0091687709d1f", "fd94c0739fc48fd9ccf1abbddaf101246f7d3d1965ffb17aca87b4a75cfd5dab"
+    of_a, of_b = [run(0, 8192), run(1 << 20, 4096)], [run(65536, 16384), run(0, 4096), run(512 << 20, 1 << 20)]
+    doc = lambda *images, **more: dict({"major": 1, "images": [{"image": i, "reads": reads} for i, reads in images]}, **more)
+    valid = doc((a, of_a), (b, of_b))
+    invalid = {
+        "another major": dict(valid, major=2),
+        "no image": doc(),
+        "an image named twice": doc((a, of_a), (a, of_b)),
+        "an image with no read": doc((a, []), (b, of_b)),
+        "an empty run": doc((a, of_a + [run(1 << 30, 0)]), (b, of_b)),
+        "a run not of whole 4 KiB blocks": doc((a, of_a + [run(1 << 30, 512)]), (b, of_b)),
+        "a run at no block boundary": doc((a, of_a + [run((1 << 30) + 512, 4096)]), (b, of_b)),
+        "two runs overlap": doc((a, of_a), (b, of_b + [run(65536 + 4096, 4096)])),
+        "an image that is no digest": doc(("sha256:" + a, of_a), (b, of_b)),
+        "an unknown key": doc((a, of_a), (b, of_b), producer="agentrun"),
+        "a missing key": {"major": 1},
+        "six images": doc(*((hashlib.sha256(bytes([i])).hexdigest(), [run(0, 4096)]) for i in range(6))),
+    }
+    encoding = compact(valid)
+    return {
+        "artifacts/image-reads.valid.json": {
+            "document": valid, "encoding": encoding.decode(), "digest": "sha256:" + hashlib.sha256(encoding).hexdigest(),
+            "reads_of": {"image": b, "virtual_size": 1 << 30, "reads": 3}},
+        "artifacts/image-reads.invalid.json": [{"name": n, "document": d} for n, d in invalid.items()],
+    }
+
+
+def check_image_reads(files):
+    v = files["artifacts/image-reads.valid.json"]
+    validate_image_reads(v["document"])
+    assert compact(v["document"]).decode() == v["encoding"], "image-reads encoding"
+    assert "sha256:" + hashlib.sha256(v["encoding"].encode()).hexdigest() == v["digest"], "image-reads digest"
+    one = v["reads_of"]
+    assert reads_of(v["document"], one["image"], one["virtual_size"]) == one["reads"], "image-reads of one image"
+    assert reads_of(v["document"], one["image"], 1 << 20) == 0, "image-reads past the image"
+    for case in files["artifacts/image-reads.invalid.json"]:
+        try:
+            validate_image_reads(case["document"])
+        except ValueError:
+            continue
+        raise AssertionError("image-reads took: " + case["name"])
+
+
 # ---- Publication root (artifacts/formats.md) ----
 
 ROOT_KEYS = ["version", "artifact_id", "manifest_digest", "manifest", "template", "agent_version", "closure", "memory_chain", "rootfs_chain",
-             "rootfs_base", "tools", "toolkits", "bundle", "copies"]
+             "rootfs_base", "tools", "toolkits", "image_reads", "bundle", "copies"]
+ROOT_OPTIONAL = ("toolkits", "image_reads")
 UUID7_TEXT = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 
 
@@ -1853,7 +1933,7 @@ def root_names(body):
         if chain:
             names.add("sha256:" + chain["document"])
             names.update("sha256:" + o["digest"] for o in chain["objects"])
-    for one in (body["rootfs_base"] and body["rootfs_base"]["image"], body["tools"]):
+    for one in (body["rootfs_base"] and body["rootfs_base"]["image"], body["tools"], body.get("image_reads")):
         if one:
             names.add("sha256:" + one["digest"])
     return names
@@ -1870,7 +1950,7 @@ def decode_root(b):
     if not isinstance(body, dict) or next(iter(body), None) != "version" or body["version"] != 4:
         return {"refused": "version"}
     try:
-        check_keys(body, ROOT_KEYS, [k for k in ROOT_KEYS if k != "toolkits"], "root")
+        check_keys(body, ROOT_KEYS, [k for k in ROOT_KEYS if k not in ROOT_OPTIONAL], "root")
         validate_manifest(body["manifest"])
     except ValueError as e:
         return {"refused": str(e).split(":")[0]}
@@ -1892,7 +1972,10 @@ def decode_root(b):
         carried.append(hashlib.sha256(part).hexdigest() == o["digest"])
     if len(b) > 4 << 20:
         return {"refused": "size"}
-    return {"name": hashlib.sha256(b).hexdigest(), "artifact_id": body["artifact_id"], "bundle_matches": carried}
+    decoded = {"name": hashlib.sha256(b).hexdigest(), "artifact_id": body["artifact_id"], "bundle_matches": carried}
+    if "image_reads" in body:
+        decoded["image_reads"] = body["image_reads"]
+    return decoded
 
 
 def root_vectors():
@@ -1909,6 +1992,14 @@ def root_vectors():
     root = compact(body) + b"\n" + doc_a
     unnamed = compact(dict(body, copies=body["copies"][1:])) + b"\n" + doc_a
     lying = compact(dict(body, bundle=[{"digest": hashlib.sha256(doc_a).hexdigest(), "size": len(doc_b)}])) + b"\n" + doc_a
+    reads = image_reads_vectors()["artifacts/image-reads.valid.json"]["encoding"].encode()
+    reads = {"digest": hashlib.sha256(reads).hexdigest(), "size": len(reads)}
+    recorded = {k: v for k, v in body.items() if k not in ("bundle", "copies")}
+    recorded.update(image_reads=reads, bundle=body["bundle"], copies=body["copies"])
+    uncopied = compact(recorded) + b"\n" + doc_a
+    of_reads = {"name": "sha256:" + reads["digest"], "copy": "01890a5d-ac96-774b-bcce-b302099a805a"}
+    recorded["copies"] = sorted(body["copies"] + [of_reads], key=lambda c: c["name"])
+    recorded = compact(recorded) + b"\n" + doc_a
     v3 = compact(dict({"version": 3}, **{k: v for k, v in body.items() if k != "version"})) + b"\n" + doc_a
     return {
         "artifacts/root.valid.bin": root,
@@ -1916,11 +2007,16 @@ def root_vectors():
         "artifacts/root.invalid-bundle.bin": lying, "artifacts/root.invalid-bundle.expected.json": {"refused": "bundle_length"},
         "artifacts/root.invalid-version.bin": v3, "artifacts/root.invalid-version.expected.json": {"refused": "version"},
         "artifacts/root.invalid-copies.bin": unnamed, "artifacts/root.invalid-copies.expected.json": {"refused": "copies"},
+        "artifacts/root.valid-image-reads.bin": recorded,
+        "artifacts/root.valid-image-reads.expected.json": {
+            "name": hashlib.sha256(recorded).hexdigest(), "artifact_id": m["artifact_id"], "bundle_matches": [True], "image_reads": reads},
+        "artifacts/root.invalid-image-reads-copy.bin": uncopied, "artifacts/root.invalid-image-reads-copy.expected.json": {"refused": "copies"},
     }
 
 
 def check_roots(files):
-    for stem in ("artifacts/root.valid", "artifacts/root.invalid-bundle", "artifacts/root.invalid-version", "artifacts/root.invalid-copies"):
+    for stem in ("artifacts/root.valid", "artifacts/root.invalid-bundle", "artifacts/root.invalid-version", "artifacts/root.invalid-copies",
+                 "artifacts/root.valid-image-reads", "artifacts/root.invalid-image-reads-copy"):
         assert decode_root(files[stem + ".bin"]) == files[stem + ".expected.json"], (stem, decode_root(files[stem + ".bin"]))
 
 def produce():
@@ -1936,6 +2032,7 @@ def produce():
     files.update(disk_vectors())
     files.update(manifest_vectors())
     files.update(layer_vectors())
+    files.update(image_reads_vectors())
     files.update(root_vectors())
     files["errors/codes.valid.json"] = error_codes()
     binary = {
@@ -2047,7 +2144,7 @@ def check():
         return 1
     files = {n: load(n) for n in names}
     errors = 0
-    for fn in (check_identity, check_lease, check_policy, check_tickets, check_forwarded, check_guest_wire, check_node_control, check_protos, check_disk, check_manifests, check_layers, check_roots):
+    for fn in (check_identity, check_lease, check_policy, check_tickets, check_forwarded, check_guest_wire, check_node_control, check_protos, check_disk, check_manifests, check_layers, check_image_reads, check_roots):
         try:
             fn(files)
         except AssertionError as e:

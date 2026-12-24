@@ -206,9 +206,18 @@ async fn an_upload_outlives_its_connection_and_is_taken_over_from_the_bytes_held
     first
         .file_input(open.transfer_id, 0, b"hello ", false)
         .await;
-    // A probe after the bytes: the reader applied them before it.
+    // A probe after the bytes: the reader applied them before it. The credit the written bytes
+    // raise may come before its answer or after.
     let probe = first.request("p", "probe", None).await;
-    first.answer(probe).await;
+    let mut others = Vec::new();
+    first.outcome(probe, &mut others).await.unwrap();
+    assert!(
+        others.iter().all(|event| matches!(
+            event,
+            Event::FileCredit { id, .. } if *id == open.transfer_id
+        )),
+        "frames before the answer: {others:?}"
+    );
     drop(first);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let mut second = Client::connect(&agent);

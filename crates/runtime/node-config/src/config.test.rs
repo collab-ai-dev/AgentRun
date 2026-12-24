@@ -512,6 +512,9 @@ fn the_development_profile_is_valid_as_it_is() {
         [PathBuf::from("/tmp/agentrun-dev/system")]
     );
     assert!(c.api.listen.as_ref().is_some_and(Listen::is_loopback));
+    // It starts on a host of 2 CPUs: one is reserved, and its own processes request none.
+    assert_eq!(c.capacity.components.cpu_millicores(), 0);
+    assert_eq!(c.capacity.cpu.reserved, 1);
 }
 
 #[test]

@@ -29,6 +29,10 @@ fn a_job_runs_on_an_entered_thread_and_answers() {
     let threads = marking(&entries);
     assert!(!ENTERED.with(Cell::get));
     assert!(threads.run(|| ENTERED.with(Cell::get)).unwrap());
+    // A job answers before its thread waits again.
+    while counts(&threads).1 == 0 {
+        std::thread::yield_now();
+    }
     assert_eq!(threads.run(|| 6 * 7).unwrap(), 42);
     // The second job found the first thread idle: no second entry.
     assert_eq!(entries.load(Ordering::SeqCst), 1);
@@ -100,13 +104,15 @@ fn threads_past_the_kept_ones_end_when_idle() {
     for caller in callers {
         caller.join().unwrap();
     }
-    assert_eq!(counts(&threads).0, busy);
+    // Counted by their entries: on a slow host an idle one may have ended by now.
+    assert_eq!(entries.load(Ordering::SeqCst), busy);
+    let kept = (KEPT_HUB_THREADS, KEPT_HUB_THREADS);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while counts(&threads).0 > KEPT_HUB_THREADS && std::time::Instant::now() < deadline {
+    while counts(&threads) != kept && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     // The kept threads stay, idle, and serve the next job without a new entry.
-    assert_eq!(counts(&threads), (KEPT_HUB_THREADS, KEPT_HUB_THREADS));
+    assert_eq!(counts(&threads), kept);
     let before = entries.load(Ordering::SeqCst);
     threads.run(|| ()).unwrap();
     assert_eq!(entries.load(Ordering::SeqCst), before);

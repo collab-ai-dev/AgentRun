@@ -427,6 +427,11 @@ async fn readers_of_one_window_join_one_flight() {
                 .unwrap();
             assert_eq!(got, &data[offset as usize..offset as usize + 1000]);
         }));
+        // A miss widens forward only and the readers' looks end in any order, so the reader of the
+        // window's first chunk asks before the others come.
+        while i == 0 && fake.requests().is_empty() {
+            tokio::task::yield_now().await;
+        }
     }
     for task in tasks {
         task.await.unwrap();

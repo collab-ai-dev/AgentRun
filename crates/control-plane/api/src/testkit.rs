@@ -294,6 +294,8 @@ impl crate::transport::PeerTransport for Scripted {
             if self.lost.lock().contains(&key) {
                 return Err(crate::transport::NoAnswer::Lost("reset".to_owned()));
             }
+            // The answer is what the peer held as the call reached it, however late it arrives.
+            let answer = self.answers.lock().get(&key).cloned();
             let delay = *self.delay.lock();
             if let Some(wait) = delay {
                 if wait >= request.deadline {
@@ -302,7 +304,7 @@ impl crate::transport::PeerTransport for Scripted {
                 }
                 tokio::time::sleep(wait).await;
             }
-            let Some((status, body, headers)) = self.answers.lock().get(&key).cloned() else {
+            let Some((status, body, headers)) = answer else {
                 return Err(crate::transport::NoAnswer::NeverSent(format!(
                     "nothing answers {key:?}"
                 )));

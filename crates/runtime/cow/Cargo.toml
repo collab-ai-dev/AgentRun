@@ -21,6 +21,7 @@ io-uring.workspace = true
 agentrun-block-sys = { workspace = true, features = ["test-support"] }
 hex.workspace = true
 proptest.workspace = true
+rustix = { workspace = true, features = ["param"] }
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

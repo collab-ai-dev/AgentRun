@@ -108,7 +108,11 @@ the generator scripts and the generated files, and fails with "run code generati
 The node-control schema in [contracts/schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json) carries
 its routes and its JSON Schema definitions; the repository's first step (milestone M0) writes it, and the public API of
 [contracts/api/](../contracts/api/README.md), as OpenAPI 3.1 documents under `specs/`, from which the generators run.
-`npm run codegen` writes; `npm run check:codegen` regenerates into a temporary directory and compares byte for byte.
+`npm run codegen` writes; `npm run check:codegen` regenerates into a temporary directory and compares byte for byte. For the
+OpenAPI documents it reads the manifest first. A manifest that does not hold means stale code, and the check fails without the
+generator. One that holds, with every input and output as the base commit has them (the main branch's, or the parent of its last
+commit), passes without it: that commit's own check answered for them. The generator runs only for a document that changed
+since, where it finds a hand edit whose manifest was rewritten too.
 
 **Before the Rust generator**, each 3.1 document is projected to 3.0: `contentEncoding`, `$schema` and `$id` are dropped;
 `type: [T, "null"]` becomes `type: T, nullable: true` (any other union is refused); `const: v` becomes `enum: [v]`;
@@ -124,10 +128,11 @@ the public contract".
 
 **The generator jar** is pinned by version (7.24.0, no Docker) and by SHA-256 for each version (a version with no pin is
 refused). It is placed before the npm wrapper runs: the checkout's copy, else the host cache (`AGENTRUN_CODEGEN_CACHE`, else
-`$XDG_CACHE_HOME/agentrun/openapi-generator`), else downloaded and cached; a copy whose digest differs is deleted, and each copy
-lands by one rename (each new worktree had downloaded the jar again, and the central repository answered `429`). `check` keeps a digest
+`$XDG_CACHE_HOME/agentrun/openapi-generator`), else downloaded and cached, from the central repository or its mirror, each asked
+again after a wait; a copy whose digest differs is deleted, and each copy lands by one rename (each new worktree had downloaded the
+jar again, and the central repository answered `429`). `check` keeps a digest
 over the generator scripts, the lock files, the bundle and each output tree in `target/codegen-check/<name>.sha256`, and does not
-run the generator again where nothing changed; a clean CI checkout always runs it. The manifest `generated-files.sha256` holds
+run the generator again where nothing changed. The manifest `generated-files.sha256` holds
 lines `<sha256>  <label>`, sorted by label, labels relative to the crate's checked-in directory.
 
 **Protobuf**: the agent wire, node facts, placement and peer schemas. TypeScript through `protoc-gen-es`, Python through the

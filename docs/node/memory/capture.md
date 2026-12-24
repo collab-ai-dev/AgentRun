@@ -150,12 +150,11 @@ measured). A short read falls back to one page at a time; a page that faults (th
 back) is counted unreadable and left out. A page the guest writes during the copy is in the next
 set. The control process holds `CAP_SYS_PTRACE` to read a VMM that runs under another account.
 
-4. A layered VM's first round also takes every page it holds of its own (its local layers and its
-writer); a VM on pagemap moves to the dirty log before its first harvest.
+4. A VM on pagemap moves to the dirty log before its first harvest.
 
 5. Encode the round as one more generation of a chain named for the handoff's checkpoint, over the
-round before (or the chain the guest was paged from, its lineage's chain, or the chain of no page
-written for a booted guest).
+round before. The first round lies over [the whole memory the guest was restored
+from](#what-the-first-round-lies-over), or over the chain of no page written for a booted guest.
 
 The VM's local history is its writer, the VMM's record and the journal together. Every capture
 except a handoff's held one gives the journal back first. A journal the node cannot read counts as one
@@ -171,6 +170,24 @@ VMM took nothing. Then the node removes the directory. A settle with no answer r
 runs on, a capture of it is refused before it pauses the guest, and the next exchange settles again. The node never reports an
 unsettled harvest as not applied, and a give back settles first like every other exchange
 ([D-56](../../decisions/register.md#deviations-from-sandbox-lab)).
+
+### What the first round lies over
+
+A harvest names the pages the VMM wrote. It never names a page the VMM maps from a file, and a layered
+VM maps the pages of its local layers from their files. So the first round lies over a chain that holds
+those layers too; over any other chain the target would run with older bytes in their pages, and no
+check would see it. The node takes the first of these that its publication store holds whole, with
+room for a round and the stop:
+
+| Chain | When |
+|---|---|
+| The chain the checkpoint's record names | An encode installed it |
+| The chain the checkpoint's publication encoded | Whatever became of the publication since: an acknowledged one keeps its files until they are reclaimed |
+| The chain the served closure names | The checkpoint is that closure, fetched and served as it is |
+| The checkpoint's memory layers, encoded now as one generation over the served chain | The checkpoint is a capture of a run that stood on a served closure, whose record it carries |
+
+The encode in the last row runs before the first round, with the guest running. A guest with none of
+these takes no round, and the stop captures every page.
 
 ### When rounds stop
 

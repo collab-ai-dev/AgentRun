@@ -62,8 +62,10 @@ impl agentrun_pager::DataReader for Slow {
         _kind: ReadKind,
     ) -> BoxFuture<'a, std::result::Result<(), BoxError>> {
         Box::pin(async move {
+            // Listens before it says it waits: a test lets it go once it has said so.
+            let go = self.go.notified();
             self.waiting.lock().push(buf.len());
-            self.go.notified().await;
+            go.await;
             self.reads.fetch_add(1, Ordering::SeqCst);
             let at = offset as usize;
             buf.copy_from_slice(&self.data[at..at + buf.len()]);
