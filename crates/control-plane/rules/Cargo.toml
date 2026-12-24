@@ -1,0 +1,17 @@
+[package]
+name = "agentrun-cp-rules"
+description = "The decisions of a sandbox's life in a cell as pure functions: what a pause becomes, what a kill does with what it finds, how a pending restore is settled, and which run is obsolete"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-error.workspace = true
+agentrun-identity.workspace = true
+agentrun-internal-api.workspace = true
+snafu.workspace = true
+
+[lints]
+workspace = true

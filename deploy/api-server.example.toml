@@ -39,6 +39,7 @@ boot_snapshot_interval_secs = 60
 boot_store_deadline_ms = 10000
 boot_snapshot_max_age_secs = 86400
 tag_question_timeout_ms = 200
+pause_operation_ttl_secs = 3600
 ticket_ttl_secs = 300
 lost_declare_after_secs = 600
 evict_after_secs = 3600

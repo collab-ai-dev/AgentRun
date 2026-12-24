@@ -1,0 +1,236 @@
+//! What a pause becomes, and the life of an archived pause's operation: it is written only for a
+//! sandbox that a node runs, a repeat finds it, and a final refusal ends it.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use agentrun_identity::{OperationId, SandboxId};
+use axum::http::{Method, StatusCode};
+use serde_json::{Value, json};
+use support::life::{Calls, Fault, Faulty, refusing};
+use support::*;
+
+/// A third tenant, with this archive policy.
+fn tenant_with(policy: &str) -> String {
+    format!(
+        "[[tenants]]\nname = \"initech\"\ntoken_file = \"/s/initech\"\nauth_epoch = 1\n{policy}\n"
+    )
+}
+const TOKEN: &str = "initech-token-0123456789";
+/// What a tenant gets that states nothing: each pause is archived at once.
+const AT_ONCE: &str = "";
+const LATER: &str = "archive_after_secs = 600";
+const NEVER: &str = "archive_target = \"none\"";
+
+async fn cell_of(policy: &str) -> (Cell, SandboxId) {
+    let cell = Cell::with_secrets(store_router(), &tenant_with(policy), |secrets| {
+        secrets.put("/s/initech", TOKEN);
+    })
+    .await;
+    let body = json!({"source": {"kind": "boot", "template": "base"}});
+    let made = cell
+        .call(Method::POST, "/v1/sandboxes", Some(TOKEN), Some(body))
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let id = made.body["sandbox_id"].as_str().unwrap().parse().unwrap();
+    (cell, id)
+}
+
+async fn pause(cell: &Cell, id: &SandboxId, key: &str, body: Value) -> Reply {
+    let path = format!("/v1/sandboxes/{id}:pause");
+    let headers = [("idempotency-key", key)];
+    cell.call_with(Method::POST, &path, Some(TOKEN), Some(body), &headers)
+        .await
+}
+
+fn archived() -> Value {
+    json!({"retention": "archived"})
+}
+
+#[tokio::test]
+async fn the_tenant_s_policy_and_the_request_make_the_plan() {
+    let accepted = StatusCode::ACCEPTED;
+    for (policy, request, status, sent) in [
+        (AT_ONCE, json!({}), accepted, ("archived", Value::Null)),
+        (AT_ONCE, archived(), accepted, ("archived", Value::Null)),
+        (LATER, archived(), accepted, ("archived", Value::Null)),
+        (LATER, json!({}), StatusCode::OK, ("node_local", json!(600))),
+        (
+            LATER,
+            json!({"archive_after_secs": 5}),
+            StatusCode::OK,
+            ("node_local", json!(5)),
+        ),
+        (
+            AT_ONCE,
+            json!({"retention": "node_local"}),
+            StatusCode::OK,
+            ("node_local", Value::Null),
+        ),
+        (
+            LATER,
+            json!({"retention": "node_local"}),
+            StatusCode::OK,
+            ("node_local", Value::Null),
+        ),
+        (
+            NEVER,
+            json!({}),
+            StatusCode::OK,
+            ("node_local", Value::Null),
+        ),
+    ] {
+        let (cell, id) = cell_of(policy).await;
+        let reply = pause(&cell, &id, "p-1", request.clone()).await;
+        assert_eq!(reply.status, status, "{policy} {request}: {}", reply.body);
+        let (verb, body) = cell.nodes[0].verbs.lock().last().cloned().unwrap();
+        assert_eq!(verb, "pause");
+        assert_eq!(body["retention"], sent.0, "{policy} {request}");
+        assert_eq!(body["archive_after_secs"], sent.1, "{policy} {request}");
+        let written = cell.pause_operations(&id, &["p-1"]).await.len();
+        assert_eq!(written, usize::from(status == accepted));
+    }
+    let (cell, id) = cell_of(NEVER).await;
+    for request in [archived(), json!({"archive_after_secs": 5})] {
+        let refused = pause(&cell, &id, "p-1", request).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    }
+    assert!(cell.nodes[0].verbs.lock().is_empty());
+}
+
+#[tokio::test]
+async fn an_archived_pause_of_nothing_writes_nothing() {
+    let (cell, id) = cell_of(AT_ONCE).await;
+    let absent = SandboxId::from_uuid(
+        id.tenant(),
+        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(9)),
+        id.tag(),
+    );
+    let reply = pause(&cell, &absent, "p-1", archived()).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    assert!(cell.pause_operations(&absent, &["p-1"]).await.is_empty());
+
+    // Another tenant's sandbox is none of the caller's, and costs the store nothing.
+    let calls = Calls::default();
+    calls.watch(&cell, STORE, cell.store.clone(), |_| None);
+    let others = cell.create().await;
+    calls.take();
+    let reply = pause(&cell, &others, "p-1", archived()).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    assert_eq!(calls.take(), [""; 0]);
+
+    // One that a pause has archived already.
+    pause(&cell, &id, "p-1", archived()).await;
+    let first = OperationId::mutation(id.tenant(), &id.to_string(), "p-1");
+    cell.archive(&cell.nodes[0], &id, Some(first)).await;
+    let reply = pause(&cell, &id, "p-2", archived()).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+    assert_eq!(reply.body["code"], "explicit_resume_required");
+    assert!(cell.pause_operations(&id, &["p-2"]).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_repeat_after_the_commit_is_answered_the_operation() {
+    let (cell, id) = cell_of(AT_ONCE).await;
+    pause(&cell, &id, "p-1", archived()).await;
+    let operation = OperationId::mutation(id.tenant(), &id.to_string(), "p-1");
+    cell.archive(&cell.nodes[0], &id, Some(operation)).await;
+    let again = pause(&cell, &id, "p-1", archived()).await;
+    assert_eq!(again.status, StatusCode::ACCEPTED, "{}", again.body);
+    assert_eq!(again.body["operation_id"], operation.uuid().to_string());
+    assert_eq!(again.body["state"], "succeeded");
+    assert_eq!(again.header("idempotency-replayed"), Some("true"));
+    let other = json!({"retention": "archived", "kind": "filesystem_only"});
+    let other = pause(&cell, &id, "p-1", other).await;
+    assert_eq!(other.body["code"], "idempotency_conflict", "{}", other.body);
+}
+
+#[tokio::test]
+async fn a_final_refusal_ends_the_operation_and_no_other_does() {
+    for (status, code, retryable) in [
+        (StatusCode::CONFLICT, "lifecycle_conflict", false),
+        (StatusCode::BAD_REQUEST, "unsupported_combination", false),
+        (StatusCode::CONFLICT, "lifecycle_conflict", true),
+        (StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable", true),
+    ] {
+        let (cell, id) = cell_of(AT_ONCE).await;
+        let calls = Calls::default();
+        let origin = cell.nodes[0].origin.clone();
+        calls.watch(&cell, &origin, cell.nodes[0].router(), move |call| {
+            call.ends_with("pause")
+                .then(|| refusing(status, code, retryable))
+        });
+        let refused = pause(&cell, &id, "p-1", archived()).await;
+        assert_eq!(refused.status, status, "{}", refused.body);
+        assert_eq!(refused.body["code"], code);
+        let operations = cell.pause_operations(&id, &["p-1"]).await;
+        if retryable {
+            assert_eq!(operations[0]["status"], "accepted", "{code}");
+            // The repeat sends the pause again, under the same operation.
+            calls.watch(&cell, &origin, cell.nodes[0].router(), |_| None);
+            let again = pause(&cell, &id, "p-1", archived()).await;
+            assert_eq!(again.status, StatusCode::ACCEPTED, "{}", again.body);
+        } else {
+            assert_eq!(operations[0]["status"], "failed", "{code}");
+            assert_eq!(operations[0]["error"]["code"], code);
+        }
+        assert!(operations[0]["deadline"].as_i64().unwrap() > 0);
+    }
+}
+
+/// The states an archived pause may leave behind, whatever call went wrong: no operation, one
+/// that a repeat finishes, or one that its node commits.
+#[tokio::test]
+async fn whatever_call_goes_wrong_a_repeat_finishes_the_one_operation() {
+    let steps = {
+        let (cell, id) = cell_of(AT_ONCE).await;
+        let faulty = Faulty::new(&cell);
+        let mut cell = cell;
+        cell.router = cell.replica(&faulty, &tenant_with(AT_ONCE)).await.router();
+        faulty.take();
+        let reply = pause(&cell, &id, "p-1", archived()).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+        faulty.take()
+    };
+    assert_eq!(
+        steps,
+        [
+            "store GET operations",
+            "nodea GET sandboxes",
+            "store POST operations",
+            "nodea POST pause",
+        ]
+    );
+    for at in 0..steps.len() {
+        for fault in [Fault::AnswerLost, Fault::Stopped] {
+            let (mut cell, id) = cell_of(AT_ONCE).await;
+            let next = cell.router.clone();
+            let faulty = Faulty::new(&cell);
+            cell.router = cell.replica(&faulty, &tenant_with(AT_ONCE)).await.router();
+            faulty.arm(at, fault);
+            let first = faulty.drive(pause(&cell, &id, "p-1", archived())).await;
+            assert_eq!(first.is_none(), fault == Fault::Stopped);
+            if let Some(first) = first {
+                assert!(first.status.is_server_error(), "{at}: {}", first.body);
+                assert_eq!(first.body["retryable"], true, "{at}: {}", first.body);
+            }
+            let left = cell.pause_operations(&id, &["p-1"]).await;
+            assert_eq!(left.len(), usize::from(at >= 2), "{at} {fault:?}");
+            for operation in &left {
+                assert_eq!(operation["status"], "accepted", "{at} {fault:?}");
+            }
+            // Another replica takes the repeat.
+            cell.router = next;
+            let again = pause(&cell, &id, "p-1", archived()).await;
+            assert_eq!(again.status, StatusCode::ACCEPTED, "{at}: {}", again.body);
+            let row = cell.nodes[0].records.lock()[&id.to_string()].clone();
+            assert_eq!(row.pause_kind.unwrap().to_string(), "memory");
+            let operation = OperationId::mutation(id.tenant(), &id.to_string(), "p-1");
+            let anchor = cell.archive(&cell.nodes[0], &id, Some(operation)).await;
+            assert_eq!(anchor["state"], "archived");
+            let ended = cell.pause_operations(&id, &["p-1"]).await;
+            assert_eq!(ended[0]["status"], "completed", "{at} {fault:?}");
+        }
+    }
+}

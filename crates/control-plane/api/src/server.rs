@@ -667,6 +667,7 @@ impl ApiServer {
                 Some(section) => section.settings()?,
                 None => None,
             })
+            .with_archive(config.api_server.archive())
             .with_toolkit_seal(secrets.toolkit_seal.clone())
             .with_policies(Arc::clone(&policies)),
         );

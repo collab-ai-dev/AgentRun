@@ -319,6 +319,7 @@ dependencies = [
  "agentrun-cp-derived",
  "agentrun-cp-e2b",
  "agentrun-cp-placement",
+ "agentrun-cp-rules",
  "agentrun-cp-store",
  "agentrun-domain",
  "agentrun-error",
@@ -483,6 +484,16 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "agentrun-cp-rules"
+version = "0.1.0"
+dependencies = [
+ "agentrun-error",
+ "agentrun-identity",
+ "agentrun-internal-api",
+ "snafu",
 ]
 
 [[package]]

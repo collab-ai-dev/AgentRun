@@ -217,6 +217,30 @@ impl ClassLimits {
     }
 }
 
+/// The bounds of archived pauses and resumes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArchiveSettings {
+    /// How long the operation of an archived pause stays open.
+    pub pause_operation_ttl: Duration,
+}
+
+impl Default for ArchiveSettings {
+    fn default() -> Self {
+        ArchiveSettings {
+            pause_operation_ttl: Duration::from_secs(d_pause_operation_ttl_secs()),
+        }
+    }
+}
+
+impl ApiServerSection {
+    /// The bounds of archived pauses and resumes.
+    pub fn archive(&self) -> ArchiveSettings {
+        ArchiveSettings {
+            pause_operation_ttl: Duration::from_secs(self.pause_operation_ttl_secs),
+        }
+    }
+}
+
 /// `[api_server]`.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -271,6 +295,10 @@ pub struct ApiServerSection {
     /// How long owner resolution waits for the node a tag names.
     #[serde(default = "d_tag_question_timeout_ms")]
     pub tag_question_timeout_ms: u64,
+    /// How long the operation of an archived pause stays open: past it nothing says whether its
+    /// node archived.
+    #[serde(default = "d_pause_operation_ttl_secs")]
+    pub pause_operation_ttl_secs: u64,
     /// The lifetime of a `connect` ticket.
     #[serde(default = "d_ticket_ttl_secs")]
     pub ticket_ttl_secs: u32,
@@ -330,6 +358,9 @@ fn d_boot_store_deadline_ms() -> u64 {
 }
 fn d_tag_question_timeout_ms() -> u64 {
     200
+}
+fn d_pause_operation_ttl_secs() -> u64 {
+    3_600
 }
 fn d_ticket_ttl_secs() -> u32 {
     300
@@ -999,6 +1030,12 @@ impl ServerConfig {
             s.tag_question_timeout_ms,
             1,
             14_999,
+        )?;
+        bounded(
+            "api_server.pause_operation_ttl_secs",
+            s.pause_operation_ttl_secs,
+            1,
+            86_400,
         )?;
         bounded(
             "api_server.ticket_ttl_secs",

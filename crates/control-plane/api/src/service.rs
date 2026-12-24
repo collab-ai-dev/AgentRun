@@ -112,10 +112,10 @@ type OwnerAnswer<T> = (
 const DATA_PLANE_PATIENCE: Duration = Duration::from_secs(1);
 
 /// The node that runs a sandbox, with the record it answered.
-type Owned = (Arc<NodeEntry>, Arc<internal::NodeSandboxRecord>);
+pub(crate) type Owned = (Arc<NodeEntry>, Arc<internal::NodeSandboxRecord>);
 
 /// What a verb for the owner came to.
-enum Sent {
+pub(crate) enum Sent {
     /// The node did it, and answered this.
     Node(Arc<NodeEntry>, PeerReply),
     /// No node runs the sandbox: it is archived.
@@ -124,10 +124,10 @@ enum Sent {
 
 /// One verb to an owner node.
 #[derive(Clone, Debug)]
-struct OwnerCall<'a> {
-    method: Method,
-    path: &'a InternalPath,
-    deadline: Duration,
+pub(crate) struct OwnerCall<'a> {
+    pub(crate) method: Method,
+    pub(crate) path: &'a InternalPath,
+    pub(crate) deadline: Duration,
 }
 
 /// The path of a read of `document` of a sandbox, for the caller's tenant.
@@ -160,6 +160,7 @@ pub struct ApiService {
     clock: Arc<dyn Clock>,
     list: Lister,
     migration: Option<crate::config::MigrationSettings>,
+    archive: crate::config::ArchiveSettings,
     toolkit_seal: ArcSwap<SealKeys>,
 }
 
@@ -179,7 +180,7 @@ fn digest_of<T: Serialize>(route: DigestRoute, body: &T) -> Result<String> {
         })
 }
 
-fn uuid_of(operation: OperationId) -> agentrun_identity::Uuid {
+pub(crate) fn uuid_of(operation: OperationId) -> agentrun_identity::Uuid {
     operation.uuid()
 }
 
@@ -327,7 +328,7 @@ pub fn archived_room(
     }
 }
 
-fn explicit_resume() -> ApiError {
+pub(crate) fn explicit_resume() -> ApiError {
     ApiError::refused(
         PublicCode::ExplicitResumeRequired,
         "the sandbox is archived; resume it first",
@@ -343,8 +344,6 @@ const POLICY_UPDATE_BUDGET_MS: u32 = 30_000;
 
 /// How long a publication may run past the step before it.
 const PUBLICATION_LIFETIME_MS: i64 = 1_800_000;
-/// How long an archived pause stays open: past it nothing says whether its node archived.
-const PAUSE_LIFETIME_MS: i64 = 3_600_000;
 /// How long a fork stays open: its children's 600 s, then a publication.
 const FORK_LIFETIME_MS: i64 = 600_000 + PUBLICATION_LIFETIME_MS;
 /// How long a template publication stays open.
@@ -356,7 +355,7 @@ const TOOLKIT_BUILD_LIFETIME_MS: i64 = TOOLKIT_BUILD_DEADLINE_MS + PUBLICATION_L
 
 /// The deadline of an operation accepted now that may stay open for `lifetime_ms`. Every operation
 /// has one: an open operation nobody can finish would hold its place among the open ones for ever.
-fn operation_deadline(service: &ApiService, lifetime_ms: i64) -> i64 {
+pub(crate) fn operation_deadline(service: &ApiService, lifetime_ms: i64) -> i64 {
     i64::try_from(service.clock.unix_ms())
         .unwrap_or(i64::MAX)
         .saturating_add(lifetime_ms)
@@ -401,6 +400,7 @@ impl ApiService {
             clock,
             list,
             migration: None,
+            archive: crate::config::ArchiveSettings::default(),
             toolkit_seal: ArcSwap::from_pointee(SealKeys::default()),
         }
     }
@@ -444,6 +444,17 @@ impl ApiService {
     /// The cell's migration settings, where it states them.
     pub fn migration_settings(&self) -> Option<crate::config::MigrationSettings> {
         self.migration
+    }
+
+    /// The same service under the bounds of archived pauses and resumes.
+    pub fn with_archive(mut self, settings: crate::config::ArchiveSettings) -> Self {
+        self.archive = settings;
+        self
+    }
+
+    /// The bounds of archived pauses and resumes.
+    pub fn archive_settings(&self) -> crate::config::ArchiveSettings {
+        self.archive
     }
 
     /// The node table.
@@ -509,7 +520,11 @@ impl ApiService {
     }
 
     /// The node that runs a sandbox of the caller's, with the record it answered.
-    async fn owner_node(&self, caller: &TenantCaller, sandbox: SandboxId) -> Result<Owned> {
+    pub(crate) async fn owner_node(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+    ) -> Result<Owned> {
         match self.locate(caller, sandbox).await? {
             Resolved::Node { node, record } => Ok((node, record)),
             Resolved::Archived(_) => Err(explicit_resume()),
@@ -520,7 +535,7 @@ impl ApiService {
     /// at once, and judges whether it holds the run. Only a node that disowns the run, or that
     /// received nothing, lets the verb go to another one, past the hints and once: so no two
     /// nodes run it, and the second answer stands.
-    async fn send_owner(
+    pub(crate) async fn send_owner(
         &self,
         caller: &TenantCaller,
         sandbox: SandboxId,
@@ -826,153 +841,6 @@ impl ApiService {
             status: StatusCode::OK,
             body: record,
             replayed: write.replaced.is_none(),
-        })
-    }
-
-    /// Pauses a sandbox: a local pause answers the record, an archived one the operation.
-    pub async fn pause(
-        &self,
-        caller: &TenantCaller,
-        sandbox: SandboxId,
-        request: public::PauseRequest,
-        key: &IdempotencyKey,
-    ) -> Result<Reply<Paused>> {
-        let policy = &caller.policy;
-        if request.archive_after_secs.is_some() {
-            if request.retention.is_some() {
-                return Err(unsupported("archive_after_secs takes no retention"));
-            }
-            if policy.archive_target != internal::ArchiveTarget::ObjectStorage {
-                return Err(ApiError::refused(
-                    PublicCode::LifecycleConflict,
-                    "archive_after_secs needs the tenant's archive target object_storage",
-                ));
-            }
-        }
-        let hook_timeout_ms = request
-            .hook_timeout_ms
-            .map(|ms| {
-                u32::try_from(ms).map_err(|_| {
-                    ApiError::refused(PublicCode::InvalidRequest, "hook_timeout_ms is too large")
-                })
-            })
-            .transpose()?;
-        let retention = match request.retention {
-            Some(public::PauseRetention::Archived) => internal::PauseRetention::Archived,
-            _ => internal::PauseRetention::NodeLocal,
-        };
-        if retention == internal::PauseRetention::Archived
-            && policy.archive_target != internal::ArchiveTarget::ObjectStorage
-        {
-            return Err(ApiError::refused(
-                PublicCode::LifecycleConflict,
-                "an archived pause needs the tenant's archive target object_storage",
-            ));
-        }
-        let (operation, mutation) = mutation(
-            caller.tenant,
-            &sandbox,
-            DigestRoute::SandboxesPause,
-            &request,
-            key,
-        )?;
-        let archive_after_secs = request.archive_after_secs.or((policy.archive_after_secs > 0
-            && policy.archive_target == internal::ArchiveTarget::ObjectStorage)
-            .then_some(policy.archive_after_secs));
-        let node_request = internal::NodePauseRequest {
-            mutation: mutation.clone(),
-            kind: match request.kind {
-                Some(kind) => same_shape("pause kind", &kind)?,
-                None => internal::PauseKind::Memory,
-            },
-            retention,
-            reuse: None,
-            archive_after_secs,
-            archive_target: Some(policy.archive_target),
-            memory_compression: request
-                .memory_compression
-                .map(|c| same_shape("memory compression", &c))
-                .transpose()?,
-            handoff: None,
-            hook_timeout_ms,
-            drop_page_cache: request.drop_page_cache,
-        };
-        let mut store_replayed = false;
-        if retention == internal::PauseRetention::Archived {
-            let (_, created) = self
-                .store
-                .create_operation(&internal::OperationCreateRequest {
-                    operation_id: uuid_of(operation),
-                    tenant_id: caller.tenant.to_string(),
-                    idempotency_key: key.as_str().to_owned(),
-                    request_digest: mutation.operation_digest.clone(),
-                    sandbox_id: Some(sandbox.to_string()),
-                    kind: internal::OperationKind::Pause,
-                    requested_completion: internal::RequestedCompletion::ArchiveCommitted,
-                    coordinator_plan: None,
-                    artifact_stage: None,
-                    children: Vec::new(),
-                    deadline: operation_deadline(self, PAUSE_LIFETIME_MS),
-                })
-                .await?;
-            store_replayed = !created;
-        }
-        let body = encode("pause", &node_request)?;
-        let path = InternalPath::new("/internal/v1/sandboxes")
-            .segment(sandbox)
-            .verb("pause");
-        let deadline = nodes::pause_deadline(request.hook_timeout_ms);
-        let call = OwnerCall {
-            method: Method::POST,
-            path: &path,
-            deadline,
-        };
-        let Sent::Node(node, reply) = self.send_owner(caller, sandbox, call, Some(body)).await?
-        else {
-            return Err(explicit_resume());
-        };
-        let replayed = nodes::replayed(&reply) || store_replayed;
-        if reply.status == StatusCode::ACCEPTED {
-            let accepted: internal::NodeOperationAccepted =
-                crate::store::decode_reply(node.peer(), &reply)?;
-            let view = self
-                .store
-                .operation(accepted.operation_id)
-                .await?
-                .ok_or_else(|| {
-                    ApiError::refused(PublicCode::Internal, "the pause's operation is not stored")
-                })?;
-            return Ok(Reply {
-                status: StatusCode::ACCEPTED,
-                body: Paused::Operation(Box::new(convert::operation(&view)?)),
-                replayed,
-            });
-        }
-        let record: internal::NodeSandboxRecord = crate::store::decode_reply(node.peer(), &reply)?;
-        self.owner.publish(&node, &record);
-        // An archived pause answers its operation whichever way the node answered: the archive
-        // commits after the node journaled the pause.
-        if retention == internal::PauseRetention::Archived {
-            let view = self
-                .store
-                .operation(uuid_of(operation))
-                .await?
-                .ok_or_else(|| {
-                    ApiError::refused(PublicCode::Internal, "the pause's operation is not stored")
-                })?;
-            return Ok(Reply {
-                status: StatusCode::ACCEPTED,
-                body: Paused::Operation(Box::new(convert::operation(&view)?)),
-                replayed,
-            });
-        }
-        Ok(Reply {
-            status: StatusCode::OK,
-            body: Paused::Record(Box::new(convert::record(
-                &record,
-                Some(&node.data_plane_address),
-            )?)),
-            replayed,
         })
     }
 

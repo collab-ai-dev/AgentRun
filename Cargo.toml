@@ -79,6 +79,7 @@ agentrun-cp-store = { path = "crates/control-plane/store" }
 agentrun-cp-derived = { path = "crates/control-plane/derived" }
 agentrun-cp-e2b = { path = "crates/control-plane/e2b" }
 agentrun-cp-placement = { path = "crates/control-plane/placement" }
+agentrun-cp-rules = { path = "crates/control-plane/rules" }
 agentrun-cp-api = { path = "crates/control-plane/api" }
 agentrun-cp-admin = { path = "crates/control-plane/admin" }
 agentrun-cp-operator = { path = "crates/control-plane/operator" }

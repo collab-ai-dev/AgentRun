@@ -692,7 +692,7 @@ async fn lifecycle_verbs_reach_the_owner() {
             Method::POST,
             &format!("/v1/sandboxes/{id}:pause"),
             Some(TENANT_TOKEN),
-            Some(json!({"kind": "filesystem_only"})),
+            Some(json!({"kind": "filesystem_only", "retention": "node_local"})),
             &key("pa-1"),
         )
         .await;

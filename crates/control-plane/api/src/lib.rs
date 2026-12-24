@@ -11,8 +11,8 @@
 //! - `CreateBoundary`, the synchronous create, is [`create`] over the placement step of
 //!   [`placement`] and the approximate quota of [`quota`].
 //! - `TicketIssue` is [`tickets`].
-//! - Every native operation, shared by the native routes and the E2B facade, is in [`service`];
-//!   the store-backed tenant resources in [`resources`].
+//! - Every native operation, shared by the native routes and the E2B facade, is in [`service`],
+//!   with the pause in [`pause`]; the store-backed tenant resources in [`resources`].
 //! - The routers are [`routes`], each behind the gate of its callers, and [`body`] reads what a
 //!   request sends once its gate has let it in; the facade's backend is [`facade`].
 //! - `ApiServer` (boot, readiness and `Reload`) is [`server`] and its background tasks [`tasks`];
@@ -44,6 +44,7 @@ pub mod metrics;
 pub mod migration;
 pub mod nodes;
 pub mod owner;
+pub mod pause;
 pub mod placement;
 pub mod policy;
 pub mod profiles;

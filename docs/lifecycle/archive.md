@@ -17,20 +17,28 @@ owner before any node restores. Any node can then restore the sandbox from the o
 
 Cluster side:
 
-1. The API server writes the `pause` operation in the control store with a deadline
+1. The API server reads the `pause` operation that the idempotency key names. One that has ended is the
+answer: the archive may have committed since the caller first asked, and the sandbox then has no
+owner to answer a repeat. One that is open is sent again, under the same operation.
+
+2. Without one it finds the owner first. A sandbox that is absent, over or archived already is
+refused, and nothing is written. Then it writes the operation with a deadline
 (`pause_operation_ttl_secs`, 3600).
 
-2. It forwards the pause to the owner node and answers `202` once the node has journaled it.
+3. It forwards the pause to the owner node and answers `202` once the node has journaled it. A
+refusal that is final (decoded, not retryable) ends the operation with its code. Any other failure
+leaves it open, because the node may archive all the same: the caller's repeat sends the pause
+again, and past its deadline the operation ends `operation_outcome_ambiguous`.
 
-3. The node seals as a local pause does ([pause-resume.md](pause-resume.md#local-pause-on-the-node)),
+4. The node seals as a local pause does ([pause-resume.md](pause-resume.md#local-pause-on-the-node)),
 publishes the checkpoint through its remote process ([artifacts/publication.md](../artifacts/publication.md)),
 and calls `archives:commit` under its node credential.
 
-4. The control store applies **one transaction**: the artifact `ready` with its recovery binding,
+5. The control store applies **one transaction**: the artifact `ready` with its recovery binding,
 its objects and copies bound, the anchor `Archived`, and the operation completed. Where a collector took a copy the commit names, it applies
 none of it and answers `stale_copies` with the objects ([artifacts/publication.md](../artifacts/publication.md#readiness)).
 
-5. On a decoded `committed` only, the node commits locally: the row becomes `ended` and the
+6. On a decoded `committed` only, the node commits locally: the row becomes `ended` and the
 checkpoint stays as a kept copy.
 
 A commit carries at most 4,096 objects, all of them: a checkpoint has tens.

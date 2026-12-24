@@ -255,6 +255,13 @@ impl ApiError {
         }
     }
 
+    /// Whether a repeat gets the same refusal: somebody decided it, and says that it is not one to
+    /// try again. A call without an answer is not final, whatever became of it.
+    pub fn is_final(&self) -> bool {
+        matches!(self, ApiError::Refused { .. } | ApiError::Answered { .. })
+            && !self.public_answer(OperationKind::Other).retryable
+    }
+
     /// The text a public body carries: the refusal's own message, and for a failure the server
     /// does not classify, a fixed text (the cause is logged, never answered).
     pub fn public_message(&self, kind: OperationKind) -> String {

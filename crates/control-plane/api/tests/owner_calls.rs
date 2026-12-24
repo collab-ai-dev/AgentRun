@@ -5,60 +5,12 @@
 
 mod support;
 
-use std::sync::Arc;
-
 use agentrun_identity::SandboxId;
-use axum::extract::Request;
 use axum::http::{Method, StatusCode};
-use axum::middleware::Next;
-use axum::response::{Html, IntoResponse, Response};
-use parking_lot::Mutex;
+use axum::response::{Html, IntoResponse};
 use serde_json::{Value, json};
+use support::life::{Calls, restore_spec};
 use support::*;
-
-/// The calls of the cell's peers, each as `peer METHOD what`.
-#[derive(Clone, Default)]
-struct Calls(Arc<Mutex<Vec<String>>>);
-
-/// What a peer answers instead of its own answer.
-type Instead = Arc<dyn Fn(&str) -> Option<Response> + Send + Sync>;
-
-impl Calls {
-    fn take(&self) -> Vec<String> {
-        std::mem::take(&mut *self.0.lock())
-    }
-
-    /// Serves `origin` with `router`, noting its calls; `instead` may answer one.
-    fn watch(
-        &self,
-        cell: &Cell,
-        origin: &str,
-        router: axum::Router,
-        instead: impl Fn(&str) -> Option<Response> + Send + Sync + 'static,
-    ) {
-        let name = origin.trim_start_matches("http://").to_owned();
-        let (calls, instead) = (self.clone(), Arc::new(instead) as Instead);
-        let layer = axum::middleware::from_fn(move |request: Request, next: Next| {
-            let (calls, instead, name) = (calls.clone(), Arc::clone(&instead), name.clone());
-            async move {
-                let path = request.uri().path();
-                let last = path.rsplit('/').next().unwrap_or_default();
-                let what = match last.rsplit_once(':') {
-                    Some((_, verb)) => verb,
-                    None if last.starts_with("ar1-") => path.split('/').nth(3).unwrap(),
-                    None => last,
-                };
-                let call = format!("{name} {} {what}", request.method());
-                calls.0.lock().push(call.clone());
-                match instead(&call) {
-                    Some(answer) => answer,
-                    None => next.run(request).await,
-                }
-            }
-        });
-        cell.transport.serve(origin, router.layer(layer));
-    }
-}
 
 /// A cell whose calls are noted, with a sandbox on `nodes[on]` that this replica's view names.
 async fn cell_with_a_sandbox(on: usize) -> (Cell, Calls, SandboxId) {
@@ -84,26 +36,10 @@ async fn verb(cell: &Cell, id: &SandboxId, method: Method, what: &str, body: Val
 
 /// An anchor that names `node` as the owner of the run at tenancy 1.
 fn anchored(node: &FakeNode, id: &SandboxId) -> Value {
-    let record = serde_json::to_value(node.record(id)).unwrap();
-    let mut spec = json!({"created_at": 1});
-    for field in [
-        "template_ref",
-        "tools_image",
-        "backend",
-        "cpu_template",
-        "resources",
-        "class",
-        "limits",
-        "labels",
-        "effective_lifecycle",
-        "effective_network",
-    ] {
-        spec[field] = record[field].clone();
-    }
     json!({
         "state": "active", "sandbox_id": id, "tenant_id": id.tenant(), "tenancy": "1",
         "owner": {"node_id": node.node_id, "instance_uid": node.instance},
-        "restore_spec": spec, "pending": null, "expires_at": 0, "updated_at": 5,
+        "restore_spec": restore_spec(&node.record(id)), "pending": null, "expires_at": 0, "updated_at": 5,
     })
 }
 
@@ -137,7 +73,12 @@ async fn a_verb_with_a_good_hint_is_one_call() {
             json!({"vcpus": 1}),
             vec!["nodea GET sandboxes", "nodea POST resize"],
         ),
-        (Method::POST, ":pause", json!({}), vec!["nodea POST pause"]),
+        (
+            Method::POST,
+            ":pause",
+            json!({"retention": "node_local"}),
+            vec!["nodea POST pause"],
+        ),
         (
             Method::POST,
             ":resume",
@@ -163,7 +104,14 @@ async fn a_node_that_disowns_the_run_is_not_asked_again() {
     // The node is the hinted one and the one the sandbox's tag names.
     let (cell, calls, id) = cell_with_a_sandbox(1).await;
     cell.nodes[1].records.lock().clear();
-    let reply = verb(&cell, &id, Method::POST, ":pause", json!({})).await;
+    let reply = verb(
+        &cell,
+        &id,
+        Method::POST,
+        ":pause",
+        json!({"retention": "node_local"}),
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
     assert_eq!(calls.take(), ["nodeb POST pause", "store GET anchors"]);
 }
@@ -186,7 +134,17 @@ async fn a_verb_follows_a_run_that_moved_once() {
         });
         let reply = match what {
             "kill" => verb(&cell, &id, Method::DELETE, "", Value::Null).await,
-            verb_ => verb(&cell, &id, Method::POST, &format!(":{verb_}"), json!({})).await,
+            "pause" => {
+                verb(
+                    &cell,
+                    &id,
+                    Method::POST,
+                    ":pause",
+                    json!({"retention": "node_local"}),
+                )
+                .await
+            }
+            _ => verb(&cell, &id, Method::POST, ":resume", json!({})).await,
         };
         assert_eq!(reply.status, StatusCode::OK, "{what}: {}", reply.body);
         let mut want = sent;
@@ -217,7 +175,14 @@ async fn the_second_node_s_word_stands() {
         call.ends_with("pause")
             .then(|| refusal(StatusCode::NOT_FOUND, "not_found"))
     });
-    let reply = verb(&cell, &id, Method::POST, ":pause", json!({})).await;
+    let reply = verb(
+        &cell,
+        &id,
+        Method::POST,
+        ":pause",
+        json!({"retention": "node_local"}),
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
     let pauses = calls.take().iter().filter(|c| c.ends_with("pause")).count();
     assert_eq!(pauses, 2);
@@ -227,7 +192,14 @@ async fn the_second_node_s_word_stands() {
 async fn a_node_that_received_nothing_leaves_the_verb_to_the_anchor_s_owner() {
     let (cell, calls, id) = cell_with_a_sandbox(1).await;
     cell.transport.remove(&cell.nodes[1].origin);
-    let reply = verb(&cell, &id, Method::POST, ":pause", json!({})).await;
+    let reply = verb(
+        &cell,
+        &id,
+        Method::POST,
+        ":pause",
+        json!({"retention": "node_local"}),
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reply.body["code"], "owner_unavailable");
     assert_eq!(calls.take(), ["store GET anchors"], "it is asked once");
@@ -237,7 +209,14 @@ async fn a_node_that_received_nothing_leaves_the_verb_to_the_anchor_s_owner() {
     calls.watch(&cell, STORE, cell.store.clone(), move |call| {
         (call == "store GET anchors").then(|| axum::Json(anchor.clone()).into_response())
     });
-    let reply = verb(&cell, &id, Method::POST, ":pause", json!({})).await;
+    let reply = verb(
+        &cell,
+        &id,
+        Method::POST,
+        ":pause",
+        json!({"retention": "node_local"}),
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
 }
 
@@ -252,7 +231,14 @@ async fn a_verb_whose_end_is_not_known_goes_to_no_other_node() {
         |_: &str| Some(StatusCode::BAD_GATEWAY.into_response()),
     ] {
         calls.watch(&cell, &origin, cell.nodes[1].router(), answer);
-        let reply = verb(&cell, &id, Method::POST, ":pause", json!({})).await;
+        let reply = verb(
+            &cell,
+            &id,
+            Method::POST,
+            ":pause",
+            json!({"retention": "node_local"}),
+        )
+        .await;
         assert_eq!(
             reply.status,
             StatusCode::SERVICE_UNAVAILABLE,

@@ -18,6 +18,7 @@ agentrun-artifact-format.workspace = true
 agentrun-cp-derived = { workspace = true, features = ["redis"] }
 agentrun-cp-e2b.workspace = true
 agentrun-cp-placement.workspace = true
+agentrun-cp-rules.workspace = true
 agentrun-domain.workspace = true
 agentrun-error.workspace = true
 agentrun-fact-wire.workspace = true
