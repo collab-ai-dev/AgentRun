@@ -8,7 +8,7 @@
 //! - **The first frame** ([`BrowserClient::socket_opened`]): one RDCleanPath request with the
 //!   gateway's access (the connect ticket, the owner endpoint, the certificate pin) and the RDP
 //!   client's X.224 connection request, to the WebSocket on the page's own origin
-//!   ([`socket_url`]).
+//!   ([`agentrun_desktop_protocol::BrowserOrigin::socket_url`]).
 //! - **The answer** ([`BrowserClient::socket_message`]): the gateway's response is accepted only
 //!   when the guest's certificate is the pinned one; only then are the credentials lent to the
 //!   RDP client for CredSSP. A refusal says why; a close says whether a reconnect may reach the
@@ -20,8 +20,6 @@
 
 mod client;
 mod error;
-mod origin;
 
 pub use client::{Action, BrowserClient, Closure, Credentials, Event, Negotiated, Phase, Refusal};
 pub use error::{Error, Result};
-pub use origin::socket_url;

@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use agentrun_sdk::CertificateDescriptor;
 use agentrun_sdk::data_plane::{ExecOutput, FileStat, TransferResult};
 use agentrun_sdk::models::{
     ConnectTicket, NetworkBindingStatus, NetworkPolicyVersion, Operation, Sandbox, Snapshot,
@@ -76,6 +77,11 @@ pub enum Output {
     Transfer {
         path: String,
         result: TransferResult,
+    },
+    /// A desktop, and the file that holds its login.
+    Desktop {
+        descriptor: Box<CertificateDescriptor>,
+        grant_file: String,
     },
     /// A command's whole output (JSON); text streams it as it runs instead.
     Exec(ExecOutput),
@@ -287,6 +293,14 @@ impl Output {
             Output::Stat(stat) => value(stat),
             Output::Transfer { path, result } => {
                 json!({"path": path, "bytes": result.bytes, "sha256": result.sha256})
+            }
+            Output::Desktop {
+                descriptor,
+                grant_file,
+            } => {
+                let mut shown = value(descriptor.as_ref());
+                shown["grant_file"] = json!(grant_file);
+                shown
             }
             Output::Exec(output) => json!({
                 "execution_id": output.execution_id,
@@ -576,6 +590,16 @@ impl Output {
                 ("sandbox_id", ticket.sandbox_id.clone()),
                 ("ticket", ticket.ticket.clone()),
                 ("expires_at_ms", ticket.expires_at_ms.to_string()),
+            ]),
+            Output::Desktop {
+                descriptor,
+                grant_file,
+            } => pairs(&[
+                ("state", wire(&descriptor.state)),
+                ("username", descriptor.username.clone()),
+                ("port", descriptor.port.to_string()),
+                ("certificate_sha256", crate::desktop::digest_of(descriptor)),
+                ("grant_file", grant_file.clone()),
             ]),
             Output::Stat(stat) => pairs(&[
                 ("path", stat.path.clone()),

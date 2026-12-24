@@ -1,6 +1,7 @@
 //! The command line: every command and option, and the requests the options make.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use agentrun_sdk::models::{
@@ -71,6 +72,9 @@ pub enum Command {
     /// Network policy versions, and offline compilation of a policy document.
     #[command(subcommand)]
     Policy(PolicyCommand),
+    /// The desktop of a Windows sandbox: open, read, close, and connect an RDP client to it.
+    #[command(subcommand)]
+    Desktop(DesktopCommand),
     /// Snapshots the tenant may read.
     #[command(subcommand)]
     Snapshot(SnapshotCommand),
@@ -700,6 +704,43 @@ pub enum SnapshotCommand {
     Get { artifact_id: String },
     /// Deletes a snapshot.
     Delete { artifact_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DesktopCommand {
+    /// Opens the desktop, or finds it open, and prints its user and its certificate's digest.
+    Open {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        /// The file of the desktop's login, which this makes where there is none. Keep it: only
+        /// it reaches the desktop again.
+        #[arg(long)]
+        grant: PathBuf,
+    },
+    /// Reads the desktop of a grant without changing it.
+    Inspect {
+        /// The file `open` wrote.
+        #[arg(long)]
+        grant: PathBuf,
+    },
+    /// Signs the user off and closes the desktop; its grant opens nothing again.
+    Close {
+        /// The file `open` wrote.
+        #[arg(long)]
+        grant: PathBuf,
+    },
+    /// Serves the desktop on a loopback port for a native RDP client, until interrupted.
+    Connect {
+        /// The file `open` wrote.
+        #[arg(long)]
+        grant: PathBuf,
+        /// The loopback address to listen on; port 0 takes a free one.
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: SocketAddr,
+        /// The RDP file to write for the client; it holds no password.
+        #[arg(long)]
+        rdp_file: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -65,6 +65,16 @@ pub enum CliError {
         location: Location,
     },
 
+    /// The tunnel's loopback port could not be opened.
+    #[snafu(display("cannot listen on {address}"))]
+    Tunnel {
+        address: std::net::SocketAddr,
+        #[snafu(source)]
+        error: std::io::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// The terminal could not be set up.
     #[snafu(display("cannot set up the terminal"))]
     Terminal {
@@ -92,9 +102,10 @@ impl ErrorExt for CliError {
             CliError::Usage { .. } | CliError::ParseFile { .. } => {
                 StatusCode::Public(PublicCode::InvalidRequest.answer())
             }
-            CliError::ReadFile { .. } | CliError::WriteFile { .. } | CliError::Terminal { .. } => {
-                StatusCode::Public(PublicCode::Internal.answer())
-            }
+            CliError::ReadFile { .. }
+            | CliError::WriteFile { .. }
+            | CliError::Tunnel { .. }
+            | CliError::Terminal { .. } => StatusCode::Public(PublicCode::Internal.answer()),
         }
     }
 

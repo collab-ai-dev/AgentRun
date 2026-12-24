@@ -12,7 +12,7 @@
 //!   [`DesktopRequest`] and answers a [`CertificateDescriptor`]; the macOS helper takes an
 //!   [`AccessibilityRequest`] and answers an [`AccessibilityAnswer`].
 //! - **The pointer route** ([`PointerRequest`]): 1 to 32 actions at display pixels.
-//! - **The gateway** ([`DesktopProxyAccess`], [`BrowserDesktop`], [`CleanPathRequest`],
+//! - **The gateway** ([`BrowserOrigin`], [`DesktopProxyAccess`], [`BrowserDesktop`], [`CleanPathRequest`],
 //!   [`CleanPathAnswer`], [`GatewayClose`]): the page's launch data, the browser's first frame
 //!   (one RDCleanPath PDU of at most 16 KiB), the gateway's answer, and the fixed reasons it closes
 //!   a WebSocket with. The RDP bytes inside are opaque here.
@@ -32,6 +32,7 @@ mod der;
 mod error;
 mod grant;
 mod helper;
+mod origin;
 mod pointer;
 mod secret;
 mod windows;
@@ -54,6 +55,7 @@ pub use close::GatewayClose;
 pub use error::{Error, Result};
 pub use grant::{CertificatePin, DesktopGrant, DesktopPassword, GrantId};
 pub use helper::{Helper, HelperAnswer, HelperExit, HelperRequest};
+pub use origin::BrowserOrigin;
 pub use pointer::{PointerAction, PointerButton, PointerRequest, ScreenPoint};
 pub use secret::Secret;
 pub use windows::{

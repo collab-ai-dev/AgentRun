@@ -40,11 +40,12 @@ mod session;
 mod tls;
 mod x224;
 
+pub use agentrun_desktop_protocol::BrowserOrigin;
 pub use assets::{Assets, MAX_ASSET_BYTES, MAX_ASSET_FILES};
 pub use capability::{MAX_TICKET_BYTES, OwnerEndpoints, PortCapability};
 pub use config::{
-    BrowserOrigin, DEFAULT_LISTEN, DEFAULT_MAX_CONNECTIONS, DEFAULT_METRICS_LISTEN, FileSettings,
-    Limits, MAX_CONNECTIONS, Settings, StopPhases,
+    DEFAULT_LISTEN, DEFAULT_MAX_CONNECTIONS, DEFAULT_METRICS_LISTEN, FileSettings, Limits,
+    MAX_CONNECTIONS, Settings, StopPhases,
 };
 pub use connector::{OwnerRefusal, PortConnector, SdkPortConnector, owner_refusal};
 pub use error::{Error, Result};

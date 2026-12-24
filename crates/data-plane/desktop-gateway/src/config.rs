@@ -7,6 +7,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use agentrun_desktop_protocol::BrowserOrigin;
 use agentrun_desktop_protocol::bounds::{MAX_FIRST_FRAME_BYTES, MAX_SOCKET_MESSAGE_BYTES};
 use agentrun_http_server::TrustedProxies;
 use ipnet::IpNet;
@@ -104,86 +105,6 @@ impl Default for StopPhases {
             spread: Duration::from_secs(3),
             close: Duration::from_secs(10),
         }
-    }
-}
-
-/// The browser origin the gateway serves: `https://host[:port]` in its serialized form (lowercase,
-/// no default port, no path), or `http://` for a loopback development origin. A request's
-/// `Origin` must equal it byte for byte.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BrowserOrigin {
-    origin: String,
-    socket: String,
-}
-
-impl BrowserOrigin {
-    /// Checks an origin's text.
-    pub fn parse(text: &str) -> Result<Self> {
-        let refuse = |reason: &str| {
-            SettingSnafu {
-                key: "browser_origin",
-                reason: format!("{text:?}: {reason}"),
-            }
-            .fail()
-        };
-        let (scheme, authority, socket_scheme) = if let Some(rest) = text.strip_prefix("https://") {
-            ("https", rest, "wss")
-        } else if let Some(rest) = text.strip_prefix("http://") {
-            ("http", rest, "ws")
-        } else {
-            return refuse("it is neither https nor http");
-        };
-        if authority.is_empty()
-            || !authority
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-:[]".contains(&b))
-        {
-            return refuse(
-                "it is not a lowercase host and port, with no path, query or credential",
-            );
-        }
-        let (host, port) = match authority.rfind(':') {
-            Some(colon) if !authority[colon..].contains(']') => {
-                (&authority[..colon], Some(&authority[colon + 1..]))
-            }
-            _ => (authority, None),
-        };
-        if host.is_empty() {
-            return refuse("it names no host");
-        }
-        if let Some(port) = port {
-            let default = if scheme == "https" { "443" } else { "80" };
-            if port.parse::<u16>().is_err() || port.starts_with('0') || port == default {
-                return refuse("its port is not a port in serialized form (no default port)");
-            }
-        }
-        let loopback = host == "localhost"
-            || host == "[::1]"
-            || host
-                .parse::<std::net::Ipv4Addr>()
-                .is_ok_and(|address| address.is_loopback());
-        if scheme == "http" && !loopback {
-            return refuse("plain http serves only a loopback development origin");
-        }
-        Ok(BrowserOrigin {
-            origin: text.to_string(),
-            socket: format!("{socket_scheme}://{authority}"),
-        })
-    }
-
-    /// The origin's text.
-    pub fn as_str(&self) -> &str {
-        &self.origin
-    }
-
-    /// The origin of the gateway's WebSocket (`wss://host[:port]`).
-    pub fn socket_origin(&self) -> &str {
-        &self.socket
-    }
-
-    /// Whether a request's `Origin` header value is exactly this origin.
-    pub fn admits(&self, origin: &[u8]) -> bool {
-        self.origin.as_bytes() == origin
     }
 }
 
@@ -298,7 +219,13 @@ impl FileSettings {
             }
             .fail();
         };
-        let browser_origin = BrowserOrigin::parse(&origin)?;
+        let browser_origin = BrowserOrigin::parse(&origin).map_err(|error| {
+            SettingSnafu {
+                key: "browser_origin",
+                reason: error.to_string(),
+            }
+            .build()
+        })?;
         let owners = match (&self.owner_endpoints, &self.owner_table_file) {
             (Some(endpoints), None) => OwnerSource::List(OwnerEndpoints::parse(endpoints)?),
             (None, Some(path)) if path.is_absolute() => OwnerSource::Table(path.clone()),

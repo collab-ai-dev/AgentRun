@@ -14,13 +14,12 @@ use std::fmt;
 
 use agentrun_desktop_protocol::bounds::MAX_SOCKET_MESSAGE_BYTES;
 use agentrun_desktop_protocol::{
-    BrowserDesktop, CleanPathAnswer, CleanPathError, CleanPathRequest, GatewayClose,
+    BrowserDesktop, BrowserOrigin, CleanPathAnswer, CleanPathError, CleanPathRequest, GatewayClose,
     NEGOTIATION_ERROR,
 };
 use snafu::{ResultExt, ensure};
 
 use crate::error::{ExpiredSnafu, MessageTooLargeSnafu, PhaseSnafu, ProtocolSnafu, Result};
-use crate::origin::socket_url;
 
 /// Where a session is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -219,7 +218,9 @@ impl BrowserClient {
         let launch = BrowserDesktop::from_fragment(fragment).context(ProtocolSnafu)?;
         check_unexpired(&launch, now)?;
         let client = BrowserClient {
-            socket_url: socket_url(page_origin)?,
+            socket_url: BrowserOrigin::parse(page_origin)
+                .context(ProtocolSnafu)?
+                .socket_url(),
             launch,
             phase: Phase::Launched,
             last_close: None,

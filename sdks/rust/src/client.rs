@@ -54,6 +54,7 @@ pub struct ClientBuilder {
     retry: RetryPolicy,
     request_timeout: Duration,
     connect_timeout: Duration,
+    helper_timeout: Duration,
     roots: Roots,
     ambiguous_create: AmbiguousCreate,
     user_agent: String,
@@ -96,6 +97,13 @@ impl ClientBuilder {
     /// The bound of one connection's TCP connect.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
+        self
+    }
+
+    /// The bound of one call of a guest's one-shot helper, such as the one that opens a desktop
+    /// ([`HELPER_TIMEOUT`](crate::HELPER_TIMEOUT) by default).
+    pub fn helper_timeout(mut self, timeout: Duration) -> Self {
+        self.helper_timeout = timeout;
         self
     }
 
@@ -160,6 +168,7 @@ impl ClientBuilder {
                 transport,
                 retry: self.retry,
                 request_timeout: self.request_timeout,
+                helper_timeout: self.helper_timeout,
                 user_agent,
                 ambiguous_create: self.ambiguous_create,
             }),
@@ -184,6 +193,7 @@ pub(crate) struct Inner {
     pub(crate) transport: Transport,
     pub(crate) retry: RetryPolicy,
     pub(crate) request_timeout: Duration,
+    pub(crate) helper_timeout: Duration,
     pub(crate) user_agent: HeaderValue,
     pub(crate) ambiguous_create: AmbiguousCreate,
 }
@@ -299,6 +309,7 @@ impl Client {
             retry: RetryPolicy::default(),
             request_timeout: Duration::from_secs(90),
             connect_timeout: Duration::from_secs(10),
+            helper_timeout: crate::HELPER_TIMEOUT,
             roots: Roots::Native,
             ambiguous_create: AmbiguousCreate::default(),
             user_agent: concat!("agentrun-sdk/", env!("CARGO_PKG_VERSION")).to_string(),

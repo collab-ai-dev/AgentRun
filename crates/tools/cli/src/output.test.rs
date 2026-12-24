@@ -379,3 +379,26 @@ fn data_plane_results() {
     let text = Output::Binding(Box::new(binding)).render(Format::Text);
     assert!(text.contains("phase                  applied\n"), "{text}");
 }
+
+#[test]
+fn a_desktop_shows_its_certificate_and_where_its_login_is() {
+    let descriptor = CertificateDescriptor {
+        grant_id: "0".repeat(32).parse().unwrap(),
+        username: "agentrun-d1".to_string(),
+        state: agentrun_sdk::DesktopState::Ready,
+        port: std::num::NonZeroU16::new(3389).unwrap(),
+        certificate_sha256: Some([0xab; 32].into()),
+    };
+    let output = Output::Desktop {
+        descriptor: Box::new(descriptor),
+        grant_file: "desk.json".to_string(),
+    };
+    let pin = "ab".repeat(32);
+    let text = output.render(Format::Text);
+    for part in ["ready", "agentrun-d1", "3389", &pin, "desk.json"] {
+        assert!(text.contains(part), "{text}");
+    }
+    let json: Value = serde_json::from_str(&output.render(Format::Json)).unwrap();
+    assert_eq!(json["certificate_sha256"], pin);
+    assert_eq!(json["grant_file"], "desk.json");
+}

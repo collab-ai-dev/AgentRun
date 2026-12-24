@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 agentrun-api.workspace = true
+agentrun-desktop-protocol.workspace = true
 agentrun-domain.workspace = true
 agentrun-error.workspace = true
 agentrun-guest-wire.workspace = true

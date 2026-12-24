@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use agentrun_desktop_protocol::bounds::WINDOWS_HELPER_PATH;
 use agentrun_guest_wire::agent::v1::{
     ExecutionOutput, FileCredit, FileOutput, GuestEnvelope, HostEnvelope, OutputStream,
     SessionOutput, guest_envelope, host_envelope,
@@ -29,7 +30,26 @@ pub struct Seen {
     pub resizes: Vec<(u64, u64)>,
     pub keys: Vec<String>,
     pub killed: Vec<u64>,
+    /// The one desktop of the guest.
+    pub desktop: Desktop,
 }
+
+/// The guest's Windows desktop as its helper keeps it.
+#[derive(Debug, Default)]
+pub struct Desktop {
+    pub grant: Option<String>,
+    pub closed: bool,
+    /// Every request the helper read.
+    pub requests: Vec<Value>,
+    /// What the helper answers in place of its descriptor: its exit status, its standard output
+    /// and its standard error.
+    pub instead: Option<(i64, Vec<u8>, &'static str)>,
+    /// The helper reads its request and never ends.
+    pub hangs: bool,
+}
+
+/// The digest of the mock desktop's certificate.
+pub const DESKTOP_PIN: &str = "5d41402abc4b2a76b9719d911017c5925d41402abc4b2a76b9719d911017c592";
 
 /// How the mock answers the hello.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +88,8 @@ struct Agent<W> {
     sessions: HashMap<u64, u64>,
     uploads: HashMap<u64, Upload>,
     downloads: HashMap<u64, Download>,
+    /// What each running desktop helper has read.
+    helpers: HashMap<u64, Vec<u8>>,
 }
 
 async fn read<R: AsyncRead + Unpin>(reader: &mut R) -> Option<HostEnvelope> {
@@ -143,6 +165,47 @@ impl<W: AsyncWrite + Unpin> Agent<W> {
             json!({"op": "exit", "result": {"execution_id": execution_id, "exit_code": code}}),
         )
         .await;
+    }
+
+    /// The Windows desktop helper, once its request ended.
+    async fn desktop(&mut self, id: u64, input: &[u8]) {
+        let request: Value = serde_json::from_slice(input).unwrap();
+        let grant = [&request["grant"]["grant_id"], &request["grant_id"]]
+            .into_iter()
+            .find_map(|id| id.as_str().map(str::to_string))
+            .unwrap();
+        let (code, stdout, stderr) = {
+            let desktop = &mut self.seen.lock().desktop;
+            desktop.requests.push(request.clone());
+            if desktop.hangs {
+                return;
+            }
+            let state = match request["operation"].as_str().unwrap() {
+                "close" => {
+                    desktop.closed = true;
+                    "closed"
+                }
+                _ => "ready",
+            };
+            let held = desktop.grant.get_or_insert_with(|| grant.clone()).clone();
+            match desktop.instead.clone() {
+                Some(instead) => instead,
+                None if held != grant => (1, Vec::new(), "another grant owns the desktop"),
+                None => {
+                    let descriptor = json!({"grant_id": grant, "username": "agentrun-d1",
+                        "state": state, "port": 3389, "certificate_sha256": DESKTOP_PIN});
+                    (0, serde_json::to_vec(&descriptor).unwrap(), "")
+                }
+            }
+        };
+        for chunk in stdout.chunks(512 << 10) {
+            self.output(id, OutputStream::Stdout, chunk).await;
+        }
+        if !stderr.is_empty() {
+            self.output(id, OutputStream::Stderr, stderr.as_bytes())
+                .await;
+        }
+        self.exit(id, code).await;
     }
 
     async fn session_output(&mut self, session_id: u64, data: &[u8]) {
@@ -222,6 +285,9 @@ impl<W: AsyncWrite + Unpin> Agent<W> {
                         let text = format!("{}\n", argv[1..].join(" "));
                         self.output(id, OutputStream::Stdout, text.as_bytes()).await;
                         self.exit(id, 0).await;
+                    }
+                    WINDOWS_HELPER_PATH => {
+                        self.helpers.insert(id, Vec::new());
                     }
                     "fail" => {
                         self.output(id, OutputStream::Stderr, b"boom\n").await;
@@ -365,6 +431,14 @@ impl<W: AsyncWrite + Unpin> Agent<W> {
             }
             host_envelope::Payload::ExecutionInput(input) => {
                 let id = input.execution_id;
+                if let Some(read) = self.helpers.get_mut(&id) {
+                    read.extend_from_slice(&input.data);
+                    if input.eof {
+                        let read = self.helpers.remove(&id).unwrap();
+                        self.desktop(id, &read).await;
+                    }
+                    return;
+                }
                 if self.running.get(&id).map(String::as_str) == Some("cat") {
                     if !input.data.is_empty() {
                         let data = input.data.to_vec();
@@ -450,6 +524,7 @@ where
         sessions: HashMap::new(),
         uploads: HashMap::new(),
         downloads: HashMap::new(),
+        helpers: HashMap::new(),
     };
     let Some(first) = read(&mut reader).await else {
         return;

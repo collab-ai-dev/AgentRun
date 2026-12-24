@@ -38,7 +38,8 @@ pub enum Outcome {
     Exit(u8),
 }
 
-fn print(output: Output) -> Result<Outcome, CliError> {
+/// The outcome that prints `output`.
+pub fn print(output: Output) -> Result<Outcome, CliError> {
     Ok(Outcome::Print(Box::new(output)))
 }
 
@@ -125,6 +126,7 @@ pub async fn run(cli: &Cli) -> Result<Outcome, CliError> {
         Command::Sandbox(command) => sandbox(&client(global)?, global, command).await,
         Command::Files(command) => files(&client(global)?, command).await,
         Command::Policy(command) => policy(&client(global)?, command).await,
+        Command::Desktop(command) => crate::desktop::run(&client(global)?, command).await,
         Command::Snapshot(command) => snapshot(&client(global)?, command).await,
         Command::Operation(command) => operation(&client(global)?, command).await,
     }

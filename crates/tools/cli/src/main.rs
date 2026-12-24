@@ -5,6 +5,7 @@
 
 mod cli;
 mod commands;
+mod desktop;
 mod error;
 mod logs;
 mod output;

@@ -271,6 +271,39 @@ fn a_transport_failure_invites_a_reconnect_while_the_ticket_lasts() {
 }
 
 #[test]
+fn a_cut_transport_can_be_tried_again_and_a_replaced_session_cannot() {
+    for (close, reconnectable) in [
+        (GatewayClose::TransportEnded, true),
+        (GatewayClose::Replaced, false),
+    ] {
+        let mut client = connected();
+        let Event::Closed(closure) = client.socket_closed(close.code(), NOW) else {
+            panic!("not closed");
+        };
+        assert_eq!(closure.cause, Some(close));
+        assert_eq!(closure.reconnectable, reconnectable, "{close:?}");
+    }
+}
+
+/// The page tells a lost transport from an ended desktop by the same codes, beside 1006 of a
+/// network that failed.
+#[test]
+fn the_page_knows_the_gateways_codes() {
+    let page = include_str!("../page/src/ending.js");
+    let list = page.split_once("RECONNECTABLE = [").unwrap().1;
+    let list = list.split_once(']').unwrap().0;
+    let mut page: Vec<u16> = list.split(", ").map(|code| code.parse().unwrap()).collect();
+    page.retain(|code| *code != 1006);
+    let mut gateway: Vec<u16> = GatewayClose::ALL
+        .into_iter()
+        .filter(|close| close.reconnectable())
+        .map(GatewayClose::code)
+        .collect();
+    gateway.sort_unstable();
+    assert_eq!(page, gateway);
+}
+
+#[test]
 fn a_revoked_desktop_is_not_reconnected_by_itself() {
     let mut client = connected();
     let Event::Closed(closure) = client.socket_closed(GatewayClose::GuestClosed.code(), NOW) else {

@@ -126,7 +126,7 @@ impl DataPlaneTarget {
     }
 }
 
-fn parse_sandbox_id(text: &str) -> Result<SandboxId> {
+pub(crate) fn parse_sandbox_id(text: &str) -> Result<SandboxId> {
     SandboxId::parse(text).map_err(|error| {
         InvalidArgumentSnafu {
             what: "sandbox ID",

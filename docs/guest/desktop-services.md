@@ -39,7 +39,8 @@ A Windows desktop opens **on demand**: the image disables RDP during ordinary bo
 | Ownership | The guest publishes an ownership record (a password digest, never the password) before it changes the account or listener; an exclusive file handle serializes helpers; the record lives in `C:\Program Files\AgentRun\desktop` |
 | Account | Member of Users and Remote Desktop Users, never an administrator |
 | Transport | RDP with TLS and network-level authentication; the image blocks inbound RDP, and the ticketed port tunnel reaches guest loopback; an open creates an instance certificate whose SHA-256 the descriptor carries, which clients verify before sending credentials |
-| Native client | The CLI's `desktop connect` writes an RDP file with no password and serves the ticketed tunnel on loopback |
+| CLI | `agentrun desktop open <id> --grant <file>` writes the grant to a new file that only its owner reads, and then opens; the same file reaches the same desktop again. `desktop inspect` and `desktop close` take the file. No command prints the password |
+| Native client | The CLI's `desktop connect` writes an RDP file with no password and serves the ticketed tunnel on loopback. It prints the certificate's digest, which the person compares |
 | Browser | [control-plane/desktop-gateway.md](../control-plane/desktop-gateway.md) |
 | Fork | A clone keeps the account and SID (its interactive processes survive) but the captured grant is revoked: the helper disables the account, disconnects the copied transport and deletes the copied certificate and key; a child grant reuses the account with a new password and certificate |
 | Close | Deny new sessions, disable the account, log the session off with a bounded wait, stop the RDP redirector before the terminal service, delete the account; profile files may stay on the instance disk until the sandbox's deletion |
