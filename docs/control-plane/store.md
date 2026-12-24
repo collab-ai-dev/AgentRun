@@ -226,7 +226,7 @@ The store checks each write of an operation itself, whoever asks: a coordinator 
 
 | Table | Columns | Writer | Notes |
 |---|---|---|---|
-| `anchors` | `sandbox_id` PK, `tenant_id`, `state` (`active`, `archived`, `deleted`), `tenancy`, `owner_node`, `owner_instance`, `pending` (0/1, partial index), `replicated` (0/1, partial index by owner instance), `written_at` (partial index for tombstones), `inline_policy` (the digest of a policy given with the create that its restore needs; partial index), `body` | Anchor transitions only | [control-plane/anchors.md](anchors.md) |
+| `anchors` | `sandbox_id` PK, `tenant_id`, `state` (`active`, `archived`, `deleted`), `tenancy`, `owner_node`, `owner_instance`, `pending` (0/1, partial index), `replicated` (0/1, partial index by owner instance; 1 too for an archive whose restore after a lost host is owed, whose owner columns name that host), `written_at` (partial index for tombstones), `inline_policy` (the digest of a policy given with the create that its restore needs; partial index), `body` | Anchor transitions only | [control-plane/anchors.md](anchors.md) |
 | `archive_attempts` | `attempt_id` PK (the archive attempt ID, [contracts/identity.md](../contracts/identity.md#operations)), `sandbox_id`, `artifact_id`, `tenancy`, `commit_not_after`, `node_id`, `outcome` (`committed` or `abandoned`) | Archive commit and abandon, **only when an attempt is settled**: there is no open attempt row | Kept until `commit_not_after` plus the clock allowance (600 s), then dropped in bounded steps (`FOR UPDATE SKIP LOCKED`). A repeat from another node is forbidden; one naming another sandbox, artifact, tenancy or deadline is a conflict. An abandon writes no artifact: where the attempt's artifact row exists with a matching recovery binding it settles the attempt `committed` and answers so; under another binding it is a conflict; otherwise it settles `abandoned`, and a later commit of that attempt fails its operation `operation_superseded`. Each archive commit or abandon also collects at most 256 attempts whose `commit_not_after` passed 600 s ago; it lies at most a day and 600 s ahead |
 | `handoffs` | `sandbox_id` PK, `operation_id`, `body` (commit, attempts given, candidates, plan, stop), `assigned_at` | Handoff commit; assign, confirm, exhaust; revert; delete | Changes only with its anchor |
 | `evacuations` | `node_id` PK, `instance_uid`, `state`, `deadline_at`, `body` (migrations started, failures ≤ 1024 and a dropped count, held counts, `admission_open_since`) | Evacuation start, cancel, progress | No sandbox path reads it |
@@ -270,7 +270,7 @@ An archive names the policy it runs under by digest. Where the cell does not hol
 
 ## Retention
 
-The admin worker's prune asks for passes ([control-plane/workers.md](workers.md#master-round)). The store drops the oldest rows of each kind first,
+The admin worker's prune asks for passes ([control-plane/workers.md](workers.md#pruning)). The store drops the oldest rows of each kind first,
 by its own clock, and leaves a row that another transaction holds to the next pass.
 
 | Rows | Dropped |

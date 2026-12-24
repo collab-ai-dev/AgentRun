@@ -4,48 +4,57 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::Poll;
 
-/// Awaits every future, concurrently, answering in order.
-pub async fn join_all<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
-    let mut pinned: Vec<Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
-    let mut out: Vec<Option<F::Output>> = (0..pinned.len()).map(|_| None).collect();
+/// Awaits the futures, at most `limit` at a time, and hands each answer to `ended` as it comes.
+/// The next future starts as soon as one ends, so one that is slow holds one place. What was
+/// handed over stands where the caller stops waiting.
+pub async fn each<F: Future>(
+    futures: impl IntoIterator<Item = F>,
+    limit: usize,
+    mut ended: impl FnMut(F::Output),
+) {
+    let mut waiting = futures.into_iter().fuse();
+    let mut places: Vec<Pin<Box<F>>> = Vec::new();
     std::future::poll_fn(|cx| {
-        let mut pending = false;
-        for (i, f) in pinned.iter_mut().enumerate() {
-            if out[i].is_some() {
-                continue;
+        loop {
+            while places.len() < limit.max(1) {
+                match waiting.next() {
+                    Some(next) => places.push(Box::pin(next)),
+                    None => break,
+                }
             }
-            match f.as_mut().poll(cx) {
-                Poll::Ready(v) => out[i] = Some(v),
-                Poll::Pending => pending = true,
+            let before = places.len();
+            places.retain_mut(|running| match running.as_mut().poll(cx) {
+                Poll::Ready(answer) => {
+                    ended(answer);
+                    false
+                }
+                Poll::Pending => true,
+            });
+            if places.len() == before {
+                return if before == 0 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                };
             }
-        }
-        if pending {
-            Poll::Pending
-        } else {
-            Poll::Ready(())
         }
     })
     .await;
-    out.into_iter().flatten().collect()
 }
 
-/// Awaits the futures `limit` at a time, answering in order.
-pub async fn join_chunked<F: Future>(
+/// Awaits the futures, at most `limit` at a time, answering in their order.
+pub async fn join_limited<F: Future>(
     futures: impl IntoIterator<Item = F>,
     limit: usize,
 ) -> Vec<F::Output> {
-    let mut out = Vec::new();
-    let mut batch = Vec::new();
-    for f in futures {
-        batch.push(f);
-        if batch.len() >= limit.max(1) {
-            out.extend(join_all(std::mem::take(&mut batch)).await);
-        }
+    let mut out: Vec<(usize, F::Output)> = Vec::new();
+    let mut numbered = Vec::new();
+    for (at, future) in futures.into_iter().enumerate() {
+        numbered.push(async move { (at, future.await) });
     }
-    if !batch.is_empty() {
-        out.extend(join_all(batch).await);
-    }
-    out
+    each(numbered, limit, |answer| out.push(answer)).await;
+    out.sort_by_key(|(at, _)| *at);
+    out.into_iter().map(|(_, answer)| answer).collect()
 }
 
 #[cfg(test)]

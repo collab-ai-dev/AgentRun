@@ -1,10 +1,12 @@
 //! Template targets: read the store's template generation; read the distributed set again when it
 //! moved and at least every 30 s; read the pushed toolkits every round; push the set, the toolkits
-//! and the tools images and kernels to each admitted node whose accepted set differs. A node that
-//! joins is told in the round that sees it.
+//! and the tools images and kernels to each admitted node whose accepted set differs and whose
+//! fact stream speaks. A node that joins or comes back is told in the round after its first frame.
 //!
 //! A push carries the tenure's fence and a revision that rises whenever the set changes; a node
-//! accepts a higher fence, or the same fence with a higher revision.
+//! accepts a higher fence, or the same fence with a higher revision, and answers a push it holds
+//! already as it did the first time. The pushes run side by side, a node that did not take one
+//! waits before the next, and a round whose time runs out goes on behind the last node it served.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -17,9 +19,10 @@ use agentrun_internal_api::models::{
 use crate::context::{Context, Ports};
 use crate::error::Result;
 use crate::facts::NodeIdentity;
-use crate::master::{Policies, call};
+use crate::join::each;
+use crate::master::{Policies, RoundFacts, call};
 use crate::metrics::Target;
-use crate::nodes::{NodeApi, NodeTarget};
+use crate::nodes::{EncodedPush, NodeApi, NodeTarget};
 use crate::registry::Registry;
 use crate::store::{PolicyRead, StoreApi};
 use crate::tenure::Held;
@@ -29,6 +32,12 @@ pub const SET_MAX_AGE: Duration = Duration::from_secs(30);
 
 /// The most templates a push carries.
 pub const MAX_TEMPLATES: usize = 1024;
+
+/// Pushes sent at once.
+pub const PUSHES: usize = 32;
+
+/// How long a node that did not take a push waits for the next one: from the first to the last.
+pub const AGAIN: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(60));
 
 /// What a push carries besides its fence and revision.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -65,28 +74,21 @@ pub struct TargetsMemory {
     set: Option<TargetSet>,
     revision: u64,
     acked: BTreeMap<NodeIdentity, (u64, u64)>,
+    /// The nodes that did not take the last push: how often in a row, and when they are asked
+    /// again.
+    waiting: BTreeMap<NodeIdentity, (u32, Duration)>,
+    /// The push of the current revision as it is sent, once for all nodes.
+    encoded: Option<EncodedPush>,
+    /// The last node served.
+    after: Option<NodeIdentity>,
+    /// Whether the last set had more templates than a push takes.
+    is_cut: bool,
 }
 
 impl TargetsMemory {
-    /// Forgets what nodes accepted (a new tenure pushes everything again).
-    pub fn forget_acks(&mut self) {
-        self.acked.clear();
-    }
-
     /// The revision of the current set.
     pub fn revision(&self) -> u64 {
         self.revision
-    }
-
-    /// The memory after its tenure ended: nothing read and nothing accepted, with the revision
-    /// kept. The store gives a holder that claims again within its lease the fence it had, and
-    /// a node takes a push of a fence it knows only at a higher revision: one counted again
-    /// from 0 would be refused until the fence moved.
-    pub fn ended(&self) -> Self {
-        TargetsMemory {
-            revision: self.revision,
-            ..TargetsMemory::default()
-        }
     }
 
     /// Moves to `set`, raising the revision when it changed.
@@ -96,7 +98,45 @@ impl TargetsMemory {
         }
         self.set = Some(set);
         self.revision = self.revision.saturating_add(1);
+        self.encoded = None;
         true
+    }
+
+    /// The push of the current set under `fence`.
+    fn push(&mut self, fence: u64) -> Result<Option<EncodedPush>> {
+        if let Some(encoded) = &self.encoded {
+            return Ok(Some(encoded.clone()));
+        }
+        let Some(set) = &self.set else {
+            return Ok(None);
+        };
+        let push = TemplateTargetPush {
+            fence,
+            revision: self.revision,
+            templates: set.templates.clone(),
+            toolkits: Some(set.toolkits.clone()),
+            tools: Some(set.tools.clone()),
+            kernels: Some(set.kernels.clone()),
+        };
+        let encoded = EncodedPush::of(&push).map_err(call("encode the template targets"))?;
+        self.encoded = Some(encoded.clone());
+        Ok(Some(encoded))
+    }
+
+    /// Takes a node's answer to a push, or that it gave none, at `now`.
+    fn answered(&mut self, node: NodeIdentity, accepted: Option<(u64, u64)>, now: Duration) {
+        match accepted {
+            Some(accepted) => {
+                self.waiting.remove(&node);
+                self.acked.insert(node.clone(), accepted);
+            }
+            None => {
+                let (failures, at) = self.waiting.entry(node.clone()).or_default();
+                *at = now + AGAIN.0.saturating_mul(1 << (*failures).min(8)).min(AGAIN.1);
+                *failures = failures.saturating_add(1);
+            }
+        }
+        self.after = Some(node);
     }
 
     /// Whether `node` holds the current set at `fence`.
@@ -109,6 +149,7 @@ impl TargetsMemory {
 pub async fn run<P: Ports>(
     ctx: &Context<P>,
     registry: &Registry,
+    facts: &RoundFacts,
     policies: &Policies,
     memory: &mut TargetsMemory,
     held: Held,
@@ -147,6 +188,14 @@ pub async fn run<P: Ports>(
             .map_err(call("read the tools releases"))?;
         let (tools, kernels) = tools_of(&releases);
         memory.templates = distributed.templates;
+        let left_out = memory.templates.len().saturating_sub(MAX_TEMPLATES);
+        if left_out > 0 && !memory.is_cut {
+            tracing::warn!(
+                left_out,
+                "a push has no room for every distributed template"
+            );
+        }
+        memory.is_cut = left_out > 0;
         memory.templates.truncate(MAX_TEMPLATES);
         memory.tools = tools;
         memory.kernels = kernels;
@@ -166,46 +215,67 @@ pub async fn run<P: Ports>(
         tools: memory.tools.clone(),
         kernels: memory.kernels.clone(),
     });
-    let Some(set) = memory.set.clone() else {
-        return Ok(());
-    };
-    let push = TemplateTargetPush {
-        fence: held.fence,
-        revision: memory.revision,
-        templates: set.templates,
-        toolkits: Some(set.toolkits),
-        tools: Some(set.tools),
-        kernels: Some(set.kernels),
-    };
-    let admitted = registry.admitted_records();
-    memory
-        .acked
-        .retain(|node, _| admitted.iter().any(|r| NodeIdentity::of(r) == *node));
-    for record in admitted {
-        let node = NodeIdentity::of(&record);
-        if memory.current(&node, held.fence) || !ctx.tenure.holds_fence(held.fence) {
+    let is_admitted = |node: &NodeIdentity| registry.get_identity(node).is_some_and(|r| r.admitted);
+    memory.acked.retain(|node, _| is_admitted(node));
+    memory.waiting.retain(|node, _| is_admitted(node));
+    let now_ms = ctx.now_ms();
+    let mut owed: Vec<(NodeIdentity, NodeTarget)> = Vec::new();
+    let mut without = 0i64;
+    for record in registry.records().filter(|record| record.admitted) {
+        let node = NodeIdentity::of(record);
+        if memory.current(&node, held.fence) {
             continue;
         }
-        match ctx
-            .nodes
-            .push_targets(&NodeTarget::of(&record), &push)
-            .await
-        {
+        without += 1;
+        // A node that does not speak costs a connection attempt each round, and takes nothing.
+        let speaks = facts.view(&node).is_some_and(|view| view.live(now_ms));
+        let waits = memory.waiting.get(&node).is_some_and(|(_, at)| *at > now);
+        if speaks && !waits {
+            owed.push((node, NodeTarget::of(record)));
+        }
+    }
+    ctx.metrics.nodes_without_targets.set(without);
+    if owed.is_empty() {
+        return Ok(());
+    }
+    let Some(push) = memory.push(held.fence)? else {
+        return Ok(());
+    };
+    if let Some(last) = &memory.after {
+        let behind = owed.partition_point(|(node, _)| node <= last);
+        owed.rotate_left(behind);
+    }
+    let mut calls = Vec::with_capacity(owed.len());
+    for (node, target) in &owed {
+        let push = &push;
+        calls.push(async move {
+            if !ctx.tenure.holds_fence(held.fence) {
+                return None;
+            }
+            Some((node, ctx.nodes.push_targets(target, push).await))
+        });
+    }
+    each(calls, PUSHES, |answer| {
+        let Some((node, answer)) = answer else {
+            return;
+        };
+        let accepted = match answer {
             Ok(ack) => {
                 if !ack.refused.is_empty() {
                     tracing::info!(node = %node.node_id, refused = ack.refused.len(), "a node refused some template targets");
                 }
-                memory
-                    .acked
-                    .insert(node, (ack.accepted_fence, ack.accepted_revision));
                 ctx.metrics.target_pushes_total.inc();
+                Some((ack.accepted_fence, ack.accepted_revision))
             }
             Err(error) => {
                 ctx.metrics.call_failures_total.with(Target::Node).inc();
                 tracing::debug!(node = %node.node_id, error = %error, "a template target push failed");
+                None
             }
-        }
-    }
+        };
+        memory.answered(node.clone(), accepted, ctx.clock.monotonic());
+    })
+    .await;
     Ok(())
 }
 

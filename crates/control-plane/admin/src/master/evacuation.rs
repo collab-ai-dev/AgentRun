@@ -10,8 +10,9 @@
 //! 5. A node that shows open admission has nothing started, and the row says since when.
 //! 6. Each sandbox has one rule by state: running or paused is moved; pausing or archiving is in
 //!    flight; another operation waits; quarantined is a failure with no call; idle stock stays.
-//! 7. A move that failed is not asked for again where its reason is final, and else after a
-//!    pause that doubles from 60 s to 600 s. The row keeps the last reason of each sandbox.
+//! 7. A move that failed, or that no API server began, is not asked for again where its reason is
+//!    final, and else after a pause that doubles from 60 s to 600 s. The row holds the last reason
+//!    of each sandbox that the node still holds.
 //! 8. At most 16 sandboxes of the node are on their way; the rest start in ID order, each request's
 //!    idempotency key naming the incarnation, the sandbox and the 60 s window.
 //!
@@ -29,10 +30,10 @@ use agentrun_internal_api::models::{
 
 use crate::api::MigratorApi;
 use crate::context::{Context, Ports};
-use crate::error::Result;
-use crate::facts::{Drain, FactView, NodeView, RosterSandbox, RosterState};
-use crate::join::join_chunked;
-use crate::master::{call, handoffs};
+use crate::error::{CallError, Result};
+use crate::facts::{Drain, NodeIdentity, NodeView, RosterSandbox, RosterState};
+use crate::join::{each, join_limited};
+use crate::master::{RoundFacts, call, handoffs};
 use crate::registry::Registry;
 use crate::store::StoreApi;
 use crate::tenure::Held;
@@ -147,6 +148,8 @@ pub struct Moves {
     pub is_complete: bool,
     /// Whether a handoff from the node is unfinished, or may be.
     pub handoff_open: bool,
+    /// The sandboxes whose handoff left the node and is unfinished, as far as they were read.
+    pub handed_off: BTreeSet<String>,
 }
 
 /// What the sweep decides on.
@@ -211,9 +214,10 @@ pub fn decide(look: Look<'_>) -> Decision {
         failures.extend(unnamed.map(|s| failure(s, MigrationReason::Deadline)));
         return Decision::End(EvacuationState::Incomplete, failures);
     }
+    let remaining = remaining(roster, &moves.handed_off);
     let observed = |start, failures, admission_open_since| Decision::Observe {
         start,
-        remaining: placed.len() as u64,
+        remaining,
         failures,
         admission_open_since,
     };
@@ -254,15 +258,13 @@ pub fn decide(look: Look<'_>) -> Decision {
     observed(start, failures, None)
 }
 
-/// The sandboxes a complete, fresh look at the node shows left to leave it; none with no such
-/// look.
-fn left(view: Option<&NodeView>, now_ms: i64) -> Option<u64> {
-    let roster = view?.fresh_roster(now_ms)?;
-    let left = roster
-        .iter()
-        .filter(|s| rule(s.state) != Rule::Stays)
-        .count();
-    Some(left as u64)
+/// The sandboxes that have not left the node: those that its roster holds, and those whose handoff
+/// is unfinished, for the node still serves their checkpoint.
+fn remaining(roster: &[RosterSandbox], handed_off: &BTreeSet<String>) -> u64 {
+    let held = roster.iter().filter(|s| rule(s.state) != Rule::Stays);
+    let held: BTreeSet<&str> = held.map(|s| s.sandbox_id.as_str()).collect();
+    let gone = handed_off.iter().filter(|id| !held.contains(id.as_str()));
+    (held.len() + gone.count()) as u64
 }
 
 /// The open migrations of one incarnation, by sandbox.
@@ -276,13 +278,21 @@ struct Remembered {
     open: Open,
     /// How often each sandbox failed in a row.
     tries: BTreeMap<String, u32>,
+    /// What its row does not say yet: the failures that were learned and the moves that were
+    /// started since it was last written.
+    failures: BTreeMap<String, EvacuationFailure>,
+    started: u64,
     /// When its row was last written.
     written_at: i64,
 }
 
 /// What this process remembers of each evacuating incarnation.
 #[derive(Debug, Default)]
-pub struct EvacuationMemory(BTreeMap<Uuid, Remembered>);
+pub struct EvacuationMemory {
+    nodes: BTreeMap<Uuid, Remembered>,
+    /// The incarnation that the last round came to last.
+    last: Option<Uuid>,
+}
 
 /// How long a sandbox waits after its `tries`th failure in a row.
 fn pause_ms(tries: u32) -> i64 {
@@ -293,10 +303,27 @@ fn pause_ms(tries: u32) -> i64 {
 }
 
 impl Remembered {
-    /// What the row's failures say, by `now_ms`, of the sandboxes with no open migration.
+    /// Keeps `failures` for the row's next write.
+    fn learned(&mut self, failures: Vec<EvacuationFailure>) {
+        for failure in failures {
+            self.failures.insert(failure.sandbox_id.clone(), failure);
+        }
+    }
+
+    /// Takes a move that failed.
+    fn failed(&mut self, failure: EvacuationFailure) {
+        let tries = self.tries.entry(failure.sandbox_id.clone()).or_default();
+        *tries = tries.saturating_add(1);
+        self.learned(vec![failure]);
+    }
+
+    /// What the failures of the row, and those that it does not name yet, say by `now_ms` of the
+    /// sandboxes with no open migration.
     fn judge(&self, row: &Evacuation, now_ms: i64) -> Moves {
         let mut moves = Moves::default();
-        for f in &row.failures {
+        let known = row.failures.iter();
+        let known = known.filter(|f| !self.failures.contains_key(&f.sandbox_id));
+        for f in known.chain(self.failures.values()) {
             let tries = self.tries.get(&f.sandbox_id).copied().unwrap_or(1);
             if final_reason(f.reason, on_timeout(row)) {
                 moves.final_failed.insert(f.sandbox_id.clone());
@@ -308,19 +335,41 @@ impl Remembered {
     }
 }
 
-/// The failures of `row` with those that are `new`: one for each sandbox, the last of them. Past
-/// the bound they are counted.
-fn with_failures(row: &Evacuation, new: Vec<EvacuationFailure>) -> (Vec<EvacuationFailure>, u64) {
-    let mut all = row.failures.clone();
-    let mut dropped = row.failures_dropped;
-    for failure in new {
-        match all.iter().position(|f| f.sandbox_id == failure.sandbox_id) {
-            Some(known) => all[known] = failure,
-            None if all.len() < MAX_FAILURES => all.push(failure),
-            None => dropped += 1,
-        }
+/// The failures of `row` with those that are `new`: one for each sandbox, the last of them. Where
+/// the node's `roster` is known, a sandbox that it does not hold any more has none. Past the bound
+/// they are counted.
+fn with_failures(
+    row: &Evacuation,
+    new: impl IntoIterator<Item = EvacuationFailure>,
+    roster: Option<&[RosterSandbox]>,
+) -> (Vec<EvacuationFailure>, u64) {
+    let mut all: BTreeMap<String, EvacuationFailure> = BTreeMap::new();
+    for failure in row.failures.iter().cloned().chain(new) {
+        all.insert(failure.sandbox_id.clone(), failure);
     }
-    (all, dropped)
+    if let Some(roster) = roster {
+        let held: BTreeSet<&str> = roster.iter().map(|s| s.sandbox_id.as_str()).collect();
+        all.retain(|sandbox_id, _| held.contains(sandbox_id.as_str()));
+    }
+    let dropped = all.len().saturating_sub(MAX_FAILURES);
+    let kept = all.into_values().take(MAX_FAILURES).collect();
+    (kept, dropped as u64)
+}
+
+/// The reason a move did not begin for, where the refusal is of the sandbox and not of the server
+/// that was asked.
+fn refusal(error: &CallError) -> Option<MigrationReason> {
+    use InternalErrorCode as Code;
+    Some(match error.code()? {
+        Code::CapacityUnavailable => MigrationReason::NoTarget,
+        Code::UnsupportedCombination | Code::NotCapturable => MigrationReason::Unmovable,
+        Code::LifecycleConflict | Code::Restoring => MigrationReason::OperationInFlight,
+        // The node still holds it, so its end is under way. An ended one is never tried again, and
+        // would close the row before the node is empty.
+        Code::NotFound | Code::Gone | Code::NotHere => MigrationReason::OperationInFlight,
+        Code::OwnerUnavailable => MigrationReason::SourceFailed,
+        _ => MigrationReason::StoreUnavailable,
+    })
 }
 
 /// The open migrations of the cell by the incarnation they leave. `None` where they were not all
@@ -356,17 +405,22 @@ async fn open_migrations<P: Ports>(ctx: &Context<P>) -> Option<BTreeMap<Uuid, Op
     }
 }
 
-/// The incarnations that an unfinished handoff left. `None` where they were not all read.
-async fn handoff_sources<P: Ports>(ctx: &Context<P>) -> Option<BTreeSet<Uuid>> {
-    let unfinished = handoffs::unfinished(ctx).await?;
-    Some(unfinished.iter().map(|h| h.source.instance_uid).collect())
+/// The sandboxes of the unfinished handoffs by the incarnation they left. `None` where they were
+/// not all read.
+async fn handoff_sources<P: Ports>(ctx: &Context<P>) -> Option<BTreeMap<Uuid, BTreeSet<String>>> {
+    let mut sources: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
+    for handoff in handoffs::unfinished(ctx).await? {
+        let source = sources.entry(handoff.source.instance_uid).or_default();
+        source.insert(handoff.sandbox_id);
+    }
+    Some(sources)
 }
 
 /// One step; answers the migrations started.
 pub async fn run<P: Ports>(
     ctx: &Context<P>,
     migrator: &P::Migrator,
-    registry: &Registry,
+    (registry, facts): (&Registry, &RoundFacts),
     memory: &mut EvacuationMemory,
     held: Held,
 ) -> Result<usize> {
@@ -385,19 +439,41 @@ pub async fn run<P: Ports>(
         }
     }
     rows.retain(|row| row.state == EvacuationState::Running);
-    (memory.0).retain(|instance, _| rows.iter().any(|row| row.instance_uid == *instance));
+    let running: BTreeSet<Uuid> = rows.iter().map(|row| row.instance_uid).collect();
+    (memory.nodes).retain(|instance, _| running.contains(instance));
     if rows.is_empty() {
         return Ok(0);
     }
+    // The row that waited longest for its turn goes first, and none has two at once.
+    rows.sort_by_key(|row| row.instance_uid);
+    rows.dedup_by_key(|row| row.instance_uid);
+    if let Some(last) = memory.last {
+        let behind = rows.partition_point(|row| row.instance_uid <= last);
+        rows.rotate_left(behind);
+    }
     let sources = handoff_sources(ctx).await;
     let open = open_migrations(ctx).await;
-    let views = ctx.facts.views();
+    let EvacuationMemory { nodes, last } = memory;
+    for instance in running {
+        nodes.entry(instance).or_default();
+    }
+    let mut nodes: BTreeMap<Uuid, &mut Remembered> = nodes
+        .iter_mut()
+        .map(|(instance, remembered)| (*instance, remembered))
+        .collect();
     let mut steps = Vec::with_capacity(rows.len());
     for row in rows {
-        let remembered = memory.0.remove(&row.instance_uid).unwrap_or_default();
-        let open = open
+        let instance = row.instance_uid;
+        let Some(remembered) = nodes.remove(&instance) else {
+            continue;
+        };
+        let handed_off = sources
             .as_ref()
-            .map(|open| open.get(&row.instance_uid).cloned().unwrap_or_default());
+            .map(|sources| sources.get(&instance).cloned().unwrap_or_default());
+        let node = NodeIdentity {
+            node_id: row.node_id.clone(),
+            instance_uid: instance,
+        };
         let step = Step {
             ctx,
             migrator,
@@ -405,20 +481,21 @@ pub async fn run<P: Ports>(
             admitted: registry
                 .newest_admitted(&row.node_id)
                 .map(|record| record.instance.instance_uid),
-            view: views.iter().find(|view| {
-                view.node.node_id == row.node_id && view.node.instance_uid == row.instance_uid
-            }),
-            handoff_open: (sources.as_ref()).is_none_or(|all| all.contains(&row.instance_uid)),
-            open,
+            view: facts.view(&node),
+            handed_off,
+            open: open
+                .as_ref()
+                .map(|open| open.get(&instance).cloned().unwrap_or_default()),
             row,
         };
-        steps.push(step.run(remembered));
+        steps.push(async move { (instance, step.go(remembered).await) });
     }
     let mut started = 0;
-    for (instance, remembered, count) in join_chunked(steps, NODES_AT_ONCE).await {
+    each(steps, NODES_AT_ONCE, |(instance, count)| {
+        *last = Some(instance);
         started += count;
-        memory.0.insert(instance, remembered);
-    }
+    })
+    .await;
     Ok(started)
 }
 
@@ -430,35 +507,22 @@ struct Step<'a, P: Ports> {
     row: Evacuation,
     admitted: Option<Uuid>,
     view: Option<&'a NodeView>,
-    handoff_open: bool,
+    /// The sandboxes of the node's unfinished handoffs, where they were all read.
+    handed_off: Option<BTreeSet<String>>,
     /// The node's open migrations, where they were all read.
     open: Option<Open>,
 }
 
 impl<P: Ports> Step<'_, P> {
-    async fn run(self, mut remembered: Remembered) -> (Uuid, Remembered, usize) {
-        let instance = self.row.instance_uid;
-        let started = self.go(&mut remembered).await;
-        (instance, remembered, started)
-    }
-
     async fn go(&self, remembered: &mut Remembered) -> usize {
         let (ctx, row) = (self.ctx, &self.row);
         let now = ctx.now_ms();
-        let learned = self.learn(remembered, now).await;
+        self.learn(remembered, now).await;
         let mut moves = remembered.judge(row, now);
-        for failure in &learned {
-            let is_final = final_reason(failure.reason, on_timeout(row));
-            let into = if is_final {
-                &mut moves.final_failed
-            } else {
-                &mut moves.cooling
-            };
-            into.insert(failure.sandbox_id.clone());
-        }
         moves.in_flight.extend(remembered.open.keys().cloned());
         moves.is_complete = self.open.is_some();
-        moves.handoff_open = self.handoff_open;
+        moves.handoff_open = self.handed_off.as_ref().is_none_or(|all| !all.is_empty());
+        moves.handed_off = self.handed_off.clone().unwrap_or_default();
         let decision = decide(Look {
             row,
             admitted: self.admitted,
@@ -467,7 +531,7 @@ impl<P: Ports> Step<'_, P> {
             now_ms: now,
         });
         tracing::debug!(node = %row.node_id, ?decision, seen = self.view.is_some(), "an evacuation's round");
-        let mut failures = learned;
+        let roster = self.view.and_then(|view| view.fresh_roster(now));
         let mut progress = EvacuationProgress {
             instance_uid: row.instance_uid,
             state: EvacuationState::Running,
@@ -480,13 +544,14 @@ impl<P: Ports> Step<'_, P> {
         };
         let mut started = 0;
         match decision {
-            Decision::Nothing if failures.is_empty() => return 0,
+            Decision::Nothing if remembered.failures.is_empty() => return 0,
             Decision::Nothing => {}
             // The row ends with what the look that ended it saw left.
             Decision::End(state, left_behind) => {
-                failures.extend(left_behind);
+                remembered.learned(left_behind);
                 progress.state = state;
-                progress.remaining = left(self.view, now).or(row.remaining);
+                let left = roster.map(|roster| remaining(roster, &moves.handed_off));
+                progress.remaining = left.or(row.remaining);
                 progress.observed_at = Some(now);
             }
             Decision::Observe {
@@ -495,17 +560,18 @@ impl<P: Ports> Step<'_, P> {
                 failures: found,
                 admission_open_since,
             } => {
-                failures.extend(found);
+                remembered.learned(found);
                 started = self.start(start, remembered, now).await;
                 progress.remaining = Some(remaining);
                 progress.observed_at = Some(now);
                 progress.admission_open_since = admission_open_since;
             }
         }
-        progress.started = row.started.saturating_add(started as u64);
-        (progress.failures, progress.failures_dropped) = with_failures(row, failures);
+        progress.started = row.started.saturating_add(remembered.started);
+        let new = remembered.failures.values().cloned();
+        (progress.failures, progress.failures_dropped) = with_failures(row, new, roster);
         let is_new = progress.state != EvacuationState::Running
-            || started > 0
+            || remembered.started > 0
             || progress.remaining != row.remaining
             || progress.admission_open_since != row.admission_open_since
             || progress.failures != row.failures;
@@ -513,7 +579,11 @@ impl<P: Ports> Step<'_, P> {
             return started;
         }
         match ctx.store.evacuation_progress(&row.node_id, &progress).await {
-            Ok(_) => remembered.written_at = now,
+            Ok(_) => {
+                remembered.written_at = now;
+                remembered.failures.clear();
+                remembered.started = 0;
+            }
             Err(error) => {
                 if error.code() == Some(InternalErrorCode::LifecycleConflict) {
                     // It ended while this round looked, or another one of the node began: what is
@@ -526,37 +596,33 @@ impl<P: Ports> Step<'_, P> {
         started
     }
 
-    /// Takes the node's open migrations over, and answers the failures among those that ended since
-    /// the last look.
-    async fn learn(&self, remembered: &mut Remembered, now: i64) -> Vec<EvacuationFailure> {
+    /// Takes the node's open migrations over, with the failures among those that ended since the
+    /// last look. What a round that is cut here did not read, the next one reads.
+    async fn learn(&self, remembered: &mut Remembered, now: i64) {
         let Some(open) = &self.open else {
-            return Vec::new();
+            return;
         };
-        let before = std::mem::replace(&mut remembered.open, open.clone());
-        let ended = before
-            .into_iter()
-            .filter(|(sandbox, id)| open.get(sandbox) != Some(id));
+        let ended: Vec<(String, Uuid)> = (remembered.open.iter())
+            .filter(|(sandbox, id)| open.get(*sandbox) != Some(*id))
+            .map(|(sandbox, id)| (sandbox.clone(), *id))
+            .collect();
         let reads = ended
+            .into_iter()
             .map(|(sandbox, id)| async move { (sandbox, id, self.migrator.migration(id).await) });
-        let mut failures = Vec::new();
-        for (sandbox_id, id, read) in join_chunked(reads, MAX_IN_FLIGHT).await {
+        let read = join_limited(reads, MAX_IN_FLIGHT).await;
+        remembered.open.clone_from(open);
+        for (sandbox_id, id, read) in read {
             match read {
                 Ok(m) if m.status == OperationStatus::Failed => {
-                    let tries = remembered.tries.entry(sandbox_id.clone()).or_default();
-                    *tries = tries.saturating_add(1);
-                    let state = self.state_of(&sandbox_id, now);
-                    failures.push(EvacuationFailure {
-                        sandbox_id,
-                        state: state.unwrap_or(NodeSandboxLifecycle::Running),
-                        reason: (m.error.as_ref())
-                            .map_or(MigrationReason::TargetFailed, |error| error.reason),
-                        migration_id: Some(id),
-                        outcome: m.outcome,
-                        at: now,
-                    });
+                    let reason = m.error.as_ref();
+                    let reason = reason.map_or(MigrationReason::TargetFailed, |error| error.reason);
+                    let mut failure = self.failure(&sandbox_id, reason, now);
+                    (failure.migration_id, failure.outcome) = (Some(id), m.outcome);
+                    remembered.failed(failure);
                 }
                 Ok(m) if m.status == OperationStatus::Completed => {
                     remembered.tries.remove(&sandbox_id);
+                    remembered.failures.remove(&sandbox_id);
                 }
                 // Not known to have ended: it is read again.
                 Ok(_) | Err(_) => {
@@ -564,7 +630,18 @@ impl<P: Ports> Step<'_, P> {
                 }
             }
         }
-        failures
+    }
+
+    fn failure(&self, sandbox_id: &str, reason: MigrationReason, now: i64) -> EvacuationFailure {
+        let state = self.state_of(sandbox_id, now);
+        EvacuationFailure {
+            sandbox_id: sandbox_id.to_owned(),
+            state: state.unwrap_or(NodeSandboxLifecycle::Running),
+            reason,
+            migration_id: None,
+            outcome: None,
+            at: now,
+        }
     }
 
     fn state_of(&self, sandbox_id: &str, now: i64) -> Option<NodeSandboxLifecycle> {
@@ -590,22 +667,27 @@ impl<P: Ports> Step<'_, P> {
                 if !self.ctx.tenure.holds_fence(self.held.fence) {
                     return None;
                 }
-                match self.migrator.migrate(&request, &key).await {
-                    Ok(view) => Some((sandbox_id, view.migration_id)),
-                    Err(error) => {
-                        tracing::debug!(sandbox_id, %error, "a migration did not start");
-                        None
-                    }
-                }
+                let answer = self.migrator.migrate(&request, &key).await;
+                Some((sandbox_id, answer))
             })
         });
         let mut started = 0;
-        let taken = join_chunked(calls, MAX_IN_FLIGHT).await;
-        for (sandbox_id, id) in taken.into_iter().flatten() {
-            self.ctx.metrics.evacuation_starts_total.inc();
-            remembered.open.insert(sandbox_id, id);
-            started += 1;
-        }
+        each(calls, MAX_IN_FLIGHT, |answer| match answer {
+            None => {}
+            Some((sandbox_id, Ok(view))) => {
+                self.ctx.metrics.evacuation_starts_total.inc();
+                remembered.open.insert(sandbox_id, view.migration_id);
+                remembered.started += 1;
+                started += 1;
+            }
+            Some((sandbox_id, Err(error))) => {
+                tracing::debug!(sandbox_id, %error, "a migration did not start");
+                if let Some(reason) = refusal(&error) {
+                    remembered.failed(self.failure(&sandbox_id, reason, now));
+                }
+            }
+        })
+        .await;
         started
     }
 }

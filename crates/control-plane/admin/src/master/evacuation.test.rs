@@ -6,6 +6,7 @@ use agentrun_internal_api::models::{
 use super::*;
 use crate::clock::Clock;
 use crate::testkit::{Rig, node_record, sandbox, sid, view};
+use std::sync::Arc;
 
 const NOW: i64 = 1_000_000;
 
@@ -26,7 +27,7 @@ fn row(deadline_at: i64) -> Evacuation {
 fn node(drain: Drain, roster: Vec<RosterSandbox>) -> NodeView {
     let mut v = view("n1", 1, NOW);
     v.drain = drain;
-    v.roster = Some(roster);
+    v.roster = Some(Arc::new(roster));
     v
 }
 
@@ -263,12 +264,18 @@ fn a_row_holds_one_failure_for_each_sandbox_and_counts_the_rest() {
     let mut r = row(NOW);
     for at in 0..5 {
         (r.failures, r.failures_dropped) =
-            with_failures(&r, vec![failure("a", MigrationReason::NoTarget, at)]);
+            with_failures(&r, [failure("a", MigrationReason::NoTarget, at)], None);
     }
     assert_eq!(r.failures, [failure("a", MigrationReason::NoTarget, 4)]);
     let many = (0..2_000).map(|n| failure(&format!("s{n}"), MigrationReason::Deadline, NOW));
-    let (all, dropped) = with_failures(&r, many.collect());
+    let (all, dropped) = with_failures(&r, many, None);
     assert_eq!((all.len(), dropped), (MAX_FAILURES, 977));
+    // It is the number of this look, and what left the node is not on it.
+    r.failures_dropped = 977;
+    let roster = [held("a", RosterState::Paused)];
+    let (all, dropped) = with_failures(&r, [], Some(&roster));
+    assert_eq!((all.len(), dropped), (1, 0));
+    assert_eq!(with_failures(&r, [], Some(&[])), (Vec::new(), 0));
 }
 
 /// A worker that evacuates one node of `n` running sandboxes.
@@ -286,7 +293,7 @@ impl Sweep {
         let mut v = view("n1", 1, now);
         v.drain = Drain::Draining;
         let running = |i| sandbox(&sid("tenant01", i), "tenant01", RosterState::Running, None);
-        v.roster = Some((1..=n).map(running).collect());
+        v.roster = Some(Arc::new((1..=n).map(running).collect()));
         rig.facts.state.lock().views = vec![v];
         Sweep {
             rig,
@@ -302,7 +309,7 @@ impl Sweep {
         let started = run(
             &self.rig.ctx,
             &self.rig.api,
-            &self.registry,
+            (&self.registry, &RoundFacts::of(&self.rig.ctx)),
             &mut self.memory,
             held,
         )
@@ -431,7 +438,7 @@ async fn what_cannot_be_read_starts_nothing_and_completes_nothing() {
     {
         let mut facts = sweep.rig.facts.state.lock();
         facts.views[0].drain = Drain::Empty;
-        facts.views[0].roster = Some(Vec::new());
+        facts.views[0].roster = Some(Arc::default());
     }
     refuse(&sweep, "handoffs");
     sweep.round().await;
@@ -493,4 +500,104 @@ async fn an_evacuation_that_ends_records_what_its_last_look_saw_left() {
     let row = sweep.row();
     assert_eq!(row.state, EvacuationState::Incomplete);
     assert_eq!(row.remaining, Some(3));
+}
+
+/// A sandbox that failed once and moved then is on the row no more.
+#[tokio::test]
+async fn a_failure_leaves_the_row_with_its_sandbox() {
+    let mut sweep = Sweep::of(2).await;
+    assert_eq!(sweep.round().await, 2);
+    sweep.ends(1, Some(MigrationReason::NoTarget));
+    sweep.round().await;
+    assert_eq!(sweep.row().failures.len(), 1);
+    sweep.wait(60_000);
+    assert_eq!(sweep.round().await, 1, "once more");
+    sweep.ends(3, None);
+    let roster = sweep.rig.facts.state.lock().views[0]
+        .roster
+        .clone()
+        .unwrap();
+    let left = roster.iter().filter(|s| s.sandbox_id != sid("tenant01", 1));
+    let left: Vec<_> = left.cloned().collect();
+    sweep.rig.facts.state.lock().views[0].roster = Some(Arc::new(left));
+    sweep.round().await;
+    assert_eq!(sweep.row().failures, []);
+}
+
+/// No server begins the move: the row says why, and the sandbox waits as after a failure.
+#[tokio::test]
+async fn a_refused_start_is_named_and_not_repeated_in_every_round() {
+    let mut sweep = Sweep::of(1).await;
+    sweep.rig.api.state.lock().migrate_refused = Some(InternalErrorCode::CapacityUnavailable);
+    let calls = |sweep: &Sweep| sweep.rig.api.state.lock().started.len();
+    for _ in 0..36 {
+        assert_eq!(sweep.round().await, 0);
+        sweep.wait(5_000);
+    }
+    // At 0, 60 and 180 s; three minutes end before the third.
+    assert_eq!(calls(&sweep), 2);
+    let row = sweep.row();
+    assert_eq!(row.failures.len(), 1);
+    assert_eq!(row.failures[0].reason, MigrationReason::NoTarget);
+    assert_eq!((row.started, row.state), (0, EvacuationState::Running));
+    sweep.rig.api.state.lock().migrate_refused = None;
+    assert_eq!(sweep.round().await, 1);
+}
+
+#[tokio::test]
+async fn an_open_handoff_counts_as_a_sandbox_that_is_left() {
+    let mut sweep = Sweep::of(1).await;
+    let id = sid("tenant01", 9);
+    sweep.rig.store.state.lock().handoffs = vec![HandoffRecovery {
+        sandbox_id: id,
+        source: NodeInstanceKey {
+            node_id: "n1".to_owned(),
+            instance_uid: uuid(1),
+        },
+        ..HandoffRecovery::default()
+    }];
+    sweep.round().await;
+    assert_eq!(sweep.row().remaining, Some(2));
+}
+
+/// The row could not be written: what the round learned is on it after the next one.
+#[tokio::test]
+async fn what_a_lost_write_said_is_said_again() {
+    let mut sweep = Sweep::of(2).await;
+    sweep
+        .rig
+        .store
+        .state
+        .lock()
+        .unavailable
+        .insert("evacuation_progress");
+    assert_eq!(sweep.round().await, 2);
+    sweep.ends(1, Some(MigrationReason::NoTarget));
+    sweep.round().await;
+    assert_eq!((sweep.row().started, sweep.row().failures.len()), (0, 0));
+    sweep.rig.store.state.lock().unavailable.clear();
+    sweep.round().await;
+    let row = sweep.row();
+    assert_eq!((row.started, row.failures.len()), (2, 1));
+    assert_eq!(row.failures[0].migration_id, Some(uuid(1_001)));
+}
+
+/// The store says that the sandbox ended while its node still holds it: the evacuation waits for
+/// the node, and does not end with a sandbox on it.
+#[tokio::test]
+async fn a_sandbox_that_is_being_killed_does_not_end_the_row() {
+    let mut sweep = Sweep::of(1).await;
+    sweep.rig.api.state.lock().migrate_refused = Some(InternalErrorCode::Gone);
+    sweep.round().await;
+    sweep.round().await;
+    let row = sweep.row();
+    assert_eq!(row.state, EvacuationState::Running);
+    assert_eq!(row.failures[0].reason, MigrationReason::OperationInFlight);
+    {
+        let mut facts = sweep.rig.facts.state.lock();
+        facts.views[0].drain = Drain::Empty;
+        facts.views[0].roster = Some(Arc::default());
+    }
+    sweep.round().await;
+    assert_eq!(sweep.row().state, EvacuationState::Completed);
 }

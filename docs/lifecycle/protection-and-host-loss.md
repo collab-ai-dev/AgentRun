@@ -114,15 +114,20 @@ The admin worker's tenure holder restores the replicated sandboxes of withdrawn 
 sandbox the round before asked for.
 
 3. Ask an API server to restore each (`:recover`, under the migrator credential), 16 at once and
-at most 64 in a round.
+at most 64 in a round. One that is refused (no node has room, its replica cannot be read) waits 10 s,
+doubling to 600 s, and the others go on without it.
 
 4. An incarnation whose read from the start finds nothing is drained and is not read again in this
 tenure.
 
-The API server runs each restore as an archived resume whose source is the replica: the anchor goes
-to the next tenancy on the target, pending, with the replica as what a revert puts back. A restore
-that fails is asked for again the next round; one that the target refuses is reverted, which leaves
-the replica as the archive.
+The API server runs each restore as an archived resume whose source is the replica
+([archive.md](archive.md)): one task for each sandbox and replica, which a repeat and a tenant's resume join. It reads the
+replica's artifact first, so a replica that cannot be read leaves the anchor as it was. Then the anchor goes to the next tenancy on
+the target, pending, with the replica as what a revert puts back; at most 3 targets are asked.
+
+A restore that no target took leaves the replica as the archive, marked `resume_wanted`: nobody paused the sandbox, so its restore
+is still owed. The store lists such an archive with the replicas of the lost incarnation, and the round asks for it again. The
+mark goes along with every later attempt, a tenant's resume among them, until one is confirmed or the sandbox is deleted.
 
 ## Recovery point and recovery time
 
@@ -130,7 +135,7 @@ the replica as the archive.
 |---|---|
 | Recovery point | The last committed replica. A recovered sandbox loses what it did after its last committed round and its open connections. A guest busy enough for a round every period loses at most one period plus the round's capture, publication and commit time. An idle guest loses nothing it wrote, because it wrote next to nothing. |
 | Intent | The sandbox's ID, policy, labels and tickets survive. Its TTL starts again at the restore. Its pending operations on the lost node do not survive: a caller's retry with its key settles them on the restored run. |
-| Recovery time | The time from the evidence to the restore: the new incarnation's registration, or the operator's declaration, then at most one master round (5 s), then the restore. Evidence (sandbox-lab): 2 s from the retirement of the lost incarnation to the sandbox running elsewhere at tenancy 1, the admin worker's round included (M-32). |
+| Recovery time | The time from the evidence to the restore: the new incarnation's registration, or the operator's declaration, then at most one round of the moves (5 s), then the restore. Evidence (sandbox-lab): 2 s from the retirement of the lost incarnation to the sandbox running elsewhere at tenancy 1, the admin worker's round included (M-32). |
 | Paused and replicated | A local pause drops only the node's local hold of the replica; the anchor keeps the replica. A host loss restores such a sandbox **running**, from its last replica before the pause: what it did between that round and its pause is lost. A run that ended on its own just before the host was lost, its release not yet answered, is restored from its replica too. Both are accepted: the replica is the only evidence a lost host leaves |
 | Not protected | A running sandbox whose tenant names no period; a paused sandbox that was neither archived nor replicated. A host loss loses them. A lost running sandbox gets its tombstone only after its TTL passes, through the lost-node reap ([delete-expiry.md](delete-expiry.md#expiry-of-a-sandbox-on-a-lost-node)). |
 

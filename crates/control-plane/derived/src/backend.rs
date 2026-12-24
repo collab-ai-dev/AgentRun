@@ -321,6 +321,7 @@ pub struct MemoryBackend {
     stored: Arc<Mutex<Stored>>,
     clock: Arc<AtomicI64>,
     failures: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
     /// Keys whose writes are refused, as one that holds another type is.
     refused: Arc<Mutex<Vec<String>>>,
 }
@@ -332,6 +333,7 @@ impl MemoryBackend {
             stored: Arc::new(Mutex::new(Stored::default())),
             clock: Arc::new(AtomicI64::new(now_ms)),
             failures: Arc::new(AtomicUsize::new(0)),
+            calls: Arc::default(),
             refused: Arc::default(),
         }
     }
@@ -344,6 +346,11 @@ impl MemoryBackend {
     /// Makes the next `n` calls fail as unavailable.
     pub fn fail_next(&self, n: usize) {
         self.failures.store(n, Ordering::SeqCst);
+    }
+
+    /// The calls made so far, those that failed among them.
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
     }
 
     /// Refuses every directory change under `key`, as a store does where the key holds another
@@ -384,6 +391,7 @@ impl MemoryBackend {
     }
 
     fn gate(&self) -> Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         let left = self.failures.load(Ordering::SeqCst);
         if left > 0 {
             self.failures.store(left - 1, Ordering::SeqCst);

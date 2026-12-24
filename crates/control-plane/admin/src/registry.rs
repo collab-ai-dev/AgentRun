@@ -109,28 +109,23 @@ impl Registry {
 
     /// The newest admitted incarnation of a node.
     pub fn newest_admitted(&self, node_id: &str) -> Option<&NodeRecord> {
-        self.nodes
-            .values()
-            .filter(|r| r.admitted && r.instance.node_id == node_id)
-            .max_by_key(|r| r.instance.instance_uid)
+        let first = NodeIdentity {
+            node_id: node_id.to_owned(),
+            instance_uid: agentrun_identity::Uuid::from_bytes([0; 16]),
+        };
+        let incarnations = self.nodes.range(first..);
+        let own = incarnations.take_while(|(node, _)| node.node_id == node_id);
+        own.map(|(_, record)| record).filter(|r| r.admitted).last()
     }
 
-    /// Every admitted incarnation.
-    pub fn admitted_records(&self) -> Vec<NodeRecord> {
-        self.nodes
-            .values()
-            .filter(|r| r.admitted)
-            .cloned()
-            .collect()
+    /// Every admitted incarnation, in their order.
+    pub fn admitted_records(&self) -> impl Iterator<Item = &NodeRecord> {
+        self.nodes.values().filter(|r| r.admitted)
     }
 
-    /// Every withdrawn incarnation.
-    pub fn withdrawn_records(&self) -> Vec<NodeRecord> {
-        self.nodes
-            .values()
-            .filter(|r| !r.admitted)
-            .cloned()
-            .collect()
+    /// Every withdrawn incarnation, in their order.
+    pub fn withdrawn_records(&self) -> impl Iterator<Item = &NodeRecord> {
+        self.nodes.values().filter(|r| !r.admitted)
     }
 
     /// Every row.

@@ -41,6 +41,10 @@ struct Shared {
     facts: Facts,
     /// The roster, once a whole one arrived on the stream.
     roster: Option<RosterSnapshot>,
+    /// The roster's rows and the idle stock as the rounds read them, made when first asked for
+    /// and kept until a change arrives.
+    rows: Option<Arc<Vec<RosterSandbox>>>,
+    stock: Option<Arc<Vec<WarmHolding>>>,
     outbound: Option<Outbound>,
     last_sequence: u64,
     frames: u64,
@@ -136,12 +140,14 @@ impl FactSink for Sink<'_> {
         s.facts = facts;
         if roster.is_some() {
             s.roster = roster;
+            s.rows = None;
         }
         s.last_sequence = sequence;
         s.frames = s.frames.saturating_add(1);
         s.last_frame_ms = Some(now);
         if matches!(event, FactEvent::State(_)) {
             s.report_ms = Some(now);
+            s.stock = None;
         }
         drop(s);
         self.notify.notify_waiters();
@@ -232,7 +238,7 @@ impl FactView for StreamFacts {
         let streams = self.inner.streams.lock();
         streams
             .iter()
-            .map(|(node, stream)| view_of(node, stream.beat_ms, &stream.shared.lock()))
+            .map(|(node, stream)| view_of(node, stream.beat_ms, &mut stream.shared.lock()))
             .collect()
     }
 
@@ -283,7 +289,38 @@ impl FactView for StreamFacts {
     }
 }
 
-fn view_of(node: &NodeIdentity, beat_ms: i64, s: &Shared) -> NodeView {
+fn rows_of(roster: &RosterSnapshot) -> Vec<RosterSandbox> {
+    roster
+        .iter()
+        .map(|e| {
+            let c = &e.canonical;
+            RosterSandbox {
+                sandbox_id: e.sandbox().to_string(),
+                tenant_id: c.tenant.as_str().to_owned(),
+                tenancy: c.tenancy,
+                execution: (c.execution != [0u8; 16])
+                    .then(|| agentrun_identity::Uuid::from_bytes(c.execution)),
+                state: RosterState::of(c.state),
+                expires_at_ms: (c.expiry_bucket > 0).then(|| c.expiry_bucket.saturating_mul(1000)),
+                own_tag: e.own_tag,
+            }
+        })
+        .collect()
+}
+
+fn stock_of(facts: &Facts) -> Vec<WarmHolding> {
+    let warm = facts.state.warm().iter();
+    warm.map(|((tenant, key), stock)| WarmHolding {
+        tenant_id: tenant.as_str().to_owned(),
+        key: key.as_str().to_owned(),
+        ready: stock.ready,
+        creating: stock.creating,
+        oldest_ready_age_secs: stock.oldest_ready_age_secs,
+    })
+    .collect()
+}
+
+fn view_of(node: &NodeIdentity, beat_ms: i64, s: &mut Shared) -> NodeView {
     let beat_ms = s
         .facts
         .inventory
@@ -301,38 +338,11 @@ fn view_of(node: &NodeIdentity, beat_ms: i64, s: &Shared) -> NodeView {
             _ => Drain::Draining,
         })
         .unwrap_or_default();
-    let roster = s.roster.as_ref().map(|roster| {
-        roster
-            .iter()
-            .map(|e| {
-                let c = &e.canonical;
-                RosterSandbox {
-                    sandbox_id: e.sandbox().to_string(),
-                    tenant_id: c.tenant.as_str().to_owned(),
-                    tenancy: c.tenancy,
-                    execution: (c.execution != [0u8; 16])
-                        .then(|| agentrun_identity::Uuid::from_bytes(c.execution)),
-                    state: RosterState::of(c.state),
-                    expires_at_ms: (c.expiry_bucket > 0)
-                        .then(|| c.expiry_bucket.saturating_mul(1000)),
-                    own_tag: e.own_tag,
-                }
-            })
-            .collect()
-    });
-    let warm = s
-        .facts
-        .state
-        .warm()
-        .iter()
-        .map(|((tenant, key), stock)| WarmHolding {
-            tenant_id: tenant.as_str().to_owned(),
-            key: key.as_str().to_owned(),
-            ready: stock.ready,
-            creating: stock.creating,
-            oldest_ready_age_secs: stock.oldest_ready_age_secs,
-        })
-        .collect();
+    if s.rows.is_none() {
+        s.rows = s.roster.as_ref().map(|roster| Arc::new(rows_of(roster)));
+    }
+    let facts = &s.facts;
+    let warm = Arc::clone(s.stock.get_or_insert_with(|| Arc::new(stock_of(facts))));
     NodeView {
         node: node.clone(),
         verified: s.facts.inventory.is_some(),
@@ -341,7 +351,7 @@ fn view_of(node: &NodeIdentity, beat_ms: i64, s: &Shared) -> NodeView {
         report_ms: s.report_ms,
         beat_ms,
         drain,
-        roster,
+        roster: s.rows.clone(),
         warm,
     }
 }
@@ -407,6 +417,8 @@ async fn run(dial: Dial, shared: Arc<Mutex<Shared>>, notify: Arc<Notify>) {
             let mut s = shared.lock();
             s.facts = Facts::default();
             s.roster = None;
+            s.rows = None;
+            s.stock = None;
             s.outbound = None;
             s.last_sequence = 0;
         }

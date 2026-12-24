@@ -20,10 +20,10 @@ async fn the_holder_loops_run_only_while_the_tenure_is_held() {
     rig.store.state.lock().registry = vec![node_record("n1", 1, true)];
     let worker = Worker::new(Arc::clone(&rig.ctx), ProcessEpoch::new_v7());
     worker.master().await;
-    assert!(rig.nodes.state.lock().pushes.is_empty());
+    assert_eq!(rig.store.state.lock().prunes, 0);
     worker.claim().await;
     worker.master().await;
-    assert_eq!(rig.nodes.state.lock().pushes.len(), 1);
+    assert_eq!(rig.store.state.lock().prunes, 1);
 }
 
 #[tokio::test]
@@ -32,4 +32,68 @@ async fn run_stops_on_shutdown() {
     let worker = Arc::new(Worker::new(Arc::clone(&rig.ctx), ProcessEpoch::new_v7()));
     worker.run(async {}).await;
     assert!(!rig.ctx.tenure.holds());
+}
+
+/// Migrations that nobody answers for hold up the moves alone.
+#[tokio::test(start_paused = true)]
+async fn a_slow_move_does_not_delay_the_judgement() {
+    use agentrun_internal_api::models::{HandoffRecovery, SandboxAnchor};
+
+    let rig = Rig::live(crate::config::Settings::default());
+    rig.store.state.lock().registry = vec![node_record("n1", 1, true)];
+    rig.store.state.lock().handoffs = vec![HandoffRecovery {
+        sandbox_id: "s1".to_owned(),
+        anchor: SandboxAnchor::ArchivedAnchor(Default::default()),
+        ..HandoffRecovery::default()
+    }];
+    rig.api.state.lock().answers_take = Duration::from_secs(3_600);
+    let worker = Arc::new(Worker::new(Arc::clone(&rig.ctx), ProcessEpoch::new_v7()));
+    let minute = tokio::time::sleep(Duration::from_secs(60));
+    worker.run(minute).await;
+    let rounds = |which| rig.ctx.metrics.rounds_total.get(which);
+    assert!(rounds(Loop::Moves) <= 5, "{}", rounds(Loop::Moves));
+    assert!(rounds(Loop::Master) >= 11, "{}", rounds(Loop::Master));
+    assert!(rounds(Loop::Contacts) >= 11, "{}", rounds(Loop::Contacts));
+}
+
+/// The tenure goes while a round waits for a node that never answers: the round ends with it, and
+/// the claims go on in their time.
+#[tokio::test(start_paused = true)]
+async fn a_lost_tenure_ends_the_round_that_waits() {
+    let rig = Rig::live(crate::config::Settings::default());
+    let registry = vec![node_record("n1", 1, true)];
+    rig.store.state.lock().registry = registry.clone();
+    let hangs = ("n1".to_owned(), Duration::from_secs(3_600));
+    rig.nodes.state.lock().answers_take = [hangs].into();
+    let worker = Worker::new(Arc::clone(&rig.ctx), ProcessEpoch::new_v7());
+    worker.claim().await;
+    let registry = crate::registry::Registry::from_records(registry);
+    rig.facts.state.lock().views = crate::testkit::speaking(&rig, &registry).views;
+    let start = tokio::time::Instant::now();
+    let lose = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let state = &rig.store.state;
+        state.lock().tenure = Some(("admin-b".to_owned(), 9, i64::MAX, 0));
+        assert_eq!(worker.claim().await, Claim::Elsewhere);
+    };
+    tokio::join!(worker.master(), lose);
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+    assert_eq!(rig.facts.state.lock().released, 1);
+}
+
+/// A stop does not wait for the rounds, however long their calls take.
+#[tokio::test(start_paused = true)]
+async fn a_stop_ends_a_round_that_waits() {
+    let rig = Rig::live(crate::config::Settings::default());
+    rig.store.state.lock().handoffs = vec![agentrun_internal_api::models::HandoffRecovery {
+        sandbox_id: "s1".to_owned(),
+        anchor: agentrun_internal_api::models::SandboxAnchor::ArchivedAnchor(Default::default()),
+        ..Default::default()
+    }];
+    rig.api.state.lock().answers_take = Duration::from_secs(3_600);
+    let worker = Arc::new(Worker::new(Arc::clone(&rig.ctx), ProcessEpoch::new_v7()));
+    let start = tokio::time::Instant::now();
+    worker.run(tokio::time::sleep(Duration::from_secs(7))).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(7));
+    assert_eq!(rig.api.state.lock().advanced.len(), 1);
 }

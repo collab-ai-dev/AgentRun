@@ -3,6 +3,7 @@ use agentrun_internal_api::models::{ActiveAnchor, ArchivedAnchor, HandoffAttempt
 use super::*;
 use crate::clock::Clock;
 use crate::testkit::Rig;
+use std::time::Duration;
 
 /// The recovery of `id` at its `attempts`th attempt, which the store assigned at `assigned_at`.
 fn recovery(id: &str, attempts: usize, assigned_at: i64) -> HandoffRecovery {
@@ -67,4 +68,31 @@ async fn due_handoffs_are_advanced_through_an_api_server() {
     );
     // The wait restarts after an advance.
     assert_eq!(run(&rig.ctx, &rig.api, &mut memory, held).await.unwrap(), 0);
+}
+
+/// Those that a cut round did not come to go first in the next one.
+#[tokio::test(start_paused = true)]
+async fn each_round_begins_with_those_that_waited_longest() {
+    let rig = Rig::live(crate::config::Settings::default());
+    let old = rig.clock.now_ms() - 60_000;
+    let handoff = |n: usize| HandoffRecovery {
+        migration_id: agentrun_identity::Uuid::from_bytes((n as u128).to_be_bytes()),
+        ..recovery(&format!("s{n:02}"), 1, old)
+    };
+    rig.store.state.lock().handoffs = (0..40).map(handoff).collect();
+    rig.api.state.lock().answers_take = Duration::from_secs(3_600);
+    let mut memory = HandoffMemory::default();
+    for _ in 0..3 {
+        rig.clock.advance(12_000);
+        let held = rig.hold().await;
+        let round = run(&rig.ctx, &rig.api, &mut memory, held);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), round)
+                .await
+                .is_err()
+        );
+    }
+    let asked = rig.api.state.lock().advanced.clone();
+    let first: BTreeSet<_> = asked[..40].iter().collect();
+    assert_eq!((asked.len(), first.len()), (48, 40));
 }

@@ -296,3 +296,32 @@ async fn a_retired_incarnation_leaves_no_hash() {
     // An older tenure deletes nothing of a newer one's.
     assert!(!backend.drop_deadlines("cp:ttl:n2:i", 2).await.unwrap());
 }
+
+#[tokio::test]
+async fn the_rows_of_ended_sandboxes_leave_the_hash_and_the_next_sync_knows() {
+    let (_, m) = mirror();
+    let rows = map(&[
+        ("s1", entry(0, 1)),
+        ("s2", entry(0, 1)),
+        ("s3", entry(0, 1)),
+    ]);
+    m.sync("n", "i", 2, &rows).await.unwrap();
+    let ended = || vec!["s1".to_owned(), "s2".to_owned()];
+    assert!(
+        !m.remove("n", "i", 1, 3, ended()).await.unwrap(),
+        "an older fence"
+    );
+    assert!(
+        !m.remove("n", "i", 2, 9, ended()).await.unwrap(),
+        "other rows by now"
+    );
+    assert!(m.remove("n", "i", 2, 3, ended()).await.unwrap());
+    let DeadlineView::Known { entries, .. } = m.read("n", "i").await else {
+        panic!("a row is left");
+    };
+    assert_eq!(entries.keys().collect::<Vec<_>>(), ["s3"]);
+    // The node is back and still holds one of them: the difference is made against what is there.
+    let back = map(&[("s2", entry(0, 1)), ("s3", entry(0, 1))]);
+    let synced = m.sync("n", "i", 2, &back).await.unwrap();
+    assert_eq!((synced.applied, synced.set, synced.removed), (true, 1, 0));
+}

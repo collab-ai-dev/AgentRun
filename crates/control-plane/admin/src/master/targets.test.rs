@@ -3,7 +3,7 @@ use agentrun_internal_api::models::{
 };
 
 use super::*;
-use crate::testkit::{Rig, node_record};
+use crate::testkit::{Rig, node_record, speaking};
 
 fn release(name: &str, state: ToolsReleaseState) -> ToolsRelease {
     ToolsRelease {
@@ -39,22 +39,6 @@ fn the_revision_rises_only_when_the_set_changes() {
     assert_eq!(m.revision(), 2);
 }
 
-#[test]
-fn a_tenure_that_ends_keeps_the_revision_and_forgets_the_rest() {
-    let mut m = TargetsMemory::default();
-    assert!(m.adopt(TargetSet::default()));
-    let mut next = TargetSet::default();
-    next.toolkits.push(PushedToolkit::default());
-    assert!(m.adopt(next.clone()));
-    assert_eq!(m.revision(), 2);
-    // The same replica claims again under the fence it had: its next set is above every
-    // revision a node accepted under that fence.
-    let mut again = m.ended();
-    assert_eq!(again.revision(), 2);
-    assert!(again.adopt(next), "the set is pushed again, as a new one");
-    assert_eq!(again.revision(), 3);
-}
-
 #[tokio::test]
 async fn each_node_is_pushed_until_it_holds_the_current_set() {
     let rig = Rig::new();
@@ -69,7 +53,8 @@ async fn each_node_is_pushed_until_it_holds_the_current_set() {
         node_record("n1", 1, true),
         node_record("n2", 2, false),
     ]);
-    run(&rig.ctx, &registry, &policies, &mut memory, held)
+    let facts = speaking(&rig, &registry);
+    run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
         .await
         .unwrap();
     {
@@ -79,7 +64,8 @@ async fn each_node_is_pushed_until_it_holds_the_current_set() {
         assert_eq!(pushes[0].1.revision, 1);
         assert_eq!(pushes[0].1.templates.len(), 1);
     }
-    run(&rig.ctx, &registry, &policies, &mut memory, held)
+    let facts = speaking(&rig, &registry);
+    run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
         .await
         .unwrap();
     assert_eq!(
@@ -90,14 +76,16 @@ async fn each_node_is_pushed_until_it_holds_the_current_set() {
 
     // A node that joins is told in the round that sees it.
     registry = Registry::from_records(vec![node_record("n1", 1, true), node_record("n3", 3, true)]);
-    run(&rig.ctx, &registry, &policies, &mut memory, held)
+    let facts = speaking(&rig, &registry);
+    run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
         .await
         .unwrap();
     assert_eq!(rig.nodes.state.lock().pushes.len(), 2);
 
     // A changed set goes to every node, at the next revision.
     rig.store.state.lock().toolkits = vec![PushedToolkit::default()];
-    run(&rig.ctx, &registry, &policies, &mut memory, held)
+    let facts = speaking(&rig, &registry);
+    run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
         .await
         .unwrap();
     let pushes = rig.nodes.state.lock().pushes.clone();
@@ -106,18 +94,25 @@ async fn each_node_is_pushed_until_it_holds_the_current_set() {
 }
 
 #[tokio::test]
-async fn a_failed_push_is_tried_again_next_round() {
+async fn a_failed_push_is_tried_again_after_a_pause() {
     let rig = Rig::new();
     let held = rig.hold().await;
     let policies = Policies::default();
     let mut memory = TargetsMemory::default();
     let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
     rig.nodes.state.lock().push_fails.insert("n1".to_owned());
-    run(&rig.ctx, &registry, &policies, &mut memory, held)
+    let facts = speaking(&rig, &registry);
+    run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
         .await
         .unwrap();
     rig.nodes.state.lock().push_fails.clear();
-    run(&rig.ctx, &registry, &policies, &mut memory, held)
+    let facts = speaking(&rig, &registry);
+    let soon = run(&rig.ctx, &registry, &facts, &policies, &mut memory, held);
+    soon.await.unwrap();
+    assert_eq!(rig.nodes.state.lock().pushes.len(), 0, "too soon");
+    rig.clock.advance(AGAIN.0.as_millis() as i64);
+    let facts = speaking(&rig, &registry);
+    run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
         .await
         .unwrap();
     assert_eq!(rig.nodes.state.lock().pushes.len(), 1);
@@ -131,23 +126,167 @@ async fn the_set_is_read_again_on_a_new_generation_or_after_thirty_seconds() {
     let mut memory = TargetsMemory::default();
     let registry = Registry::default();
     rig.store.state.lock().policy.revision = 1;
-    run(&rig.ctx, &registry, &policies, &mut memory, held)
+    let facts = speaking(&rig, &registry);
+    run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
         .await
         .unwrap();
-    run(&rig.ctx, &registry, &policies, &mut memory, held)
+    let facts = speaking(&rig, &registry);
+    run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
         .await
         .unwrap();
     assert_eq!(rig.store.state.lock().distributed_reads, 1);
     rig.store.state.lock().policy.template_generation = 9;
     rig.store.state.lock().policy.revision = 2;
-    run(&rig.ctx, &registry, &policies, &mut memory, held)
+    let facts = speaking(&rig, &registry);
+    run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
         .await
         .unwrap();
     assert_eq!(rig.store.state.lock().distributed_reads, 2);
     rig.clock.advance(30_000);
     let held = rig.hold().await;
-    run(&rig.ctx, &registry, &policies, &mut memory, held)
+    let facts = speaking(&rig, &registry);
+    run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
         .await
         .unwrap();
     assert_eq!(rig.store.state.lock().distributed_reads, 3);
+}
+
+fn many(count: u128) -> Registry {
+    let records = (1..=count).map(|n| node_record(&format!("n{n:04}"), n, true));
+    Registry::from_records(records.collect())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_takeover_tells_a_thousand_nodes_in_a_second_with_one_body() {
+    let rig = Rig::live(crate::config::Settings::default());
+    let held = rig.hold().await;
+    let registry = many(1_000);
+    let slow = |record: &agentrun_internal_api::models::NodeRecord| {
+        (record.instance.node_id.clone(), Duration::from_millis(20))
+    };
+    rig.nodes.state.lock().answers_take = registry.records().map(slow).collect();
+    let facts = speaking(&rig, &registry);
+    let start = tokio::time::Instant::now();
+    let mut memory = TargetsMemory::default();
+    let policies = Policies::default();
+    let round = run(&rig.ctx, &registry, &facts, &policies, &mut memory, held);
+    round.await.unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    let nodes = rig.nodes.state.lock();
+    assert_eq!(nodes.targets.len(), 1_000);
+    let bodies: std::collections::BTreeSet<_> = nodes.push_bodies.iter().collect();
+    assert_eq!(bodies.len(), 1, "encoded once");
+    assert_eq!(rig.ctx.metrics.target_pushes_total.value(), 1_000);
+}
+
+/// Ten nodes of fifty take the connection and never answer; two rounds of a bounded time tell
+/// everybody else, and a node that recovers is told once.
+#[tokio::test(start_paused = true)]
+async fn nodes_that_never_answer_hold_ten_places_and_nobody_up() {
+    let rig = Rig::live(crate::config::Settings::default());
+    let registry = many(50);
+    let hangs = |n: u32| (format!("n{n:04}"), Duration::from_secs(3_600));
+    rig.nodes.state.lock().answers_take = (1..=10).map(hangs).collect();
+    let (policies, mut memory) = (Policies::default(), TargetsMemory::default());
+    let mut round = async || {
+        let held = rig.hold().await;
+        let facts = speaking(&rig, &registry);
+        let round = run(&rig.ctx, &registry, &facts, &policies, &mut memory, held);
+        let _ = tokio::time::timeout(Duration::from_secs(5), round).await;
+    };
+    round().await;
+    assert_eq!(rig.nodes.state.lock().targets.len(), 40);
+    rig.nodes.state.lock().answers_take.clear();
+    round().await;
+    round().await;
+    assert_eq!(rig.nodes.state.lock().targets.len(), 50);
+    assert_eq!(rig.nodes.state.lock().pushes.len(), 50, "each once");
+}
+
+/// A round's time serves a part of the cell: the next one begins with the rest.
+#[tokio::test(start_paused = true)]
+async fn two_cut_rounds_serve_a_cell_that_one_cannot() {
+    let rig = Rig::live(crate::config::Settings::default());
+    let registry = many(500);
+    let slow = |record: &agentrun_internal_api::models::NodeRecord| {
+        (record.instance.node_id.clone(), Duration::from_millis(100))
+    };
+    rig.nodes.state.lock().answers_take = registry.records().map(slow).collect();
+    let (policies, mut memory) = (Policies::default(), TargetsMemory::default());
+    let mut round = async || {
+        let held = rig.hold().await;
+        let facts = speaking(&rig, &registry);
+        let round = run(&rig.ctx, &registry, &facts, &policies, &mut memory, held);
+        let _ = tokio::time::timeout(Duration::from_secs(1), round).await;
+        rig.nodes.state.lock().targets.len()
+    };
+    let first = round().await;
+    assert!((250..500).contains(&first), "{first}");
+    assert_eq!(round().await, 500);
+}
+
+/// The node took the push and its answer was lost: the same push again is answered.
+#[tokio::test]
+async fn a_push_whose_answer_was_lost_is_sent_once_more() {
+    let rig = Rig::new();
+    let registry = many(1);
+    (rig.nodes.state.lock().push_answers_lost).insert("n0001".to_owned());
+    let (policies, mut memory) = (Policies::default(), TargetsMemory::default());
+    let mut pushes = Vec::new();
+    for _ in 0..4 {
+        let held = rig.hold().await;
+        let facts = speaking(&rig, &registry);
+        let round = run(&rig.ctx, &registry, &facts, &policies, &mut memory, held);
+        round.await.unwrap();
+        rig.clock.advance(5_000);
+        pushes.push(rig.nodes.state.lock().pushes.len());
+    }
+    assert_eq!(pushes, [1, 2, 2, 2]);
+    let failures = &rig.ctx.metrics.call_failures_total;
+    assert_eq!(failures.get(Target::Node), 1);
+}
+
+/// A dead node costs no connection: it is told once it speaks again.
+#[tokio::test]
+async fn a_node_that_does_not_speak_is_not_called() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let registry = many(2);
+    let mut facts = speaking(&rig, &registry);
+    facts.views[0].last_frame_ms = Some(0);
+    let (policies, mut memory) = (Policies::default(), TargetsMemory::default());
+    let round = run(&rig.ctx, &registry, &facts, &policies, &mut memory, held);
+    round.await.unwrap();
+    assert_eq!(rig.nodes.state.lock().targets.len(), 1);
+    assert_eq!(rig.ctx.metrics.nodes_without_targets.value(), 2);
+    let facts = speaking(&rig, &registry);
+    let round = run(&rig.ctx, &registry, &facts, &policies, &mut memory, held);
+    round.await.unwrap();
+    assert_eq!(rig.nodes.state.lock().targets.len(), 2);
+}
+
+/// Once the tenure is lost no further push begins.
+#[tokio::test(start_paused = true)]
+async fn no_push_starts_after_the_tenure_was_lost() {
+    let rig = Rig::live(crate::config::Settings::default());
+    let held = rig.hold().await;
+    let registry = many(100);
+    let slow = |record: &agentrun_internal_api::models::NodeRecord| {
+        (record.instance.node_id.clone(), Duration::from_millis(100))
+    };
+    rig.nodes.state.lock().answers_take = registry.records().map(slow).collect();
+    let facts = speaking(&rig, &registry);
+    let (policies, mut memory) = (Policies::default(), TargetsMemory::default());
+    let round = run(&rig.ctx, &registry, &facts, &policies, &mut memory, held);
+    let lose = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        rig.ctx.tenure.drop_held();
+    };
+    let (round, ()) = tokio::join!(round, lose);
+    round.unwrap();
+    assert_eq!(rig.nodes.state.lock().pushes.len(), PUSHES);
 }

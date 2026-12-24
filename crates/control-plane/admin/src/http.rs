@@ -50,7 +50,7 @@ pub struct Call<'a> {
     /// The bearer token.
     pub token: &'a str,
     /// The JSON body, if any.
-    pub body: Option<Vec<u8>>,
+    pub body: Option<Bytes>,
     /// Further headers.
     pub headers: Vec<(HeaderName, String)>,
     /// The call's deadline.
@@ -154,7 +154,7 @@ fn build(call: &Call<'_>) -> CallResult<Request<Full<Bytes>>> {
     let body = match &call.body {
         Some(bytes) => {
             builder = builder.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            Full::new(Bytes::from(bytes.clone()))
+            Full::new(bytes.clone())
         }
         None => Full::new(Bytes::new()),
     };
@@ -187,8 +187,8 @@ pub fn refusal(what: &'static str, raw: &Raw) -> CallError {
 }
 
 /// Encodes a request body.
-pub fn encode<T: Serialize>(what: &'static str, value: &T) -> CallResult<Vec<u8>> {
-    serde_json::to_vec(value).map_err(|e| {
+pub fn encode<T: Serialize>(what: &'static str, value: &T) -> CallResult<Bytes> {
+    serde_json::to_vec(value).map(Bytes::from).map_err(|e| {
         DecodeSnafu {
             what,
             reason: format!("the request does not encode: {e}"),

@@ -2,7 +2,7 @@
 
 use agentrun_fact_wire::Gap;
 use agentrun_fact_wire::follow::StreamEnd;
-use agentrun_metrics::{Collection, Counter, Gauge, LabelSet};
+use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
 
 /// A loop of the worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -10,9 +10,51 @@ use agentrun_metrics::{Collection, Counter, Gauge, LabelSet};
 pub enum Loop {
     Tenure,
     Reconcile,
+    /// Contacts and deadlines.
+    Contacts,
     Master,
+    /// Replicas, handoffs and evacuations.
+    Moves,
     Warm,
 }
+
+/// A step of the tenure holder's rounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "step")]
+pub enum Step {
+    Contacts,
+    Deadlines,
+    Reap,
+    Settle,
+    Targets,
+    Quota,
+    Prune,
+    Notices,
+    Replicas,
+    Handoffs,
+    Evacuations,
+}
+
+/// Why a replica was not restored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum ReplicaRefusal {
+    /// No node that can run it has room.
+    Capacity,
+    /// Its replica cannot be read.
+    Artifact,
+    /// Its tenant may not start one now.
+    Tenant,
+    /// Its anchor says something else by now.
+    Conflict,
+    /// No API server answered.
+    Unanswered,
+    Other,
+}
+
+const SECONDS: [f64; 12] = [
+    0.005, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0,
+];
 
 /// How a tenure claim ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -60,6 +102,8 @@ pub enum QuotaFailure {
     Redis,
     /// The counters are written under a newer tenure.
     Fence,
+    /// The round's time ran out.
+    Time,
 }
 
 /// Something the warm controller did.
@@ -147,6 +191,18 @@ impl FactStreamEnd {
 pub struct AdminMetrics {
     /// Rounds each loop ran.
     pub rounds_total: Counter<Loop, { Loop::CARDINALITY }>,
+    /// How long each loop's round took.
+    #[metric(buckets = SECONDS)]
+    pub round_seconds: Histogram<12, Loop, { Loop::CARDINALITY }>,
+    /// How long each step of the tenure holder's rounds took.
+    #[metric(buckets = SECONDS)]
+    pub step_seconds: Histogram<12, Step, { Step::CARDINALITY }>,
+    /// Steps that ended with their time and not with their work; the next round goes on there.
+    pub steps_cut_total: Counter<Step, { Step::CARDINALITY }>,
+    /// Steps that failed.
+    pub steps_failed_total: Counter<Step, { Step::CARDINALITY }>,
+    /// When each step last did all of its work, in Unix seconds; 0 where it never did.
+    pub step_last_success_timestamp_seconds: Gauge<Step, { Step::CARDINALITY }>,
     /// Tenure claims, by outcome.
     pub tenure_claims_total: Counter<ClaimOutcome, { ClaimOutcome::CARDINALITY }>,
     /// 1 while this process holds the cell tenure.
@@ -172,14 +228,29 @@ pub struct AdminMetrics {
     pub settled_total: Counter<(), 1>,
     /// Node notices answered.
     pub notices_total: Counter<(), 1>,
-    /// Replica restores asked of an API server.
+    /// Notices still owed to nodes, at the last whole look; 0 on a worker without the tenure.
+    pub open_notices: Gauge<(), 1>,
+    /// The age of the oldest of them.
+    pub oldest_notice_age_seconds: Gauge<(), 1>,
+    /// Restores that no node confirmed yet, at the last whole look.
+    pub pending_restores: Gauge<(), 1>,
+    /// Replica restores that an API server took.
     pub recoveries_total: Counter<(), 1>,
+    /// Replica restores that none took, by why.
+    pub recoveries_refused_total: Counter<ReplicaRefusal, { ReplicaRefusal::CARDINALITY }>,
+    /// Sandboxes of lost nodes that wait for a restore from their replica, as far as they were
+    /// read.
+    pub replicas_waiting: Gauge<(), 1>,
     /// Handoffs advanced.
     pub advances_total: Counter<(), 1>,
     /// Migrations an evacuation started.
     pub evacuation_starts_total: Counter<(), 1>,
     /// Template target pushes a node accepted.
     pub target_pushes_total: Counter<(), 1>,
+    /// Admitted nodes that did not take the current template targets.
+    pub nodes_without_targets: Gauge<(), 1>,
+    /// Admitted nodes whose fact stream does not speak.
+    pub nodes_without_stream: Gauge<(), 1>,
     /// Quota rounds that wrote each tenant's counter.
     pub quota_reconciles_total: Counter<(), 1>,
     /// Quota rounds that wrote none, by why.
@@ -195,6 +266,23 @@ pub struct AdminMetrics {
     pub fact_stream_ended_total: Counter<FactStreamEnd, { FactStreamEnd::CARDINALITY }>,
     /// Calls that failed, by target.
     pub call_failures_total: Counter<Target, { Target::CARDINALITY }>,
+}
+
+impl AdminMetrics {
+    /// Sets what only the tenure's holder states about the cell to zero: the tenure ended, and a
+    /// sum over the replicas counts the holder alone.
+    pub fn forget_cell(&self) {
+        for gauge in [
+            &self.open_notices,
+            &self.oldest_notice_age_seconds,
+            &self.pending_restores,
+            &self.replicas_waiting,
+            &self.nodes_without_targets,
+            &self.nodes_without_stream,
+        ] {
+            gauge.set(0);
+        }
+    }
 }
 
 impl std::fmt::Debug for AdminMetrics {

@@ -30,7 +30,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::context::{Context, Ports};
 use crate::error::{AdminError, CallError, Result};
-use crate::join::join_chunked;
+use crate::join::join_limited;
 use crate::metrics::PassKind;
 use crate::registry::Registry;
 use crate::store::StoreApi;
@@ -446,7 +446,7 @@ where
                 .iter()
                 .filter(|view| expiry(view, now).is_some());
             let ends: Vec<_> = over.map(|view| self.expire(view)).collect();
-            let ended = join_chunked(ends, EXPIRE_CONCURRENCY).await;
+            let ended = join_limited(ends, EXPIRE_CONCURRENCY).await;
             report.expired.extend(ended.into_iter().flatten());
             let last = page.next.is_none();
             self.places.lock().expired = page.next;
@@ -488,6 +488,17 @@ where
                     }
                 }
             });
+        }
+    }
+
+    /// Waits until no pass runs.
+    pub async fn settled(&self) {
+        loop {
+            let ended = self.running.ended.notified();
+            if self.running.queue.lock().running().is_empty() {
+                return;
+            }
+            ended.await;
         }
     }
 

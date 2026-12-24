@@ -51,7 +51,7 @@ async fn rig_with(profiles: Vec<StoreWarmProfile>) -> (Rig, WarmController<crate
 fn stock_on_node(rig: &Rig, key: &str, ready: u64) {
     let now = rig.clock.now_ms();
     let mut v = view("n1", 1, now);
-    v.warm = vec![holding("tenant01", key, ready, 0, Some(10))];
+    v.warm = Arc::new(vec![holding("tenant01", key, ready, 0, Some(10))]);
     rig.facts.state.lock().views = vec![v];
 }
 
@@ -321,10 +321,10 @@ async fn a_profile_keeps_its_frozen_count_under_the_frozen_key() {
     // Frozen stock is not an orphan: nothing under the frozen key is retired.
     let now = rig.clock.now_ms();
     let mut v = view("n1", 1, now);
-    v.warm = vec![
+    v.warm = Arc::new(vec![
         holding("tenant01", "k1", 1, 0, Some(10)),
         holding("tenant01", &frozen_key, 2, 0, Some(10)),
-    ];
+    ]);
     rig.facts.state.lock().views = vec![v];
     for _ in 0..3 {
         let report = c.round().await.unwrap();

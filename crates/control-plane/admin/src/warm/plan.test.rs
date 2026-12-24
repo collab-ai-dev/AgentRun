@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::*;
 use crate::testkit::{view, warm};
 
@@ -66,15 +68,15 @@ fn a_full_aged_key_is_renewed_make_before_break() {
 fn stock_counts_live_nodes_and_grows_ages_by_the_time_since_the_report() {
     let mut a = view("n1", 1, NOW);
     a.report_ms = Some(NOW - 5_000);
-    a.warm = vec![
+    a.warm = Arc::new(vec![
         warm("t", "k", 2, 1, Some(100)),
         warm("t", "other", 9, 0, None),
-    ];
+    ]);
     let mut b = view("n2", 2, NOW);
-    b.warm = vec![warm("t", "k", 1, 0, Some(200))];
+    b.warm = Arc::new(vec![warm("t", "k", 1, 0, Some(200))]);
     let mut silent = view("n3", 3, NOW);
     silent.last_frame_ms = Some(NOW - 60_000);
-    silent.warm = vec![warm("t", "k", 50, 0, Some(9999))];
+    silent.warm = Arc::new(vec![warm("t", "k", 50, 0, Some(9999))]);
     let s = stock(&[a.clone(), b, silent], NOW, "t", "k");
     assert_eq!(
         s,
@@ -84,7 +86,7 @@ fn stock_counts_live_nodes_and_grows_ages_by_the_time_since_the_report() {
             oldest_age_secs: Some(200)
         }
     );
-    a.warm[0].oldest_ready_age_secs = Some(300);
+    Arc::make_mut(&mut a.warm)[0].oldest_ready_age_secs = Some(300);
     assert_eq!(
         stock(&[a.clone()], NOW, "t", "k").oldest_age_secs,
         Some(305)

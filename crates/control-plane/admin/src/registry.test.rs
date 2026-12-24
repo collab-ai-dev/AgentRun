@@ -11,8 +11,8 @@ async fn the_registry_follows_the_feed_and_starts_over_where_it_went_back() {
     ]);
     let feed = RegistryFeed::default();
     let first = feed.refresh(&rig.store).await.unwrap();
-    assert_eq!(first.admitted_records().len(), 1);
-    assert_eq!(first.withdrawn_records().len(), 1);
+    assert_eq!(first.admitted_records().count(), 1);
+    assert_eq!(first.withdrawn_records().count(), 1);
     // Nothing changed: the same registry, with nothing copied.
     let again = feed.refresh(&rig.store).await.unwrap();
     assert!(Arc::ptr_eq(&first, &again));

@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Status | Normative. Proposed target design; no implementation exists. |
-| Scope | `agentrun-admin`: its loops, the cell tenure, operation reconciliation and the coordinators (the fork coordinator among them), the master round (contact and deadlines, template targets, tombstone pruning, quota, the lost-node reap, the pending-resume settler, node notices, replica restores, the handoff round, the evacuation sweep), the warm controller, invariants, failures and settings |
+| Scope | `agentrun-admin`: its loops, the cell tenure, operation reconciliation and the coordinators (the fork coordinator among them), the holder's rounds (contacts and deadlines; the lost-node reap, the pending-resume settler, template targets, quota, tombstone pruning, node notices; replica restores, the handoff round, the evacuation sweep), the warm controller, invariants, failures and settings |
 | Owner area | control-plane |
 | Depends on | [control-plane/store.md](store.md), [control-plane/facts.md](facts.md), [lifecycle/protection-and-host-loss.md](../lifecycle/protection-and-host-loss.md), [lifecycle/migration.md](../lifecycle/migration.md) |
 
@@ -14,7 +14,9 @@
 | Tenure renewal | Every replica | `lease_ttl_secs` / 3 (5 s) | Claims or renews the cell's reap lease; its only call is the claim |
 | Operation reconciliation | Every replica | `interval_secs` (5) | Ends the operations past their deadline and refreshes the set of open ones |
 | Passes | Every replica | When one is due | Looks each second for operations accepted meanwhile, and runs a pass of each coordinated operation that is due, 32 at a time, each under its own lease |
-| Master round | The tenure holder only | `interval_secs` (5) | Below |
+| Contacts | The tenure holder only | `interval_secs` (5); a pass each `snapshot_interval_secs` (30) | The nodes' last contacts and the deadline mirror |
+| Judgement | The tenure holder only | `interval_secs` (5) | The reap, the settler, template targets, quota, pruning, notices |
+| Moves | The tenure holder only | `interval_secs` (5) | Replica restores, handoffs, evacuations |
 | Warm controller | The tenure holder only | `warm_interval_secs` (10) | Plans and acts on warm stock through the API server |
 
 No loop waits on another. Every store call and every node call that reads or dispatches has a deadline of `call_timeout_secs` (10); a node call that waits
@@ -25,9 +27,12 @@ on a VM start (a fork child's materialize) has `start_timeout_secs` (120). A cal
 The tenure is a lease in the control store (the `tenures` row `cell`). Each replica claims it every third of its lifetime; the store answers the holder, a monotonic
 **fence**, `lease_until` and `observer_resumed_at`. A replica refuses a lease whose remaining time at the claim's send differs from the asked TTL by more than 2 s, beside the time the
 answer took: a store that answers late is slow, not skewed. The held lease counts from the send, so it ends before the store's; a failed claim
-keeps the held tenure only until its lease runs out; the master round acts only while `lease_until` is in the future; a takeover with a higher fence rebuilds
+keeps the held tenure only until its lease runs out; the holder's rounds act only while `lease_until` is in the future; a takeover with a higher fence rebuilds
 the fact plane. **The fence travels on every write the tenure makes**: the store checks it in the tombstone transaction, Redis in the quota script and the
 deadline mirror, so an old holder that wakes from a pause is refused by comparison.
+
+The claim waits for nothing but the store. Once a replica loses the tenure, its holder's rounds are dropped where they wait, its fact streams close and no new one opens; what a round remembered
+belongs to the fence it was learned under, and the first round of another fence begins with nothing. A stop drops the rounds at once and gives the passes that run 10 s.
 
 ## Operation reconciliation
 
@@ -107,34 +112,41 @@ fork's child deadline (`fork_child_deadline_secs`, 600, never shorter than `star
 unknown one is cancelled at its node (an ended child is rejected, a ready one counts as ready, a node that does not answer is owed the cancel as a node notice). The
 fork then completes. [lifecycle/snapshot-fork.md](../lifecycle/snapshot-fork.md#fork) holds the states.
 
-## Master round
+## The holder's rounds
 
-The tenure holder, each round, in order:
+Three loops share the tenure, so that what is slow in one delays nothing in another: a Redis that hangs delays the deadline mirror and not the settler, and a restore that takes
+half a minute delays no reap. **Each step has a time budget.** A step that needs more ends where it is, keeps where it stopped, and the next round goes on there; a step that
+fails holds up no other. Inside a step the calls run side by side, and one that is slow holds one place. A node that left one question of a step unanswered is not asked another in the same round.
 
-1. **Adopt.** On takeover, dial every admitted node's fact stream ([control-plane/facts.md](facts.md)).
+| Loop | Step | Budget | Sent at once |
+|---|---|---|---|
+| Contacts | The nodes' last contacts to the store, up to 1,024 in one transaction | 5 s | 1 |
+| | The expiry rows of each node whose roster changed since they were written, to the Redis deadline mirror; two calls that fail end it until the next pass | 5 s | 16 |
+| Judgement | [Reap](#lost-node-reap) | The probe's timeout and 5 s | 16 |
+| | [Settle](#pending-resume-settler): a pending resume has a user who waits, so it goes before what no user waits for | 10 s | 16 |
+| | [Template targets](#template-targets) | 5 s | 32 |
+| | Quota, every `quota_reconcile_interval_secs` ([control-plane/facts.md](facts.md#quota-reconciliation)) | 5 s | 4 |
+| | [Prune](#pruning) | 2 s | 1 |
+| | [Notices](#node-notices) | 10 s | 16 |
+| Moves | [Replica restores](#replica-restores) | 15 s | 16 |
+| | [Handoffs](#handoff-round) | 15 s | 16 |
+| | [Evacuations](#evacuation-sweep) | 15 s | 8 nodes, 16 moves of each |
 
-2. **Contact and deadlines.** Write the nodes' last contacts to the store, up to 1,024 in one transaction, and each node's sandbox expiry rows to the Redis deadline
-mirror, at most once per snapshot interval (30 s).
+The budgets are design goals, not measured. The judgement round begins by dialling the fact stream of each node admitted since ([control-plane/facts.md](facts.md)). A node's contact is written before its deadlines, so the
+mirror never holds what the contact does not back.
 
-3. **Template targets.** Read the store's template generation; read the distributed set again when it moved and at least every 30 s; read the pushed toolkits
-every round; push the set, the toolkits and the tools images to each node in view whose accepted set differs. A node that joins is told in the round that sees it.
+### Template targets
 
-4. **Prune.** Every `tombstone_prune_interval_secs` (600), ask the store to drop what it kept long enough
+Read the store's template generation; read the distributed set again when it moved and at least every 30 s; read the pushed toolkits every round. The set, the toolkits and the tools images go to each admitted node that
+speaks and whose accepted set differs: a node that joins or comes back is told in the round after its first frame, and one that does not speak costs no connection. A node that did not take a push
+is told again after 5 s, doubling to 60 s. A push whose answer was lost is sent again as it was, and the node answers it as the first time ([contracts/node-control.md](../contracts/node-control.md#template-targets)).
+
+### Pruning
+
+Every `tombstone_prune_interval_secs` (600), ask the store to drop what it kept long enough
 ([control-plane/store.md](store.md#retention)): the tombstones written more than `tombstone_retention_secs` (3 days) ago, and every other kind of
 row past its own retention. A pass drops at most 1,024 rows of a kind; while one leaves more, another follows, at most 16. A request for a
 dropped sandbox answers `404`.
-
-5. **Quota.** Every 30 s ([control-plane/facts.md](facts.md#quota-reconciliation)).
-
-6. **Reap** ([Lost-node reap](#lost-node-reap)).
-
-7. **Settle** pending archived resumes ([Pending-resume settler](#pending-resume-settler)).
-
-8. **Notices** ([Node notices](#node-notices)). A round goes on where the last one stopped: notices that nobody answers delay the others by a round and hide none.
-
-9. **Replicas** ([Replica restores](#replica-restores)).
-
-10. **Handoffs** and **evacuations** ([Handoff round](#handoff-round), [Evacuation sweep](#evacuation-sweep)).
 
 ### Lost-node reap
 
@@ -154,10 +166,13 @@ deadline row that cannot be read is no authority to reap; the tombstone expects 
 checks again, inside its transaction: the tenure is current, the probe at most 5 s old at the time the transaction reads, the incarnation still admitted, and
 `last_contact_at` the value the decision saw.
 
+The rows of the sandboxes that ended, whoever ended them, then leave the node's hash in the mirror: the node that would take them out is dead, and each round would read them again. A round makes at most 256 calls
+about sandboxes, so a dead node with nothing left to reap costs its probe.
+
 ### Pending-resume settler
 
 A pending anchor whose resume nobody finished: read pending anchors 256 at a time; skip an attempt younger than 10 s, and one of a move whose handoff is not finished: its
-[handoff round](#handoff-round) settles it. While that list cannot be read, no attempt is settled. Ask each target's `restore-status`, 16 at a time, and decide by the rule
+[handoff round](#handoff-round) settles it. While that list cannot be read, no attempt is settled. Ask each target's `restore-status`, 16 at a time and for 2 s at most, and decide by the rule
 that a resume uses ([lifecycle/archive.md](../lifecycle/archive.md#settling-a-pending-restore)): confirm a run that the target reports restored, or that a roster or the
 mirrored deadlines showed past its start; revert a failed attempt; fence one that the target does not know, and revert once it is fenced; pass over a target that is lost.
 
@@ -167,9 +182,10 @@ the worker itself is taken for cut off and passes nobody over for silence. Confi
 
 ### Node notices
 
-What the store holds owed to nodes (the release of a kept copy; the cancel of a fork child): read 256 at a time in the order of their numbers, each round from the first (a notice may commit after one with a higher number); send 16 at a time (a release to the newest admitted
-incarnation of its node, a cancel to the exact incarnation it names); forget each one answered, and each cancel whose incarnation is no longer admitted; keep the rest for the
-next round. The worker forgets what it delivered, not only a number, so an answer that arrives late removes no other notice. Both answers are idempotent on the node.
+What the store holds owed to nodes (the release of a kept copy; the cancel of a fork child): read 256 at a time in the order of their numbers; send 16 at a time (a release to the newest admitted
+incarnation of its node, a cancel to the exact incarnation it names); forget each one answered, and each cancel whose incarnation is no longer admitted; keep the rest. A node whose
+stream does not speak is not called, and one that needs more than 5 s is told again later. A round goes on behind the last notice it came to and starts over after the last page, since a notice may commit after one with a higher number: notices that nobody
+answers delay the others by a round and hide none. The worker forgets what it delivered, not only a number, so an answer that arrives late removes no other notice. Both answers are idempotent on the node.
 
 ### Replica restores
 
@@ -177,12 +193,16 @@ A replicated sandbox's anchor holds its latest replica. The holder restores the 
 store's owner index (pages of 256), asks an API server to restore each (`POST /internal/v1/sandboxes/{id}:recover`, migrator token), 16 at once and 64 a round; the store
 admits such an archived resume only while the owner's incarnation is withdrawn, so this round can never give a run a second owner. A node that is only silent is not withdrawn.
 
+One that cannot be restored holds up nobody: a round goes on behind the last sandbox that was asked for, the owners take turns, and a refused one waits 10 s, doubling to 600 s (at most 4,096 of them are
+remembered). An owner whose list is empty is not read again under the tenure: the store takes no replica of a withdrawn incarnation. The refusals are counted by reason, and
+`agentrun_admin_replicas_waiting` says how many sandboxes still wait.
+
 ### Handoff round
 
 For each handoff whose recovery is unfinished and whose current attempt has waited 10 s, ask an API server to `advance` the migration
 (`POST /internal/v1/migrations/{id}:advance`): the API server holds what placing a restore needs, so the admin worker decides nothing about where a sandbox goes.
 The 10 s count from when the store assigned the attempt, or from when this worker last had it advanced. A recovery with no attempt under way is advanced at once: its guest
-is stopped everywhere.
+is stopped everywhere. Those asked for longest ago go first.
 
 ### Evacuation sweep
 
@@ -205,15 +225,13 @@ unfinished handoff left there: the node still serves its checkpoint. A page of h
 stays.
 
 7. A move that failed for a final reason (unmovable, ended, aborted, deadline, and not converging where the evacuation asks for
-`abort`) is not tried again; another is tried again after a pause that doubles from 60 s to 600 s. The row keeps one failure for
-each sandbox, the last.
+`abort`) is not tried again; another is tried again after a pause that doubles from 60 s to 600 s, and so is one that an API server
+refused to begin. The row holds one failure, the last, for each sandbox that the node still holds, at most 1,024, and the number of those it has no room for.
 
 8. At most 16 sandboxes of the node are on their way; the rest start in ID order, each request's idempotency key naming the incarnation, the sandbox and the 60 s window.
 
-The row is written when it changes, and else every 30 s as a sign of life.
-
-The row only goes forward: the store takes no look older than the one it holds, never lowers the count of migrations
-started, and refuses a write to a row that ended.
+The row is written when it changes, and else every 30 s as a sign of life. Its count of what is left takes in the sandboxes whose
+handoff is not finished. What a write that failed would have said, the next one says.
 
 The row only goes forward: the store takes no look older than the one it holds, never lowers the count of migrations
 started, and refuses a write to a row that ended.
@@ -267,7 +285,7 @@ The admin worker's flags, with their defaults (design goals, not measured):
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `interval_secs` | 5 | The master round's period |
+| `interval_secs` | 5 | The period of the reconciliation and of the holder's rounds |
 | `lease_ttl_secs` | 15 | The cell tenure's lease ([Cell tenure](#cell-tenure)) |
 | `evict_after_secs` | 3,600 | Node silence after which its expired sandboxes may be recorded terminal; must equal the API servers' value, or the two disagree on whether the node's sandboxes still count ([control-plane/api-servers.md](api-servers.md)) |
 | `snapshot_interval_secs` | 30 | The deadline snapshot interval S: the lag compensation of reap criterion 2, the extra reap delay of a dead node, and the write volume of the deadline mirror (a sandbox that lives less than S is never written). The first setting to turn at scale |

@@ -18,7 +18,7 @@ use agentrun_cp_admin::facts::{
     Drain, FactView, NodeIdentity, NodeView, Probe, RosterSandbox, WarmHolding,
 };
 use agentrun_cp_admin::metrics::METRICS;
-use agentrun_cp_admin::nodes::{NodeApi, NodeTarget};
+use agentrun_cp_admin::nodes::{EncodedPush, NodeApi, NodeTarget};
 use agentrun_cp_admin::registry::RegistryFeed;
 use agentrun_cp_admin::tenure::{Held, Tenure};
 use agentrun_cp_admin::worker::Worker;
@@ -173,8 +173,8 @@ impl SimFacts {
             view.report_ms = Some(frame.at_ms);
             view.beat_ms = frame.beat_ms;
             view.drain = frame.drain;
-            view.roster = Some(frame.roster);
-            view.warm = frame.warm;
+            view.roster = Some(Arc::new(frame.roster));
+            view.warm = Arc::new(frame.warm);
         }
     }
 
@@ -204,7 +204,7 @@ impl FactView for SimFacts {
                 beat_ms,
                 drain: Drain::Open,
                 roster: None,
-                warm: Vec::new(),
+                warm: Arc::default(),
             });
         }
     }
@@ -258,12 +258,15 @@ impl NodeApi for SimNodes {
     async fn push_targets(
         &self,
         node: &NodeTarget,
-        push: &TemplateTargetPush,
+        push: &EncodedPush,
     ) -> CallResult<TemplateTargetAck> {
+        const WHAT: &str = "push template targets";
+        let push = serde_json::from_slice(&push.body);
+        let push = push.map_err(|error| CallError::transport(WHAT, error.to_string()))?;
         let slot = Slot::new();
         self.io.push(AdminRequest::PushTargets {
             node: node.clone(),
-            push: Box::new(push.clone()),
+            push: Box::new(push),
             slot: slot.clone(),
         });
         slot.wait().await
@@ -470,18 +473,24 @@ pub enum AdminLoop {
     Tenure,
     /// Operation reconciliation.
     Reconcile,
-    /// The master round.
+    /// Contacts and deadlines.
+    Contacts,
+    /// The judgement of nodes and resumes.
     Master,
+    /// Replica restores, handoffs and evacuations.
+    Moves,
     /// The warm controller.
     Warm,
 }
 
 impl AdminLoop {
     /// Every loop.
-    pub const ALL: [AdminLoop; 4] = [
+    pub const ALL: [AdminLoop; 6] = [
         AdminLoop::Tenure,
         AdminLoop::Reconcile,
+        AdminLoop::Contacts,
         AdminLoop::Master,
+        AdminLoop::Moves,
         AdminLoop::Warm,
     ];
 
@@ -489,8 +498,8 @@ impl AdminLoop {
     pub fn period(self, settings: &Settings) -> Duration {
         match self {
             AdminLoop::Tenure => (settings.lease_ttl / 3).max(Duration::from_millis(100)),
-            AdminLoop::Reconcile | AdminLoop::Master => settings.interval,
             AdminLoop::Warm => settings.warm.interval,
+            _ => settings.interval,
         }
     }
 
@@ -498,8 +507,10 @@ impl AdminLoop {
         match self {
             AdminLoop::Tenure => 0,
             AdminLoop::Reconcile => 1,
-            AdminLoop::Master => 2,
-            AdminLoop::Warm => 3,
+            AdminLoop::Contacts => 2,
+            AdminLoop::Master => 3,
+            AdminLoop::Moves => 4,
+            AdminLoop::Warm => 5,
         }
     }
 }
@@ -519,7 +530,7 @@ pub struct AdminProcess {
     executor: Executor,
     io: AdminIo,
     facts: SimFacts,
-    loops: [Option<u64>; 4],
+    loops: [Option<u64>; 6],
 }
 
 impl std::fmt::Debug for AdminProcess {
@@ -603,7 +614,7 @@ impl AdminProcess {
             executor: Executor::new(),
             io,
             facts,
-            loops: [None; 4],
+            loops: [None; 6],
         })
     }
 
@@ -641,6 +652,12 @@ impl AdminProcess {
             AdminLoop::Reconcile => self.executor.spawn("reconcile", async move {
                 worker.reconcile().await;
             }),
+            AdminLoop::Contacts => self.executor.spawn("contacts", async move {
+                worker.contacts().await;
+            }),
+            AdminLoop::Moves => self.executor.spawn("moves", async move {
+                worker.moves().await;
+            }),
             AdminLoop::Master => self.executor.spawn("master", async move {
                 worker.master().await;
             }),
@@ -667,7 +684,7 @@ impl AdminProcess {
         self.up = false;
         self.executor.abort_all();
         self.io.take();
-        self.loops = [None; 4];
+        self.loops = [None; 6];
     }
 }
 

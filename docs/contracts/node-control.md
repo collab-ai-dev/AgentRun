@@ -117,7 +117,7 @@ binding.
 
 | Call | Request | Answer |
 |---|---|---|
-| `:restore` | `request_id`, `operation_id`, `operation_digest`, `tenant_id`, `tenancy`, `instance_uid`, `execution_id`, `resume_mode`, `source` (an authorized artifact descriptor), `restore_spec`, `virt` (the kind of node the tenant requires), `remote_memory`, `rootfs`, `lease_expires_at`, `expires_at`, `network_authority`, `archive_target`; optional `restart_application`, `archive_after_secs`, `replica_period_secs`, `diagnostics`, `expiry` (`inherited` or a new one), `activation` (`run` or `pause`) | `sandbox_id`, `execution_id`, `tenancy`, `seq`, `resume_mode`, `effective_lifecycle`, `effective_network`, `data_plane`, `expires_at`, `application_start`, `resources?` |
+| `:restore` | `request_id`, `operation_id`, `operation_digest`, `tenant_id`, `tenancy`, `instance_uid`, `execution_id`, `resume_mode`, `source` (an authorized artifact descriptor), `restore_spec`, `virt` (the kind of node the tenant requires), `remote_memory`, `rootfs`, `lease_expires_at`, `expires_at`, `network_authority`, `archive_target`; optional `restart_application`, `archive_after_secs`, `replica_period_secs`, `diagnostics`, `expiry` (`inherited` or a new one), `activation` (`run` or `pause`), `inbound_hold` (the migration whose hold keeps the room: the restore takes it over in the step that admits it) | `sandbox_id`, `execution_id`, `tenancy`, `seq`, `resume_mode`, `effective_lifecycle`, `effective_network`, `data_plane`, `expires_at`, `application_start`, `resources?` |
 | `sandboxes:materialize` | `request_id`, `expected_instance`, `operation_id`, `operation_digest`, `slot`, `sandbox_id`, `tenant_id`, `source`, `virt`, `resources`, `class`, `limits`, `effective_lifecycle`, `network`, `labels`, `remote_memory`, `rootfs`, `archive_target`, `replica_period_secs?` | `outcome` (`ready`, `rejected`, `indeterminate`), `slot`, `sandbox` (or null), `error` (or null) |
 | `artifacts/{id}:prefetch` | `migration_id`, `sandbox_id`, `memory_chain`, `holders` (1 to 16 peers), `deadline_at`, `rootfs_chain?`, `rootfs_base?` | `objects`, `bytes`, `fetched_bytes` |
 | `artifacts/{id}:hold` | `migration_id`, `sandbox_id`, `tenancy`, `held` (the artifact descriptor), `deadline_at` | `artifact_id`, `already_held`, `objects`, `bytes` |
@@ -140,7 +140,8 @@ needs its fence; a fence below the job's is refused; an ended job answers as it 
 ### Template targets
 
 `PUT /internal/v1/template-targets` is invalid (`400`) with a fence or revision of 0 or more than 1,024 templates. It is accepted
-when its fence is above the accepted one, or equal with a higher revision; otherwise `409` and nothing changes. Toolkits, tools
+when its fence is above the accepted one, or equal with a higher revision. The accepted push itself, sent again because its answer
+was lost, is answered as it was the first time; any other is `409` and nothing changes. Toolkits, tools
 images and kernels are replaced only when the set advances. Each entry may be refused on its own, checked in order: `duplicate`,
 `backend_not_linked`, `origin_not_read`, `disks_not_served`; a refused entry never blocks the others. The answer is
 `{fence, revision, refused}`. A template leaving the set is not evicted for it, and a node that hears nothing keeps its last set.

@@ -55,8 +55,9 @@ fn the_node_workload_holds_every_invariant() {
 
 #[test]
 fn the_churn_workload_holds_every_invariant() {
-    let report = holds(Workload::Churn, 5);
-    assert!(report.stats.leaves > 0, "{report}");
+    // About a run in four has a node that leaves; which one moves with every change of a loop.
+    let leaves = |seed| holds(Workload::Churn, seed).stats.leaves > 0;
+    assert!((1..=16).any(leaves), "no run had a node that leaves");
 }
 
 #[test]

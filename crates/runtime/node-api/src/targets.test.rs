@@ -82,7 +82,7 @@ fn a_push_is_accepted_only_where_it_advances_and_each_entry_is_judged_alone() {
         ]
     );
     assert_eq!(targets.templates().len(), 1);
-    // The same fence and revision again, or an older one, changes nothing.
+    // Another set under the same fence and revision, or an older one, changes nothing.
     assert!(
         targets
             .accept(push(1, 1, Vec::new()), SIM, &origins)
@@ -108,6 +108,22 @@ fn a_push_is_accepted_only_where_it_advances_and_each_entry_is_judged_alone() {
             .accept(push(0, 3, Vec::new()), SIM, &origins)
             .is_err()
     );
+}
+
+/// The answer to a push may be lost: its sender asks again, and hears the same.
+#[test]
+fn the_accepted_push_again_is_answered_as_the_first_time() {
+    let mut targets = Targets::default();
+    let origins = vec!["origin-a".to_owned()];
+    let a = "art1-t0a1b2c3-0190f000aaaa7bbb8ccc000000000001";
+    let b = "art1-t0a1b2c3-0190f000aaaa7bbb8ccc000000000002";
+    let set = vec![template(a, "origin-a", SIM), template(b, "origin-b", SIM)];
+    let mut take = |push| targets.accept(push, SIM, &origins);
+    let first = take(push(3, 4, set.clone())).unwrap();
+    assert_eq!(first.refused.len(), 1);
+    assert_eq!(take(push(3, 4, set.clone())).unwrap(), first);
+    assert!(take(push(3, 4, set[..1].to_vec())).is_err(), "another set");
+    assert!(take(push(3, 3, set)).is_err(), "an older revision");
 }
 
 fn startup(chain: Option<agentrun_identity::ChainIdentity>) -> internal::RegisteredStartupRef {

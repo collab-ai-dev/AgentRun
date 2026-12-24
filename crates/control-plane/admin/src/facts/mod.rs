@@ -4,6 +4,7 @@
 //! the held stream ([`stream::StreamFacts`] in production).
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_internal_api::models::{NodeInstanceKey, NodeRecord};
@@ -191,10 +192,11 @@ pub struct NodeView {
     pub beat_ms: i64,
     /// The node's drain.
     pub drain: Drain,
-    /// The node's roster, once a reset arrived.
-    pub roster: Option<Vec<RosterSandbox>>,
+    /// The node's roster, once a reset arrived. The same one until a change of it arrives, so who
+    /// kept the last one sees by the pointer that nothing changed.
+    pub roster: Option<Arc<Vec<RosterSandbox>>>,
     /// The node's idle warm stock.
-    pub warm: Vec<WarmHolding>,
+    pub warm: Arc<Vec<WarmHolding>>,
 }
 
 impl NodeView {
@@ -210,7 +212,7 @@ impl NodeView {
     /// The roster, when it is complete and fresh at `now_ms`.
     pub fn fresh_roster(&self, now_ms: i64) -> Option<&[RosterSandbox]> {
         if self.live(now_ms) {
-            self.roster.as_deref()
+            self.roster.as_ref().map(|roster| roster.as_slice())
         } else {
             None
         }
@@ -240,7 +242,7 @@ pub trait FactView: Send + Sync + 'static {
     /// any whose incarnation left the list.
     fn watch(&self, nodes: &[NodeRecord]);
 
-    /// Every watched node's view.
+    /// Every watched node's view. It costs a pointer for a node of which nothing changed.
     fn views(&self) -> Vec<NodeView>;
 
     /// Probes a node on its held stream: sends an acknowledgement and waits up to `timeout`

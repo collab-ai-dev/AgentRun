@@ -78,7 +78,7 @@ async fn send(
             method,
             url: InternalPath::new(path).at(base),
             token,
-            body: body.map(|b| serde_json::to_vec(&b).unwrap()),
+            body: body.map(|b| serde_json::to_vec(&b).unwrap().into()),
             headers: Vec::new(),
             timeout: TIMEOUT,
         })

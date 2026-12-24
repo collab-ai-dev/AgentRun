@@ -29,8 +29,8 @@ use crate::api::WarmApi;
 use crate::context::{Context, Ports};
 use crate::error::{CallError, MalformedSnafu, Result};
 use crate::facts::FactView;
-use crate::join::join_all;
-use crate::master::Policies;
+use crate::join::join_limited;
+use crate::master::{Policies, Remembered};
 use crate::metrics::WarmAction;
 use crate::store::{PolicyRead, StoreApi};
 
@@ -172,7 +172,7 @@ pub struct WarmController<P: Ports> {
     policies: Arc<Policies>,
     epoch: ProcessEpoch,
     counter: AtomicU64,
-    state: tokio::sync::Mutex<WarmState>,
+    state: tokio::sync::Mutex<Remembered<WarmState>>,
 }
 
 impl<P: Ports> std::fmt::Debug for WarmController<P> {
@@ -216,13 +216,8 @@ impl<P: Ports> WarmController<P> {
             policies,
             epoch,
             counter: AtomicU64::new(0),
-            state: tokio::sync::Mutex::new(WarmState::default()),
+            state: tokio::sync::Mutex::default(),
         }
-    }
-
-    /// Forgets everything (the tenure ended).
-    pub async fn release(&self) {
-        *self.state.lock().await = WarmState::default();
     }
 
     fn time_left(&self, fence: u64) -> bool {
@@ -279,11 +274,11 @@ impl<P: Ports> WarmController<P> {
                     batch.push((s.key, t));
                 }
             }
-            let results = join_all(batch.into_iter().map(|(k, t)| {
+            let calls = batch.into_iter().map(|(k, t)| {
                 let fut = call(t.clone());
                 async move { (k, t, fut.await) }
-            }))
-            .await;
+            });
+            let results = join_limited(calls, w.max_in_flight).await;
             out.extend(results);
             items.retain(|_, v| !v.is_empty());
         }
@@ -317,7 +312,7 @@ impl<P: Ports> WarmController<P> {
             },
         };
         let mut state = self.state.lock().await;
-        let state = &mut *state;
+        let (state, _) = state.under(fence);
         let Some(drr) = state.drr.as_mut() else {
             return Ok(WarmReport::default());
         };

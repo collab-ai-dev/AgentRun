@@ -14,6 +14,7 @@ use agentrun_internal_api::models::{
     NodeToolkitBuildRequest, TemplateTargetAck, TemplateTargetPush,
 };
 use agentrun_internal_api::path::{InternalPath, InternalUrl};
+use bytes::Bytes;
 use http::Method;
 
 use crate::error::{CallError, CallResult};
@@ -42,13 +43,29 @@ impl NodeTarget {
     }
 }
 
+/// A push of the template targets as it is sent: it goes to each node of the cell and is encoded
+/// once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedPush {
+    /// The JSON document.
+    pub body: Bytes,
+}
+
+impl EncodedPush {
+    /// Encodes `push`.
+    pub fn of(push: &TemplateTargetPush) -> CallResult<Self> {
+        let body = encode("push template targets", push)?;
+        Ok(EncodedPush { body })
+    }
+}
+
 /// The node control verbs the admin worker sends.
 pub trait NodeApi: Send + Sync + 'static {
     /// Pushes the template targets.
     fn push_targets(
         &self,
         node: &NodeTarget,
-        push: &TemplateTargetPush,
+        push: &EncodedPush,
     ) -> impl Future<Output = CallResult<TemplateTargetAck>> + Send;
 
     /// Reads where a restore attempt stands; writes nothing.
@@ -224,6 +241,25 @@ impl HttpNodes {
         T: agentrun_internal_api::validate::Validated + serde::de::DeserializeOwned,
         B: serde::Serialize,
     {
+        let body = match body {
+            Some(b) => Some(encode(what, b)?),
+            None => None,
+        };
+        self.send(what, method, node, url, body, timeout).await
+    }
+
+    async fn send<T>(
+        &self,
+        what: &'static str,
+        method: Method,
+        node: &NodeTarget,
+        url: InternalUrl,
+        body: Option<Bytes>,
+        timeout: Duration,
+    ) -> CallResult<T>
+    where
+        T: agentrun_internal_api::validate::Validated + serde::de::DeserializeOwned,
+    {
         // Nothing is sent without the node's own token.
         let token = self.tokens.of(&node.node_id).ok_or_else(|| {
             CallError::transport(
@@ -231,10 +267,6 @@ impl HttpNodes {
                 format!("no control token is held for node {}", node.node_id),
             )
         })?;
-        let body = match body {
-            Some(b) => Some(encode(what, b)?),
-            None => None,
-        };
         let raw = self
             .client
             .call(Call {
@@ -257,15 +289,15 @@ impl NodeApi for HttpNodes {
     async fn push_targets(
         &self,
         node: &NodeTarget,
-        push: &TemplateTargetPush,
+        push: &EncodedPush,
     ) -> CallResult<TemplateTargetAck> {
         let url = self.url(node, &InternalPath::new("/internal/v1/template-targets"));
-        self.json(
+        self.send(
             "push template targets",
             Method::PUT,
             node,
             url,
-            Some(push),
+            Some(push.body.clone()),
             self.call_timeout,
         )
         .await

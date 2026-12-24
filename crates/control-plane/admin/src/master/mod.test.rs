@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::testkit::{Rig, identity, node_record};
+use crate::testkit::{Rig, identity, node_record, speaking};
 
 #[tokio::test]
 async fn a_round_needs_the_tenure() {
@@ -18,7 +18,10 @@ async fn a_round_needs_the_tenure() {
 async fn a_round_adopts_the_admitted_nodes_and_runs_its_steps() {
     let rig = Rig::new();
     rig.hold().await;
-    rig.store.state.lock().registry = vec![node_record("n1", 1, true), node_record("n2", 2, false)];
+    let registry = vec![node_record("n1", 1, true), node_record("n2", 2, false)];
+    rig.store.state.lock().registry = registry.clone();
+    let registry = Registry::from_records(registry);
+    rig.facts.state.lock().views = speaking(&rig, &registry).views;
     let round = MasterRound::new(Arc::clone(&rig.ctx), Arc::new(Policies::default()));
     round.round().await.unwrap();
     assert_eq!(rig.facts.state.lock().watched, vec![identity("n1", 1)]);
@@ -28,29 +31,87 @@ async fn a_round_adopts_the_admitted_nodes_and_runs_its_steps() {
         "the targets step ran"
     );
     assert_eq!(rig.store.state.lock().prunes, 1, "the tombstone step ran");
-    round.release().await;
-    assert_eq!(rig.facts.state.lock().released, 1);
 }
 
+/// What a round remembers is of its fence: the one it had goes on where it was, a new one begins
+/// with nothing.
 #[tokio::test]
-async fn a_tenure_claimed_again_under_its_fence_pushes_a_higher_revision() {
+async fn a_tenure_under_another_fence_tells_the_nodes_again() {
     let rig = Rig::new();
     let first = rig.hold().await;
-    rig.store.state.lock().registry = vec![node_record("n1", 1, true)];
+    let registry = vec![node_record("n1", 1, true)];
+    let speak = || {
+        let registry = Registry::from_records(registry.clone());
+        rig.facts.state.lock().views = speaking(&rig, &registry).views;
+    };
+    rig.store.state.lock().registry = registry.clone();
+    speak();
     let round = MasterRound::new(Arc::clone(&rig.ctx), Arc::new(Policies::default()));
     round.round().await.unwrap();
-    // The replica drops its tenure and claims it again within the lease: the fence stands.
-    round.release().await;
-    let again = rig.hold().await;
-    assert_eq!(again.fence, first.fence);
+    // The replica drops its tenure and claims it again within the lease: the fence stands, and
+    // the node holds what it was told under it.
+    rig.ctx.tenure.drop_held();
+    assert_eq!(rig.hold().await.fence, first.fence);
     round.round().await.unwrap();
-    let pushes = rig.nodes.state.lock().pushes.clone();
-    assert_eq!(pushes.len(), 2, "the node is told again");
-    assert_eq!(pushes[1].1.fence, pushes[0].1.fence);
-    assert!(
-        pushes[1].1.revision > pushes[0].1.revision,
-        "a node takes a fence it knows only at a higher revision"
+    assert_eq!(rig.nodes.state.lock().pushes.len(), 1);
+
+    rig.clock.advance(16_000);
+    rig.take_over();
+    rig.clock.advance(16_000);
+    assert!(rig.hold().await.fence > first.fence);
+    speak();
+    round.round().await.unwrap();
+    assert_eq!(
+        rig.nodes.state.lock().pushes.len(),
+        2,
+        "the node is told again"
     );
+}
+
+/// A step that has no end takes its own time and nobody else's: the ones behind it run in the
+/// same round.
+#[tokio::test(start_paused = true)]
+async fn a_step_whose_time_runs_out_leaves_the_others_theirs() {
+    let rig = Rig::live(crate::config::Settings::default());
+    rig.hold().await;
+    let registry = vec![node_record("n1", 1, true)];
+    rig.store.state.lock().registry = registry.clone();
+    let registry = Registry::from_records(registry);
+    rig.facts.state.lock().views = speaking(&rig, &registry).views;
+    let hangs = ("n1".to_owned(), Duration::from_secs(3_600));
+    rig.nodes.state.lock().answers_take = [hangs].into();
+    let round = MasterRound::new(Arc::clone(&rig.ctx), Arc::new(Policies::default()));
+    let start = tokio::time::Instant::now();
+    round.round().await.unwrap();
+    assert_eq!(start.elapsed(), budget::TARGETS);
+    let metrics = rig.ctx.metrics;
+    assert_eq!(metrics.steps_cut_total.get(Step::Targets), 1);
+    assert_eq!(
+        metrics
+            .step_last_success_timestamp_seconds
+            .get(Step::Targets),
+        0
+    );
+    assert!(
+        metrics
+            .step_last_success_timestamp_seconds
+            .get(Step::Notices)
+            > 0
+    );
+    assert_eq!(rig.store.state.lock().prunes, 1);
+}
+
+/// The tenure went while the round read the registry: it opens no stream any more.
+#[tokio::test]
+async fn a_round_without_its_tenure_opens_no_stream() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    rig.ctx.tenure.drop_held();
+    assert_eq!(rig.ctx.tenure.if_held(held.fence, || ()), None);
+    rig.store.state.lock().registry = vec![node_record("n1", 1, true)];
+    let round = MasterRound::new(Arc::clone(&rig.ctx), Arc::new(Policies::default()));
+    assert!(round.round().await.is_err());
+    assert_eq!(rig.facts.state.lock().watched, vec![]);
 }
 
 #[tokio::test]

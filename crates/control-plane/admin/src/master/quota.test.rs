@@ -8,6 +8,7 @@ use super::*;
 use crate::clock::Clock;
 use crate::facts::RosterState;
 use crate::testkit::{Rig, node_record, sandbox, sid, view};
+use std::sync::Arc;
 
 #[test]
 fn counts_are_unique_live_sandboxes_plus_archived_less_ended() {
@@ -73,6 +74,7 @@ async fn nothing_is_written_without_a_live_stream() {
     run(
         &rig.ctx,
         &registry,
+        &RoundFacts::of(&rig.ctx),
         &policies(&[("tenant01", QuotaMode::Approx)]),
         &mut QuotaMemory::default(),
         held,
@@ -89,10 +91,10 @@ async fn only_approximate_tenants_are_written_under_the_fence() {
     let now = rig.clock.now_ms();
     let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
     let mut v = view("n1", 1, now);
-    v.roster = Some(vec![
+    v.roster = Some(Arc::new(vec![
         sandbox(&sid("tenant01", 1), "tenant01", RosterState::Running, None),
         sandbox(&sid("tenant02", 1), "tenant02", RosterState::Running, None),
-    ]);
+    ]));
     rig.facts.state.lock().views = vec![v];
     rig.store.state.lock().archived_counts = vec![TenantArchivedCount {
         tenant_id: "tenant01".to_owned(),
@@ -103,9 +105,16 @@ async fn only_approximate_tenants_are_written_under_the_fence() {
         ("tenant02", QuotaMode::Off),
     ]);
     let mut memory = QuotaMemory::default();
-    run(&rig.ctx, &registry, &policies, &mut memory, held)
-        .await
-        .unwrap();
+    run(
+        &rig.ctx,
+        &registry,
+        &RoundFacts::of(&rig.ctx),
+        &policies,
+        &mut memory,
+        held,
+    )
+    .await
+    .unwrap();
     let written = rig.backend.quota(&rig.quota.key("tenant01")).unwrap();
     assert_eq!(written.fence, held.fence);
     assert_eq!(written.used, 3);
@@ -122,19 +131,33 @@ async fn a_tenant_whose_sandboxes_all_ended_is_written_zero_by_whoever_holds_the
     rig.quota.acquire("tenant01", 10, 0, 10, 0).await.unwrap();
     let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
     let mut v = view("n1", 1, rig.clock.now_ms());
-    v.roster = Some(Vec::new());
+    v.roster = Some(Arc::default());
     rig.facts.state.lock().views = vec![v];
     let mut memory = QuotaMemory::default();
     // Without the policies nobody knows whom to count.
-    run(&rig.ctx, &registry, &Policies::default(), &mut memory, held)
-        .await
-        .unwrap();
+    run(
+        &rig.ctx,
+        &registry,
+        &RoundFacts::of(&rig.ctx),
+        &Policies::default(),
+        &mut memory,
+        held,
+    )
+    .await
+    .unwrap();
     assert_eq!(rig.backend.quota(&key).unwrap().used, 10);
 
     let approximate = policies(&[("tenant01", QuotaMode::Approx)]);
-    run(&rig.ctx, &registry, &approximate, &mut memory, held)
-        .await
-        .unwrap();
+    run(
+        &rig.ctx,
+        &registry,
+        &RoundFacts::of(&rig.ctx),
+        &approximate,
+        &mut memory,
+        held,
+    )
+    .await
+    .unwrap();
     assert_eq!(rig.backend.quota(&key).unwrap().used, 0);
     let again = rig.quota.acquire("tenant01", 10, 0, 1, 0).await.unwrap();
     assert_eq!(again, agentrun_cp_derived::Acquire::Granted { used: 1 });
@@ -151,12 +174,12 @@ async fn a_round_that_wrote_nothing_is_counted_by_why() {
     // Its last frame comes just before the next round.
     let live = |tenant: &str| {
         let mut v = view("n1", 1, rig.clock.now_ms() + interval);
-        v.roster = Some(vec![sandbox(
+        v.roster = Some(Arc::new(vec![sandbox(
             &sid("tenant01", 1),
             tenant,
             RosterState::Running,
             None,
-        )]);
+        )]));
         vec![v]
     };
     let failed = |why| rig.ctx.metrics.quota_rounds_failed_total.get(why);
@@ -164,7 +187,8 @@ async fn a_round_that_wrote_nothing_is_counted_by_why() {
         rig.clock.advance(interval);
         rig.backend.advance(interval);
         let held = rig.hold().await;
-        run(&rig.ctx, &registry, policies, memory, held)
+        let facts = RoundFacts::of(&rig.ctx);
+        run(&rig.ctx, &registry, &facts, policies, memory, held)
             .await
             .unwrap();
     };
@@ -213,4 +237,41 @@ fn a_row_of_rounds_that_end_alike_is_told_once() {
     assert!(ended(Some(QuotaFailure::Facts)));
     assert!(ended(None));
     assert!(!ended(None));
+}
+
+/// Only a run that moved once, or one on its way out, can be archived or ended behind its roster.
+#[tokio::test]
+async fn the_store_is_asked_about_the_runs_that_may_have_left_and_no_others() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let mut v = view("n1", 1, rig.clock.now_ms());
+    let row = |n, tenancy, state| {
+        let mut row = sandbox(&sid("tenant01", n), "tenant01", state, None);
+        row.tenancy = tenancy;
+        row
+    };
+    let stays = (0..3_000).map(|n| row(n, 0, RosterState::Running));
+    v.roster = Some(Arc::new(stays.collect()));
+    rig.facts.state.lock().views = vec![v.clone()];
+    let policies = policies(&[("tenant01", QuotaMode::Approx)]);
+    let count = async |ended: Vec<String>| {
+        rig.store.state.lock().anchor_states.ended = ended;
+        let calls = rig.store.state.lock().anchor_calls;
+        let (facts, mut memory) = (RoundFacts::of(&rig.ctx), QuotaMemory::default());
+        run(&rig.ctx, &registry, &facts, &policies, &mut memory, held)
+            .await
+            .unwrap();
+        let used = rig.backend.quota(&rig.quota.key("tenant01")).unwrap().used;
+        (used, rig.store.state.lock().anchor_calls - calls)
+    };
+    assert_eq!(count(Vec::new()).await, (3_000, 0));
+    let some = [
+        row(1, 1, RosterState::Running),
+        row(2, 0, RosterState::Killing),
+    ];
+    v.roster = Some(Arc::new(some.to_vec()));
+    rig.facts.state.lock().views = vec![v];
+    let ended = some.iter().map(|row| row.sandbox_id.clone()).collect();
+    assert_eq!(count(ended).await, (0, 1));
 }

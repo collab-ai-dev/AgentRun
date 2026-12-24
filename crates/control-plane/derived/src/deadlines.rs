@@ -247,6 +247,44 @@ impl<B: DerivedBackend> DeadlineMirror<B> {
         })
     }
 
+    /// Takes the rows of `ended` out of one incarnation's hash, which was read with `rows` rows,
+    /// and answers whether they are out. Nothing changes where the hash holds other rows by now.
+    pub async fn remove(
+        &self,
+        node_id: &str,
+        instance: &str,
+        fence: u64,
+        rows: usize,
+        ended: Vec<String>,
+    ) -> Result<bool> {
+        if ended.is_empty() {
+            return Ok(true);
+        }
+        let key = self.config.deadline_key(node_id, instance);
+        let mut write = DeadlineWrite {
+            fence,
+            over: Some(rows as u64),
+            remove: ended,
+            ..DeadlineWrite::default()
+        };
+        write.remove.sort();
+        let answer = self.backend.write_deadlines(&key, &write).await;
+        let mut known = self.known.lock();
+        if let Some(before) = known.get_mut(&key) {
+            match (&answer, before) {
+                (Ok(DeadlineAnswer::Written), Known::Rows(rows)) => {
+                    for ended in &write.remove {
+                        rows.remove(ended);
+                    }
+                }
+                // It may have arrived.
+                (Err(_), before) => *before = Known::Replace(ReplaceLabel::Unconfirmed),
+                _ => {}
+            }
+        }
+        Ok(answer? == DeadlineAnswer::Written)
+    }
+
     /// Asks the store how many rows each hash holds, and renews its life. One that does not hold
     /// what this mirror wrote is written whole at its next sync; answers how many those are.
     pub async fn check(&self) -> Result<usize> {

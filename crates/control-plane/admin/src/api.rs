@@ -15,6 +15,7 @@ use agentrun_internal_api::models::{
     WarmResolveRequest, WarmStockKillRequest, WarmStockKilled, WarmStockList, WarmStockListRequest,
 };
 use agentrun_internal_api::path::InternalPath;
+use bytes::Bytes;
 use http::Method;
 use http::header::HeaderName;
 
@@ -128,7 +129,7 @@ impl HttpApiServers {
         what: &'static str,
         method: Method,
         path: &InternalPath,
-        body: Option<Vec<u8>>,
+        body: Option<Bytes>,
         headers: Vec<(HeaderName, String)>,
     ) -> CallResult<Raw> {
         self.send_within(what, method, path, body, headers, self.timeout)
@@ -140,7 +141,7 @@ impl HttpApiServers {
         what: &'static str,
         method: Method,
         path: &InternalPath,
-        body: Option<Vec<u8>>,
+        body: Option<Bytes>,
         headers: Vec<(HeaderName, String)>,
         timeout: Duration,
     ) -> CallResult<Raw> {

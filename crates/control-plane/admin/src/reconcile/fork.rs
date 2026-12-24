@@ -45,7 +45,7 @@ use tokio::time::Instant;
 use crate::context::{Context, Ports};
 use crate::error::{CallResult, MalformedSnafu, Result};
 use crate::facts::NodeIdentity;
-use crate::join::join_chunked;
+use crate::join::join_limited;
 use crate::nodes::{NodeApi, NodeTarget};
 use crate::reconcile::prepare::{Build, judge as judge_build};
 use crate::reconcile::publication::{self, Published, seal_request};
@@ -804,7 +804,7 @@ where
                 cancels.push(cancel(self.ctx, self.registry, child));
             }
         }
-        let answers = join_chunked(cancels, CANCEL_CONCURRENCY).await;
+        let answers = join_limited(cancels, CANCEL_CONCURRENCY).await;
         let mut owed = Vec::new();
         for (slot, answer) in slots.iter().zip(answers) {
             let at = self.view.children.iter().position(|c| c.slot == *slot);

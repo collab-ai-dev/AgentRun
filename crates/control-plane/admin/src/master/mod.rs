@@ -1,35 +1,40 @@
-//! The master round: the tenure holder's work, each round, in order.
+//! The tenure holder's rounds. Each has a loop of its own, so that what is slow in one delays
+//! nothing in another.
 //!
-//! 1. **Adopt**: on a takeover, dial every admitted node's fact stream and forget what the mirror
-//!    wrote under the old fence.
-//! 2. **Contact and deadlines** ([`contact`]).
-//! 3. **Template targets** ([`targets`]).
-//! 4. **Tombstones** ([`tombstones`]).
-//! 5. **Quota** ([`quota`]).
-//! 6. **Reap** ([`reap`]).
-//! 7. **Settle** pending archived resumes ([`settle`]).
-//! 8. **Notices** ([`notices`]).
-//! 9. **Replicas** ([`replicas`]).
-//! 10. **Handoffs** and **evacuations** ([`handoffs`], [`evacuation`]).
+//! | Round | Steps, in order |
+//! |---|---|
+//! | Contacts ([`contact`]) | Each node's last contact to the store, then its deadlines to the mirror |
+//! | Judgement ([`MasterRound`]) | Watch the admitted nodes; [`reap`]; [`settle`]; [`targets`]; [`quota`]; [`tombstones`]; [`notices`] |
+//! | Moves ([`moves`]) | [`replicas`]; [`handoffs`]; [`evacuation`] |
 //!
-//! Every step runs only while the tenure is held at the fence the round started with; a step
-//! that fails is logged and the next one runs.
+//! Each step has a time budget. One that needs more ends where it is, keeps where it stopped, and
+//! the next round goes on there. A step that fails is logged and the next one runs. A round is
+//! dropped where it waits once its tenure is lost; every call it sent carries the fence, or is
+//! one that a repeat does not double.
+//!
+//! What a round remembers belongs to the fence it was learned under: the first round of another
+//! fence begins with nothing.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::sync::Arc;
+use std::sync::RwLock;
+use std::time::Duration;
 
 use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::TenantPolicySnapshot;
-use std::sync::RwLock;
 
 use crate::context::{Context, Ports};
 use crate::error::{AdminError, CallError, NotHolderSnafu, Result};
-use crate::facts::{FactView, NodeIdentity};
+use crate::facts::{FactView, NodeIdentity, NodeView};
+use crate::metrics::Step;
+use crate::registry::Registry;
 use crate::tenure::Held;
 
 pub mod contact;
 pub mod evacuation;
 pub mod handoffs;
+pub mod moves;
 pub mod notices;
 pub mod quota;
 pub mod reap;
@@ -40,6 +45,22 @@ pub mod tombstones;
 
 /// Calls one step sends at once.
 pub const STEP_CONCURRENCY: usize = 16;
+
+/// How long a step waits for a node's answer to a question that costs the node nothing. A node
+/// that needs longer is silent for this round.
+pub const ASK_WITHIN: Duration = Duration::from_secs(2);
+
+/// The time of each step of the judgement round. A reap waits for its probes besides.
+mod budget {
+    use std::time::Duration;
+
+    pub const REAP: Duration = Duration::from_secs(5);
+    pub const SETTLE: Duration = Duration::from_secs(10);
+    pub const TARGETS: Duration = Duration::from_secs(5);
+    pub const QUOTA: Duration = Duration::from_secs(5);
+    pub const PRUNE: Duration = Duration::from_secs(2);
+    pub const NOTICES: Duration = Duration::from_secs(10);
+}
 
 /// The last policy snapshot read, shared by the steps and the warm controller.
 #[derive(Debug, Default)]
@@ -74,37 +95,30 @@ impl Policies {
     }
 }
 
-/// What one round saw, shared by its later steps.
+/// What one judgement round saw, shared by its steps.
 #[derive(Clone, Debug, Default)]
 pub struct RoundFacts {
+    /// Every watched node as the round began, in the order of the nodes.
+    pub views: Vec<NodeView>,
     /// Nodes this round's probes found unreachable.
     pub unreachable: BTreeSet<NodeIdentity>,
 }
 
-/// What persists between rounds.
-#[derive(Debug, Default)]
-pub struct Memory {
-    adopted_fence: Option<u64>,
-    contact: contact::ContactMemory,
-    targets: targets::TargetsMemory,
-    tombstones: tombstones::PruneMemory,
-    quota: quota::QuotaMemory,
-    settle: settle::SettleMemory,
-    notices: notices::NoticeMemory,
-    handoffs: handoffs::HandoffMemory,
-    evacuation: evacuation::EvacuationMemory,
-}
+impl RoundFacts {
+    /// What `ctx`'s streams say now.
+    pub fn of<P: Ports>(ctx: &Context<P>) -> Self {
+        let mut views = ctx.facts.views();
+        views.sort_by(|a, b| a.node.cmp(&b.node));
+        RoundFacts {
+            views,
+            unreachable: BTreeSet::new(),
+        }
+    }
 
-/// The master round of one process.
-pub struct MasterRound<P: Ports> {
-    ctx: Arc<Context<P>>,
-    policies: Arc<Policies>,
-    memory: tokio::sync::Mutex<Memory>,
-}
-
-impl<P: Ports> std::fmt::Debug for MasterRound<P> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MasterRound").finish_non_exhaustive()
+    /// The view of `node`, where it is watched.
+    pub fn view(&self, node: &NodeIdentity) -> Option<&NodeView> {
+        let at = self.views.binary_search_by(|view| view.node.cmp(node));
+        at.ok().map(|at| &self.views[at])
     }
 }
 
@@ -116,123 +130,176 @@ pub(crate) fn call(what: &'static str) -> impl FnOnce(CallError) -> AdminError {
     }
 }
 
+/// Bounds one call of a step below the client's own deadline.
+pub(crate) async fn within<T>(
+    what: &'static str,
+    limit: Duration,
+    call: impl Future<Output = std::result::Result<T, CallError>>,
+) -> std::result::Result<T, CallError> {
+    match tokio::time::timeout(limit, call).await {
+        Ok(answer) => answer,
+        Err(_) => Err(CallError::TimedOut {
+            what,
+            timeout_ms: u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+            location: snafu::location!(),
+        }),
+    }
+}
+
+/// What a round remembers under one fence.
+#[derive(Debug, Default)]
+pub(crate) struct Remembered<M> {
+    fence: Option<u64>,
+    memory: M,
+}
+
+impl<M: Default> Remembered<M> {
+    /// The memory of `fence`, empty where the last round was of another one. Answers whether it
+    /// is.
+    pub(crate) fn under(&mut self, fence: u64) -> (&mut M, bool) {
+        let is_new = self.fence != Some(fence);
+        if is_new {
+            *self = Remembered {
+                fence: Some(fence),
+                memory: M::default(),
+            };
+        }
+        (&mut self.memory, is_new)
+    }
+}
+
+/// One round under one tenure.
+pub(crate) struct Round<'a, P: Ports> {
+    pub ctx: &'a Context<P>,
+    pub held: Held,
+}
+
+impl<'a, P: Ports> Round<'a, P> {
+    /// A round of the tenure held now.
+    pub(crate) fn begin(ctx: &'a Context<P>) -> Result<Self> {
+        match ctx.tenure.current() {
+            Some(held) => Ok(Round { ctx, held }),
+            None => NotHolderSnafu.fail(),
+        }
+    }
+
+    /// The registry with what changed since the last read.
+    pub(crate) async fn registry(&self) -> Result<Arc<Registry>> {
+        let followed = self.ctx.registry.refresh(&self.ctx.store).await;
+        followed.map_err(call("read the node registry"))
+    }
+
+    /// Runs `body` as `step` for at most `budget`, where the tenure is still held. Answers what
+    /// it did, or nothing where it failed or its time ran out.
+    pub(crate) async fn step<T>(
+        &self,
+        step: Step,
+        budget: Duration,
+        body: impl Future<Output = Result<T>>,
+    ) -> Result<Option<T>> {
+        let ctx = self.ctx;
+        if !ctx.tenure.holds_fence(self.held.fence) {
+            return NotHolderSnafu.fail();
+        }
+        let started = tokio::time::Instant::now();
+        let ended = tokio::time::timeout(budget, body).await;
+        let took = started.elapsed();
+        ctx.metrics.step_seconds.with(step).observe_duration(took);
+        match ended {
+            Ok(Ok(done)) => {
+                let now = ctx.now_ms() / 1_000;
+                (ctx.metrics.step_last_success_timestamp_seconds.with(step)).set(now);
+                Ok(Some(done))
+            }
+            Ok(Err(error)) => {
+                ctx.metrics.steps_failed_total.with(step).inc();
+                tracing::warn!(?step, error = %error, "a step of the tenure holder failed");
+                Ok(None)
+            }
+            Err(_) => {
+                ctx.metrics.steps_cut_total.with(step).inc();
+                tracing::warn!(
+                    ?step,
+                    ?budget,
+                    "a step's time ran out: the next round goes on"
+                );
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// What the judgement round remembers.
+#[derive(Debug, Default)]
+struct Memory {
+    targets: targets::TargetsMemory,
+    tombstones: tombstones::PruneMemory,
+    quota: quota::QuotaMemory,
+    settle: settle::SettleMemory,
+    notices: notices::NoticeMemory,
+}
+
+/// The judgement round of one process.
+pub struct MasterRound<P: Ports> {
+    ctx: Arc<Context<P>>,
+    policies: Arc<Policies>,
+    memory: tokio::sync::Mutex<Remembered<Memory>>,
+}
+
+impl<P: Ports> std::fmt::Debug for MasterRound<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasterRound").finish_non_exhaustive()
+    }
+}
+
 impl<P: Ports> MasterRound<P> {
     /// The round of `ctx`, sharing `policies` with the warm controller.
     pub fn new(ctx: Arc<Context<P>>, policies: Arc<Policies>) -> Self {
         MasterRound {
             ctx,
             policies,
-            memory: tokio::sync::Mutex::new(Memory::default()),
+            memory: tokio::sync::Mutex::default(),
         }
-    }
-
-    fn held(&self, fence: u64) -> Result<Held> {
-        match self.ctx.tenure.current() {
-            Some(h) if h.fence == fence => Ok(h),
-            _ => NotHolderSnafu.fail(),
-        }
-    }
-
-    /// The tenure ended: close the streams and forget what was written under it.
-    pub async fn release(&self) {
-        self.ctx.facts.release();
-        self.ctx.deadlines.forget();
-        let mut memory = self.memory.lock().await;
-        // The pushed revision outlives the tenure: the next one may carry the same fence.
-        let targets = memory.targets.ended();
-        *memory = Memory {
-            targets,
-            ..Memory::default()
-        };
     }
 
     /// One round, while the tenure is held.
     pub async fn round(&self) -> Result<()> {
-        let ctx = &self.ctx;
-        let Some(start) = ctx.tenure.current() else {
-            return NotHolderSnafu.fail();
-        };
-        let fence = start.fence;
+        let ctx = &*self.ctx;
+        let round = Round::begin(ctx)?;
+        let held = round.held;
         let mut memory = self.memory.lock().await;
-        let followed = ctx.registry.refresh(&ctx.store).await;
-        let registry = followed.map_err(call("read the node registry"))?;
-
-        // 1. Adopt.
-        if memory.adopted_fence != Some(fence) {
-            ctx.deadlines.forget();
-            memory.contact = contact::ContactMemory::default();
-            memory.targets.forget_acks();
-            memory.adopted_fence = Some(fence);
+        let (memory, _) = memory.under(held.fence);
+        let registry = round.registry().await?;
+        // A stream that is opened after the loss of the tenure would stay open.
+        let admitted: Vec<_> = registry.admitted_records().cloned().collect();
+        let watched = (ctx.tenure).if_held(held.fence, || ctx.facts.watch(&admitted));
+        if watched.is_none() {
+            return NotHolderSnafu.fail();
         }
-        ctx.facts.watch(&registry.admitted_records());
-        let mut facts = RoundFacts::default();
+        let mut facts = RoundFacts::of(ctx);
+        let now_ms = ctx.now_ms();
+        let speaking = facts.views.iter().filter(|view| view.live(now_ms)).count();
+        let silent = admitted.len().saturating_sub(speaking);
+        let silent = i64::try_from(silent).unwrap_or(i64::MAX);
+        ctx.metrics.nodes_without_stream.set(silent);
 
-        macro_rules! step {
-            ($name:literal, |$held:ident| $body:expr) => {{
-                let $held = self.held(fence)?;
-                if let Err(error) = $body.await {
-                    tracing::warn!(step = $name, error = %error, "a master round step failed");
-                }
-            }};
-        }
-
-        step!("contact", |held| contact::run(
-            ctx,
-            &registry,
-            &mut memory.contact,
-            held
-        ));
-        step!("targets", |held| targets::run(
-            ctx,
-            &registry,
-            &self.policies,
-            &mut memory.targets,
-            held
-        ));
-        step!("tombstones", |held| tombstones::run(
-            ctx,
-            &mut memory.tombstones,
-            held
-        ));
-        step!("quota", |held| quota::run(
-            ctx,
-            &registry,
-            &self.policies,
-            &mut memory.quota,
-            held
-        ));
-        step!("reap", |held| reap::run(ctx, &registry, &mut facts, held));
-        step!("settle", |held| settle::run(
-            ctx,
-            &registry,
-            &facts,
-            &mut memory.settle,
-            held
-        ));
-        step!("notices", |held| notices::run(
-            ctx,
-            &registry,
-            &mut memory.notices,
-            held
-        ));
-        if let Some(migrator) = &ctx.migrator {
-            step!("replicas", |held| replicas::run(
-                ctx, migrator, &registry, held
-            ));
-            step!("handoffs", |held| handoffs::run(
-                ctx,
-                migrator,
-                &mut memory.handoffs,
-                held
-            ));
-            step!("evacuations", |held| evacuation::run(
-                ctx,
-                migrator,
-                &registry,
-                &mut memory.evacuation,
-                held
-            ));
-        }
+        let probed = ctx.settings.probe_timeout + budget::REAP;
+        let body = reap::run(ctx, &registry, &mut facts, held);
+        round.step(Step::Reap, probed, body).await?;
+        // The probes took their time: the steps behind them look again.
+        facts.views = RoundFacts::of(ctx).views;
+        // A resume that is pending has a user who waits: it goes before what no user waits for.
+        let body = settle::run(ctx, &registry, &facts, &memory.settle, held);
+        round.step(Step::Settle, budget::SETTLE, body).await?;
+        let policies = &self.policies;
+        let body = targets::run(ctx, &registry, &facts, policies, &mut memory.targets, held);
+        round.step(Step::Targets, budget::TARGETS, body).await?;
+        let body = quota::run(ctx, &registry, &facts, policies, &mut memory.quota, held);
+        round.step(Step::Quota, budget::QUOTA, body).await?;
+        let body = tombstones::run(ctx, &mut memory.tombstones, held);
+        round.step(Step::Prune, budget::PRUNE, body).await?;
+        let body = notices::run(ctx, &registry, &facts, &mut memory.notices, held);
+        round.step(Step::Notices, budget::NOTICES, body).await?;
         Ok(())
     }
 }

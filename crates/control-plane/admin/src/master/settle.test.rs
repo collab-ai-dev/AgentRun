@@ -4,6 +4,7 @@ use super::*;
 use crate::clock::Clock;
 use crate::facts::RosterState;
 use crate::testkit::{Rig, identity, node_record, sandbox, view};
+use std::sync::Arc;
 
 fn pending(
     id: &str,
@@ -45,8 +46,12 @@ fn kinds(rig: &Rig) -> Vec<(String, &'static str)> {
 
 /// One round of a worker that remembers nothing.
 async fn settled(rig: &Rig, registry: &Registry, facts: &RoundFacts, held: Held) -> usize {
-    let mut memory = SettleMemory::default();
-    let done = run(&rig.ctx, registry, facts, &mut memory, held).await;
+    let memory = SettleMemory::default();
+    let facts = RoundFacts {
+        unreachable: facts.unreachable.clone(),
+        ..RoundFacts::of(&rig.ctx)
+    };
+    let done = run(&rig.ctx, registry, &facts, &memory, held).await;
     done.unwrap()
 }
 
@@ -129,7 +134,7 @@ async fn a_run_its_target_s_roster_shows_finished_is_confirmed_and_never_reverte
     };
     let node = |name: &str, instance, rows| {
         let mut v = view(name, instance, now);
-        v.roster = Some(rows);
+        v.roster = Some(Arc::new(rows));
         // How old the roster is does not matter for what it proves.
         v.last_frame_ms = Some(if name == "n1" { now } else { now - 600_000 });
         v
@@ -223,8 +228,7 @@ async fn a_target_never_heard_is_asked_for_a_while_before_it_is_passed_over() {
     let now = rig.clock.now_ms();
     let anchors = vec![pending("a", "n6", 6, now - 20_000, now + 800_000)];
     rig.store.state.lock().pending_anchors = anchors;
-    let mut memory = SettleMemory::default();
-    let facts = RoundFacts::default();
+    let memory = SettleMemory::default();
     let mut rounds = Vec::new();
     for round in 0..7 {
         let held = rig.hold().await;
@@ -238,7 +242,8 @@ async fn a_target_never_heard_is_asked_for_a_while_before_it_is_passed_over() {
         let word = (round == 1).then_some(NodeRestoreState::Restoring);
         rig.nodes.state.lock().restore_status =
             word.map(|w| ("a".to_owned(), w)).into_iter().collect();
-        let done = run(&rig.ctx, &registry, &facts, &mut memory, held).await;
+        let facts = RoundFacts::of(&rig.ctx);
+        let done = run(&rig.ctx, &registry, &facts, &memory, held).await;
         rounds.push(done.unwrap());
         rig.clock.advance(4_000);
     }
@@ -353,4 +358,74 @@ async fn a_lost_target_whose_run_was_handed_out_is_waited_for() {
     assert_eq!(settled(&rig, &registry, &facts, held).await, 2);
     let reverted = ["b-restores", "c-served-before"].map(|id| (id.to_owned(), "revert"));
     assert_eq!(kinds(&rig), reverted.to_vec());
+}
+
+/// Five of a hundred restores went to a node that takes every question and answers none.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_answers_nothing_does_not_hold_up_the_others() {
+    let rig = Rig::live(crate::config::Settings::default());
+    let held = rig.hold().await;
+    let now = rig.clock.now_ms();
+    let registry = cell(&rig, 5, &[]);
+    let id = |n: usize| format!("s{n:03}");
+    let to = |n: usize| if n < 5 { 1 } else { 2 + n as u128 % 4 };
+    let anchor = |n| {
+        pending(
+            &id(n),
+            &format!("n{}", to(n)),
+            to(n),
+            now - 20_000,
+            now + 800_000,
+        )
+    };
+    rig.store.state.lock().pending_anchors = (0..100).map(anchor).collect();
+    {
+        let mut nodes = rig.nodes.state.lock();
+        let runs = |n| (id(n), NodeRestoreState::Running);
+        nodes.restore_status = (5..100).map(runs).collect();
+        (nodes.answers_take).insert("n1".to_owned(), Duration::from_secs(3_600));
+    }
+    let start = tokio::time::Instant::now();
+    let settled = settled(&rig, &registry, &RoundFacts::default(), held).await;
+    assert_eq!(settled, 95);
+    assert!(
+        start.elapsed() <= Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// A round whose time runs out leaves the rest to the next one, and not the same ones again.
+#[tokio::test(start_paused = true)]
+async fn a_round_that_is_cut_goes_on_behind_the_last_one_it_came_to() {
+    let rig = Rig::live(crate::config::Settings::default());
+    let now = rig.clock.now_ms();
+    // Each of 64 nodes takes a second and a half to say that the restore runs.
+    let registry = cell(&rig, 64, &[]);
+    let id = |n: u128| format!("s{n:03}");
+    let anchor = |n| pending(&id(n), &format!("n{n}"), n, now - 20_000, now + 800_000);
+    rig.store.state.lock().pending_anchors = (1..=64).map(anchor).collect();
+    {
+        let mut nodes = rig.nodes.state.lock();
+        let slow = |n| (format!("n{n}"), Duration::from_millis(1_500));
+        nodes.answers_take = (1..=64).map(slow).collect();
+        let runs = |n| (id(n), NodeRestoreState::Running);
+        nodes.restore_status = (1..=64).map(runs).collect();
+    }
+    let memory = SettleMemory::default();
+    let mut settled = Vec::new();
+    for _ in 0..3 {
+        let held = rig.hold().await;
+        let facts = RoundFacts::of(&rig.ctx);
+        let round = run(&rig.ctx, &registry, &facts, &memory, held);
+        let _ = tokio::time::timeout(Duration::from_secs(4), round).await;
+        settled.push(kinds(&rig).len());
+    }
+    // The first round settles two times 16 and begins 16 more, which the third comes back to.
+    assert_eq!(settled[..2], [32, 48]);
+    let asked = rig.nodes.state.lock().asked.clone();
+    assert!(
+        (1..=64).all(|n| asked.contains_key(&format!("n{n}"))),
+        "{asked:?}"
+    );
 }

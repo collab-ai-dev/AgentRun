@@ -4,6 +4,7 @@ use ahash::AHashMap;
 
 use super::*;
 use crate::clock::Clock;
+use crate::facts::NodeView;
 use crate::testkit::{Rig, T0, identity, node_record, view};
 
 const HOUR: i64 = 3_600_000;
@@ -14,7 +15,13 @@ fn silence_counts_from_the_later_of_contact_and_the_observer() {
         node_record("n1", 1, true),
         node_record("n2", 2, false),
     ]);
-    let quiet = |views: &[NodeView], resumed| silent(&registry, views, resumed, T0 + HOUR, HOUR);
+    let quiet = |views: &[NodeView], resumed| {
+        let facts = RoundFacts {
+            views: views.to_vec(),
+            ..RoundFacts::default()
+        };
+        silent(&registry, &facts, resumed, T0 + HOUR, HOUR)
+    };
     assert_eq!(quiet(&[], T0).len(), 1, "a withdrawn node is never judged");
     assert!(
         quiet(&[], T0 + 10).is_empty(),
@@ -299,4 +306,45 @@ async fn the_rate_limit_bounds_a_round() {
             .unwrap(),
         1
     );
+}
+
+/// A dead node's sandboxes cost their store calls once.
+#[tokio::test]
+async fn what_ended_is_not_read_again_and_a_round_makes_a_bounded_number_of_calls() {
+    let rig = Rig::new();
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let uid = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)).to_string();
+    let held = rig.hold().await;
+    let rows: AHashMap<_, _> = (0..500)
+        .map(|i| (format!("s{i:03}"), entry(0, T0)))
+        .collect();
+    let written = (rig.ctx.deadlines).reset("n1", &uid, held.fence, &rows);
+    written.await.unwrap();
+    // The first ones are deleted already.
+    rig.store.state.lock().anchor_states.ended = (0..100).map(|i| format!("s{i:03}")).collect();
+    let mut held = pass_time(&rig, HOUR + 60_000).await;
+    let probed = Probe::Unreachable {
+        probed_at_ms: rig.clock.now_ms(),
+    };
+    (rig.facts.state.lock().probes).insert(identity("n1", 1), probed);
+    let limit = rig.ctx.settings.tombstone_rate_limit;
+    assert_eq!(limit, 64);
+    let mut rounds = 0;
+    loop {
+        let before = rig.store.state.lock().anchor_calls;
+        let mut facts = RoundFacts::default();
+        let reaped = run(&rig.ctx, &registry, &mut facts, held).await.unwrap();
+        let calls = rig.store.state.lock().anchor_calls - before;
+        assert!(calls <= CALLS, "{calls}");
+        if reaped == 0 {
+            assert!(calls <= 1, "nothing is left to ask about: {calls}");
+            break;
+        }
+        rounds += 1;
+        held = pass_time(&rig, 5_000).await;
+    }
+    assert_eq!(rounds, 400_usize.div_ceil(limit));
+    let writes = rig.store.state.lock().anchor_writes.clone();
+    let names: std::collections::BTreeSet<_> = writes.iter().map(|(id, _)| id).collect();
+    assert_eq!((writes.len(), names.len()), (400, 400), "each once");
 }

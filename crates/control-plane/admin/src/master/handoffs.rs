@@ -4,15 +4,19 @@
 //!
 //! An attempt's wait counts from when the store assigned it. A recovery with no attempt under way
 //! waits for nobody: its guest is stopped everywhere, and it is advanced at once.
+//!
+//! The ones that were asked for longest ago go first, so a round whose time runs out leaves those
+//! that the next round begins with.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use agentrun_internal_api::models::{HandoffRecovery, SandboxAnchor};
+use parking_lot::Mutex;
 
 use crate::api::MigratorApi;
 use crate::context::{Context, Ports};
 use crate::error::Result;
-use crate::join::join_chunked;
+use crate::join::each;
 use crate::master::{STEP_CONCURRENCY, call};
 use crate::store::StoreApi;
 use crate::tenure::Held;
@@ -46,6 +50,11 @@ impl HandoffMemory {
             .into_iter()
             .flatten()
             .all(|since| now_ms.saturating_sub(since) >= WAIT_MS)
+    }
+
+    /// When the recovery of `sandbox_id` was last asked for; none goes before all.
+    fn last(&self, sandbox_id: &str) -> Option<i64> {
+        self.advanced.get(sandbox_id).map(|(_, at)| *at)
     }
 
     /// Restarts the wait of an advanced recovery.
@@ -118,23 +127,35 @@ pub async fn run<P: Ports>(
     if after.is_none() {
         memory.keep_only(&listed);
     }
+    due.sort_by_key(|(sandbox_id, ..)| memory.last(sandbox_id));
+    let memory = Mutex::new(memory);
     let mut calls = Vec::with_capacity(due.len());
-    for (.., id) in &due {
-        calls.push(migrator.advance(*id));
-    }
-    let results = join_chunked(calls, STEP_CONCURRENCY).await;
-    let mut advanced = 0;
-    for ((sandbox_id, attempt, _), result) in due.iter().zip(results) {
-        // Also after a refusal: no node has room, or the server that was asked cannot tell.
-        memory.advanced(sandbox_id, *attempt, now);
-        match result {
-            Ok(_) => {
-                advanced += 1;
-                ctx.metrics.advances_total.inc();
+    for (sandbox_id, attempt, id) in due {
+        let memory = &memory;
+        calls.push(async move {
+            if !ctx.tenure.holds_fence(held.fence) {
+                return false;
             }
-            Err(error) => tracing::debug!(sandbox_id, error = %error, "a handoff was not advanced"),
-        }
+            // Its wait begins again also after a refusal: no node has room, or the server that was
+            // asked cannot tell.
+            memory.lock().advanced(&sandbox_id, attempt, ctx.now_ms());
+            match migrator.advance(id).await {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::debug!(sandbox_id, error = %error, "a handoff was not advanced");
+                    false
+                }
+            }
+        });
     }
+    let mut advanced = 0;
+    each(calls, STEP_CONCURRENCY, |is_advanced| {
+        if is_advanced {
+            advanced += 1;
+            ctx.metrics.advances_total.inc();
+        }
+    })
+    .await;
     Ok(advanced)
 }
 

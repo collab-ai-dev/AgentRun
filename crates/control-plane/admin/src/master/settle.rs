@@ -1,7 +1,9 @@
 //! The pending-resume settler: an anchor whose archived resume nobody finished. It reads pending
 //! anchors 256 at a time, skips an attempt younger than 10 s and one of a move, whose own driver
-//! settles it, and asks each target how the restore stands, 16 at a time. What is known of the
-//! target decides, by the rule that a resume uses too ([`agentrun_cp_rules::settle`]):
+//! settles it, and asks each target how the restore stands, 16 at a time and each for two seconds
+//! at most. A target that did not answer is not asked about another run in the same round, and a
+//! round whose time runs out goes on there. What is known of the target decides, by the rule that
+//! a resume uses too ([`agentrun_cp_rules::settle`]):
 //!
 //! | The evidence | The settler |
 //! |---|---|
@@ -20,6 +22,7 @@
 //! compare-and-sets on owner, tenancy and operation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use agentrun_cp_derived::DeadlineView;
 use agentrun_cp_rules::settle::{
@@ -33,13 +36,14 @@ use agentrun_internal_api::models::{
 
 use crate::context::{Context, Ports};
 use crate::error::{CallError, Result};
-use crate::facts::{FactView, NodeIdentity, NodeView, RosterState};
-use crate::join::join_chunked;
-use crate::master::{RoundFacts, STEP_CONCURRENCY, call, handoffs, reap};
+use crate::facts::{NodeIdentity, NodeView, RosterState};
+use crate::join::each;
+use crate::master::{ASK_WITHIN, RoundFacts, STEP_CONCURRENCY, call, handoffs, reap, within};
 use crate::nodes::NodeApi;
 use crate::registry::Registry;
 use crate::store::StoreApi;
 use crate::tenure::Held;
+use parking_lot::Mutex;
 
 /// Pending anchors one page reads.
 pub const PAGE: u32 = 256;
@@ -54,39 +58,61 @@ pub const MIN_AGE_MS: i64 = 10_000;
 /// How long a target without a stream leaves every question unanswered before it is passed over.
 pub const SILENT_AFTER_MS: i64 = 10_000;
 
-/// The questions that each target left unanswered in a row, by this process.
+/// How long a target has to write that it refuses a restore.
+const FENCE_WITHIN: Duration = Duration::from_secs(4);
+
+/// How long a question that a target left unanswered counts, once it is asked no more.
+const FORGET_AFTER_MS: i64 = 60_000;
+
+/// What the settler remembers.
 #[derive(Debug, Default)]
 pub struct SettleMemory {
-    unanswered: BTreeMap<NodeIdentity, Missed>,
+    /// The rounds that each target left a question unanswered in, in a row, by this process.
+    unanswered: Mutex<BTreeMap<NodeIdentity, Missed>>,
+    /// The last sandbox that a round came to, while there are some behind it.
+    after: Mutex<Option<String>>,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Missed {
     count: u32,
     since_ms: i64,
+    /// The last round that it left one unanswered in.
+    round_ms: i64,
 }
 
 impl SettleMemory {
-    /// What `node` left unanswered, with the question it did not answer at `now_ms`.
-    fn with_one_more(&self, node: &NodeIdentity, now_ms: i64) -> Missed {
-        match self.unanswered.get(node) {
-            Some(missed) => Missed {
-                count: missed.count.saturating_add(1),
-                ..*missed
-            },
-            None => Missed {
-                count: 1,
-                since_ms: now_ms,
-            },
-        }
+    /// Forgets what is long ago at `now_ms`: a target that nobody asked since did not stay silent.
+    fn age(&self, now_ms: i64) {
+        let is_recent = |missed: &Missed| now_ms.saturating_sub(missed.round_ms) < FORGET_AFTER_MS;
+        self.unanswered.lock().retain(|_, missed| is_recent(missed));
     }
 
-    /// Takes what a round heard: the nodes that it asked and that answered nothing.
-    fn heard(&mut self, silent: &BTreeSet<NodeIdentity>, now_ms: i64) {
-        let missed = silent
-            .iter()
-            .map(|node| (node.clone(), self.with_one_more(node, now_ms)));
-        self.unanswered = missed.collect();
+    /// Whether `node` left a question unanswered in the round of `round_ms`.
+    fn is_silent_in(&self, node: &NodeIdentity, round_ms: i64) -> bool {
+        let unanswered = self.unanswered.lock();
+        (unanswered.get(node)).is_some_and(|missed| missed.round_ms == round_ms)
+    }
+
+    /// Takes that `node` answered nothing in the round of `round_ms`, which counts once however
+    /// often it is asked; answers what it left unanswered.
+    fn missed(&self, node: &NodeIdentity, round_ms: i64) -> Missed {
+        let mut unanswered = self.unanswered.lock();
+        let missed = unanswered.entry(node.clone()).or_insert(Missed {
+            count: 0,
+            since_ms: round_ms,
+            round_ms: i64::MIN,
+        });
+        if missed.round_ms != round_ms {
+            missed.count = missed.count.saturating_add(1);
+            missed.round_ms = round_ms;
+        }
+        *missed
+    }
+
+    /// Takes that `node` answered.
+    fn answered(&self, node: &NodeIdentity) {
+        self.unanswered.lock().remove(node);
     }
 }
 
@@ -118,11 +144,11 @@ fn revert(a: &ActiveAnchor, operation_id: agentrun_identity::Uuid) -> AnchorComm
 struct Finished(BTreeSet<(NodeIdentity, String, u64)>);
 
 impl Finished {
-    fn of<P: Ports>(ctx: &Context<P>, pending: &[ActiveAnchor]) -> Self {
+    fn of(facts: &RoundFacts, pending: &[ActiveAnchor]) -> Self {
         let asked: BTreeSet<&str> = pending.iter().map(|a| a.sandbox_id.as_str()).collect();
         let mut finished = BTreeSet::new();
-        for view in ctx.facts.views().into_iter().filter(|view| view.verified) {
-            for row in view.roster.iter().flatten() {
+        for view in facts.views.iter().filter(|view| view.verified) {
+            for row in view.roster.iter().flat_map(|roster| roster.iter()) {
                 if row.state.shows_finished_restore() && asked.contains(row.sandbox_id.as_str()) {
                     finished.insert((view.node.clone(), row.sandbox_id.clone(), row.tenancy));
                 }
@@ -169,20 +195,13 @@ struct Look<'a, P: Ports> {
     registry: &'a Registry,
     facts: &'a RoundFacts,
     memory: &'a SettleMemory,
-    views: BTreeMap<NodeIdentity, NodeView>,
     /// So many nodes are silent that the worker is the one that is cut off.
     is_cut_off: bool,
     /// The sandboxes on their way in a move; none where that was not read.
     moving: Option<BTreeSet<String>>,
     now_ms: i64,
-}
-
-/// What became of one pending anchor.
-#[derive(Clone, Copy, Debug, Default)]
-struct Outcome {
-    is_settled: bool,
-    /// Its target left the question unanswered.
-    is_unanswered: bool,
+    /// When the round began, by which its questions are told from another's.
+    round_ms: i64,
 }
 
 impl<'a, P: Ports> Look<'a, P> {
@@ -191,18 +210,17 @@ impl<'a, P: Ports> Look<'a, P> {
         registry: &'a Registry,
         facts: &'a RoundFacts,
         memory: &'a SettleMemory,
+        round_ms: i64,
     ) -> Self {
         let now_ms = ctx.now_ms();
-        let views = ctx.facts.views().into_iter();
-        let views: BTreeMap<_, _> = views.map(|view| (view.node.clone(), view)).collect();
-        let admitted = registry.admitted_records();
-        let speaks = |node: &NodeIdentity| contact(views.get(node), now_ms) == Contact::Live;
-        let silent = admitted
-            .iter()
+        let speaks = |node: &NodeIdentity| contact(facts.view(node), now_ms) == Contact::Live;
+        let admitted = registry.admitted_records().count();
+        let silent = registry
+            .admitted_records()
             .filter(|record| !speaks(&NodeIdentity::of(record)));
         let s = &ctx.settings;
         let (limit, floor) = (s.probe_failure_fraction_limit, s.probe_failure_floor);
-        let is_cut_off = reap::halted(silent.count(), admitted.len(), limit, floor);
+        let is_cut_off = reap::halted(silent.count(), admitted, limit, floor);
         let moving = handoffs::unfinished(ctx).await.map(|recoveries| {
             let sandboxes = recoveries.into_iter().map(|recovery| recovery.sandbox_id);
             sandboxes.collect()
@@ -212,10 +230,10 @@ impl<'a, P: Ports> Look<'a, P> {
             registry,
             facts,
             memory,
-            views,
             is_cut_off,
             moving,
             now_ms,
+            round_ms,
         }
     }
 
@@ -234,63 +252,66 @@ impl<'a, P: Ports> Look<'a, P> {
         })
     }
 
-    /// What is known of the target of `anchor`'s pending restore, and whether it left the question
-    /// about it unanswered.
+    /// What is known of the target of `anchor`'s pending restore.
     async fn evidence(
         &self,
         anchor: &ActiveAnchor,
         pending: &PendingRestore,
         finished: &Finished,
-    ) -> (Evidence, bool) {
-        let node = NodeIdentity {
-            node_id: anchor.owner.node_id.clone(),
-            instance_uid: anchor.owner.instance_uid,
-        };
+    ) -> Evidence {
+        let node = NodeIdentity::of_key(&anchor.owner);
         if self.registry.withdrawn(&anchor.owner) {
-            return (Evidence::Withdrawn, false);
+            return Evidence::Withdrawn;
         }
         if finished.shows(&node, anchor) {
-            return (Evidence::Shown, false);
+            return Evidence::Shown;
         }
         let mut is_silent_now = self.facts.unreachable.contains(&node);
         if !is_silent_now {
             let Some(target) = self.registry.target(&anchor.owner) else {
-                return (Evidence::Unclear, false);
+                return Evidence::Unclear;
             };
-            let attempt = NodeRestoreAttempt {
-                tenancy: anchor.tenancy.clone(),
-                operation_id: pending.operation_id,
-            };
-            let nodes = &self.ctx.nodes;
-            let asked = nodes.restore_status(&target, &anchor.sandbox_id, &attempt);
-            match asked.await {
-                Ok(status) => return (Evidence::Status(status.state), false),
-                Err(error) if !is_unanswered(&error) => return (Evidence::Unclear, false),
-                Err(_) => {}
+            // One question is enough to learn that a target says nothing in this round.
+            if !self.memory.is_silent_in(&node, self.round_ms) {
+                let attempt = NodeRestoreAttempt {
+                    tenancy: anchor.tenancy.clone(),
+                    operation_id: pending.operation_id,
+                };
+                let nodes = &self.ctx.nodes;
+                let asked = nodes.restore_status(&target, &anchor.sandbox_id, &attempt);
+                match within("ask how a restore stands", ASK_WITHIN, asked).await {
+                    Ok(status) => {
+                        self.memory.answered(&node);
+                        return Evidence::Status(status.state);
+                    }
+                    Err(error) if !is_unanswered(&error) => {
+                        self.memory.answered(&node);
+                        return Evidence::Unclear;
+                    }
+                    Err(_) => {}
+                }
             }
-            let missed = self.memory.with_one_more(&node, self.now_ms);
+            let missed = self.memory.missed(&node, self.round_ms);
             let unanswered = Unanswered {
                 count: missed.count,
                 for_ms: self.now_ms.saturating_sub(missed.since_ms),
             };
-            let contact = contact(self.views.get(&node), self.now_ms);
+            let contact = contact(self.facts.view(&node), self.now_ms);
             is_silent_now = !self.is_cut_off && is_silent(contact, unanswered, SILENT_AFTER_MS);
         }
-        let evidence = match is_silent_now {
+        match is_silent_now {
             false => Evidence::Unclear,
             true if self.was_mirrored(anchor).await => Evidence::Shown,
             true => Evidence::Silent,
-        };
-        (evidence, true)
+        }
     }
 
-    async fn settle(&self, anchor: &ActiveAnchor, finished: &Finished) -> Outcome {
-        let mut outcome = Outcome::default();
+    /// Settles one pending anchor where it can be; answers whether it did.
+    async fn settle(&self, anchor: &ActiveAnchor, finished: &Finished) -> bool {
         let Some(pending) = anchor.pending.as_ref() else {
-            return outcome;
+            return false;
         };
-        let evidence;
-        (evidence, outcome.is_unanswered) = self.evidence(anchor, pending, finished).await;
+        let evidence = self.evidence(anchor, pending, finished).await;
         let moving = self.moving.as_ref();
         let attempt = Attempt {
             age_ms: self.now_ms.saturating_sub(pending.assigned_at),
@@ -309,7 +330,7 @@ impl<'a, P: Ports> Look<'a, P> {
         let command = match action {
             SettleAction::Confirm => confirm(anchor, pending.operation_id),
             SettleAction::Revert | SettleAction::PassOver => revert(anchor, pending.operation_id),
-            SettleAction::Wait | SettleAction::Fence => return outcome,
+            SettleAction::Wait | SettleAction::Fence => return false,
         };
         if action == SettleAction::PassOver {
             tracing::warn!(
@@ -321,13 +342,13 @@ impl<'a, P: Ports> Look<'a, P> {
         match written.await {
             Ok(_) => {
                 self.ctx.metrics.settled_total.inc();
-                outcome.is_settled = true;
+                true
             }
             Err(error) => {
                 tracing::debug!(sandbox_id = %anchor.sandbox_id, error = %error, "a settle write was refused");
+                false
             }
         }
-        outcome
     }
 
     /// Has the target refuse the restore, where it holds none.
@@ -340,7 +361,8 @@ impl<'a, P: Ports> Look<'a, P> {
         };
         let nodes = &self.ctx.nodes;
         let answer = nodes.fence_restore(&target, &anchor.sandbox_id, &fence);
-        Some(Evidence::Fenced(answer.await.ok()?.outcome))
+        let answer = within("fence a restore", FENCE_WITHIN, answer).await;
+        Some(Evidence::Fenced(answer.ok()?.outcome))
     }
 }
 
@@ -349,57 +371,66 @@ pub async fn run<P: Ports>(
     ctx: &Context<P>,
     registry: &Registry,
     facts: &RoundFacts,
-    memory: &mut SettleMemory,
+    memory: &SettleMemory,
     held: Held,
 ) -> Result<usize> {
-    let mut after: Option<String> = None;
+    let round_ms = ctx.now_ms();
+    memory.age(round_ms);
+    let mut from = memory.after.lock().take();
     let mut settled = 0;
-    let mut silent = BTreeSet::new();
+    let mut waiting = 0i64;
+    let is_whole = from.is_none();
+    let mut is_read = false;
     for _ in 0..PAGES {
         if !ctx.tenure.holds_fence(held.fence) {
             break;
         }
         let page = ctx
             .store
-            .pending_anchors(after.as_deref(), PAGE)
+            .pending_anchors(from.as_deref(), PAGE)
             .await
             .map_err(call("read pending anchors"))?;
-        after = page.next;
+        from = page.next;
         let now = ctx.now_ms();
         let old = |a: &ActiveAnchor| {
             let pending = a.pending.as_ref();
             pending.is_some_and(|p| now.saturating_sub(p.assigned_at) >= MIN_AGE_MS)
         };
         let actives = page.anchors.into_iter().filter_map(|a| match a {
-            SandboxAnchor::ActiveAnchor(a) if old(&a) => Some(a),
+            SandboxAnchor::ActiveAnchor(a) => Some(a),
             _ => None,
         });
-        let actives: Vec<ActiveAnchor> = actives.collect();
+        let mut actives: Vec<ActiveAnchor> = actives.collect();
+        waiting += i64::try_from(actives.len()).unwrap_or(i64::MAX);
+        actives.retain(old);
         // The moves are read after the page: one that began since has an attempt too young to be on
         // it.
         if !actives.is_empty() {
-            let look = Look::of(ctx, registry, facts, memory).await;
-            let finished = Finished::of(ctx, &actives);
+            let look = Look::of(ctx, registry, facts, memory, round_ms).await;
+            let finished = Finished::of(facts, &actives);
             let mut steps = Vec::with_capacity(actives.len());
             for a in &actives {
-                steps.push(look.settle(a, &finished));
+                let (look, finished) = (&look, &finished);
+                steps.push(async move {
+                    *look.memory.after.lock() = Some(a.sandbox_id.clone());
+                    look.settle(a, finished).await
+                });
             }
-            let outcomes = join_chunked(steps, STEP_CONCURRENCY).await;
-            for (anchor, outcome) in actives.iter().zip(outcomes) {
-                settled += usize::from(outcome.is_settled);
-                if outcome.is_unanswered {
-                    silent.insert(NodeIdentity {
-                        node_id: anchor.owner.node_id.clone(),
-                        instance_uid: anchor.owner.instance_uid,
-                    });
-                }
-            }
+            each(steps, STEP_CONCURRENCY, |is_settled| {
+                settled += usize::from(is_settled);
+            })
+            .await;
         }
-        if after.is_none() {
+        memory.after.lock().clone_from(&from);
+        if from.is_none() {
+            is_read = true;
             break;
         }
     }
-    memory.heard(&silent, ctx.now_ms());
+    if is_whole && is_read {
+        let left = waiting.saturating_sub(i64::try_from(settled).unwrap_or(0));
+        ctx.metrics.pending_restores.set(left);
+    }
     Ok(settled)
 }
 

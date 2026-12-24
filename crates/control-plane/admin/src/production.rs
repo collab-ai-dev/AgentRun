@@ -3,7 +3,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use agentrun_cp_derived::redis::RedisBackend;
 use agentrun_cp_derived::{AnyBackend, DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCounter};
@@ -238,9 +237,6 @@ pub fn export_settings(flags: &Flags) -> Option<agentrun_metrics::ExportSettings
             }),
     })
 }
-
-/// How long the worker waits for its loops to stop.
-pub const STOP_GRACE: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 #[path = "production.test.rs"]

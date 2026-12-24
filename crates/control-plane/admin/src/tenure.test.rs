@@ -121,3 +121,23 @@ async fn a_wall_clock_jump_does_not_extend_the_lease() {
     clock.advance(15_001);
     assert!(!t.holds());
 }
+
+#[tokio::test(start_paused = true)]
+async fn work_under_a_tenure_ends_with_it() {
+    let rig = crate::testkit::Rig::live(crate::config::Settings::default());
+    let held = rig.hold().await;
+    let tenure = &rig.ctx.tenure;
+    assert_eq!(tenure.while_held(held.fence, async { 7 }).await, Some(7));
+    assert_eq!(tenure.while_held(held.fence + 1, async { 7 }).await, None);
+    let forever = std::future::pending::<()>();
+    let lose = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        // A renewal changes nothing.
+        rig.hold().await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        tenure.drop_held();
+    };
+    let start = tokio::time::Instant::now();
+    let (ended, ()) = tokio::join!(tenure.while_held(held.fence, forever), lose);
+    assert_eq!((ended, start.elapsed()), (None, Duration::from_secs(6)));
+}

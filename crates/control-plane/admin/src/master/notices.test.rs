@@ -1,7 +1,7 @@
 use agentrun_internal_api::models::NodeNoticeRequest;
 
 use super::*;
-use crate::testkit::{Rig, node_record};
+use crate::testkit::{Rig, node_record, speaking};
 
 fn notice(id: u64, kind: NodeNoticeKind, node: &str, instance: Option<u128>) -> NodeNotice {
     NodeNotice {
@@ -78,9 +78,15 @@ async fn answered_notices_are_forgotten_and_the_rest_kept() {
     ];
     let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
     assert_eq!(
-        run(&rig.ctx, &registry, &mut NoticeMemory::default(), held)
-            .await
-            .unwrap(),
+        run(
+            &rig.ctx,
+            &registry,
+            &speaking(&rig, &registry),
+            &mut NoticeMemory::default(),
+            held
+        )
+        .await
+        .unwrap(),
         3
     );
     assert_eq!(rig.store.state.lock().forgotten, vec![1, 2, 3]);
@@ -102,9 +108,15 @@ async fn an_unanswered_release_is_kept() {
     rig.nodes.state.lock().release_fails = true;
     let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
     assert_eq!(
-        run(&rig.ctx, &registry, &mut NoticeMemory::default(), held)
-            .await
-            .unwrap(),
+        run(
+            &rig.ctx,
+            &registry,
+            &speaking(&rig, &registry),
+            &mut NoticeMemory::default(),
+            held
+        )
+        .await
+        .unwrap(),
         0
     );
     assert!(rig.store.state.lock().forgotten.is_empty());
@@ -127,11 +139,51 @@ async fn notices_nobody_answers_delay_the_others_by_a_round_and_hide_none() {
         .collect();
     let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
     let mut memory = NoticeMemory::default();
-    let mut round = async || run(&rig.ctx, &registry, &mut memory, held).await.unwrap();
+    let facts = speaking(&rig, &registry);
+    let mut round = async || {
+        run(&rig.ctx, &registry, &facts, &mut memory, held)
+            .await
+            .unwrap()
+    };
     assert_eq!(round().await, 0);
     assert_eq!(round().await, 1);
+    let left = rig.ctx.metrics.open_notices.value();
+    assert_eq!(left, i64::try_from(full).unwrap());
     // It starts over: one that the first rounds read is read again.
     rig.store.state.lock().notices[0].notice.node_id = "n1".to_owned();
     assert_eq!(round().await, 1);
     assert_eq!(rig.store.state.lock().forgotten, vec![full + 1, 1]);
+}
+
+/// Notices of a node that says nothing cost their round one bounded wait, and none where its
+/// stream is silent too.
+#[tokio::test(start_paused = true)]
+async fn a_silent_node_s_notices_do_not_hold_up_the_others() {
+    let rig = Rig::live(crate::config::Settings::default());
+    let held = rig.hold().await;
+    let to = |id: u64| if id <= 100 { "hangs" } else { "n2" };
+    let release = |id| notice(id, NodeNoticeKind::ReleaseKeptCopy, to(id), None);
+    rig.store.state.lock().notices = (1..=200).map(release).collect();
+    let hangs = ("hangs".to_owned(), Duration::from_secs(3_600));
+    rig.nodes.state.lock().answers_take = [hangs].into();
+    let registry = Registry::from_records(vec![
+        node_record("hangs", 1, true),
+        node_record("n2", 2, true),
+    ]);
+    let mut facts = speaking(&rig, &registry);
+    let mut memory = NoticeMemory::default();
+    let start = tokio::time::Instant::now();
+    let round = run(&rig.ctx, &registry, &facts, &mut memory, held);
+    assert_eq!(round.await.unwrap(), 100);
+    assert!(start.elapsed() <= TELL_WITHIN, "{:?}", start.elapsed());
+    assert_eq!(rig.ctx.metrics.open_notices.value(), 100);
+
+    // Its stream fell silent: it is not called at all.
+    for view in &mut facts.views {
+        view.last_frame_ms = Some(0);
+    }
+    let start = tokio::time::Instant::now();
+    let round = run(&rig.ctx, &registry, &facts, &mut memory, held);
+    assert_eq!(round.await.unwrap(), 0);
+    assert_eq!(start.elapsed(), Duration::ZERO);
 }

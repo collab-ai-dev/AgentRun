@@ -23,9 +23,10 @@ use crate::error::{CallError, CallResult};
 use crate::facts::{
     Drain, FactView, NodeIdentity, NodeView, Probe, RosterSandbox, RosterState, WarmHolding,
 };
+use crate::master::RoundFacts;
 use crate::metrics::AdminMetrics;
-use crate::nodes::{NodeApi, NodeTarget};
-use crate::registry::RegistryFeed;
+use crate::nodes::{EncodedPush, NodeApi, NodeTarget};
+use crate::registry::{Registry, RegistryFeed};
 use crate::store::{PolicyRead, StoreApi};
 use crate::tenure::Tenure;
 
@@ -131,8 +132,21 @@ pub fn view(node_id: &str, instance: u128, now_ms: i64) -> NodeView {
         report_ms: Some(now_ms),
         beat_ms: 5_000,
         drain: Drain::Open,
-        roster: Some(Vec::new()),
-        warm: Vec::new(),
+        roster: Some(Arc::default()),
+        warm: Arc::default(),
+    }
+}
+
+/// What the streams say of a cell in which each admitted node of `registry` speaks.
+pub fn speaking(rig: &Rig, registry: &Registry) -> RoundFacts {
+    let now = rig.clock.now_ms();
+    let speaks = |record: &NodeRecord| NodeView {
+        node: NodeIdentity::of(record),
+        ..view("", 0, now)
+    };
+    RoundFacts {
+        views: registry.admitted_records().map(speaks).collect(),
+        ..RoundFacts::default()
     }
 }
 
@@ -187,8 +201,11 @@ pub struct StoreState {
     pub updates: Vec<OperationUpdateRequest>,
     pub pending_anchors: Vec<SandboxAnchor>,
     pub replicated: BTreeMap<agentrun_identity::Uuid, Vec<SandboxAnchor>>,
+    pub replicated_reads: usize,
     pub anchors: BTreeMap<String, SandboxAnchor>,
     pub anchor_writes: Vec<(String, AnchorCommand)>,
+    /// The calls about sandboxes' anchors.
+    pub anchor_calls: usize,
     pub archived_counts: Vec<TenantArchivedCount>,
     pub anchor_states: AnchorStates,
     pub prune_answers: Vec<u64>,
@@ -538,7 +555,8 @@ impl StoreApi for FakeStore {
         after: Option<&str>,
         limit: u32,
     ) -> CallResult<SandboxAnchorSnapshot> {
-        let s = self.state.lock();
+        let mut s = self.state.lock();
+        s.replicated_reads += 1;
         let anchors = s
             .replicated
             .get(&instance_uid)
@@ -552,6 +570,7 @@ impl StoreApi for FakeStore {
     }
 
     async fn anchor(&self, sandbox_id: &str) -> CallResult<SandboxAnchor> {
+        self.state.lock().anchor_calls += 1;
         self.state
             .lock()
             .anchors
@@ -565,6 +584,7 @@ impl StoreApi for FakeStore {
         sandbox_id: &str,
         command: &AnchorCommand,
     ) -> CallResult<AnchorWrite> {
+        self.state.lock().anchor_calls += 1;
         if let AnchorCommand::DeleteAnchorCommand(d) = command
             && let Some(fence) = &d.node_fence
         {
@@ -586,7 +606,8 @@ impl StoreApi for FakeStore {
 
     async fn anchor_states(&self, query: &AnchorStateQuery) -> CallResult<AnchorStates> {
         self.gate("anchor_states")?;
-        let s = self.state.lock();
+        let mut s = self.state.lock();
+        s.anchor_calls += 1;
         let has = |id: &String| query.sandbox_ids.contains(id);
         Ok(AnchorStates {
             archived: s
@@ -647,6 +668,7 @@ impl StoreApi for FakeStore {
         node_id: &str,
         progress: &EvacuationProgress,
     ) -> CallResult<Evacuation> {
+        self.gate("evacuation_progress")?;
         self.state
             .lock()
             .progress
@@ -839,8 +861,18 @@ pub struct NodesState {
     pub children: BTreeSet<String>,
     /// The children being started at each node now, and the most at one time.
     pub starting: BTreeMap<String, (usize, usize)>,
+    /// How long a node takes to answer a push, a question about a restore or a notice.
+    pub answers_take: BTreeMap<String, Duration>,
+    /// The questions about restores that each node was asked.
+    pub asked: BTreeMap<String, usize>,
+    /// The pushes that a node took, and where each one's body lies.
     pub pushes: Vec<(String, TemplateTargetPush)>,
+    pub push_bodies: Vec<usize>,
     pub push_fails: BTreeSet<String>,
+    /// The nodes that take the next push and whose answer is lost.
+    pub push_answers_lost: BTreeSet<String>,
+    /// The push that each node holds.
+    pub targets: BTreeMap<String, TemplateTargetPush>,
     pub restore_status: BTreeMap<String, NodeRestoreState>,
     pub fence_answer: BTreeMap<String, NodeRestoreFenceOutcome>,
     pub fences: Vec<String>,
@@ -900,6 +932,13 @@ pub fn capture(sealed: bool) -> NodeOperationDisposition {
 }
 
 impl FakeNodes {
+    async fn takes(&self, node: &NodeTarget) {
+        let takes = self.state.lock().answers_take.get(&node.node_id).copied();
+        if let Some(takes) = takes {
+            tokio::time::sleep(takes).await;
+        }
+    }
+
     fn answers(&self, node: &NodeTarget) -> CallResult<()> {
         if self.state.lock().silent.contains(&node.node_id) {
             return Err(unanswered());
@@ -912,13 +951,28 @@ impl NodeApi for FakeNodes {
     async fn push_targets(
         &self,
         node: &NodeTarget,
-        push: &TemplateTargetPush,
+        push: &EncodedPush,
     ) -> CallResult<TemplateTargetAck> {
+        self.takes(node).await;
+        let body = push.body.as_ptr() as usize;
+        let push: TemplateTargetPush = serde_json::from_slice(&push.body).unwrap();
         let mut s = self.state.lock();
         if s.push_fails.contains(&node.node_id) {
             return Err(unanswered());
         }
+        // As a node does: a push advances, or is the one it holds.
+        let advances = s.targets.get(&node.node_id).is_none_or(|held| {
+            (push.fence, push.revision) > (held.fence, held.revision) || *held == push
+        });
+        if !advances {
+            return Err(refused(InternalErrorCode::LifecycleConflict, 409));
+        }
+        s.targets.insert(node.node_id.clone(), push.clone());
         s.pushes.push((node.node_id.clone(), push.clone()));
+        s.push_bodies.push(body);
+        if s.push_answers_lost.remove(&node.node_id) {
+            return Err(unanswered());
+        }
         Ok(TemplateTargetAck {
             accepted_fence: push.fence,
             accepted_revision: push.revision,
@@ -928,10 +982,14 @@ impl NodeApi for FakeNodes {
 
     async fn restore_status(
         &self,
-        _node: &NodeTarget,
+        node: &NodeTarget,
         sandbox_id: &str,
         _a: &NodeRestoreAttempt,
     ) -> CallResult<NodeRestoreStatus> {
+        *(self.state.lock().asked)
+            .entry(node.node_id.clone())
+            .or_default() += 1;
+        self.takes(node).await;
         match self.state.lock().restore_status.get(sandbox_id) {
             Some(state) => Ok(NodeRestoreStatus {
                 state: *state,
@@ -966,6 +1024,7 @@ impl NodeApi for FakeNodes {
         artifact_id: &str,
         _r: &NodeArtifactReleaseRequest,
     ) -> CallResult<NodeArtifactReleaseResult> {
+        self.takes(node).await;
         self.answers(node)?;
         let mut s = self.state.lock();
         if s.release_fails {
@@ -1175,7 +1234,14 @@ pub struct ApiState {
     pub lists: usize,
     pub kills: Vec<WarmStockKillRequest>,
     pub advanced: Vec<agentrun_identity::Uuid>,
+    /// The sandboxes whose restore was asked for.
     pub recovered: Vec<String>,
+    /// What a restore of a sandbox is refused with.
+    pub recover_refused: BTreeMap<String, InternalErrorCode>,
+    /// How long an API server takes to answer about a restore or a migration.
+    pub answers_take: Duration,
+    /// What the start of a migration is refused with.
+    pub migrate_refused: Option<InternalErrorCode>,
     pub migrations: BTreeMap<agentrun_identity::Uuid, MigrationView>,
     pub started: Vec<(MigrationRequest, String)>,
 }
@@ -1190,6 +1256,15 @@ fn source_template(source: &WarmSource) -> String {
     match source {
         WarmSource::BootStart(b) => b.template.clone(),
         WarmSource::WarmRestoreStart(r) => r.template.clone(),
+    }
+}
+
+impl FakeApi {
+    async fn takes(&self) {
+        let takes = self.state.lock().answers_take;
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
     }
 }
 
@@ -1244,12 +1319,16 @@ impl WarmApi for FakeApi {
 impl MigratorApi for FakeApi {
     async fn advance(&self, migration_id: agentrun_identity::Uuid) -> CallResult<MigrationView> {
         self.state.lock().advanced.push(migration_id);
+        self.takes().await;
         Ok(MigrationView::default())
     }
 
     async fn migrate(&self, request: &MigrationRequest, key: &str) -> CallResult<MigrationView> {
         let mut s = self.state.lock();
         s.started.push((request.clone(), key.to_owned()));
+        if let Some(code) = s.migrate_refused {
+            return Err(retryable(code));
+        }
         let id =
             agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1000 + s.started.len() as u128));
         let view = MigrationView {
@@ -1273,7 +1352,11 @@ impl MigratorApi for FakeApi {
 
     async fn recover(&self, sandbox_id: &str) -> CallResult<()> {
         self.state.lock().recovered.push(sandbox_id.to_owned());
-        Ok(())
+        self.takes().await;
+        match self.state.lock().recover_refused.get(sandbox_id) {
+            Some(code) => Err(retryable(*code)),
+            None => Ok(()),
+        }
     }
 }
 

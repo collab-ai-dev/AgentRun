@@ -7,7 +7,8 @@
 //!    spoke within three beats.
 //! 4. Write nothing when that set is empty: seeing nothing is not a count of zero.
 //! 5. Count unique sandboxes per tenant: every sandbox in the live rosters, plus archived
-//!    anchors, less deleted anchors.
+//!    anchors, less deleted anchors. The store is asked about the runs that moved once or are on
+//!    their way out; no other can have such an anchor for longer than a beat.
 //! 6. Write the count of each of those tenants under the tenure fence, zeros included: a tenant
 //!    whose sandboxes all ended between two rounds appears in no roster, and its counter is what
 //!    refuses its next create. A node that is admitted and not live holds nothing.
@@ -25,8 +26,9 @@ use agentrun_internal_api::models::{AnchorStateQuery, QuotaMode};
 
 use crate::context::{Context, Ports};
 use crate::error::{AdminError, MalformedSnafu, Result};
-use crate::facts::{FactView, RosterSandbox};
-use crate::master::{Policies, call};
+use crate::facts::{RosterSandbox, RosterState};
+use crate::join::join_limited;
+use crate::master::{Policies, RoundFacts, call};
 use crate::metrics::{AdminMetrics, QuotaFailure};
 use crate::quota::QuotaSink;
 use crate::registry::Registry;
@@ -35,6 +37,28 @@ use crate::tenure::Held;
 
 /// Sandbox IDs one anchor state query names at most.
 pub const STATE_QUERY: usize = 1024;
+
+/// Anchor state queries sent at once.
+const QUERIES: usize = 4;
+
+/// The time of one round, below the step's own, so that one that runs out is counted by its
+/// reason.
+const WITHIN: Duration = Duration::from_millis(4_500);
+
+/// Whether a run that a roster names may be archived or ended elsewhere: one that moved once, or
+/// one that is on its way out.
+fn may_have_left(s: &RosterSandbox) -> bool {
+    let stays = matches!(
+        s.state,
+        RosterState::Creating
+            | RosterState::Running
+            | RosterState::Snapshotting
+            | RosterState::Forking
+            | RosterState::RollingBack
+            | RosterState::Warm
+    );
+    s.tenancy > 0 || !stays
+}
 
 /// What the step remembers between rounds.
 #[derive(Debug, Default)]
@@ -154,6 +178,7 @@ fn trusted_ms<P: Ports>(ctx: &Context<P>) -> i64 {
 pub async fn run<P: Ports>(
     ctx: &Context<P>,
     registry: &Registry,
+    facts: &RoundFacts,
     policies: &Policies,
     memory: &mut QuotaMemory,
     held: Held,
@@ -165,7 +190,9 @@ pub async fn run<P: Ports>(
     {
         return Ok(());
     }
-    match round(ctx, registry, policies, memory, held, now).await {
+    let counted = round(ctx, registry, facts, policies, memory, held, now);
+    let counted = tokio::time::timeout(WITHIN, counted).await;
+    match counted.unwrap_or_else(|_| Err(Failure::plain(QuotaFailure::Time))) {
         Ok(false) => {}
         Ok(true) => {
             if memory.ended(ctx.metrics, None) {
@@ -186,6 +213,7 @@ pub async fn run<P: Ports>(
 async fn round<P: Ports>(
     ctx: &Context<P>,
     registry: &Registry,
+    facts: &RoundFacts,
     policies: &Policies,
     memory: &mut QuotaMemory,
     held: Held,
@@ -204,20 +232,26 @@ async fn round<P: Ports>(
     if approximate.is_empty() {
         return Ok(false);
     }
-    let views = ctx.facts.views();
-    let roster = live_rosters(registry, &views, ctx.now_ms())
+    let roster = live_rosters(registry, &facts.views, ctx.now_ms())
         .ok_or_else(|| Failure::plain(QuotaFailure::Facts))?;
     check_tenants(&roster).map_err(Failure::of(QuotaFailure::Roster))?;
     let mut archived = BTreeSet::new();
     let mut ended = BTreeSet::new();
-    let ids: Vec<&str> = roster.keys().copied().collect();
+    // Only a sandbox that moved, or one on its way out of the node, can be archived or ended
+    // while a roster names it: most of them are neither, and are not asked for.
+    let ids: Vec<&str> = roster
+        .iter()
+        .filter(|(_, s)| may_have_left(s))
+        .map(|(id, _)| *id)
+        .collect();
+    let mut queries = Vec::new();
     for chunk in ids.chunks(STATE_QUERY) {
-        let states = ctx
-            .store
-            .anchor_states(&AnchorStateQuery {
-                sandbox_ids: chunk.iter().map(|s| (*s).to_owned()).collect(),
-            })
-            .await
+        let sandbox_ids = chunk.iter().map(|s| (*s).to_owned()).collect();
+        let query = AnchorStateQuery { sandbox_ids };
+        queries.push(async move { ctx.store.anchor_states(&query).await });
+    }
+    for states in join_limited(queries, QUERIES).await {
+        let states = states
             .map_err(call("read anchor states"))
             .map_err(Failure::of(QuotaFailure::Store))?;
         archived.extend(states.archived);
