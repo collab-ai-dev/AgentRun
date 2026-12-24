@@ -206,7 +206,7 @@ reg_script() {
 # file that is not here. Whatever every drill runs is not here on purpose.
 reg_drills_of() {
   case "$1" in
-    *.md | docs/* | skills/* | fixtures/* | .github/* | crates/*/*/tests/* | *.test.rs | *.test.py) echo none ;;
+    *.md | skills/* | fixtures/* | .github/* | crates/*/*/tests/* | *.test.rs | *.test.py) echo none ;;
     crates/control-plane/sim/* | crates/control-plane/operator/* | crates/tools/* | crates/data-plane/desktop-gateway/*) echo none ;;
     crates/control-plane/store/*) echo cell cell-collection cell-lifecycle cell-postgres cell-store ;;
     crates/control-plane/collector/*) echo cell-collection ;;
@@ -238,7 +238,10 @@ reg_drills_of() {
 # order; fails where git does not know the commit.
 reg_changed() {
   local files file name picked=" "
-  files="$(git -C "$1" diff --name-only "$2" -- && git -C "$1" ls-files --others --exclude-standard)" || return 1
+  # The design pages, their schemas and their vectors reach no drill.
+  local -a but_pages=(-- ':(top,exclude)docs')
+  files="$(git -C "$1" diff --name-only "$2" "${but_pages[@]}" &&
+    git -C "$1" ls-files --others --exclude-standard "${but_pages[@]}")" || return 1
   while IFS= read -r file; do
     [[ -n "${file}" ]] || continue
     picked+="$(reg_drills_of "${file}") "

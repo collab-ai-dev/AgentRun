@@ -99,6 +99,10 @@ class List(unittest.TestCase):
         self.assertEqual(sorted(named & used), [], "named as unused, and used")
 
 
+# A file of the design pages that is no page.
+PAGES_FILE = os.path.join("docs", "schema.json")
+
+
 class Changed(unittest.TestCase):
     def picks(self, *files):
         with tempfile.TemporaryDirectory() as tree:
@@ -113,7 +117,7 @@ class Changed(unittest.TestCase):
             return bash('reg_changed "$1" HEAD', tree)
 
     def test_a_change_picks_what_it_can_break(self):
-        self.assertEqual(self.picks("docs/a.md", "crates/control-plane/sim/src/x.rs"), [])
+        self.assertEqual(self.picks("a.md", PAGES_FILE, "crates/control-plane/sim/src/x.rs"), [])
         self.assertEqual(self.picks("crates/control-plane/collector/src/x.rs"), ["cell-collection"])
         self.assertIn("cell-host-loss", self.picks("crates/control-plane/admin/src/x.rs"))
         self.assertIn("cell-postgres", self.picks("crates/control-plane/store/src/x.rs"))
@@ -124,7 +128,7 @@ class Changed(unittest.TestCase):
 
     def test_a_file_the_table_does_not_know_picks_every_drill(self):
         for file in ("crates/runtime/node/src/x.rs", "crates/common/identity/src/x.rs", "Cargo.lock", "new/thing"):
-            self.assertEqual(self.picks("docs/a.md", file), NAMES, file)
+            self.assertEqual(self.picks("a.md", PAGES_FILE, file), NAMES, file)
 
     def test_the_table_names_drills_that_exist(self):
         body = re.search(r"^reg_drills_of\(\) \{.*?^\}$", TEXT, re.M | re.S).group(0)
