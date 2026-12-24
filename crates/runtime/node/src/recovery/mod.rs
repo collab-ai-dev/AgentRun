@@ -15,12 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_error::{Disposition, ErrorExt};
-use agentrun_identity::{BackendId, ExecutionGeneration, ExecutionId, OperationId, SandboxId};
+use agentrun_error::{Disposition, ErrorExt, InternalCode};
+use agentrun_identity::{
+    BackendId, ExecutionGeneration, ExecutionId, OperationId, SandboxId, SemanticDigest, Tenancy,
+};
 use agentrun_launch::StartKind as PlanStart;
 use agentrun_node_store::{
-    CancelEnd, CancelRecord, NodeState, OperationEntry, OperationPhase, SandboxEntry, SandboxRole,
-    WriterUse,
+    CancelEnd, CancelRecord, NodeState, OperationEntry, OperationPhase, RestoreAttempt,
+    SandboxEntry, SandboxRole, WriterUse,
 };
 use agentrun_vmm_driver::discovery::{AdoptionExpectation, DiscoveredVm, remove_run_dir};
 use agentrun_vmm_driver::{Capture, CaptureForm, Driver, MemoryForm, Vm};
@@ -180,6 +182,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .or_default()
                 .push(vm);
         }
+        self.end_open_restores()?;
         let unowned: Vec<BackendId> = found.unowned.iter().map(|vm| vm.backend_id).collect();
         let mut in_flight: HashMap<SandboxId, Vec<OperationEntry>> = HashMap::new();
         for shard in core.store.shards() {
@@ -956,7 +959,9 @@ impl<D: Driver + 'static> Engine<D> {
                 None => false,
             };
             if !ended {
-                self.record_cancel(entry, CancelEnd::Ambiguous)?;
+                if entry.record.tenancy == Tenancy::BIRTH {
+                    self.record_cancel(entry, CancelEnd::Ambiguous)?;
+                }
                 return self.quarantine(entry, Some(backend), None, report);
             }
         }
@@ -965,8 +970,15 @@ impl<D: Driver + 'static> Engine<D> {
         } else {
             CancelEnd::Cancelled
         };
-        self.record_cancel(entry, end)?;
-        let draft = ended_draft(entry, Some("cancelled"), true, core.now_ms())?;
+        // An archived restore never ran here: its row ends as a start that failed ends it, and
+        // the sandbox stays archived. Its tenancy is over, a later one is welcome.
+        let restore = entry.record.tenancy != Tenancy::BIRTH;
+        if restore {
+            self.end_interrupted_restore(entry)?;
+        } else {
+            self.record_cancel(entry, end)?;
+        }
+        let draft = ended_draft(entry, Some("cancelled"), !restore, core.now_ms())?;
         core.commit(
             &OperationId::new_create(),
             WriterUse::Step,
@@ -977,6 +989,49 @@ impl<D: Driver + 'static> Engine<D> {
         )?;
         report.ended += 1;
         Ok(())
+    }
+
+    /// Fails the restores a previous process had taken on and had written no row for: nothing of
+    /// them is left, and their callers' connections are gone.
+    fn end_open_restores(&self) -> Result<()> {
+        let failure = restarted().to_text();
+        for shard in self.core.store.shards() {
+            let open = shard
+                .read(|view| view.any_open_restore_attempt())
+                .context(StoreSnafu)?;
+            if open {
+                shard
+                    .write(WriterUse::Refusal, |txn| {
+                        txn.fail_open_restore_attempts(&failure)
+                    })
+                    .context(StoreSnafu)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records that the restore a previous process was starting under `entry` failed.
+    fn end_interrupted_restore(&self, entry: &SandboxEntry) -> Result<()> {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        let digest = entry
+            .record
+            .create_digest
+            .unwrap_or_else(|| SemanticDigest::of_bytes(sandbox.to_string().as_bytes()));
+        let attempt = RestoreAttempt {
+            sandbox_id: sandbox,
+            tenancy: entry.record.tenancy,
+            digest,
+            keep_until_ms: after_secs(
+                core.now_ms(),
+                crate::entry::unarchive::LONGEST_LEASE.as_secs(),
+            ),
+            failure: Some(restarted().to_text()),
+        };
+        core.store
+            .shard_for(&sandbox)
+            .write(WriterUse::Refusal, |txn| txn.put_restore_attempt(&attempt))
+            .context(StoreSnafu)
     }
 
     fn record_cancel(&self, entry: &SandboxEntry, end: CancelEnd) -> Result<()> {
@@ -1329,6 +1384,15 @@ impl<D: Driver + 'static> Engine<D> {
         }
         core.gate.open(&sandbox);
     }
+}
+
+/// How a restore ended that a previous process had under way.
+fn restarted() -> ErrorRecord {
+    ErrorRecord::new(
+        InternalCode::Cancelled,
+        "the node restarted while the restore was under way",
+        true,
+    )
 }
 
 /// The capture a crash left sealed on disk, as its backend describes it: `form` says whether its

@@ -41,3 +41,24 @@ fn the_charge_follows_the_state() {
     assert!(NodeState::Killing.is_transitional());
     assert!(!NodeState::Running.is_transitional());
 }
+
+#[test]
+fn a_start_is_finished_in_the_states_only_a_run_reaches() {
+    let finished: Vec<&str> = NodeState::ALL
+        .iter()
+        .filter(|state| state.shows_finished_restore())
+        .map(|state| state.short_name())
+        .collect();
+    assert_eq!(
+        finished,
+        [
+            "running",
+            "snapshotting",
+            "forking",
+            "pausing",
+            "paused",
+            "archiving",
+            "rolling_back"
+        ]
+    );
+}

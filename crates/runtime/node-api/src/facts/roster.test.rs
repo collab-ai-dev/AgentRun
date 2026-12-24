@@ -79,6 +79,14 @@ fn every_live_state_has_its_roster_number_and_an_ended_row_none() {
         .iter()
         .map(|state| state_number(*state))
         .collect();
+    // Who reads a roster and who holds the row agree on what a finished restore looks like.
+    for state in S::ALL.iter().copied() {
+        assert_eq!(
+            state_number(state).is_some_and(agentrun_fact_wire::shows_finished_restore),
+            state.shows_finished_restore(),
+            "{state}"
+        );
+    }
     assert_eq!(state_number(S::Running), Some(3));
     assert_eq!(state_number(S::Paused), Some(6));
     assert_eq!(state_number(S::Quarantined), Some(13));

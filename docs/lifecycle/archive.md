@@ -138,9 +138,9 @@ goes on.
 |---|---|---|
 | 1 | Check the tenant, the tenancy and the target instance | Refused, not applied |
 | 2 | Validate the effective network and its DNS servers; enter the restore registry | Refused |
-| 3 | Take the lock; **journal the restore** in one transaction that reads the restore refusals. The journal row holds the attempt operation, the request operation, the request's semantic digest and the tenancy. A refused tenancy or a passed lease is recorded `failed` with no effect. | — |
-| 4 | Resolve the checkpoint (a kept copy of this artifact before the origin); plan the restore | `not_applied`; the row is dropped |
-| 5 | Write a `restoring` row at the given tenancy | — |
+| 3 | **Take the restore on**, in one transaction of the sandbox's shard that reads its row, the last attempt and the restore refusals, and writes the attempt (`restore_attempts`: the tenancy and the request's semantic digest). A refused tenancy, a passed lease or a live run of a lower tenancy is recorded `failed` with no other effect | A failed attempt answers every later delivery at its tenancy with its recorded end |
+| 4 | Resolve the checkpoint (a kept copy of this artifact before the origin), fetch its closure, plan the restore. A cancel is seen between objects and ends the remote process's fetch | The attempt is recorded `failed`. One refused as `artifact_unavailable`, retryably (it waits for an image this node builds), is forgotten instead: its caller asks again at the same tenancy |
+| 5 | Write a `restoring` row at the given tenancy; the attempt's record goes in the same transaction | — |
 | 6 | Restore the VM; wait for the guest, bounded by the request | After the VM may exist: end the VM and record the attempt `failed`; an unprovable end quarantines the row and the attempt stays in doubt |
 | 7 | **Commit `running`**, the network active and an adopted kept copy, in one transaction. The execution is the derived execution of the attempt. | Recovery settles |
 
@@ -169,9 +169,24 @@ take. Admission takes the room a migration held for the sandbox where there is o
 9. After the mounts are armed the lease is checked again. The registry of running restores is checked before and after the
 resolve and at the start.
 
-`restore-status` reads the journal and writes nothing. `fence-restore` takes no sandbox lock: with
-no record of the attempt, it records a refusal of every restore of the sandbox at that tenancy or
-below, until the latest lease the node admits, and answers `fenced`.
+`restore-status` and `fence-restore` take no sandbox lock, so they answer while the restore runs. Both judge the same
+records of the shard, the status over one snapshot, the fence in one transaction with the refusal it may write:
+
+| What the shard holds at the asked tenancy | Status | Fence | A refusal is written |
+|---|---|---|---|
+| A row `running`, `paused`, `pausing`, `snapshotting`, `forking`, `rolling_back` or `archiving` | `running` | `running` | No |
+| A row `creating`, `restoring`, `resuming`, `killing`, `quarantined` or `warm`: a VM may live | `restoring` | `restoring` | No |
+| An ended row, or an attempt that failed | `failed` | `failed` | Yes |
+| An attempt under way with no row yet | `restoring` | `restoring` | No |
+| A refusal still kept, and neither of the above | `failed` | `fenced` | Yes |
+| Nothing, or a run of another tenancy | `unknown` | `fenced` | Yes |
+
+So no caller hears `fenced` or `failed` while a run of that tenancy lives or can still start. The refusal covers every
+restore of the sandbox at that tenancy or below, until the latest lease the node admits.
+
+A kill or a discard that finds an attempt with no row yet refuses its tenancy, records it `failed`, stops the fetch and
+answers `not_held` (a discard: `discarded`). An ended row beside it is the record of an earlier run and answers nothing
+about this one. A restart of the control process fails every attempt that was under way.
 
 ### Settling a pending restore
 
@@ -187,6 +202,10 @@ A resume that finds a pending restore joins it and settles it from the target's 
 | `unknown`, younger | Wait |
 | Unreachable through the call deadline, contact stale, or its incarnation withdrawn | Pass over: revert the exact assignment by compare-and-set on owner, tenancy and operation; place elsewhere |
 | One failed call only | Ask again |
+
+The admin worker's settler acts on the same evidence, the roster first: a run shown at exactly the pending owner and
+tenancy, past its start, is confirmed without a call, also when the node no longer answers. Only an incarnation the
+registry withdrew comes before it, since its VMs are gone whatever its roster said last.
 
 At most `top_n` (3) targets are tried, never one that refused this request. A reader that only wants
 to reach the sandbox never fences and never writes the anchor; it answers `503 restoring`.
@@ -249,7 +268,7 @@ Evidence of the defect this removes is in [decisions/register.md](../decisions/r
 | `paused` (archive due), commit | Owner and tenancy, or the birth node's tag binding, checked in the store transaction | The store transaction | Node `ended` + kept copy; anchor `Archived` | Node before the answer: the commit is sent again; the store answers `committed` by artifact. Store unavailable: the sandbox stays paused and the call backs off. |
 | `archiving`, local resume | Abandon must answer first | Abandon's answer | `running` (abandoned) or `archived` error | A lost abandon answer is asked again |
 | anchor `Archived`, resume | Anchor compare-and-set at the expected artifact and tenancy | The anchor write; then the target's `running` commit | anchor `Active` pending → confirmed; target `running` | API server after the anchor write: the next resume or the admin worker settles the pending anchor. Target before its commit: the journal settles; a VM it cannot end is quarantined. |
-| target, fence-restore | None (the journal) | The refusal record | `fenced` | The refusal survives a control restart (shard). After a host reboot the target instance changes, and the restore request names its instance, so an old request is refused. |
+| target, fence-restore | The shard's transaction: the row, the attempt and the refusal are read where the refusal is written | The refusal record | `fenced` | The refusal survives a control restart (shard). After a host reboot the target instance changes, and the restore request names its instance, so an old request is refused. |
 
 Release: an archive's checkpoint files on the source go when the kept copy goes. The consumed
 archive in the origin is released by the confirm, and collected by the collector

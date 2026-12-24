@@ -1,18 +1,23 @@
 //! The pending-resume settler: an anchor whose archived resume nobody finished. It reads pending
-//! anchors 256 at a time, skips an attempt younger than 10 s, asks each target's restore status
-//! 16 at a time, and acts on the answer:
+//! anchors 256 at a time, skips an attempt younger than 10 s, looks for the run in the target's
+//! roster, asks the restore status of each target whose roster does not show it, 16 at a time,
+//! and acts on the first of these that holds:
 //!
-//! | The target says | The settler |
+//! | The evidence | The settler |
 //! |---|---|
+//! | Withdrawn by the registry | Passes over: reverts |
+//! | The target's roster shows the run at the pending tenancy, past its start | Confirms |
+//! | Unreachable by this round's probe | Passes over: reverts |
 //! | `running` | Confirms |
 //! | `restoring` | Waits |
 //! | `failed` | Reverts |
 //! | `unknown`, lease passed | Fences the target and acts on the fence's answer |
 //! | `unknown`, lease not passed | Waits |
-//! | Withdrawn by the registry, or unreachable by this round's probe | Passes over: reverts |
 //! | No answer | Asks again next round |
 //!
 //! Confirm and revert are exact compare-and-sets on owner, tenancy and operation.
+
+use std::collections::BTreeSet;
 
 use agentrun_internal_api::models::{
     ActiveAnchor, AnchorCommand, ConfirmAnchorCommand, NodeRestoreAttempt, NodeRestoreFence,
@@ -22,7 +27,7 @@ use agentrun_internal_api::models::{
 
 use crate::context::{Context, Ports};
 use crate::error::Result;
-use crate::facts::NodeIdentity;
+use crate::facts::{FactView, NodeIdentity};
 use crate::join::join_chunked;
 use crate::master::{RoundFacts, STEP_CONCURRENCY, call};
 use crate::nodes::NodeApi;
@@ -87,22 +92,55 @@ fn revert(a: &ActiveAnchor, operation_id: agentrun_identity::Uuid) -> AnchorComm
     })
 }
 
+/// The restores the nodes' rosters show finished: each run's node, sandbox and tenancy.
+///
+/// A roster that shows the run at its pending tenancy past its start is proof whatever became of
+/// the node since: such a restore is confirmed, never reverted, or a second copy starts from the
+/// old checkpoint. How old the roster is does not matter for that; what it does not show proves
+/// nothing.
+#[derive(Debug, Default)]
+struct Finished(BTreeSet<(NodeIdentity, String, u64)>);
+
+impl Finished {
+    fn of<P: Ports>(ctx: &Context<P>, pending: &[ActiveAnchor]) -> Self {
+        let asked: BTreeSet<&str> = pending.iter().map(|a| a.sandbox_id.as_str()).collect();
+        let mut finished = BTreeSet::new();
+        for view in ctx.facts.views().into_iter().filter(|view| view.verified) {
+            for row in view.roster.iter().flatten() {
+                if row.state.shows_finished_restore() && asked.contains(row.sandbox_id.as_str()) {
+                    finished.insert((view.node.clone(), row.sandbox_id.clone(), row.tenancy));
+                }
+            }
+        }
+        Finished(finished)
+    }
+
+    fn shows(&self, node: &NodeIdentity, anchor: &ActiveAnchor) -> bool {
+        anchor.tenancy.parse().is_ok_and(|tenancy: u64| {
+            let run = (node.clone(), anchor.sandbox_id.clone(), tenancy);
+            self.0.contains(&run)
+        })
+    }
+}
+
 async fn settle_one<P: Ports>(
     ctx: &Context<P>,
     registry: &Registry,
     facts: &RoundFacts,
+    finished: &Finished,
     anchor: &ActiveAnchor,
 ) -> Option<Action> {
     let pending = anchor.pending.as_ref()?;
     let now = ctx.now_ms();
-    if now.saturating_sub(pending.assigned_at) < MIN_AGE_MS {
-        return None;
-    }
     let node = NodeIdentity {
         node_id: anchor.owner.node_id.clone(),
         instance_uid: anchor.owner.instance_uid,
     };
-    let action = if registry.withdrawn(&anchor.owner) || facts.unreachable.contains(&node) {
+    let action = if registry.withdrawn(&anchor.owner) {
+        Action::Revert
+    } else if finished.shows(&node, anchor) {
+        Action::Confirm
+    } else if facts.unreachable.contains(&node) {
         Action::Revert
     } else {
         let target = registry.target(&anchor.owner)?;
@@ -177,9 +215,21 @@ pub async fn run<P: Ports>(
             })
             .collect();
         after = actives.last().map(|a| a.sandbox_id.clone()).or(after);
+        let now = ctx.now_ms();
+        let old = |a: &ActiveAnchor| {
+            let pending = a.pending.as_ref();
+            pending.is_some_and(|p| now.saturating_sub(p.assigned_at) >= MIN_AGE_MS)
+        };
+        let actives: Vec<ActiveAnchor> = actives.into_iter().filter(old).collect();
+        // The rosters are copied for a page that has something to settle, and for no other.
+        let finished = if actives.is_empty() {
+            Finished::default()
+        } else {
+            Finished::of(ctx, &actives)
+        };
         let mut calls = Vec::with_capacity(actives.len());
         for a in &actives {
-            calls.push(settle_one(ctx, registry, facts, a));
+            calls.push(settle_one(ctx, registry, facts, &finished, a));
         }
         let results = join_chunked(calls, STEP_CONCURRENCY).await;
         settled += results

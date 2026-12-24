@@ -1,6 +1,6 @@
 //! The statements of a shard's tables.
 
-use agentrun_identity::{OperationId, RosterSequence, SandboxId, Tenancy};
+use agentrun_identity::{OperationId, RosterSequence, SandboxId, SemanticDigest, Tenancy};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::backend::{
@@ -9,7 +9,7 @@ use crate::backend::{
 use crate::body::ShardBody;
 use crate::record::{
     CancelEnd, CancelRecord, NativeAdmission, NativeMarks, NetworkResource, NetworkState,
-    NodeState, RestoreRefusal,
+    NodeState, RestoreAttempt, RestoreRefusal,
 };
 
 /// A sandbox row as stored: its columns parsed, its body still encoded.
@@ -331,6 +331,68 @@ pub(crate) fn delete_restore_refusal(conn: &Connection, sandbox: &SandboxId) -> 
         > 0)
 }
 
+/// Writes a restore attempt, replacing the sandbox's.
+pub(crate) fn put_restore_attempt(conn: &Connection, attempt: &RestoreAttempt) -> SqlResult<()> {
+    conn.prepare_cached(
+        "INSERT INTO restore_attempts (sandbox_id, tenancy, digest, keep_until, failure)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (sandbox_id) DO UPDATE SET
+             tenancy = excluded.tenancy, digest = excluded.digest,
+             keep_until = excluded.keep_until, failure = excluded.failure",
+    )?
+    .execute(params![
+        attempt.sandbox_id.to_string(),
+        u64_param(attempt.tenancy.0)?,
+        attempt.digest.to_string(),
+        attempt.keep_until_ms,
+        attempt.failure,
+    ])?;
+    Ok(())
+}
+
+/// The restore attempt of a sandbox.
+pub(crate) fn get_restore_attempt(
+    conn: &Connection,
+    sandbox: &SandboxId,
+) -> SqlResult<Option<RestoreAttempt>> {
+    conn.prepare_cached(
+        "SELECT sandbox_id, tenancy, digest, keep_until, failure
+         FROM restore_attempts WHERE sandbox_id = ?1",
+    )?
+    .query_row([sandbox.to_string()], |row| {
+        Ok(RestoreAttempt {
+            sandbox_id: text_col(row, 0, "sandbox_id", SandboxId::parse)?,
+            tenancy: Tenancy(u64_col(row, 1, "tenancy")?),
+            digest: text_col(row, 2, "digest", SemanticDigest::parse)?,
+            keep_until_ms: row.get(3)?,
+            failure: row.get(4)?,
+        })
+    })
+    .optional()
+}
+
+/// Removes the restore attempt of a sandbox.
+pub(crate) fn delete_restore_attempt(conn: &Connection, sandbox: &SandboxId) -> SqlResult<bool> {
+    Ok(conn
+        .prepare_cached("DELETE FROM restore_attempts WHERE sandbox_id = ?1")?
+        .execute([sandbox.to_string()])?
+        > 0)
+}
+
+/// Whether a restore attempt is under way.
+pub(crate) fn any_open_restore_attempt(conn: &Connection) -> SqlResult<bool> {
+    conn.prepare_cached("SELECT 1 FROM restore_attempts WHERE failure IS NULL LIMIT 1")?
+        .query_row([], |_| Ok(()))
+        .optional()
+        .map(|found| found.is_some())
+}
+
+/// Records `failure` for every restore attempt under way.
+pub(crate) fn fail_open_restore_attempts(conn: &Connection, failure: &str) -> SqlResult<usize> {
+    conn.prepare_cached("UPDATE restore_attempts SET failure = ?1 WHERE failure IS NULL")?
+        .execute([failure])
+}
+
 /// Writes a cancel record, replacing the sandbox's.
 pub(crate) fn put_cancellation(conn: &Connection, cancel: &CancelRecord) -> SqlResult<()> {
     conn.prepare_cached(
@@ -401,7 +463,7 @@ pub(crate) fn delete_cancellation(conn: &Connection, sandbox: &SandboxId) -> Sql
         > 0)
 }
 
-/// Whether a refusal or a cancellation is kept only until before `now_ms`.
+/// Whether a refusal, a restore attempt or a cancellation is kept only until before `now_ms`.
 pub(crate) fn any_expired_refusal(conn: &Connection, now_ms: i64) -> SqlResult<bool> {
     let refusal = conn
         .prepare_cached("SELECT 1 FROM restore_refusals WHERE keep_until < ?1 LIMIT 1")?
@@ -410,13 +472,21 @@ pub(crate) fn any_expired_refusal(conn: &Connection, now_ms: i64) -> SqlResult<b
     if refusal.is_some() {
         return Ok(true);
     }
+    let attempt = conn
+        .prepare_cached("SELECT 1 FROM restore_attempts WHERE keep_until < ?1 LIMIT 1")?
+        .query_row([now_ms], |_| Ok(()))
+        .optional()?;
+    if attempt.is_some() {
+        return Ok(true);
+    }
     conn.prepare_cached("SELECT 1 FROM create_cancellations WHERE keep_until < ?1 LIMIT 1")?
         .query_row([now_ms], |_| Ok(()))
         .optional()
         .map(|found| found.is_some())
 }
 
-/// Removes up to `limit` refusals and up to `limit` cancellations kept until before `now_ms`.
+/// Removes up to `limit` refusals, restore attempts and cancellations each, kept until before
+/// `now_ms`.
 pub(crate) fn delete_expired_refusals(
     conn: &Connection,
     now_ms: i64,
@@ -428,13 +498,19 @@ pub(crate) fn delete_expired_refusals(
                  SELECT sandbox_id FROM restore_refusals WHERE keep_until < ?1 LIMIT ?2)",
         )?
         .execute(params![now_ms, limit as i64])?;
+    let attempts = conn
+        .prepare_cached(
+            "DELETE FROM restore_attempts WHERE sandbox_id IN (
+                 SELECT sandbox_id FROM restore_attempts WHERE keep_until < ?1 LIMIT ?2)",
+        )?
+        .execute(params![now_ms, limit as i64])?;
     let cancellations = conn
         .prepare_cached(
             "DELETE FROM create_cancellations WHERE sandbox_id IN (
                  SELECT sandbox_id FROM create_cancellations WHERE keep_until < ?1 LIMIT ?2)",
         )?
         .execute(params![now_ms, limit as i64])?;
-    Ok(refusals + cancellations)
+    Ok(refusals + attempts + cancellations)
 }
 
 /// Writes a network journal entry, replacing the sandbox's.

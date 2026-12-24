@@ -36,6 +36,15 @@ CREATE TABLE restore_refusals (
 );
 CREATE INDEX restore_refusals_keep_until ON restore_refusals (keep_until);
 
+CREATE TABLE restore_attempts (
+    sandbox_id TEXT PRIMARY KEY NOT NULL,
+    tenancy INTEGER NOT NULL,
+    digest TEXT NOT NULL,
+    keep_until INTEGER NOT NULL,
+    failure TEXT
+);
+CREATE INDEX restore_attempts_keep_until ON restore_attempts (keep_until);
+
 CREATE TABLE create_cancellations (
     sandbox_id TEXT PRIMARY KEY NOT NULL,
     placement_operation_id TEXT,

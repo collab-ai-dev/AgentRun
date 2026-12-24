@@ -11,8 +11,8 @@ use agentrun_node_store::{
     CustodyCheckpointRow, CustodyRow, EncodeOwner, JsonBody, KeptCopyRow, MemoryEncodeRow,
     MountAttachmentRow, MountPinRow, MountSessionRow, NativeAdmission, NativeMarks,
     NetworkResource, NetworkState, NodeIdentityRow, NodeState, OperationKind, PreparedRow,
-    PublicationIntentRow, ReplicaRow, RestoreRefusal, RootfsCutRow, RootfsHeadRow, RootfsObjectRow,
-    ServedFrom, StoreError, TemplateRow, WriterUse,
+    PublicationIntentRow, ReplicaRow, RestoreAttempt, RestoreRefusal, RootfsCutRow, RootfsHeadRow,
+    RootfsObjectRow, ServedFrom, StoreError, TemplateRow, WriterUse,
 };
 use serde_json::json;
 
@@ -136,6 +136,13 @@ fn the_other_shard_tables_round_trip() {
         tenancy: Tenancy(3),
         keep_until_ms: 1_900_000_000_000,
     };
+    let attempt = RestoreAttempt {
+        sandbox_id: sandbox,
+        tenancy: Tenancy(4),
+        digest: agentrun_identity::SemanticDigest::of_bytes(b"a restore"),
+        keep_until_ms: 1_900_000_000_002,
+        failure: None,
+    };
     let cancel = CancelRecord {
         sandbox_id: sandbox,
         placement_operation_id: Some(placement),
@@ -161,6 +168,7 @@ fn the_other_shard_tables_round_trip() {
         shard
             .write(WriterUse::Network, |txn| {
                 txn.put_restore_refusal(&refusal)?;
+                txn.put_restore_attempt(&attempt)?;
                 txn.put_cancellation(&cancel)?;
                 txn.put_network(&network)?;
                 txn.put_admission(&admission)
@@ -194,6 +202,8 @@ fn the_other_shard_tables_round_trip() {
     shard
         .read(|view| {
             assert_eq!(view.restore_refusal(&sandbox)?, Some(refusal.clone()));
+            assert_eq!(view.restore_attempt(&sandbox)?, Some(attempt.clone()));
+            assert!(view.any_open_restore_attempt()?);
             assert_eq!(view.cancellation(&sandbox)?, Some(cancel.clone()));
             assert_eq!(
                 view.cancellation_by_placement(&placement)?,
@@ -223,6 +233,12 @@ fn the_other_shard_tables_round_trip() {
     shard
         .write(WriterUse::Network, |txn| {
             assert!(txn.delete_restore_refusal(&sandbox)?);
+            assert_eq!(txn.fail_open_restore_attempts("stopped")?, 1);
+            assert_eq!(txn.fail_open_restore_attempts("again")?, 0);
+            let failed = txn.view().restore_attempt(&sandbox)?.unwrap();
+            assert_eq!(failed.failure.as_deref(), Some("stopped"));
+            assert!(!txn.view().any_open_restore_attempt()?);
+            assert!(txn.delete_restore_attempt(&sandbox)?);
             assert!(txn.delete_cancellation(&sandbox)?);
             assert!(txn.delete_network(&sandbox)?);
             assert!(txn.delete_admission(&sandbox)?);
@@ -233,6 +249,7 @@ fn the_other_shard_tables_round_trip() {
     shard
         .read(|view| {
             assert!(view.restore_refusal(&sandbox)?.is_none());
+            assert!(view.restore_attempt(&sandbox)?.is_none());
             assert!(view.cancellation(&sandbox)?.is_none());
             assert!(view.networks()?.is_empty());
             assert!(view.admissions()?.is_empty());

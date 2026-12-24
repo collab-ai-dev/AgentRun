@@ -799,6 +799,15 @@ fn restore_archived(
     id: agentrun_identity::SandboxId,
     artifact: agentrun_identity::ArtifactId,
 ) -> crate::Result<crate::CreateOutcome> {
+    restore_archived_at(node, id, artifact, 1)
+}
+
+fn restore_archived_at(
+    node: &FakeNode,
+    id: agentrun_identity::SandboxId,
+    artifact: agentrun_identity::ArtifactId,
+    tenancy: u64,
+) -> crate::Result<crate::CreateOutcome> {
     let mut request = node.boot_request(id);
     request.source = crate::StartSource::Checkpoint {
         artifact_id: artifact,
@@ -807,7 +816,7 @@ fn restore_archived(
     node.engine().restore_archived(
         request,
         crate::ArchivedLease {
-            tenancy: agentrun_identity::Tenancy(1),
+            tenancy: agentrun_identity::Tenancy(tenancy),
             lease_until_ms: crate::Clock::now_ms(&node.clock) + 900_000,
             execution: None,
         },
@@ -921,9 +930,12 @@ fn a_failed_archived_restore_leaves_the_sandbox_archived() {
     node.host
         .inject(FakeFault::RestoreFails(Disposition::NotApplied));
     assert!(restore_archived(&node, id, artifact).is_err());
-    // The run never ran here: the row does not say the sandbox ended here, and a later
-    // restore of the kept checkpoint runs.
+    // The run never ran here: the row does not say the sandbox ended here. Its tenancy is over,
+    // since its caller was told so and gives the sandbox to the next; the next restore of the
+    // kept checkpoint runs.
     still_archived(&node, id);
-    let restored = restore_archived(&node, id, artifact).unwrap();
+    let again = restore_archived(&node, id, artifact).unwrap_err();
+    assert!(again.to_string().contains("vmm_failed"), "{again}");
+    let restored = restore_archived_at(&node, id, artifact, 2).unwrap();
     assert_eq!(restored.sandbox.state(), NodeState::Running);
 }

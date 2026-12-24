@@ -1371,21 +1371,19 @@ async fn restore<D: Driver + 'static>(
             let artifact = descriptor_artifact(&request.source)?;
             // The kept copy restores as it lies; a checkpoint the node does not hold is
             // fetched from its publication.
-            let remote = if engine.holds_artifact(&artifact) {
-                None
-            } else {
-                match resolver.as_deref() {
-                    Some(resolver) => Some(
-                        resolver
-                            .checkpoint(&request.source, sandbox, deadline_of(create.budget))
-                            .context(crate::error::ResolveSnafu {
-                                what: "an archived checkpoint",
-                            })?,
-                    ),
-                    None => None,
-                }
+            let resolve = |left| {
+                let resolver = resolver.as_deref();
+                let Some(resolver) = resolver.filter(|_| !engine.holds_artifact(&artifact)) else {
+                    return Ok(None);
+                };
+                let closure = resolver
+                    .checkpoint(&request.source, sandbox, deadline_of(left))
+                    .context(crate::error::ResolveSnafu {
+                        what: "an archived checkpoint",
+                    })?;
+                Ok::<_, NodeApiError>(Some(closure))
             };
-            let outcome = engine.restore_archived(create, lease, remote, options)?;
+            let outcome = engine.restore_archived_from(create, lease, options, resolve)?;
             let view = outcome.sandbox;
             let ready = resume_ready(&view, &owner, disk_mib(engine, &view))?;
             Ok((
@@ -1439,19 +1437,17 @@ async fn fence_restore<D: Driver + 'static>(
     let owner = shared.owner.clone();
     let answer = shared
         .run(LaneKind::Mutations, move |engine| {
-            Ok(match engine.fence_restore(sandbox, tenancy)? {
-                FenceOutcome::Fenced => internal::NodeRestoreFenceAnswer {
-                    outcome: internal::NodeRestoreFenceOutcome::Fenced,
-                    ready: None,
-                },
+            let (outcome, ready) = match engine.fence_restore(sandbox, tenancy)? {
+                FenceOutcome::Fenced => (internal::NodeRestoreFenceOutcome::Fenced, None),
+                FenceOutcome::Failed => (internal::NodeRestoreFenceOutcome::Failed, None),
+                FenceOutcome::Restoring => (internal::NodeRestoreFenceOutcome::Restoring, None),
                 FenceOutcome::Restored => {
                     let view = engine.get(sandbox)?;
-                    internal::NodeRestoreFenceAnswer {
-                        outcome: internal::NodeRestoreFenceOutcome::Running,
-                        ready: Some(resume_ready(&view, &owner, disk_mib(engine, &view))?),
-                    }
+                    let ready = resume_ready(&view, &owner, disk_mib(engine, &view))?;
+                    (internal::NodeRestoreFenceOutcome::Running, Some(ready))
                 }
-            })
+            };
+            Ok(internal::NodeRestoreFenceAnswer { outcome, ready })
         })
         .await?;
     Ok(json(StatusCode::OK, &answer))

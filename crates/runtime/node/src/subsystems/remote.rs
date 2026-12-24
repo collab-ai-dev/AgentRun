@@ -22,7 +22,7 @@ use parking_lot::Mutex;
 use prost::Message;
 
 use crate::error::EngineError;
-use crate::subsystems::Publication;
+use crate::subsystems::{CancelFlag, Publication};
 
 /// The bound of an answer.
 pub const ANSWER_BOUND: Duration = Duration::from_secs(5);
@@ -32,6 +32,8 @@ pub const CANCEL_BOUND: Duration = Duration::from_secs(30);
 pub const PAST_DEADLINE: Duration = Duration::from_secs(5);
 /// The longest the client waits for an answer: a deadline is read at most a day ahead.
 pub const LONGEST_WAIT: Duration = Duration::from_secs(24 * 3_600);
+/// How long a caller's cancel goes unseen by a wait for an outcome.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
 /// The bound of a publication step's outcome where the caller names none.
 pub const STEP_BOUND: Duration = Duration::from_secs(30 * 60);
 
@@ -78,6 +80,22 @@ pub trait RemoteStore: Send + Sync {
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
     ) -> Result<u64, BoxError>;
+
+    /// [`RemoteStore::fetch`] that ends early once `cancel` is set: what it began is given up,
+    /// and the caller removes the directory it fetched into.
+    fn fetch_unless(
+        &self,
+        files: &[RemoteFile],
+        into: &Path,
+        deadline_unix_ms: u64,
+        reader: Option<TenantId>,
+        cancel: &CancelFlag,
+    ) -> Result<u64, BoxError> {
+        if cancel.is_cancelled() {
+            return Err(BoxError::new(given_up("a fetch")));
+        }
+        self.fetch(files, into, deadline_unix_ms, reader)
+    }
 
     /// Imports a closure from one named peer, before its deadline; answers how it ended.
     fn import_peer(
@@ -222,6 +240,11 @@ fn refused(what: &str, reason: impl Into<String>, retryable: bool) -> EngineErro
     }
 }
 
+/// An exchange its caller gave up.
+fn given_up(what: &str) -> EngineError {
+    refused(what, "its caller gave it up", false)
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -302,6 +325,54 @@ impl RemoteChannel {
                 true,
             )
         })?;
+        Self::read_body(stream, what, header)
+    }
+
+    /// [`RemoteChannel::read_answer`] that ends once `cancel` is set. The caller closes the
+    /// connection of an answer it gave up, which ends a fetch on the other side.
+    fn read_answer_unless(
+        stream: &mut UnixStream,
+        what: &str,
+        until: Instant,
+        cancel: &CancelFlag,
+    ) -> Result<wire::Answer, EngineError> {
+        use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+        let mut header = [0u8; FRAME_HEADER_BYTES];
+        let mut read = 0;
+        while read < header.len() {
+            if cancel.is_cancelled() {
+                return Err(given_up(what));
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(refused(what, "the remote process missed its bound", true));
+            }
+            let _ = stream.set_read_timeout(Some(left.min(CANCEL_POLL)));
+            match stream.read(&mut header[read..]) {
+                Ok(0) => {
+                    return Err(refused(what, "the remote process did not answer", true));
+                }
+                Ok(some) => read += some,
+                Err(error) if matches!(error.kind(), Interrupted | TimedOut | WouldBlock) => {}
+                Err(error) => {
+                    return Err(refused(
+                        what,
+                        format!("the remote process did not answer: {error}"),
+                        true,
+                    ));
+                }
+            }
+        }
+        // The body follows its header at once.
+        let _ = stream.set_read_timeout(Some(ANSWER_BOUND));
+        Self::read_body(stream, what, header)
+    }
+
+    fn read_body(
+        stream: &mut UnixStream,
+        what: &str,
+        header: [u8; FRAME_HEADER_BYTES],
+    ) -> Result<wire::Answer, EngineError> {
         let length =
             frame_length(header).map_err(|error| refused(what, error.to_string(), false))?;
         let mut body = vec![0u8; length];
@@ -330,6 +401,18 @@ impl RemoteChannel {
         bound: Duration,
         outcome_bound: Duration,
     ) -> Result<wire::answer::Answer, EngineError> {
+        self.exchange_unless(what, request, bound, outcome_bound, None)
+    }
+
+    /// [`RemoteChannel::exchange`] whose wait for the outcome ends once `cancel` is set.
+    fn exchange_unless(
+        &self,
+        what: &str,
+        request: wire::request::Request,
+        bound: Duration,
+        outcome_bound: Duration,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<wire::answer::Answer, EngineError> {
         let mut stream = self.connect(what)?;
         let frame = encode_frame(&wire::Request {
             version: Some(ContractVersion::REMOTE.into()),
@@ -345,7 +428,10 @@ impl RemoteChannel {
         let mut answer = Self::read_answer(&mut stream, what, Instant::now() + bound)?;
         if matches!(answer.answer, Some(wire::answer::Answer::Accepted(_))) {
             let until = Instant::now() + outcome_bound.min(LONGEST_WAIT);
-            answer = Self::read_answer(&mut stream, what, until)?;
+            answer = match cancel {
+                Some(cancel) => Self::read_answer_unless(&mut stream, what, until, cancel)?,
+                None => Self::read_answer(&mut stream, what, until)?,
+            };
         }
         match answer.answer {
             Some(wire::answer::Answer::Refused(refusal)) => {
@@ -378,9 +464,10 @@ impl RemoteChannel {
         files: Vec<wire::FetchInto>,
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
+        cancel: Option<&CancelFlag>,
     ) -> Result<u64, EngineError> {
         let left = Duration::from_millis(deadline_unix_ms.saturating_sub(now_unix_ms()));
-        match self.exchange(
+        match self.exchange_unless(
             "a fetch",
             wire::request::Request::FetchFiles(wire::FetchFiles {
                 files,
@@ -389,6 +476,7 @@ impl RemoteChannel {
             }),
             ANSWER_BOUND,
             left + PAST_DEADLINE,
+            cancel,
         )? {
             wire::answer::Answer::Fetched(fetched) => Ok(fetched.bytes),
             other => Err(refused("a fetch", format!("answered {other:?}"), false)),
@@ -1069,6 +1157,18 @@ impl RemoteWatch {
     }
 }
 
+fn fetches_into(files: &[RemoteFile], into: &Path) -> Vec<wire::FetchInto> {
+    files
+        .iter()
+        .map(|file| wire::FetchInto {
+            digest: file.digest.clone(),
+            size: file.size,
+            path: into.join(&file.name).into_os_string().into_encoded_bytes(),
+            source: None,
+        })
+        .collect()
+}
+
 impl RemoteStore for RemoteChannel {
     fn fetch(
         &self,
@@ -1077,16 +1177,20 @@ impl RemoteStore for RemoteChannel {
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
     ) -> Result<u64, BoxError> {
-        let files = files
-            .iter()
-            .map(|file| wire::FetchInto {
-                digest: file.digest.clone(),
-                size: file.size,
-                path: into.join(&file.name).into_os_string().into_encoded_bytes(),
-                source: None,
-            })
-            .collect();
-        self.fetch_files(files, deadline_unix_ms, reader)
+        self.fetch_files(fetches_into(files, into), deadline_unix_ms, reader, None)
+            .map_err(BoxError::new)
+    }
+
+    fn fetch_unless(
+        &self,
+        files: &[RemoteFile],
+        into: &Path,
+        deadline_unix_ms: u64,
+        reader: Option<TenantId>,
+        cancel: &CancelFlag,
+    ) -> Result<u64, BoxError> {
+        let files = fetches_into(files, into);
+        self.fetch_files(files, deadline_unix_ms, reader, Some(cancel))
             .map_err(BoxError::new)
     }
 

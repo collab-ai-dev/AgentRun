@@ -289,8 +289,8 @@ pub struct ErrorRecord {
 }
 
 impl ErrorRecord {
-    /// The record of an engine error.
-    pub fn of(error: &EngineError) -> Self {
+    /// The record of an error.
+    pub fn of<E: ErrorExt>(error: &E) -> Self {
         // The record keeps the outermost message; the log keeps the whole chain.
         tracing::warn!(error = ?error, "an operation ends with a failure");
         let code = match error.status_code() {
@@ -311,6 +311,17 @@ impl ErrorRecord {
             message: message.into(),
             retryable,
         }
+    }
+
+    /// The record as text, for a table that keeps it in a column.
+    pub(crate) fn to_text(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| self.message.clone())
+    }
+
+    /// The record `text` holds; text that is no record is the message of an unknown failure.
+    pub(crate) fn of_text(text: &str) -> Self {
+        serde_json::from_str(text)
+            .unwrap_or_else(|_| ErrorRecord::new(InternalCode::Conflict, text, false))
     }
 
     /// The error a replay of the failed operation answers.

@@ -71,6 +71,26 @@ impl RosterState {
         }
     }
 
+    /// Whether a run in this state shows that the start which made it finished.
+    pub fn shows_finished_restore(self) -> bool {
+        match self {
+            RosterState::Running
+            | RosterState::Snapshotting
+            | RosterState::Pausing
+            | RosterState::Paused
+            | RosterState::Forking
+            | RosterState::RollingBack
+            | RosterState::Archiving => true,
+            RosterState::Creating
+            | RosterState::Restoring
+            | RosterState::Resuming
+            | RosterState::Killing
+            | RosterState::Quarantined
+            | RosterState::Warm
+            | RosterState::Other(_) => false,
+        }
+    }
+
     /// The state's text, as the deadline mirror records it.
     pub fn as_str(self) -> &'static str {
         match self {

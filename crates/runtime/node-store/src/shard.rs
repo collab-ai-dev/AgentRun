@@ -20,7 +20,7 @@ use crate::placement::shard_of;
 use crate::readers::ReaderPool;
 use crate::record::{
     CancelRecord, NativeAdmission, NativeMarks, NetworkResource, OperationDraft, OperationEntry,
-    RestoreRefusal, RowDraft, SandboxEntry,
+    RestoreAttempt, RestoreRefusal, RowDraft, SandboxEntry,
 };
 use crate::roster::{Observers, Roster, RowChange};
 use crate::sealing::SealingSet;
@@ -400,6 +400,21 @@ impl ShardView<'_> {
         })
     }
 
+    /// The restore attempt of a sandbox.
+    pub fn restore_attempt(&self, sandbox: &SandboxId) -> Result<Option<RestoreAttempt>> {
+        self.run("read a restore attempt", |c| {
+            shard_sql::get_restore_attempt(c, sandbox)
+        })
+    }
+
+    /// Whether a restore attempt of the shard is under way.
+    pub fn any_open_restore_attempt(&self) -> Result<bool> {
+        self.run(
+            "look for restore attempts",
+            shard_sql::any_open_restore_attempt,
+        )
+    }
+
     /// The cancel record of a sandbox.
     pub fn cancellation(&self, sandbox: &SandboxId) -> Result<Option<CancelRecord>> {
         self.run("read a cancellation", |c| {
@@ -697,6 +712,28 @@ impl ShardTxn<'_> {
     pub fn delete_restore_refusal(&mut self, sandbox: &SandboxId) -> Result<bool> {
         self.run("remove a restore refusal", |c| {
             shard_sql::delete_restore_refusal(c, sandbox)
+        })
+    }
+
+    /// Records a restore attempt.
+    pub fn put_restore_attempt(&mut self, attempt: &RestoreAttempt) -> Result<()> {
+        self.shard.check_placement(&attempt.sandbox_id)?;
+        self.run("write a restore attempt", |c| {
+            shard_sql::put_restore_attempt(c, attempt)
+        })
+    }
+
+    /// Removes a restore attempt.
+    pub fn delete_restore_attempt(&mut self, sandbox: &SandboxId) -> Result<bool> {
+        self.run("remove a restore attempt", |c| {
+            shard_sql::delete_restore_attempt(c, sandbox)
+        })
+    }
+
+    /// Records `failure` for every restore attempt of the shard under way; answers how many.
+    pub fn fail_open_restore_attempts(&mut self, failure: &str) -> Result<usize> {
+        self.run("end the restore attempts under way", |c| {
+            shard_sql::fail_open_restore_attempts(c, failure)
         })
     }
 

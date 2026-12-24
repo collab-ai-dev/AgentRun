@@ -12,13 +12,14 @@ use agentrun_identity::{OperationId, SandboxId};
 use agentrun_node_store::{NodeState, OperationDraft, SandboxEntry, WriterUse};
 use agentrun_vmm_driver::Driver;
 use agentrun_vmm_driver::discovery::AdoptionExpectation;
+use snafu::ResultExt;
 
 use crate::engine::{
     Access, Core, Engine, ErrorRecord, LiveVm, OperationRequest, UnrecordedKill, applied, begin,
     failed, replay,
 };
 use crate::entry::{Mutation, SandboxView, check_run, ended_draft};
-use crate::error::{EngineError, NotFoundSnafu, NotHeldSnafu, Result};
+use crate::error::{EngineError, NotFoundSnafu, NotHeldSnafu, Result, StoreSnafu};
 use crate::kp;
 use crate::metrics::{OperationLabel, PhaseLabel, Timeline};
 
@@ -53,11 +54,22 @@ impl<D: Driver + 'static> Engine<D> {
                 .ok_or_else(|| NotFoundSnafu { sandbox }.build())?;
             return Ok(KillOutcome::Ended(self.view(row)));
         }
+        // A restore that still fetches has no row: it is refused for good, and an ended row
+        // beside it is the record of an earlier run, which is no answer to this kill.
+        if self.end_accepted_restore(sandbox, None, "its sandbox was killed")? {
+            return NotHeldSnafu { sandbox }.fail();
+        }
         let entry = core
             .row_any(&sandbox)?
             .ok_or_else(|| NotFoundSnafu { sandbox }.build())?;
         if entry.state == NodeState::Ended {
-            return if cancelled {
+            let own = core
+                .store
+                .shard_for(&sandbox)
+                .read(|view| view.restore_attempt(&sandbox))
+                .context(StoreSnafu)?
+                .is_none_or(|attempt| attempt.tenancy == entry.record.tenancy);
+            return if cancelled && own {
                 Ok(KillOutcome::Ended(self.view(entry)))
             } else {
                 NotHeldSnafu { sandbox }.fail()

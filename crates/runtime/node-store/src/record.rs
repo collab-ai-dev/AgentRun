@@ -29,6 +29,6 @@ pub use sandbox::{
 pub use section::{SecretSection, Section};
 pub use shard_rows::{
     CancelEnd, CancelRecord, NativeAdmission, NativeMarks, NetworkResource, NetworkState,
-    RestoreRefusal,
+    RestoreAttempt, RestoreRefusal,
 };
 pub use state::{ChargeClass, NodeState};

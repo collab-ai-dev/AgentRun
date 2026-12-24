@@ -274,7 +274,10 @@ async fn checkpoint<D: Driver + 'static>(
     let task = Arc::clone(shared);
     let (remote, disks) = (closure.remote.clone(), closure.disks.clone());
     let lay_out = blocking(fetches, move || {
-        Ok(task.engine.fetch_unheld(&create, &remote, &disks, roots)?)
+        let cancel = agentrun_node::subsystems::CancelFlag::new();
+        Ok(task
+            .engine
+            .fetch_unheld(&create, &remote, &disks, roots, &cancel)?)
     });
     let pulled = async {
         let Some(pull) = pull else {

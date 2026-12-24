@@ -115,6 +115,26 @@ impl<D: Driver + 'static> Engine<D> {
         warm: Option<&WarmSpec>,
         options: &StartOptions,
     ) -> Result<CreateOutcome> {
+        self.create_in(request, warm, options, None)
+    }
+
+    /// A create whose caller entered the registry of attempts for it already.
+    pub(crate) fn create_entered(
+        &self,
+        request: &CreateRequest,
+        options: &StartOptions,
+        attempt: &AttemptGuard,
+    ) -> Result<CreateOutcome> {
+        self.create_in(request, None, options, Some(attempt))
+    }
+
+    fn create_in(
+        &self,
+        request: &CreateRequest,
+        warm: Option<&WarmSpec>,
+        options: &StartOptions,
+        held: Option<&AttemptGuard>,
+    ) -> Result<CreateOutcome> {
         let core = &self.core;
         core.check_alive()?;
         // The timeline starts before every refusal: refusals, replays and failures are
@@ -156,17 +176,24 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let sandbox = request.sandbox_id;
         let deadline = received + request.budget;
-        let attempt = match core.attempts.enter(sandbox, deadline) {
-            Entered::Mine(attempt) => attempt,
-            Entered::Joined(join) => {
-                join.wait(deadline);
-                return match self.dedup(request, options)? {
-                    Some(outcome) => Ok(outcome),
-                    None => Err(EngineError::recovering(format!(
-                        "the attempt of {sandbox} still runs"
-                    ))),
-                };
-            }
+        let entered;
+        let attempt = match held {
+            Some(attempt) => attempt,
+            None => match core.attempts.enter(sandbox, deadline) {
+                Entered::Mine(attempt) => {
+                    entered = attempt;
+                    &entered
+                }
+                Entered::Joined(join) => {
+                    join.wait(deadline);
+                    return match self.dedup(request, options)? {
+                        Some(outcome) => Ok(outcome),
+                        None => Err(EngineError::recovering(format!(
+                            "the attempt of {sandbox} still runs"
+                        ))),
+                    };
+                }
+            },
         };
         let _lock = core.lock(sandbox, Access::Mutate)?;
         // While a create runs, hydration passes gather the sandboxes that start.
@@ -180,7 +207,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let _activity = core.store.activity().begin();
         let started = Started {
-            attempt: &attempt,
+            attempt,
             received,
             warm,
             options,
@@ -728,7 +755,7 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// A row for this ID answers from the row: a `running` or `warm` row of the same create is
     /// a replay; a row in any other state is a conflict.
-    fn dedup(
+    pub(crate) fn dedup(
         &self,
         request: &CreateRequest,
         options: &StartOptions,
@@ -743,7 +770,12 @@ impl<D: Driver + 'static> Engine<D> {
         let same = entry.record.create_digest == Some(request.digest)
             || (request.placement_operation_id.is_some()
                 && entry.placement_operation_id == request.placement_operation_id);
-        if (matches!(entry.state, NodeState::Running | NodeState::Warm)
+        // A finished restore answers its delivery again whatever its run does by then.
+        let restored = options.archived.is_some_and(|lease| {
+            lease.tenancy == entry.record.tenancy && entry.state.shows_finished_restore()
+        });
+        if (restored
+            || matches!(entry.state, NodeState::Running | NodeState::Warm)
             || crate::entry::warm::is_frozen_stock(&entry))
             && same
         {
@@ -1632,6 +1664,10 @@ impl<D: Driver + 'static> Engine<D> {
                 }
                 if clear {
                     txn.delete_row(&sandbox)?;
+                }
+                if archived.is_some() {
+                    // From here on the row says what became of the restore.
+                    txn.delete_restore_attempt(&sandbox)?;
                 }
                 Ok(Admit::Admitted(txn.put_row(prepared)?))
             });

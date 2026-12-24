@@ -77,6 +77,13 @@ pub struct RosterView {
 /// The largest lifecycle state number; 12 is reserved.
 const MAX_STATE: i32 = 14;
 
+/// Whether a roster entry in the lifecycle state `state` shows that the start which made its run
+/// finished: running, snapshotting, pausing, paused, forking, rolling back or archiving. A start
+/// that fails passes through the other states too.
+pub const fn shows_finished_restore(state: u8) -> bool {
+    matches!(state, 3 | 4 | 5 | 6 | 8 | 9 | 11)
+}
+
 fn entry(
     wire: &facts::RosterEntry,
     node_tag: NodeTag,

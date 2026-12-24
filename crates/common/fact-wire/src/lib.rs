@@ -42,7 +42,7 @@ pub use digest::{CanonicalRosterEntry, SetDigest};
 pub use error::{Error, Result};
 pub use held::Held;
 pub use inventory::{Catalog, Inventory};
-pub use roster::{RosterEntry, RosterOutcome, RosterView};
+pub use roster::{RosterEntry, RosterOutcome, RosterView, shows_finished_restore};
 pub use state::{
     Changes, Counts, Dictionaries, Disk, DrainProgress, Gap, Holdings, Host, NodeState,
     ReportOutcome, Totals,

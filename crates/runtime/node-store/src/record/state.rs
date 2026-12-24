@@ -91,6 +91,29 @@ impl NodeState {
         matches!(self, NodeState::Ended)
     }
 
+    /// Whether a run in this state shows that the start which made it finished: the guest
+    /// answered, and the run holds the sandbox. A start that fails passes through the other
+    /// states too, so none of them says that a restore is done.
+    pub const fn shows_finished_restore(self) -> bool {
+        // No wildcard: a new state is judged here before it compiles.
+        match self {
+            NodeState::Running
+            | NodeState::Paused
+            | NodeState::Pausing
+            | NodeState::Snapshotting
+            | NodeState::Forking
+            | NodeState::RollingBack
+            | NodeState::Archiving => true,
+            NodeState::Creating
+            | NodeState::Restoring
+            | NodeState::Resuming
+            | NodeState::Killing
+            | NodeState::Quarantined
+            | NodeState::Warm
+            | NodeState::Ended => false,
+        }
+    }
+
     /// What the row costs the capacity ledger.
     pub const fn charge(self) -> ChargeClass {
         match self {

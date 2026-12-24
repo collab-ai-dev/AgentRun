@@ -3614,6 +3614,8 @@ pub struct FakeRemote {
     pub fetches: AtomicU64,
     /// How long each fetch takes.
     pub delay: Mutex<Duration>,
+    /// The fetches their callers gave up.
+    pub given_up: AtomicU64,
     /// The documents a peer serves, by digest.
     pub peer_documents: Mutex<BTreeMap<String, Vec<u8>>>,
     /// Every peer fetch of objects asked.
@@ -3683,23 +3685,43 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         &self,
         files: &[crate::subsystems::RemoteFile],
         into: &Path,
+        deadline_unix_ms: u64,
+        reader: Option<TenantId>,
+    ) -> Result<u64, BoxError> {
+        let never = crate::subsystems::CancelFlag::new();
+        self.fetch_unless(files, into, deadline_unix_ms, reader, &never)
+    }
+
+    fn fetch_unless(
+        &self,
+        files: &[crate::subsystems::RemoteFile],
+        into: &Path,
         _deadline_unix_ms: u64,
         _reader: Option<TenantId>,
+        cancel: &crate::subsystems::CancelFlag,
     ) -> Result<u64, BoxError> {
+        let refused = |reason: String| {
+            BoxError::new(crate::EngineError::RemoteRefused {
+                what: "a fetch".to_owned(),
+                reason,
+                retryable: false,
+                location: snafu::location!(),
+            })
+        };
         self.fetches.fetch_add(1, Ordering::SeqCst);
-        let delay = *self.delay.lock();
-        if !delay.is_zero() {
-            std::thread::sleep(delay);
+        // The delay ends with the caller's interest, as a real fetch does.
+        let until = Instant::now() + *self.delay.lock();
+        while Instant::now() < until {
+            if cancel.is_cancelled() {
+                self.given_up.fetch_add(1, Ordering::SeqCst);
+                return Err(refused("its caller gave it up".to_owned()));
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
         let mut bytes = 0;
         for file in files {
             let Some(source) = self.objects.lock().get(&file.digest).cloned() else {
-                return Err(BoxError::new(crate::EngineError::RemoteRefused {
-                    what: "a fetch".to_owned(),
-                    reason: format!("the origin holds no {}", file.digest),
-                    retryable: false,
-                    location: snafu::location!(),
-                }));
+                return Err(refused(format!("the origin holds no {}", file.digest)));
             };
             // A link where it can: the origin's files are whole and never change.
             let to = into.join(&file.name);
