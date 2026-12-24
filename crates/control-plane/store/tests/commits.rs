@@ -114,6 +114,12 @@ async fn a_handoff_moves_its_sandbox_only_where_its_migration_says() {
             "a stranger as a holder",
             changed("/peers/holders", json!([node_json(&a), node_json(&c)])),
         ),
+        ("no holder", changed("/peers/holders", json!([]))),
+        (
+            "a holder twice",
+            changed("/peers/holders", json!([node_json(&a), node_json(&a)])),
+        ),
+        ("one attempt", changed("/handoff/retry_attempts", json!(1))),
     ];
     let before = anchor(&h, &sb).await;
     for (what, body) in refused {
@@ -122,7 +128,9 @@ async fn a_handoff_moves_its_sandbox_only_where_its_migration_says() {
         assert_eq!(anchor(&h, &sb).await, before, "{what}");
         assert_eq!(operation(&h, op(40)).await["status"], "accepted", "{what}");
     }
-    let answer = h.post(HANDOFFS, API, own).await;
+    // The source alone is enough: the target fetches the closure from it.
+    let alone = changed("/peers/holders", json!([node_json(&a)]));
+    let answer = h.post(HANDOFFS, API, alone).await;
     assert_eq!(answer.expect(200)["outcome"], "committed");
 }
 

@@ -414,6 +414,139 @@ async fn a_handoff_gives_each_node_one_attempt_and_its_source_the_last() {
     assign(&h, &sb, &fourth, 2, 52, true).await.expect(200);
 }
 
+/// How often the anchors hold `artifact_id`, as its row counts it.
+fn references(h: &Harness, artifact_id: &str) -> u64 {
+    let row = h.read(|tx| artifacts::load(tx, artifact_id, Lock::None, false));
+    row.unwrap().unwrap().record.refcount
+}
+
+fn attempts(h: &Harness, sandbox_id: &str) -> Value {
+    let row = h.read(|tx| tx.get(Table::Handoffs, &[Cell::text(sandbox_id)], Lock::None));
+    let body = row.unwrap().unwrap().text("body").unwrap().to_owned();
+    serde_json::from_str::<Value>(&body).unwrap()["attempts"].clone()
+}
+
+fn stored_anchor(h: &Harness, sandbox_id: &str) -> Value {
+    let anchor = h.read(|tx| anchors::load(tx, sandbox_id, Lock::None));
+    serde_json::to_value(anchor.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_handoff_commit_sent_again_after_its_target_failed_takes_no_attempt() {
+    let h = Harness::new();
+    let nodes = [node("node-a", 1), node("node-b", 2), node("node-c", 3)];
+    let sb = sandbox("tagaaaaa", 1);
+    failed_once(&h, &nodes, &sb).await;
+    let (anchor, made) = (stored_anchor(&h, &sb), attempts(&h, &sb));
+    assert_eq!(anchor["state"], "archived");
+    assert_eq!(made.as_array().unwrap().len(), 1);
+    // The source never saw the answer to its commit; who settled the target asks twice as well.
+    let commit = handoff_body(&Commit::new(&sb, 0, 1), &nodes[0], &nodes[1], op(40));
+    let path = "/internal/v1/archives/handoffs";
+    let again = h.post(path, API, commit.clone()).await;
+    assert_eq!(again.expect(200)["outcome"], "committed");
+    revert(&h, &sb, &nodes[1], 1, op(50)).await;
+    // Another target, or another deadline under the same attempt, is another commit.
+    let other = handoff_body(&Commit::new(&sb, 0, 1), &nodes[0], &nodes[2], op(40));
+    h.post(path, API, other)
+        .await
+        .refused(400, "invalid_request");
+    let mut later = commit;
+    later["request"]["commit"]["commit_not_after"] = json!(START_MS + 1_700_000);
+    h.post(path, API, later)
+        .await
+        .refused(409, "lifecycle_conflict");
+    assert_eq!(stored_anchor(&h, &sb), anchor);
+    assert_eq!(attempts(&h, &sb), made);
+}
+
+#[tokio::test]
+async fn only_the_very_assignment_settles_a_handoff() {
+    let h = Harness::new();
+    let nodes = [node("node-a", 1), node("node-b", 2), node("node-c", 3)];
+    let sb = sandbox("tagaaaaa", 1);
+    failed_once(&h, &nodes, &sb).await;
+    let confirm = async |owner: &NodeInstanceKey, tenancy: &str, operation| {
+        let body = json!({
+            "owner": node_json(owner), "tenancy": tenancy, "operation_id": op(operation).to_string(),
+            "mode": "running", "execution_id": null, "activated_at_ms": START_MS,
+            "after_commit_ms": null
+        });
+        h.post(&format!("/internal/v1/handoffs/{sb}:confirm"), API, body)
+            .await
+    };
+    // The target that was passed over comes back, before and after the next one is named.
+    let refused = |reply: Reply| reply.refused(409, "anchor_superseded");
+    refused(confirm(&nodes[1], "1", 50).await);
+    assign(&h, &sb, &nodes[2], 1, 51, false).await.expect(200);
+    let (assigned, open) = (stored_anchor(&h, &sb), operation(&h, op(40)).await);
+    refused(confirm(&nodes[1], "1", 50).await);
+    refused(confirm(&nodes[1], "2", 51).await);
+    refused(confirm(&nodes[2], "1", 51).await);
+    refused(confirm(&nodes[2], "2", 50).await);
+    assert_eq!(stored_anchor(&h, &sb), assigned);
+    assert_eq!(operation(&h, op(40)).await, open);
+    confirm(&nodes[2], "2", 51).await.expect(200);
+    let settled = stored_anchor(&h, &sb);
+    // A settler that is late takes nothing back from a sandbox that runs.
+    let late = json!({
+        "command": "revert", "owner": node_json(&nodes[2]), "tenancy": "2",
+        "operation_id": op(51).to_string()
+    });
+    h.put(&format!("/internal/v1/anchors/{sb}"), API, late)
+        .await
+        .refused(409, "anchor_superseded");
+    assert_eq!(stored_anchor(&h, &sb), settled);
+    let view = operation(&h, op(40)).await;
+    assert_eq!(view["result"]["outcome"], "running_on_target");
+}
+
+#[tokio::test]
+async fn a_delete_of_a_sandbox_that_moves_ends_its_migration_once() {
+    let h = Harness::new();
+    let nodes = [node("node-a", 1), node("node-b", 2), node("node-c", 3)];
+    let sb = sandbox("tagaaaaa", 1);
+    failed_once(&h, &nodes, &sb).await;
+    assign(&h, &sb, &nodes[2], 1, 51, false).await.expect(200);
+    let kill = json!({
+        "command": "delete",
+        "expect": {
+            "kind": "pending", "owner": node_json(&nodes[2]), "tenancy": "2",
+            "operation_id": op(51).to_string()
+        },
+        "reason": "killed", "operation_id": op(3).to_string(), "source": null,
+        "restore_spec": null, "expires_at": 0
+    });
+    let path = format!("/internal/v1/anchors/{sb}");
+    h.put(&path, API, kill.clone()).await.expect(200);
+    let (anchor, ended) = (stored_anchor(&h, &sb), operation(&h, op(40)).await);
+    assert_eq!(anchor["state"], "deleted");
+    assert_eq!(ended["status"], "failed");
+    assert_eq!(ended["result"]["reason"], "sandbox_ended");
+    assert_eq!(ended["result"]["outcome"], "ended");
+    assert_eq!(h.read(|tx| tx.count(Table::Handoffs, &[])).unwrap(), 0);
+    h.put(&path, API, kill).await.expect(200);
+    // Whoever still drives the handoff is told that there is no sandbox.
+    let confirm = json!({
+        "owner": node_json(&nodes[2]), "tenancy": "2", "operation_id": op(51).to_string(),
+        "mode": "running", "execution_id": null, "activated_at_ms": START_MS,
+        "after_commit_ms": null
+    });
+    h.post(&format!("/internal/v1/handoffs/{sb}:confirm"), API, confirm)
+        .await
+        .refused(410, "gone");
+    assign(&h, &sb, &nodes[0], 2, 52, false)
+        .await
+        .refused(410, "gone");
+    let revert = json!({
+        "command": "revert", "owner": node_json(&nodes[2]), "tenancy": "2",
+        "operation_id": op(51).to_string()
+    });
+    h.put(&path, API, revert).await.refused(410, "gone");
+    assert_eq!(stored_anchor(&h, &sb), anchor);
+    assert_eq!(operation(&h, op(40)).await, ended);
+}
+
 // ---- an operation
 
 async fn step(h: &Harness, id: agentrun_identity::Uuid, change: &Value) -> Reply {
@@ -665,7 +798,9 @@ async fn a_damaged_row_costs_its_own_sandbox_and_no_other() {
         .to_owned();
     let mut skipped: Value = serde_json::from_str(&body).unwrap();
     skipped["attempts"][0]["tenancy"] = json!("7");
-    for damaged in ["{}".to_owned(), skipped.to_string()] {
+    let mut none: Value = serde_json::from_str(&body).unwrap();
+    none["attempts"] = json!([]);
+    for damaged in ["{}".to_owned(), skipped.to_string(), none.to_string()] {
         set(Table::Handoffs, "body", Cell::text(damaged));
         assert_eq!(listed("/internal/v1/handoffs", "recoveries").await, others);
         let one = format!("/internal/v1/handoffs/{}", sandboxes[1]);
@@ -693,6 +828,95 @@ async fn a_damaged_row_costs_its_own_sandbox_and_no_other() {
         matches!(read, Err(StoreError::Invariant { .. })),
         "{read:?}"
     );
+}
+
+#[tokio::test]
+async fn an_anchor_no_transition_writes_is_used_for_nothing() {
+    let h = Harness::new();
+    let nodes = [node("node-a", 1), node("node-b", 2)];
+    register(&h, &nodes[0], "tagaaaaa").await;
+    register(&h, &nodes[1], "tagbbbbb").await;
+    let sb = sandbox("tagaaaaa", 1);
+    let commit = Commit::new(&sb, 0, 1);
+    assert_eq!(archived(&h, &commit, &nodes[0]).await, "committed");
+    let resume = |tenancy: &str| {
+        json!({
+            "command": "resume", "expect_artifact_id": commit.artifact_id(),
+            "expect_tenancy": tenancy, "target": node_json(&nodes[1]),
+            "operation_id": op(7).to_string(), "lease_until": START_MS + 60_000
+        })
+    };
+    let damage = |body: &Value| {
+        let one = [Cond::Eq("sandbox_id", Cell::text(&sb))];
+        let to = [("body", Cell::text(body.to_string()))];
+        h.write(|tx| tx.update_where(Table::Anchors, &one, &to))
+            .unwrap();
+    };
+    let unusable = async |command: Value| {
+        let read = h.read(|tx| anchors::load(tx, &sb, Lock::None));
+        let Err(refused @ StoreError::Invariant { .. }) = read else {
+            panic!("{read:?}");
+        };
+        assert!(refused.to_string().contains(&sb), "{refused}");
+        let path = format!("/internal/v1/anchors/{sb}");
+        let answer = h.put(&path, API, command).await;
+        assert_eq!(answer.status.as_u16(), 500, "{:#}", answer.body);
+        assert_eq!(h.get(&path, API).await.status.as_u16(), 500);
+    };
+    let good = stored_anchor(&h, &sb);
+    for (field, value) in [
+        ("tenant_id", json!("tenant02")),
+        ("sandbox_id", json!(sandbox("tagaaaaa", 2))),
+    ] {
+        let mut bad = good.clone();
+        bad[field] = value;
+        damage(&bad);
+        unusable(resume("0")).await;
+    }
+    damage(&good);
+    put(&h, &sb, resume("0")).unwrap();
+    // A restore that is pending and a replica: a revert would drop the replica in silence.
+    let mut both = stored_anchor(&h, &sb);
+    both["replica"] = json!({
+        "artifact_id": commit.artifact_id(), "manifest_digest": digest("m"),
+        "resume_mode": "cold_boot", "round": 1, "committed_at": START_MS
+    });
+    let one = [Cond::Eq("sandbox_id", Cell::text(&sb))];
+    let shown = [("replicated", Cell::Int(1))];
+    h.write(|tx| tx.update_where(Table::Anchors, &one, &shown))
+        .unwrap();
+    damage(&both);
+    let revert = json!({
+        "command": "revert", "owner": node_json(&nodes[1]), "tenancy": "1",
+        "operation_id": op(7).to_string()
+    });
+    unusable(revert).await;
+}
+
+#[tokio::test]
+async fn an_archive_of_an_unconfirmed_restore_lets_its_checkpoint_go() {
+    let h = Harness::new();
+    let nodes = [node("node-a", 1), node("node-b", 2)];
+    register(&h, &nodes[0], "tagaaaaa").await;
+    register(&h, &nodes[1], "tagbbbbb").await;
+    let sb = sandbox("tagaaaaa", 1);
+    let (first, second) = (Commit::new(&sb, 0, 1), Commit::new(&sb, 1, 2));
+    assert_eq!(archived(&h, &first, &nodes[0]).await, "committed");
+    let resume = json!({
+        "command": "resume", "expect_artifact_id": first.artifact_id(), "expect_tenancy": "0",
+        "target": node_json(&nodes[1]), "operation_id": op(7).to_string(),
+        "lease_until": START_MS + 60_000
+    });
+    put(&h, &sb, resume).unwrap();
+    assert_eq!(references(&h, &first.artifact_id()), 1);
+    // The confirm was lost, and the client paused the sandbox again at once.
+    assert_eq!(archived(&h, &second, &nodes[1]).await, "committed");
+    let anchor = stored_anchor(&h, &sb);
+    assert_eq!(anchor["state"], "archived");
+    assert_eq!(anchor["tenancy"], "1");
+    assert_eq!(anchor["artifact_id"], json!(second.artifact_id()));
+    assert_eq!(references(&h, &first.artifact_id()), 0);
+    assert_eq!(references(&h, &second.artifact_id()), 1);
 }
 
 #[tokio::test]
