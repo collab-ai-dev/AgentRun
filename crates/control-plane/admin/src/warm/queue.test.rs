@@ -1,3 +1,5 @@
+use proptest::prelude::*;
+
 use super::*;
 
 fn drain(queue: &mut Queue<u32>, turns: &mut Turns) -> Vec<(String, Stage, u32)> {
@@ -66,11 +68,46 @@ fn lists_take_two_places_and_leave_the_rest() {
     for tenant in 0..500 {
         queue.push(&format!("t{tenant:03}"), Stage::List, tenant);
     }
-    queue.push("z", Stage::Create, 1_000);
+    for create in 0..10 {
+        queue.push("z", Stage::Create, 1_000 + create);
+    }
     let first = drain(&mut queue, &mut turns);
     let lists = first.iter().filter(|(_, stage, _)| *stage == Stage::List);
-    assert_eq!(lists.count(), 2);
-    assert!(first.contains(&("z".to_owned(), Stage::Create, 1_000)));
+    assert_eq!((lists.count(), first.len()), (2, 8), "six creates beside");
+}
+
+proptest! {
+    /// Whatever the order in which the calls end: each goes out once, and the lists keep to their
+    /// places.
+    #[test]
+    fn each_call_goes_out_once_in_whatever_order_they_end(
+        calls in prop::collection::vec((0..4u32, any::<bool>()), 0..60),
+        ends in prop::collection::vec(any::<prop::sample::Index>(), 60),
+    ) {
+        let mut turns = Turns::default();
+        let mut queue = Queue::new(8, 2);
+        for (call, (tenant, is_list)) in (0..).zip(&calls) {
+            let stage = if *is_list { Stage::List } else { Stage::Create };
+            queue.push(&format!("t{tenant}"), stage, call);
+        }
+        let mut running: Vec<(String, Stage, u32)> = Vec::new();
+        let mut sent = Vec::new();
+        for end in ends {
+            for call in drain(&mut queue, &mut turns) {
+                sent.push(call.2);
+                running.push(call);
+            }
+            let lists = running.iter().filter(|(_, stage, _)| *stage == Stage::List);
+            prop_assert!(running.len() <= 8 && lists.count() <= 2);
+            if running.is_empty() {
+                break;
+            }
+            let (tenant, stage, _) = running.swap_remove(end.index(running.len()));
+            queue.ended(&tenant, stage);
+        }
+        sent.sort();
+        prop_assert_eq!(sent, (0..u32::try_from(calls.len()).unwrap()).collect::<Vec<_>>());
+    }
 }
 
 #[test]

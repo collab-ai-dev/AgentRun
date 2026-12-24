@@ -88,6 +88,34 @@ fn a_full_aged_key_gets_its_replacement_first() {
     };
     assert_eq!(plan_key(aged(2), &never).create, 0, "0 never renews");
     none(aged(0), "a key that wants nothing");
+    let mut i = aged(3);
+    i.creating = 1;
+    none(i, "one is being built");
+    let mut i = aged(2);
+    i.oldest_age_secs = Some(3_599);
+    none(i, "it is not old yet");
+    i.oldest_age_secs = None;
+    none(i, "no node states an age");
+    let mut i = aged(3);
+    i.ready = 2;
+    let plan = plan_key(i, &RULES);
+    assert_eq!((plan.create, plan.renewal), (1, false), "it is filled");
+}
+
+#[test]
+fn an_age_is_never_younger_than_its_node_reported_it() {
+    let mut views = [view("n1", 1, NOW), view("n2", 2, NOW)];
+    views[0].warm = Arc::new(vec![warm("t", "k", 1, 0, Some(3_000))]);
+    views[1].warm = Arc::new(vec![warm("t", "k", 0, 2, None)]);
+    for (report_ms, age) in [(NOW - 700_000, 3_700), (NOW + 700_000, 3_000)] {
+        views[0].report_ms = Some(report_ms);
+        let table = StockTable::build(&views, NOW);
+        let stock = table.get("t", "k").unwrap();
+        assert_eq!((stock.ready, stock.creating), (1, 2));
+        assert_eq!(stock.oldest_age_secs, Some(age));
+    }
+    let building = StockTable::build(&views[1..], NOW);
+    assert_eq!(building.get("t", "k").unwrap().oldest_age_secs, None);
 }
 
 #[test]
@@ -230,6 +258,17 @@ fn old_stock_goes_first_then_that_of_the_fullest_node_and_never_what_an_offer_ho
         judged(&list, false, &floor(0)),
         ["c1", "b2", "b1", "a1", "mine"],
         "what was made just now goes last, and what an offer holds stays"
+    );
+    let never_renewed = Judging {
+        draining: &BTreeSet::new(),
+        recent: &BTreeMap::new(),
+        max_idle_age_secs: 0,
+    };
+    let go = choose_kills(&list, false, &floor(5), &never_renewed);
+    assert_eq!(
+        go,
+        ["mine"],
+        "with no renewal age the fullest node's oldest"
     );
 }
 

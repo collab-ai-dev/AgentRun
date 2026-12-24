@@ -20,14 +20,19 @@ use support::*;
 
 const WARM_TOKEN: &str = "warm-token-0123456789";
 
-/// A cell where tenant globex may run `quota` sandboxes and has a template `server`.
-async fn cell(quota: u64) -> Cell {
-    let more = format!(
+/// What an API server is configured with beside the rest: `quota` sandboxes for tenant globex, and
+/// the warm controller's token.
+fn settings(quota: u64) -> String {
+    format!(
         "quota_mode = \"approx\"\nquota_limit = {quota}\n
 [redis]\nurl = \"redis://127.0.0.1:1\"\nkey_prefix = \"cp\"\n
 [warm_controller]\ntoken_file = \"/s/warm\"\n"
-    );
-    let cell = Cell::with_secrets(store_router(), &more, |secrets| {
+    )
+}
+
+/// A cell where tenant globex may run `quota` sandboxes and has a template `server`.
+async fn cell(quota: u64) -> Cell {
+    let cell = Cell::with_secrets(store_router(), &settings(quota), |secrets| {
         secrets.put("/s/warm", WARM_TOKEN);
     })
     .await;
@@ -97,6 +102,34 @@ async fn a_build_no_node_took_gives_its_charge_back_and_a_full_tenant_s_places_n
     assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS, "{}", over.body);
     assert_eq!(over.body["code"], "quota_exceeded");
     assert_eq!(cell.placer.requests.lock().len(), placed);
+}
+
+/// The controller repeats a create that nobody answered, and any API server may take the repeat: it
+/// asks for the same operation, so the node finds the sandbox of the first one.
+#[tokio::test]
+async fn a_build_repeated_at_another_api_server_is_the_same_sandbox() {
+    let (cell, source, key) = stocked(9).await;
+    let transport = support::life::Faulty::new(&cell);
+    let other = cell.replica(&transport, &settings(9)).await;
+    let tenant = cell.server.tenants()["globex"];
+    let mut built = Vec::new();
+    for operation in [Uuid::now_v7(), Uuid::now_v7()] {
+        let body = json!({
+            "tenant_id": tenant, "operation_id": operation, "source": source, "key": key
+        });
+        for router in [cell.router.clone(), other.router()] {
+            let path = "/internal/v1/warm-stock:create";
+            let body = Some(body.clone());
+            let reply = call_at(&router, Method::POST, path, Some(WARM_TOKEN), body, &[]).await;
+            assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+            built.push(reply.body["sandbox_id"].clone());
+        }
+    }
+    assert_eq!((&built[0], &built[2]), (&built[1], &built[3]));
+    assert_ne!(built[0], built[2]);
+    let placed = cell.placer.requests.lock();
+    let operations: Vec<_> = placed.iter().map(|r| r.operation).collect();
+    assert_eq!(operations[0], operations[1]);
 }
 
 /// The controller writes what it reads here on the profile, and backs off by it: a guest that

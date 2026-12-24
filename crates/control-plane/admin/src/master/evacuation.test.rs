@@ -853,6 +853,29 @@ async fn nothing_moves_until_the_node_is_closed() {
     assert_eq!(sweep.row().admission_open_since, None);
 }
 
+/// What a node said before it fell silent is no word about now: an empty roster ends no row, and a
+/// sandbox on it is not moved.
+#[tokio::test]
+async fn a_node_that_fell_silent_is_neither_empty_nor_moved_from() {
+    for sandboxes in [0, 1] {
+        let mut sweep = Sweep::of(sandboxes).await;
+        if sandboxes == 0 {
+            sweep.rig.facts.state.lock().views[0].drain = Drain::Empty;
+        }
+        let silent = |sweep: &Sweep, ms| {
+            let now = sweep.rig.clock.now_ms();
+            sweep.rig.facts.state.lock().views[0].last_frame_ms = Some(now - ms);
+        };
+        silent(&sweep, 15_001);
+        assert_eq!(sweep.round().await, 0);
+        assert_eq!(sweep.row().state, EvacuationState::Running);
+        silent(&sweep, 15_000);
+        assert_eq!(sweep.round().await, sandboxes as usize);
+        let ends = sandboxes == 0;
+        assert_eq!(sweep.row().state == EvacuationState::Completed, ends);
+    }
+}
+
 #[tokio::test]
 async fn the_sixteen_lowest_ids_go_first_and_the_next_when_they_are_through() {
     let mut sweep = Sweep::of(40).await;

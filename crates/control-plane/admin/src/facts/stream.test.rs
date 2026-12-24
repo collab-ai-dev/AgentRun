@@ -2,8 +2,11 @@
 //! it and the worker a relay that a test stops, as a host that lost its power stops: no packet
 //! goes on, and no connection is closed.
 
+use agentrun_fact_wire::node::v1 as wire;
 use agentrun_fact_wire::node::v1::node_fact::Payload;
-use agentrun_fact_wire::test_support::{Roster, ScriptedNode, full_report, inventory, key};
+use agentrun_fact_wire::test_support::{
+    Roster, ScriptedNode, full_report, host, inventory, key, tenant, warm_digest,
+};
 use agentrun_identity::NodeTag;
 use agentrun_tls::{HopListener, ListenerMode, ListenerSettings, PeerCertificates};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -393,4 +396,106 @@ async fn whatever_takes_a_handshake_answers_for_the_node() {
         plain.dial(&record(&address), within).await,
         Dialled::Unknown
     );
+}
+
+/// The view of a node is all it said last: a report that changes one section leaves the others,
+/// and only an operator's drain closes the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_keeps_what_a_report_does_not_change_and_nothing_of_a_stream_that_ended() {
+    let f = Followed::open().await;
+    let tenant = tenant(0).to_string();
+    let stock = |key_ordinal, ready| wire::WarmStockEntry {
+        tenant_ordinal: 0,
+        key_ordinal,
+        ready,
+        creating: 0,
+        oldest_ready_age_secs: Some(7),
+    };
+    let digest = |keys: &[(&str, u64)]| {
+        let entries = keys.iter();
+        let entries = entries.map(|(key, ready)| (tenant.as_str(), *key, *ready, 0, Some(7)));
+        warm_digest(&entries.collect::<Vec<_>>())
+    };
+    let next = |state_seq| wire::StateReport {
+        state_seq,
+        base_seq: state_seq - 1,
+        beat_seq: state_seq,
+        ..wire::StateReport::default()
+    };
+    let named = |ordinal, key: &str| wire::WarmKeyDictEntry {
+        ordinal,
+        key: key.to_owned(),
+    };
+    let progress = |progress: wire::DrainProgress| wire::HostState {
+        drain_progress: progress as i32,
+        ..host(true)
+    };
+    let reports = [
+        (
+            wire::StateReport {
+                warm: Some(wire::WarmSection {
+                    upserts: vec![stock(0, 2), stock(1, 1)],
+                    removed: Vec::new(),
+                    digest: digest(&[("k1", 2), ("k2", 1)]),
+                }),
+                host: Some(host(true)),
+                tenant_dict: vec![wire::TenantDictEntry {
+                    ordinal: 0,
+                    tenant_id: tenant.clone(),
+                }],
+                warm_keys: vec![named(0, "k1"), named(1, "k2")],
+                ..next(2)
+            },
+            &["k1", "k2"][..],
+            Drain::Draining,
+        ),
+        // It is full, and nobody drained it.
+        (
+            wire::StateReport {
+                host: Some(wire::HostState {
+                    pressure: wire::Pressure::Critical as i32,
+                    ..host(false)
+                }),
+                ..next(3)
+            },
+            &["k1", "k2"],
+            Drain::Open,
+        ),
+        (
+            wire::StateReport {
+                warm: Some(wire::WarmSection {
+                    upserts: Vec::new(),
+                    removed: vec![wire::WarmStockRef {
+                        tenant_ordinal: 0,
+                        key_ordinal: 0,
+                    }],
+                    digest: digest(&[("k2", 1)]),
+                }),
+                ..next(4)
+            },
+            &["k2"],
+            Drain::Open,
+        ),
+        (
+            wire::StateReport {
+                host: Some(progress(wire::DrainProgress::Empty)),
+                ..next(5)
+            },
+            &["k2"],
+            Drain::Empty,
+        ),
+    ];
+    let mut heard = f.view().report_ms;
+    for (report, keys, drain) in reports {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert!(f.node.put(Payload::State(report)).await);
+        until("the report", || f.view().report_ms > heard).await;
+        let view = f.view();
+        heard = view.report_ms;
+        let held: Vec<_> = view.warm.iter().map(|held| held.key.as_str()).collect();
+        assert_eq!((held.as_slice(), view.drain), (keys, drain));
+    }
+    f.node.cut();
+    until("the end of the stream", || !f.view().verified).await;
+    assert!(f.view().warm.is_empty());
 }

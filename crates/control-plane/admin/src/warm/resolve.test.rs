@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use agentrun_internal_api::models::{BootStart, WarmSource};
+
 use super::*;
 use crate::testkit::{unanswered, view, warm};
 
@@ -32,6 +34,16 @@ fn not_ready() -> CallResult<WarmResolution> {
 
 /// The tenants asked about, `at` seconds after the start, where every node holds `held` of `k`.
 fn asked(sources: &Sources, profiles: &[StoreWarmProfile], held: u64, at: u64) -> Vec<String> {
+    asked_with(sources, profiles, (held, 0), at)
+}
+
+/// The same, where the controller made `made` more of `k` that no node has reported yet.
+fn asked_with(
+    sources: &Sources,
+    profiles: &[StoreWarmProfile],
+    (held, made): (u64, u64),
+    at: u64,
+) -> Vec<String> {
     let mut node = view("n1", 1, 0);
     let tenants: BTreeSet<&str> = profiles.iter().map(|p| p.tenant_id.as_str()).collect();
     let stock = tenants.iter().map(|t| warm(t, "k", held, 0, None));
@@ -45,7 +57,7 @@ fn asked(sources: &Sources, profiles: &[StoreWarmProfile], held: u64, at: u64) -
             .push((at, profile));
     }
     let now = Duration::from_secs(at);
-    let questions = sources.questions(&of, &table, |_, _| 0, now, TTL, 1);
+    let questions = sources.questions(&of, &table, |_, _| made, now, TTL, 1);
     let name = |q: &Question<'_>| format!("{}/{}", q.profile.tenant_id, q.profile.id);
     questions.iter().map(name).collect()
 }
@@ -55,6 +67,16 @@ fn jitter_stays_within_half_the_ttl() {
     assert!(jitter("tenant01", TTL) <= TTL / 2);
     assert_eq!(jitter("tenant01", TTL), jitter("tenant01", TTL));
     assert_eq!(jitter("x", Duration::ZERO), Duration::ZERO);
+}
+
+#[test]
+fn tenants_asked_about_together_come_due_apart() {
+    let life = |tenant: &str| TTL + jitter(tenant, TTL);
+    let lives: BTreeSet<_> = (0..200).map(|i| life(&format!("tenant{i:03}"))).collect();
+    assert!(lives.len() > 20, "{}", lives.len());
+    let bounds = Duration::from_secs(60)..=Duration::from_secs(90);
+    assert!(lives.iter().all(|life| bounds.contains(life)));
+    assert_eq!(life("tenant007"), life("tenant007"));
 }
 
 #[test]
@@ -123,4 +145,81 @@ fn a_round_goes_on_behind_the_tenant_asked_last() {
     let profiles = ["a", "b", "c"].map(|tenant| profile(tenant, "p", 1));
     sources.answered(&profiles[1], not_ready(), Duration::ZERO);
     assert_eq!(asked(&sources, &profiles, 0, 0), ["c/p", "a/p", "b/p"]);
+}
+
+/// Within the lifetime of what its source named, a profile is asked about again where that may no
+/// longer be so.
+#[test]
+fn a_profile_that_was_edited_or_whose_stock_is_short_is_asked_about_at_once() {
+    let mut sources = Sources::default();
+    let settled = profile("a", "p", 2);
+    sources.answered(&settled, ready("k"), Duration::ZERO);
+    let is_asked = |profile: &StoreWarmProfile, stock: (u64, u64)| {
+        let profiles = std::slice::from_ref(profile);
+        !asked_with(&sources, profiles, stock, 1).is_empty()
+    };
+    assert!(!is_asked(&settled, (2, 0)));
+    let source = |template: &str| {
+        WarmSource::BootStart(BootStart {
+            template: template.to_owned(),
+            ..BootStart::default()
+        })
+    };
+    type Edit = fn(&mut StoreWarmProfile);
+    let edits: [(&str, Edit); 4] = [
+        ("its count", |p| p.count = 1),
+        ("its frozen count", |p| p.frozen_count = Some(1)),
+        ("its network", |p| p.network = Some(Default::default())),
+        ("deleted and made again", |p| p.created_at = 7),
+    ];
+    for (what, edit) in edits {
+        let mut edited = settled.clone();
+        edit(&mut edited);
+        assert!(is_asked(&edited, (2, 0)), "{what}");
+    }
+    let mut edited = settled.clone();
+    edited.source = source("another");
+    assert!(is_asked(&edited, (2, 0)), "its source");
+    // Its stock: gone, short, and made by this controller where no node has said so yet.
+    for (stock, asks) in [((0, 0), true), ((1, 0), true), ((0, 2), false)] {
+        assert_eq!(is_asked(&settled, stock), asks, "{stock:?}");
+    }
+}
+
+#[test]
+fn an_answer_is_a_key_or_a_refusal_with_its_reason_or_nothing() {
+    let mut sources = Sources::default();
+    let p = profile("a", "p", 1);
+    let own = [(0, &p)];
+    let of = |state, key: Option<&str>| {
+        Ok(WarmResolution {
+            state,
+            key: key.map(str::to_owned),
+            message: "why".to_owned(),
+        })
+    };
+    use WarmResolutionState as State;
+    let refused = |state| Named::Refused(state, "why".to_owned());
+    let cases = [
+        (of(State::Ready, Some("k")), Named::Key { moved: false }),
+        (of(State::Ready, None), Named::Silent),
+        (Err(unanswered()), Named::Silent),
+        (
+            of(State::SnapshotNotReady, None),
+            refused(State::SnapshotNotReady),
+        ),
+        (
+            of(State::SnapshotNotRestorable, None),
+            refused(State::SnapshotNotRestorable),
+        ),
+        (
+            of(State::TemplateUnavailable, None),
+            refused(State::TemplateUnavailable),
+        ),
+    ];
+    for (answer, named) in cases {
+        assert_eq!(sources.answered(&p, answer, Duration::ZERO), named);
+        let is_key = matches!(named, Named::Key { .. });
+        assert_eq!(sources.wants(&own).attributable(), is_key, "{named:?}");
+    }
 }

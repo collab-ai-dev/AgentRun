@@ -1455,6 +1455,8 @@ pub struct ApiState {
     pub list_truncated: bool,
     pub lists: usize,
     pub kills: Vec<WarmStockKillRequest>,
+    /// What a kill of a sandbox comes to, where it does not end it.
+    pub kill_outcomes: BTreeMap<String, WarmStockKillOutcome>,
     /// The warm calls that run now and the most that ran at once: resolves, lists, all but
     /// resolves.
     pub in_flight: [(usize, usize); 3],
@@ -1599,16 +1601,15 @@ impl WarmApi for FakeApi {
 
     async fn kill(&self, request: &WarmStockKillRequest) -> CallResult<WarmStockKilled> {
         self.warm_call("kill", &request.tenant_id, &[2]).await;
-        self.state.lock().kills.push(request.clone());
+        let mut s = self.state.lock();
+        s.kills.push(request.clone());
+        let outcome = |id: &String| s.kill_outcomes.get(id).copied();
+        let results = request.sandbox_ids.iter().map(|id| WarmStockKillResult {
+            sandbox_id: id.clone(),
+            outcome: outcome(id).unwrap_or(WarmStockKillOutcome::Killed),
+        });
         Ok(WarmStockKilled {
-            results: request
-                .sandbox_ids
-                .iter()
-                .map(|id| WarmStockKillResult {
-                    sandbox_id: id.clone(),
-                    outcome: WarmStockKillOutcome::Killed,
-                })
-                .collect(),
+            results: results.collect(),
         })
     }
 }

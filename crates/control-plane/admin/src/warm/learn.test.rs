@@ -86,3 +86,24 @@ async fn a_new_holder_goes_by_what_the_profile_shows() {
     failures.write(&rig.ctx.store, 8).await;
     assert_eq!(written(), 2);
 }
+
+#[tokio::test]
+async fn a_source_that_names_no_key_shows_its_own_reason_and_a_cut_message() {
+    use WarmResolutionState as State;
+    let cases = [
+        (State::SnapshotNotReady, Reason::SnapshotNotReady),
+        (State::SnapshotNotRestorable, Reason::SnapshotNotRestorable),
+        (State::TemplateUnavailable, Reason::TemplateUnavailable),
+    ];
+    let long = "x".repeat(2_000);
+    for (state, reason) in cases {
+        let rig = Rig::new();
+        let mut failures = Failures::default();
+        failures.failed(&profile(1), source_failure(state), &long, 7);
+        failures.write(&rig.ctx.store, 8).await;
+        let written = rig.store.state.lock().warm_failures[0].clone();
+        let failure = written.2.failure.unwrap();
+        assert_eq!((failure.reason, failure.at), (reason, 7));
+        assert_eq!(failure.message, long[..512]);
+    }
+}
