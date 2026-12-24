@@ -295,3 +295,41 @@ async fn a_template_of_another_tenant_starts_nothing_until_it_is_shared() {
     let shared = create("shared").await;
     assert_eq!(shared.status, StatusCode::CREATED, "{}", shared.body);
 }
+
+/// The second client finds the restore of the first under way, at the store alone.
+#[tokio::test]
+async fn a_second_connect_waits_for_the_restore_of_the_first() {
+    use std::time::Duration;
+
+    let cell = cell().await;
+    let id = create(&cell, json!({})).await;
+    cell.archive(&cell.nodes[0], &id, None).await;
+    for node in &cell.nodes {
+        let slow = support::restores::Next::Slow(Duration::from_millis(400));
+        node.restores.next.lock().push_back(slow);
+    }
+    let restores = || {
+        let sent = cell
+            .nodes
+            .iter()
+            .map(|node| node.restores.sent.lock().len());
+        sent.sum::<usize>()
+    };
+    let path = format!("/sandboxes/{id}/connect");
+    let connect = || e2b(&cell, Method::POST, &path, Some(json!({"timeout": 200})));
+    let meanwhile = async {
+        while restores() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let read = e2b(&cell, Method::GET, &format!("/sandboxes/{id}"), None).await;
+        (read, connect().await)
+    };
+    let (first, (read, second)) = tokio::join!(connect(), meanwhile);
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    for reply in [&first, &second] {
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        assert!(reply.body["envdAccessToken"].is_string());
+    }
+    assert_eq!(restores(), 1);
+    assert_eq!(cell.nodes.iter().filter(|node| node.runs(&id)).count(), 1);
+}

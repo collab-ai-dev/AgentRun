@@ -165,7 +165,7 @@ fn a_deny_names_an_address_or_a_cidr_only() {
     let answer = translate(None, Some(&config)).unwrap_err().answer();
     assert_eq!(answer.status, 400);
     assert!(
-        answer.message.contains("network.denyOut"),
+        answer.message.contains("network.denyOut") && answer.message.contains("example.com"),
         "{}",
         answer.message
     );
