@@ -75,6 +75,9 @@ pub struct PlaceRequest {
     pub arrival: UnixMs,
     /// The original request deadline; it never moves.
     pub not_after: UnixMs,
+    /// Until when it may wait for a node, where that is sooner: the rest of its time is what its
+    /// start is known to need, so a cell with no room is answered for when the wait is over.
+    pub queue_until: UnixMs,
     /// The normalized resources.
     pub request: ResourceVector,
     /// What each resource means.
@@ -800,6 +803,8 @@ struct Operation {
     dispatch: Option<u64>,
     parked: bool,
     settled_at: Option<UnixMs>,
+    /// When the engine looks whether its time is over, while its caller waits.
+    expires_at: UnixMs,
     /// When it entered the queue, or last returned to it.
     queued_at: UnixMs,
     admitted_at: UnixMs,
@@ -927,6 +932,9 @@ fn millis(ms: u64) -> Duration {
 /// How long after the first round a create no node seen can hold may wait for the nodes that did
 /// not report yet.
 const SURVEY_MS: u64 = 30_000;
+
+/// How often a create that a node starts is looked at once its time to find a node is over.
+const QUEUE_CHECK_MS: u64 = 1_000;
 
 /// How often the engine forgets idle shapes and expired claims.
 const KEEP_EVERY_MS: u64 = 1_000;
@@ -1093,7 +1101,8 @@ impl PlacementEngine {
         if self.operations.contains_key(&operation) {
             return;
         }
-        self.track.expire_at(operation, self.ends_at(&create));
+        let expires_at = create.queue_until.min(self.ends_at(&create));
+        self.track.expire_at(operation, expires_at);
         if create.build_key().is_some() {
             self.builds.push(operation);
         }
@@ -1109,6 +1118,7 @@ impl PlacementEngine {
                 dispatch: None,
                 parked: false,
                 settled_at: None,
+                expires_at,
                 queued_at: now,
                 admitted_at: now,
                 sent_at: now,
@@ -1157,7 +1167,6 @@ impl PlacementEngine {
         outcome: std::result::Result<Placed, Reason>,
         now: UnixMs,
     ) {
-        let skew = self.settings.clock_skew_allowance_ms;
         let Some(op) = self.operations.get_mut(&operation) else {
             return;
         };
@@ -1165,8 +1174,7 @@ impl PlacementEngine {
             return;
         }
         op.settled_at = Some(now);
-        let ends_at = op.request.not_after.plus(skew);
-        self.track.answered(operation, ends_at);
+        self.track.answered(operation, op.expires_at);
         self.track
             .forget_at(operation, now.plus(FORGET_TERMINAL_AFTER_MS));
         let Some(op) = self.operations.get(&operation) else {
@@ -1285,6 +1293,31 @@ impl PlacementEngine {
     /// operation may have left, from its attempts.
     pub fn expire(&mut self, operation: OperationId, now: UnixMs) {
         self.leave(operation, Reason::DeadlineExceeded, now);
+    }
+
+    /// The time `operation` was filed under came: its caller's, or what it had to find a node in.
+    /// One that a node starts by then goes on, and is looked at again while it does: a node that
+    /// has no room after all may still hand it a wait ticket.
+    fn time_ended(&mut self, operation: OperationId, now: UnixMs) {
+        let Some(op) = self.operations.get(&operation) else {
+            return;
+        };
+        let ends_at = self.ends_at(&op.request);
+        let starts = matches!(
+            op.state,
+            OperationState::Dispatching
+                | OperationState::Committing
+                | OperationState::Indeterminate
+        );
+        if now >= ends_at || !starts {
+            self.expire(operation, now);
+            return;
+        }
+        let expires_at = now.plus(QUEUE_CHECK_MS).min(ends_at);
+        if let Some(op) = self.operations.get_mut(&operation) {
+            op.expires_at = expires_at;
+        }
+        self.track.expire_at(operation, expires_at);
     }
 
     fn leave(&mut self, operation: OperationId, why: Reason, now: UnixMs) {
@@ -1416,7 +1449,7 @@ impl PlacementEngine {
         let Some(op) = self.operations.get(&operation) else {
             return;
         };
-        if now > op.request.not_after {
+        if now > op.request.not_after.min(op.request.queue_until) {
             self.fail(operation, Reason::DeadlineExceeded, true, now);
             return;
         }
@@ -3029,7 +3062,7 @@ impl PlacementEngine {
 
         // What still waits for a node ends too, also where its caller's word was lost.
         while let Some(operation) = self.track.take_expired(now) {
-            self.expire(operation, now);
+            self.time_ended(operation, now);
         }
 
         let lost_after = self

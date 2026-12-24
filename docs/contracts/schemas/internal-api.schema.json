@@ -6219,21 +6219,6 @@
     }
    }
   },
-  "LocalOnlySourcePolicy": {
-   "type": "object",
-   "additionalProperties": false,
-   "required": [
-    "kind"
-   ],
-   "properties": {
-    "kind": {
-     "type": "string",
-     "enum": [
-      "local_only"
-     ]
-    }
-   }
-  },
   "ManifestDigest": {
    "type": "string",
    "pattern": "^sha256:[0-9a-f]{64}$"
@@ -10471,8 +10456,7 @@
     "resources",
     "effective_lifecycle",
     "network",
-    "labels",
-    "source_policy"
+    "labels"
    ],
    "properties": {
     "restart_application": {
@@ -10522,16 +10506,6 @@
      "additionalProperties": {
       "type": "string"
      }
-    },
-    "source_policy": {
-     "oneOf": [
-      {
-       "$ref": "#/$defs/SourcePolicy"
-      },
-      {
-       "type": "null"
-      }
-     ]
     },
     "replica_period_secs": {
      "$ref": "#/$defs/ReplicaPeriodSecs"
@@ -12549,30 +12523,6 @@
     "$ref": "#/$defs/RemoteMemoryBackend"
    }
   },
-  "RemoteSourcePolicy": {
-   "type": "object",
-   "additionalProperties": false,
-   "required": [
-    "kind",
-    "allowed"
-   ],
-   "properties": {
-    "kind": {
-     "type": "string",
-     "enum": [
-      "remote"
-     ]
-    },
-    "allowed": {
-     "type": "array",
-     "minItems": 1,
-     "maxItems": 5,
-     "items": {
-      "$ref": "#/$defs/SourceClass"
-     }
-    }
-   }
-  },
   "ReplicaCommitAnswer": {
    "type": "object",
    "additionalProperties": false,
@@ -13828,33 +13778,6 @@
    ],
    "description": "How often the caller intends to restore the snapshot this request produces. The node cannot know: it can watch a source be cloned and price it, but only after the restores it should have been ready for have started, which is where the cost of getting ready then lands. `many` lets it lay the snapshot's private contiguous copy out ahead of the first restore. A hint and never a promise -- the node still prices one clone and copies only if that clone was slow.\n"
   },
-  "SourceClass": {
-   "type": "string",
-   "enum": [
-    "local_complete",
-    "local_sparse",
-    "peer",
-    "oci_registry",
-    "object_store"
-   ]
-  },
-  "SourcePolicy": {
-   "oneOf": [
-    {
-     "$ref": "#/$defs/LocalOnlySourcePolicy"
-    },
-    {
-     "$ref": "#/$defs/RemoteSourcePolicy"
-    }
-   ],
-   "discriminator": {
-    "propertyName": "kind",
-    "mapping": {
-     "local_only": "#/components/schemas/LocalOnlySourcePolicy",
-     "remote": "#/components/schemas/RemoteSourcePolicy"
-    }
-   }
-  },
   "StartupSnapshotOf": {
    "type": "string",
    "enum": [
@@ -14483,10 +14406,7 @@
      "$ref": "#/$defs/NetworkInput"
     },
     "budget": {
-     "type": [
-      "integer",
-      "null"
-     ],
+     "type": "integer",
      "format": "int64",
      "minimum": 0
     }

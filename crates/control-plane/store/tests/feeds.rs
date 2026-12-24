@@ -78,7 +78,7 @@ async fn the_policy_revision_follows_the_templates_its_profiles_name() {
     let h = Harness::new();
     let t = tenant(&h, "acme").await;
     let idle = h.read(tenants::revision).unwrap();
-    let profile = json!({"source": {"kind": "boot", "template": format!("{t}/base")}, "count": 1, "budget": null});
+    let profile = json!({"source": {"kind": "boot", "template": format!("{t}/base")}, "count": 1, "budget": 1_000});
     h.put(
         &format!("/internal/v1/tenants/{t}/warm-profiles/p"),
         API,

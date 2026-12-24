@@ -320,9 +320,9 @@ fn a_ready_record_is_bounded_and_not_printed() {
     let read = |reply_: &wire::CreateReply| {
         reply(reply_, operation(), RejectionPhase::DirectCreate).map_err(|error| error.to_string())
     };
-    let whole = vec![b'x'; MAX_BODY_BYTES];
+    let whole = vec![b'x'; RECORD_BYTES_MAX];
     assert!(read(&accepted_reply(true, &whole)).is_ok());
-    let more = vec![b'x'; MAX_BODY_BYTES + 1];
+    let more = vec![b'x'; RECORD_BYTES_MAX + 1];
     assert!(read(&accepted_reply(true, &more)).is_err());
     let mut nameless = accepted_reply(true, b"{}");
     if let Some(wire::create_reply::Outcome::Ready(ready)) = &mut nameless.outcome {

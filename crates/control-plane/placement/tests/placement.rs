@@ -48,6 +48,7 @@ fn request(n: u8, memory: u64) -> PlaceRequest {
         tenant: tenant(),
         arrival,
         not_after: arrival.plus(10_000),
+        queue_until: UnixMs(u64::MAX),
         request: ResourceVector::of(&[("memory", memory), ("sandbox", 1)]).unwrap(),
         meanings: Vec::new(),
         constraints: PlacementConstraints::default(),

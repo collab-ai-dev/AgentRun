@@ -133,7 +133,8 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `lifecycle.max_create_budget_secs` | Node | 3,600: the longest budget a create may ask for | [lifecycle/create.md](../lifecycle/create.md) |
 | `lifecycle.create_operation_lifetime_secs` | Node | 3,600: bounds a create's `not_after` and how long a cancel record is kept | [lifecycle/create.md](../lifecycle/create.md) |
 | `operations.retention_secs` | API server | 604,800: a finished cluster operation and its key (design goal, not measured) | [control-plane/workers.md](../control-plane/workers.md#master-round) |
-| `placement.create_wait_timeout_secs` | API server | 60: the default and ceiling of a create's `timeout_secs` | [contracts/api/sandboxes.md](../contracts/api/sandboxes.md) |
+| `placement.create_wait_timeout_secs` | API server | 60, 1 to 1,800: how long a create may wait for a node and a guest. What its start is known to need comes on top, and both are the default and ceiling of `timeout_secs` | [contracts/api/sandboxes.md](../contracts/api/sandboxes.md) |
+| `api_server.default_network` | API server | Absent: `native` egress, adapter profile 1, inspection `http_tls_sni`, an empty policy. A table with a create's `network` fields, checked at start; it names no policy version, since one belongs to one tenant. **Every API server of a cell must hold the same value.** Its egress mode and adapter profile are part of every warm key: a change makes the stock of each profile stale, and the warm controller replaces it | [contracts/api/sandboxes.md](../contracts/api/sandboxes.md#create) |
 | `placement.create_return_margin_ms`, `placement.create_return_margin_from_ms` | API server | 1,000, 3,000 | [lifecycle/create.md](../lifecycle/create.md) |
 
 ### Migration

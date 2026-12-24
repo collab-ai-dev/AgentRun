@@ -392,6 +392,11 @@ impl<D: NodeDialer> PlacementWorker<D> {
         Ok(())
     }
 
+    /// The terms of a tenant: those installed, else the default.
+    pub fn terms(&self, tenant: agentrun_identity::TenantId) -> TenantTerms {
+        self.shared.door.terms(tenant)
+    }
+
     /// Whether the worker is ready: its engine turned lately, and one admitted node was live in
     /// its last round.
     pub fn is_ready(&self) -> bool {

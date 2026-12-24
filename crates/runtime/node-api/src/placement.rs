@@ -74,8 +74,8 @@ pub const COMMIT_REPLAY_TTL: Duration = Duration::from_secs(15 * 60);
 /// The wait a busy refusal advises, in milliseconds.
 const BUSY_RETRY_AFTER_MS: u64 = 1_000;
 
-/// The most bytes a workload holds.
-const WORKLOAD_MAX_BYTES: usize = 64 << 10;
+/// The most bytes a workload holds: what the API server sends at most.
+const WORKLOAD_MAX_BYTES: usize = agentrun_domain::WORKLOAD_BYTES_MAX;
 
 /// Frames a channel's state report waits behind at most.
 const FRAMES_PER_REPORT: u64 = 64;
@@ -1356,7 +1356,7 @@ fn judge_create<'a, D: Driver + 'static>(
     if parts.workload.is_empty() || parts.workload.len() > WORKLOAD_MAX_BYTES {
         return Err(Refusal::new(
             RefusalCode::InvalidRequest,
-            "a workload is 1 byte to 64 KiB",
+            format!("a workload is 1 byte to {} KiB", WORKLOAD_MAX_BYTES >> 10),
         ));
     }
     let (resources, charge) = judge(shared, traits, &parts.request)?;

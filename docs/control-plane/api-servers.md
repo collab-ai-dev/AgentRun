@@ -217,7 +217,8 @@ the pod name). `public_endpoint` and `ingress_endpoint`: HTTP origins.
 
 - `api.body_memory_mib` 256 (32 to 65,536): the memory of the request bodies a replica reads at once.
 
-- Defaults of a create: `default_vcpus` 2, `default_mem_mib` 2,048, `default_disk_mib` 4,096, `default_runtime_profile` `default`.
+- Defaults of a create: `default_vcpus` 2, `default_mem_mib` 2,048, `default_disk_mib` 4,096, `default_runtime_profile` `default`,
+`default_ttl_secs` 3,600, and `default_network` ([operations/configuration.md](../operations/configuration.md#retention-and-the-create-wait)).
 
 - Timing and queues: `list_concurrency` 64 (1 to 1,024) and `list_deadline_ms` 2,000 (1 to 60,000), so a list answers in about a
 slow node's time and never waits out a hung one; `warm_refill_max_in_flight` 64 (1 to 65,536); `warm_refill_timeout_secs` 120

@@ -189,7 +189,7 @@ async fn a_policy_moves_the_snapshot_revision_and_a_poll_holding_it_answers_304(
     .refused(404, "not_found");
 }
 
-fn profile(template: &str, count: u32, budget: Option<u64>) -> Value {
+fn profile(template: &str, count: u32, budget: u64) -> Value {
     json!({"source": {"kind": "boot", "template": template}, "count": count, "budget": budget})
 }
 
@@ -199,35 +199,41 @@ async fn warm_profiles_are_bounded_by_their_budget_and_their_number() {
     let t = tenant(&h, "acme").await;
     let path = |id: &str| format!("/internal/v1/tenants/{t}/warm-profiles/{id}");
     let p = h
-        .put(&path("p0"), API, profile(&format!("{t}/a"), 4, Some(10)))
+        .put(&path("p0"), API, profile(&format!("{t}/a"), 4, 10))
         .await;
     assert_eq!(p.expect(200)["count"], 4);
-    h.put(&path("p1"), API, profile(&format!("{t}/a"), 1, Some(10)))
+    // A caller that states no budget is refused, never let past it.
+    let mut unbounded = profile(&format!("{t}/b"), 1, 10);
+    unbounded.as_object_mut().unwrap().remove("budget");
+    h.put(&path("p1"), API, unbounded)
+        .await
+        .refused(400, "invalid_request");
+    h.put(&path("p1"), API, profile(&format!("{t}/a"), 1, 10))
         .await
         .refused(409, "lifecycle_conflict");
-    h.put(&path("p1"), API, profile(&format!("{t}/b"), 7, Some(10)))
+    h.put(&path("p1"), API, profile(&format!("{t}/b"), 7, 10))
         .await
         .refused(429, "quota_exceeded");
-    h.put(&path("p1"), API, profile(&format!("{t}/b"), 6, Some(10)))
+    h.put(&path("p1"), API, profile(&format!("{t}/b"), 6, 10))
         .await
         .expect(200);
     // Over a lowered budget a count may still go down.
-    h.put(&path("p1"), API, profile(&format!("{t}/b"), 5, Some(3)))
+    h.put(&path("p1"), API, profile(&format!("{t}/b"), 5, 3))
         .await
         .expect(200);
-    h.put(&path("p1"), API, profile(&format!("{t}/b"), 6, Some(3)))
+    h.put(&path("p1"), API, profile(&format!("{t}/b"), 6, 3))
         .await
         .refused(429, "quota_exceeded");
     for i in 2..8 {
         h.put(
             &path(&format!("p{i}")),
             API,
-            profile(&format!("{t}/c{i}"), 1, None),
+            profile(&format!("{t}/c{i}"), 1, 1_000),
         )
         .await
         .expect(200);
     }
-    h.put(&path("p8"), API, profile(&format!("{t}/c8"), 1, None))
+    h.put(&path("p8"), API, profile(&format!("{t}/c8"), 1, 1_000))
         .await
         .refused(429, "quota_exceeded");
     let snapshot = h.get("/internal/v1/tenants/policies/snapshot", API).await;
@@ -244,7 +250,7 @@ async fn warm_profiles_are_bounded_by_their_budget_and_their_number() {
     h.put(
         "/internal/v1/tenants/zzzzzzzz/warm-profiles/p0",
         API,
-        profile("x/y", 1, None),
+        profile("x/y", 1, 1_000),
     )
     .await
     .refused(404, "not_found");
@@ -255,7 +261,7 @@ async fn the_warm_controller_records_and_clears_a_profile_failure() {
     let h = Harness::new();
     let t = tenant(&h, "acme").await;
     let path = format!("/internal/v1/tenants/{t}/warm-profiles/p0");
-    h.put(&path, API, profile(&format!("{t}/a"), 1, None))
+    h.put(&path, API, profile(&format!("{t}/a"), 1, 1_000))
         .await
         .expect(200);
     let failure =
@@ -2106,7 +2112,7 @@ async fn a_startup_checkpoint_is_recorded_on_its_version_per_class() {
     let entry = &catalog.expect(200)["entries"][0];
     assert_eq!(entry["latest"]["ready"], true);
     assert_eq!(entry["ready_snapshot"]["record"]["version"], 1);
-    let profile = json!({"source": {"kind": "restore", "template": format!("{t}/base")}, "count": 1, "budget": null});
+    let profile = json!({"source": {"kind": "restore", "template": format!("{t}/base")}, "count": 1, "budget": 1_000});
     h.put(
         &format!("/internal/v1/tenants/{t}/warm-profiles/p"),
         API,

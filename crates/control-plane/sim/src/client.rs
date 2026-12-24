@@ -468,6 +468,7 @@ impl Simulation {
             tenant: tenant.id,
             arrival: record.arrival,
             not_after: record.not_after,
+            queue_until: UnixMs(u64::MAX),
             request: record.request.clone(),
             meanings: Vec::new(),
             constraints: PlacementConstraints::default(),

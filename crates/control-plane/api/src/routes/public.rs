@@ -948,7 +948,7 @@ async fn put_warm_profile(
         let key = idempotency_key(&headers)?;
         let request: public::WarmProfileRequest = decode_public(body)?;
         s.resources
-            .put_warm_profile(&caller, &profile, request, &key)
+            .put_warm_profile(&caller, &profile, request, &key, s.service.creator())
             .await
     })
     .await

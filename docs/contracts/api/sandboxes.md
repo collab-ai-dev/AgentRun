@@ -58,19 +58,19 @@ state accepts.
 | `source` | **A tagged union; a source never falls back**: `{kind: boot, template, vcpus?, mem_mib?, vcpus_resize?, mem_resize?}`, `{kind: restore, from: {kind: startup}, template}`, or `{kind: restore, from: {kind: snapshot, snapshot}, template, remote_memory?, root?}` |
 | `vcpus_resize`, `mem_resize` | A resizable boot: `vcpus_resize{max_vcpus}` (the size up to 32) and `mem_resize{mode: grow \| grow_and_shrink, max_mib}`; `grow` grows while running and shrinks only by a filesystem-only pause and a resume that names a size; `grow_and_shrink` also shrinks by `:resize` to the size it was created with ([lifecycle/resize.md](../../lifecycle/resize.md)) |
 | `delivery.warm` | `prefer` (default) or `never`: the only control over warm stock |
-| `restart_application` | Replace the template's application after a restore or a take ([guest/linux-agent.md](../../guest/linux-agent.md#the-application-and-its-replacement)) |
-| `lifecycle` | `ttl_secs` 1 to 604,800 (default `api_server.default_lifecycle`; a standalone node's `lifecycle.expire_ttl`), `on_expiry` `kill` or `pause`, `expiry_pause_kind` `memory` or `filesystem_only`, `auto_resume` (default `true`), `idle_timeout_secs` |
-| `network` | A network input: `egress_mode`, `adapter_profile_version`, `inspection` (`packet`, `http_tls_sni`), `policy` (a selection, [network-policies.md](network-policies.md)), `dns.servers` (1 to 3). Absent: the network of the tenant's warm profile whose source is the create's, else the deployment's default: on a cell `api_server.default_network` (built in: `native` egress, adapter profile 1 (dual-stack), inspection `http_tls_sni`, an empty policy selection, which allows everything but the deny set within the tenant's ceiling); on a standalone node its `network.native.guest_profile`, `http_tls_sni`, and `network.default_policy` or no policy (an empty selection); a node's startup build boots under the same network |
-| `labels` | As in the record |
+| `restart_application` | The application runs with this create's environment: a restore or a take stops it and starts it again ([guest/linux-agent.md](../../guest/linux-agent.md#the-application-and-its-replacement)). A boot starts it once with that environment, so the flag changes nothing there and the answer does not depend on whether stock was idle. A template that declares no application: `400` |
+| `lifecycle` | `ttl_secs` 1 to 604,800 (default `api_server.default_ttl_secs`; a standalone node's `lifecycle.expire_ttl`), `on_expiry` `kill` or `pause`, `expiry_pause_kind` `memory` or `filesystem_only`, `auto_resume` (default `true`), `idle_timeout_secs` |
+| `network` | A network input: `egress_mode`, `adapter_profile_version`, `inspection` (`packet`, `http_tls_sni`), `policy` (a selection, [network-policies.md](network-policies.md)), `dns.servers` (1 to 3). Absent: the network of the tenant's warm profile whose source is **written as the create's is** (kind, template and size as the owner wrote them; a resize is no part of it), else the deployment's default. No other field changes the answer: not `delivery`, `env`, `mounts` or `limits`, nor a new version of the template. A profile network the replica cannot read refuses the create. The default is on a cell `api_server.default_network` (built in: `native` egress, adapter profile 1 (dual-stack), inspection `http_tls_sni`, an empty policy selection, which allows everything but the deny set within the tenant's ceiling); on a standalone node its `network.native.guest_profile`, `http_tls_sni`, and `network.default_policy` or no policy (an empty selection); a node's startup build boots under the same network |
+| `labels` | As in the record: at most 128, and 16,384 bytes of names and values |
 | `class` | Absent: the tenant's default class; above the tenant's highest class: `400` (never lowered) |
 | `limits` | `disk` and `egress` `{bytes_per_sec?, operations_per_sec?}`, each with at least one of the two, and at most the class's ceiling per vCPU times the vCPUs. A later change of the vCPUs [moves them](../../lifecycle/resize.md#what-a-resize-does) |
-| `env` | At most 128 names and 131,072 bytes; never answered back; with warm stock, only with `restart_application: true` |
-| `timeout_secs` | How long the caller waits for ready: default and ceiling `placement.create_wait_timeout_secs` (60) |
+| `env` | At most 128 names of 1 to 256 bytes (`[A-Za-z_][A-Za-z0-9_]*`, not the reserved prefix `AGENTRUN_`), values of at most 32,768 bytes with no NUL, 131,072 bytes together, and 163,840 bytes as JSON; never answered back; with warm stock, only with `restart_application: true` |
+| `timeout_secs` | How long the caller waits for ready, 1 or more. The default is the ceiling, and a value above it is cut to it. **The ceiling** is `placement.create_wait_timeout_secs` (60) and [what the start is known to need](../../lifecycle/create.md#cluster-side-managed-cell) |
 | `mounts`, `live_fs` | Live mounts ([node/mounts.md](../../node/mounts.md#live-mounts)); a create with a provider's mount (`source.kind: provider`) names `live_fs` (`delivery: nfs`, `capture`, optional `hold_budget_ms` 1 to 600,000), one with none names none: a scratch disk or a filesystem device alone names none. A cached provider's mount may bound its cache: `cache_secs` (1 to 3,600) and `cache_lookups` (`all`, `positive`); either on a mount that is not cached is `400` |
 | `toolkits`, `exports` | Toolkit mounts (at most 8) and an export path ([node/toolkits-and-exports.md](../../node/toolkits-and-exports.md)) |
 | `diagnostics` | `{enabled, period_secs?, top_n?, watermark_percent?, include_cmdline?}` |
 | `memory_guard.early_kill` | Absent: the node's default |
-| `source_policy` | `local_only`, or `remote{allowed: [...]}`: narrows the tenant's memory and root backends, never widens them |
+| `source_policy` | Refused, `unsupported_combination`: no node keeps a start off a class of source. A snapshot restore's `remote_memory` and `root` name the backends it may use: each must be one the tenant may use (`400` names the one that is not), and on any other source they are `400` |
 
 | Answer | When |
 |---|---|
@@ -127,7 +127,7 @@ A pause of a paused sandbox answers the record (an archived pause of a local one
 
 `POST /v1/sandboxes/{id}:resume {restart_application?, placement?: local|any, remote_memory?, root?, vcpus?, mem_mib?}` answers `200` with
 the record. A local resume restores on the owner node; an archived resume makes one conditional anchor write, restores, and answers
-synchronously; a size applies to a sandbox paused to its disk alone. An exact replay of a completed resume answers its result from the
+synchronously; `remote_memory` and `root` narrow the tenant's as a create's do; a size applies to a sandbox paused to its disk alone. An exact replay of a completed resume answers its result from the
 node's journal. A resume of a running sandbox answers the record.
 
 ## Snapshot, fork and rollback

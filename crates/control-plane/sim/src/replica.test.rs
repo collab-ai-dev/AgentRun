@@ -71,6 +71,7 @@ fn place(operation: OperationId) -> PlaceRequest {
         tenant: tenant(),
         arrival: NOW,
         not_after: NOW.plus(30_000),
+        queue_until: UnixMs(u64::MAX),
         request: ResourceVector::of(&[(MEMORY, 512 << 20), (SANDBOX, 1), (VCPU, 1_000)]).unwrap(),
         meanings: Vec::new(),
         constraints: PlacementConstraints::default(),

@@ -1344,7 +1344,7 @@ def take():
     return {"request_id": next(ids), "expected_instance": instance, "operation_id": next(ids),
             "tenant_id": tenant, "key": key, "resources": record["resources"],
             "effective_lifecycle": record["effective_lifecycle"], "network": network,
-            "labels": {}, "source_policy": None}
+            "labels": {}}
 
 
 (root / "warm-create-body.json").write_text(json.dumps(create, indent=2) + "\n")

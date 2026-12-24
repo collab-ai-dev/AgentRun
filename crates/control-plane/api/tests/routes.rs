@@ -453,8 +453,21 @@ async fn create_refusals() {
         "a failed create names its attempt"
     );
     for body in [
-        json!({"source": {"kind": "boot", "template": "base"}, "timeout_secs": 31}),
+        json!({"source": {"kind": "boot", "template": "base"}, "timeout_secs": 0}),
         json!({"source": {"kind": "boot", "template": "base", "vcpus": 64}}),
+        // Nothing keeps a start off a class of source, so nobody is told that it does.
+        json!({"source": {"kind": "boot", "template": "base"},
+            "source_policy": {"kind": "local_only"}}),
+        json!({"source": {"kind": "restore", "from": {"kind": "startup"}, "template": "base",
+            "root": ["served"]}}),
+        json!({"source": {"kind": "boot", "template": "base"},
+            "network": {"egress_mode": "native", "adapter_profile_version": 1,
+                "inspection": "packet", "policy": {"restrictions": []},
+                "dns": {"servers": [{"address": "127.0.0.53"}]}}}),
+        json!({"source": {"kind": "boot", "template": "base"}, "live_fs": {"delivery": "nfs",
+            "capture": "detach_on_pause"}, "mounts": [{"name": "data", "guest_path": "/data",
+            "source": {"kind": "provider", "provider": "fs", "volume": "v1"},
+            "snapshot_policy": "excluded"}]}),
         json!({"source": {"kind": "boot", "template": "base"}, "surprise": true}),
         json!({"source": {"kind": "boot", "template": "base"}, "class": "best_effort", "lifecycle": {"ttl_secs": 0}}),
     ] {

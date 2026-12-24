@@ -19,8 +19,10 @@ use base64::Engine as _;
 use http::{Method, StatusCode};
 
 use crate::answer::{Answer, same_shape};
+use crate::create::CreateBoundary;
 use crate::error::{ApiError, Result};
 use crate::policy::{PolicyHolder, TenantCaller};
+use crate::profiles::ResolvedProfile;
 use crate::store::{StoreClient, encode};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -682,7 +684,7 @@ impl Resources {
         &self,
         caller: &TenantCaller,
         profile: Option<&WarmProfileId>,
-        creator: &crate::create::CreateBoundary,
+        creator: &CreateBoundary,
     ) -> Result<Answer> {
         let view = self.policies.view();
         let stored: Vec<internal::StoreWarmProfile> = view
@@ -695,7 +697,8 @@ impl Resources {
         let mut profiles = Vec::with_capacity(stored.len());
         for stored in &stored {
             let mut answered = warm_profile(stored)?;
-            let counts = creator.profile_counts(caller, stored).await;
+            let resolved = ResolvedProfile::of(stored, None);
+            let counts = creator.profile_counts(caller, &resolved).await;
             // A profile's count includes its frozen subset; so do its ready and creating stock.
             answered.ready = counts.ready.saturating_add(counts.frozen_ready);
             answered.creating = counts.creating.saturating_add(counts.frozen_creating);
@@ -722,8 +725,10 @@ impl Resources {
         profile: &WarmProfileId,
         request: public::WarmProfileRequest,
         key: &IdempotencyKey,
+        creator: &CreateBoundary,
     ) -> Result<Answer> {
         check_key(DigestRoute::WarmProfilesPut, &request, key)?;
+        creator.check_profile(caller, &request).await?;
         let body = internal::StoreWarmProfileSet {
             source: same_shape("warm source", &request.source)?,
             count: request.count,
@@ -733,8 +738,7 @@ impl Resources {
                 .as_ref()
                 .map(|n| same_shape("network", n))
                 .transpose()?,
-            budget: (caller.policy.quota_mode == internal::QuotaMode::Approx)
-                .then_some(caller.policy.quota_limit),
+            budget: creator.stock_budget(caller),
         };
         let (_, stored): (_, internal::StoreWarmProfile) = self
             .store

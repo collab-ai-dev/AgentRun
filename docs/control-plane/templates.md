@@ -268,10 +268,13 @@ A tenant declares its own warm stock: `PUT /v1/warm-profiles/{profile_id}` sets 
 | Rule | Value |
 |---|---|
 | Source | `boot` (template, optional `vcpus`, `mem_mib`) or `restore` (template only: the version's startup checkpoint) |
-| Template | A registered template the tenant may read; a bare name is refused |
+| Template | A registered template the tenant may read (else `404`); a bare name is refused. A restore profile may come before its checkpoint is built |
+| Size | A boot's size, or the defaults where it names none, within the tenant's plan; a resizable boot is refused, since no create takes resizable stock |
 | Profiles per tenant | At most 8, one per source text |
-| Budget | The sum of counts at most the tenant's quota limit (or its running limit with quota off), checked in the API server and again in the store transaction |
-| Network | A network input with its DNS servers, resolved under the tenant's authority; the stock runs under it, and a create of the profile's source that names no network gets it |
+| Budget | The sum of counts at most the tenant's quota limit (or its running limit with quota off). The API server names the budget in every write, and the store's transaction checks it |
+| Network | A network input with its DNS servers, resolved under the tenant's authority, with the default network's egress mode and adapter profile; the stock runs under it, and a create whose source is written as the profile's is gets it where it names none ([contracts/api/sandboxes.md](../contracts/api/sandboxes.md#create)) |
+
+The API server checks each rule before it asks the store, and a refusal names the field.
 
 A tenant over a lowered budget may still lower a count. The policy snapshot delivers profiles and warm views to every replica, so a create
 finds them with no store read. `GET /v1/warm-profiles` answers each profile with `ready`, `creating`, `frozen_ready`, `frozen_creating` (as the
@@ -290,25 +293,35 @@ report shows yet), and a node past its ceiling refuses `warm_ceiling`. Under pre
 cell). The controller retires surplus by ID only, from a fresh listing (at most 1,024 a listing, 64 IDs a kill), and a node ends a sandbox only
 while it is unclaimed idle stock ([node/warm-stock.md](../node/warm-stock.md#warm-kill)).
 
+**A stock create is one build per operation on one replica.** The controller asks again under the same operation when it did not get the
+answer. A repeat joins the build that runs, or for 120 s is given the end of the build that ran, so it places nothing and charges nothing;
+the build outlives the call that asked for it. A repeat at another replica may build one more, which the controller retires in its next
+round. A create or a resolve of a source that no profile of the replica's snapshot has is refused as a conflict: a key computed without the
+profile's network would name stock the profile does not keep.
+
 ## The take-first create path
 
 The create route asks for a take before it acquires quota or queues a placement operation; a take calls no Redis and calls the store only for
 network-policy references the catalog does not hold yet.
 
-1. Skip the take when `delivery.warm` is `never`, the source restores a named checkpoint, no profile of the tenant names the template, the create
-asks to be resizable, or no node reports idle stock of the tenant. A create that names no network gets the network of the profile whose source
-it is, else the deployment's default.
+1. Skip the take when `delivery.warm` is `never`, the source restores a named checkpoint, the create names a bare template or asks to be
+resizable, no profile of the tenant covers the create, or no node reports idle stock of the tenant.
 
 2. Authorize the tenant's epoch and validate the request as a create; skip when it sets `env` without `restart_application`.
 
-3. Resolve the source from the warm views; bind the request's live mounts to the version's slots (a failure skips the take).
+3. Resolve the source, once for the take and the start; bind the request's live mounts to the version's slots (a failure skips the take).
+**A profile covers a create that resolves to the same start**: the same version of the template and, for a boot, the same size, whatever text
+either was written with. The one written as the create is comes first.
 
-4. Derive the warm key under the covering profile's network, class and limits: a take matches stock of the create's own class and limits only.
+4. Derive the warm key from that start, under the covering profile's network, class and limits: a take matches stock of the create's own class
+and limits only, and never stock of another version.
 
 5. Try running stock, then frozen stock, on nodes not draining that report idle stock of the key and have room for each live mount's provider.
 
-6. Both tiers share one deadline: a quarter of the caller's remaining time, at most 3 s, plus a declared synchronous after-restore hook (an explicit
-application restart uses the caller's remaining budget).
+6. Bound the take by what it does. A plain take has a quarter of the caller's remaining time, at most 3 s. A take that runs a synchronous
+after-restore hook (of stock restored from a checkpoint, and of all frozen stock, which its take restores) has the hook's timeout and 10 s
+more. An explicit application restart has all the time left: the caller asked for the work. After a node accepted such a take no second node
+is asked, and with less than 1 s left the create ends `capacity_unavailable`, retryable.
 
 7. Send `TakeWarm` with the create's operation ID to the best node that reported within its freshness (traffic served first, fewest recent faults,
 lowest pressure; a key many nodes hold is sampled); on `no_warm` or a refusal ask the next, twice at most.

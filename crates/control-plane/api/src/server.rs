@@ -617,6 +617,7 @@ impl ApiServer {
                 policies: Arc::clone(&policies),
                 client: Arc::clone(&client),
                 refills: Arc::default(),
+                builds: Arc::default(),
                 strays: Arc::new(crate::placement::StrayReaper::new(
                     Arc::clone(&nodes),
                     Arc::clone(&client),
@@ -1173,6 +1174,11 @@ fn create_settings(config: &ServerConfig) -> Result<CreateSettings> {
         default_mem_mib: config.api_server.default_mem_mib,
         default_disk_mib: config.api_server.default_disk_mib,
         default_ttl_secs: config.api_server.default_ttl_secs,
+        default_network: config
+            .api_server
+            .default_network
+            .clone()
+            .unwrap_or_else(crate::create::default_network),
         resizable_vcpus_max: config.api_server.resizable_vcpus_max,
         classes: config
             .classes

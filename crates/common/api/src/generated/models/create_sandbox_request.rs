@@ -11,7 +11,7 @@ pub struct CreateSandboxRequest {
     pub source: models::CreateSource,
     #[serde(rename = "delivery", skip_serializing_if = "Option::is_none")]
     pub delivery: Option<models::Delivery>,
-    /// Replace the template's application after a restore or a take.
+    /// The application runs with this create's environment: a restore or a take of warm stock stops the template's application and starts it again. A boot starts it once with that environment, so the flag changes nothing there. A template that declares no application refuses it.
     #[serde(
         rename = "restart_application",
         skip_serializing_if = "Option::is_none"
@@ -21,7 +21,7 @@ pub struct CreateSandboxRequest {
     pub lifecycle: Option<models::LifecycleRequest>,
     #[serde(rename = "network", skip_serializing_if = "Option::is_none")]
     pub network: Option<models::NetworkInput>,
-    /// At most 128 string labels.
+    /// At most 128 string labels, and 16,384 bytes of names and values.
     #[serde(rename = "labels", skip_serializing_if = "Option::is_none")]
     pub labels: Option<std::collections::HashMap<String, String>>,
     #[serde(rename = "class", skip_serializing_if = "Option::is_none")]
@@ -31,7 +31,7 @@ pub struct CreateSandboxRequest {
     /// At most 128 names and 131,072 bytes of names and values. Never answered back.
     #[serde(rename = "env", skip_serializing_if = "Option::is_none")]
     pub env: Option<std::collections::HashMap<String, String>>,
-    /// How long the caller waits for ready; the deployment's ceiling is the default.
+    /// How long the caller waits for ready. Absent or above the ceiling: the ceiling, which is the deployment's wait budget and what the start is known to need: a boot, the template's readiness timeout; a restore, a synchronous after_restore hook, and with `restart_application` the application's stop and readiness timeouts.
     #[serde(rename = "timeout_secs", skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     #[serde(rename = "mounts", skip_serializing_if = "Option::is_none")]

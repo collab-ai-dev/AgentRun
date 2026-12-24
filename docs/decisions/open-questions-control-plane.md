@@ -201,12 +201,10 @@ counter. It belongs to the node's handling of held condemnations.
 
 ## Found while running a startup build through the cell on Firecracker
 
-### The memory backends of a build and of a local-only create
+### The memory backends of a build
 
 [contracts/node-control.md](../contracts/node-control.md) gives a workload `remote_memory`, the memory backends its start accepts,
-and the internal schema required exactly one. [contracts/api/sandboxes.md](../contracts/api/sandboxes.md) has a create's
-`source_policy: local_only` narrow the tenant's memory backends, whose only member is `device`: a local-only create named none,
-which the schema refused, so every node refused the create as invalid. **Reading taken**: a workload's `remote_memory` holds at
+and the internal schema required exactly one. **Reading taken**: a workload's `remote_memory` holds at
 most one backend and may hold none; the other requests that name memory backends still name one. The startup build's workload
 names the tenant's backends, as a create's does: its recorder restores over a memory device, as a later start of the checkpoint
 may.
@@ -253,3 +251,12 @@ artifact. The `PUT` and `DELETE` answers count them the same way. Each level map
 A node states `hot` by what the pushed level asks of its startup checkpoints. Only at a `full` ask does `hot` mean their
 chains are whole, so only then does it count toward `full`. The answer always lists the four levels, each with its nodes
 named once and in order. A node at two incarnations counts once.
+
+### What a create's source policy may promise
+
+A create could name `source_policy` (`local_only`, or the remote source classes it allows). Only `local_only` had an effect, and only on
+the memory backends: the root was still served or pulled from a remote source, and the other form changed nothing. To keep the promise, a
+node's resolver would skip the classes a start may not use and refuse a start that needs one, and placement would ask for a node that
+holds the template whole. **Reading taken**: neither exists, so a create that names the field is refused as `unsupported_combination`. A
+snapshot restore narrows its memory backends and root realizations with its own two lists. The field stays in the contract for the day the
+resolver reads it. A take of warm stock carries no such field.

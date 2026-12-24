@@ -226,8 +226,7 @@ fn what_the_engine_does_not_run_is_unsupported_and_a_bad_field_invalid() {
     };
     invalid(|w| w["tenant_id"] = json!("zzzzzzzz"));
     invalid(|w| w["budget_ms"] = json!(120_000));
-    // An application is replaced after a restore; a delay needs an archive target.
-    invalid(|w| w["restart_application"] = json!(true));
+    // A delay needs an archive target.
     invalid(|w| w["archive_after_secs"] = json!(60));
     invalid(|w| w["env"] = json!({"1BAD": "x"}));
 }

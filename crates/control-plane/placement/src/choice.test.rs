@@ -119,6 +119,7 @@ impl Rig {
             tenant: tenant(),
             arrival: now,
             not_after: now.plus(60_000),
+            queue_until: UnixMs(u64::MAX),
             meanings: Vec::new(),
             constraints,
             workload: b"{}".to_vec(),

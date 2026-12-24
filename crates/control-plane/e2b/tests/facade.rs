@@ -9,7 +9,7 @@ mod support;
 use std::time::Duration;
 
 use agentrun_api::models::{
-    CreateSource, EgressMode, ExpiryAction, NetworkInput, NetworkInspectionProfile,
+    CreateSource, EgressMode, ExpiryAction, MountAccess, NetworkInput, NetworkInspectionProfile,
     NetworkPolicyAllowMode, NetworkPolicySelection, OperationState, PauseKind, RestoreFrom,
     SandboxState,
 };
@@ -294,7 +294,13 @@ async fn create_answers_201_with_a_ticket_for_the_daemon() {
     assert_eq!(lifecycle.ttl_secs, Some(15));
     assert_eq!(lifecycle.on_expiry, Some(ExpiryAction::Kill));
     assert_eq!(lifecycle.auto_resume, Some(false));
-    assert!(create.labels.is_none() && create.env.is_none() && create.network.is_none());
+    assert!(create.labels.is_none() && create.env.is_none());
+    // The network is that of a create of the name the SDK sent, not of the version it resolved to.
+    assert!(create.network.is_some());
+    match &h.backend.network_sources()[..] {
+        [CreateSource::BootSource(boot)] => assert_eq!(boot.template, "tenant01/base"),
+        other => panic!("{other:?}"),
+    }
     assert!(create.mounts.is_none() && create.live_fs.is_none());
 
     // The ticket is for the daemon's port and lives a day.
@@ -304,12 +310,17 @@ async fn create_answers_201_with_a_ticket_for_the_daemon() {
     assert_eq!(tickets[0].ttl_secs, Some(86_400));
     assert_eq!(
         h.backend.ops(),
-        ["resolve_template", "create", "issue_ticket"]
+        [
+            "resolve_template",
+            "default_network",
+            "create",
+            "issue_ticket"
+        ]
     );
 }
 
 #[tokio::test]
-async fn a_ready_startup_checkpoint_starts_a_restore() {
+async fn a_restorable_startup_checkpoint_starts_a_restore() {
     let h = Harness::new();
     let reply = h
         .call("POST", "/sandboxes", Some(sdk_create("snap:2")))
@@ -370,6 +381,26 @@ async fn every_create_field_reaches_the_native_create() {
 }
 
 #[tokio::test]
+async fn a_volume_at_a_slot_s_path_binds_the_slot() {
+    let h = Harness::new();
+    let reply = h
+        .call(
+            "POST",
+            "/sandboxes",
+            Some(json!({
+                "templateID": "slotted",
+                "volumeMounts": [{"name": "s3://acme/users/alice", "path": "/mnt/work"}]
+            })),
+        )
+        .await;
+    assert_eq!(reply.status, 201, "{reply:?}");
+    let create = &h.backend.creates()[0];
+    let mount = &create.mounts.as_ref().unwrap()[0];
+    assert_eq!(mount.name, "work");
+    assert_eq!(mount.source.access, Some(MountAccess::Exclusive));
+}
+
+#[tokio::test]
 async fn create_refusals_answer_before_any_native_create() {
     let h = Harness::new();
     let cases = [
@@ -419,6 +450,16 @@ async fn create_refusals_answer_before_any_native_create() {
             json!({"templateID": "base", "volumeMounts": [{"name": "data", "path": "/mnt"}]}),
             400,
             "volumeMounts",
+        ),
+        (
+            json!({"templateID": "slotted"}),
+            400,
+            "needs a volume at /mnt/work",
+        ),
+        (
+            json!({"templateID": "slotted", "volumeMounts": [{"name": "s3://a", "path": "/mnt/b"}]}),
+            400,
+            "/mnt/b is no mount slot",
         ),
         (json!({"templateID": "nope"}), 404, "no template"),
         (json!({"templateID": "plain"}), 400, "envd"),

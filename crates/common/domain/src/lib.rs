@@ -31,16 +31,18 @@ pub use class::{BURST_SECS_MAX, SandboxClass, SandboxLimits, TokenRate};
 pub use error::{DomainError, Result};
 pub use idempotency::{IDEMPOTENCY_KEY_MAX_BYTES, IDEMPOTENCY_KEY_MIN_BYTES, IdempotencyKey};
 pub use limits::{
-    ENV_BYTES_MAX, ENV_NAMES_MAX, LABEL_FILTERS_MAX, LABELS_MAX, PAGE_LIMIT_DEFAULT,
-    PAGE_LIMIT_MAX, PAGE_LIMIT_MIN, PageLimit, TOOLKIT_MOUNTS_MAX, TTL_SECS_MAX, TTL_SECS_MIN,
-    TtlSecs, check_env, check_label_filters, check_labels, check_toolkit_mounts,
+    ENV_BYTES_MAX, ENV_ENCODED_BYTES_MAX, ENV_NAME_BYTES_MAX, ENV_NAMES_MAX, ENV_VALUE_BYTES_MAX,
+    LABEL_BYTES_MAX, LABEL_FILTERS_MAX, LABELS_MAX, PAGE_LIMIT_DEFAULT, PAGE_LIMIT_MAX,
+    PAGE_LIMIT_MIN, PageLimit, RESERVED_ENV_PREFIX, TEMPLATE_START_BYTES_MAX, TOOLKIT_MOUNTS_MAX,
+    TTL_SECS_MAX, TTL_SECS_MIN, TtlSecs, WORKLOAD_BYTES_MAX, check_env, check_env_name,
+    check_label_filters, check_labels, check_toolkit_mounts, narrowed,
 };
 pub use mount::{
     BoundSlot, GUEST_PATH_MAX_BYTES, GuestPath, MOUNT_SLOTS_MAX, MountAccess, MountSlot,
     MountSlots, ProviderName, RESERVED_GUEST_PATHS, SlotName, SlotRequest, VOLUME_MAX_BYTES,
     Volume, check_guest_paths,
 };
-pub use network::{GuestNetworkShape, parse_egress_mode};
+pub use network::{DNS_SERVERS_MAX, GuestNetworkShape, check_dns_servers, parse_egress_mode};
 pub use placement::{NODE_BEAT, TicketBounds};
 pub use shape::{
     BootShape, MEMORY_STEP_MIB, MemResize, MemResizeMode, RESIZABLE_VCPUS_MAX, Size, VcpusResize,

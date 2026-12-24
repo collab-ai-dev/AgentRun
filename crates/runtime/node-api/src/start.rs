@@ -130,6 +130,12 @@ pub(crate) fn diagnostics_of(
     }
 }
 
+/// Refuses labels past their bounds.
+pub(crate) fn check_labels(labels: &std::collections::HashMap<String, String>) -> Result<()> {
+    agentrun_domain::check_labels(labels.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .context(DomainSnafu)
+}
+
 /// A start's environment, checked against the environment's bounds.
 fn environment_of(
     env: Option<&std::collections::HashMap<String, String>>,
@@ -982,12 +988,6 @@ pub(crate) fn workload_start(
             .map(|resources| resources.disk_mib)
             .filter(|disk| *disk > 0),
     };
-    let restore = matches!(create.source, StartSource::Checkpoint { .. });
-    if workload.restart_application == Some(true) && !restore {
-        return Err(NodeApiError::invalid(
-            "an application is replaced after a restore, not a boot",
-        ));
-    }
     if workload
         .archive_after_secs
         .is_some_and(|_| workload.archive_target == internal::ArchiveTarget::None)
@@ -1262,7 +1262,7 @@ pub(crate) fn public_start(
     refuse_items(&request.toolkits, "a toolkit")?;
     let environment = environment_of(request.env.as_ref())?;
     if let Some(labels) = &request.labels {
-        agentrun_domain::check_labels(labels.len()).context(DomainSnafu)?;
+        check_labels(labels)?;
     }
     let mounts = public_live_mounts(request.mounts.as_ref(), request.live_fs.as_ref())?;
     let network = request

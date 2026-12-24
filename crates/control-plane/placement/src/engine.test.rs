@@ -22,6 +22,7 @@ fn request(n: u8, memory: u64) -> PlaceRequest {
         tenant: tenant(0),
         arrival: UnixMs(0),
         not_after: UnixMs(60_000),
+        queue_until: UnixMs(u64::MAX),
         request: ResourceVector::of(&[("memory", memory), ("sandbox", 1)]).unwrap(),
         meanings: Vec::new(),
         constraints: PlacementConstraints::default(),
@@ -2500,6 +2501,31 @@ fn a_retry_that_finds_no_node_leaves_no_charge() {
     assert!(sends_nothing(&effects), "{effects:?}");
     assert_eq!(refused(&effects), Some(Err(&UNANSWERED)));
     assert_eq!(harness.charges(), 0);
+}
+
+#[test]
+fn a_create_waits_for_a_node_no_longer_than_its_queue_time() {
+    let short = |n| PlaceRequest {
+        queue_until: UnixMs(50),
+        ..request(n, 64)
+    };
+    // Queued: its time to find a node is over long before its own.
+    let mut harness = Harness::new(0);
+    harness.engine.submit(short(1), UnixMs(0)).unwrap();
+    assert!(refused(&harness.round(49)).is_none());
+    let effects = harness.round(50);
+    assert_eq!(refused(&effects), Some(Err(&Reason::DeadlineExceeded)));
+
+    // Sent in time: it goes on, for a start may take the rest of its caller's time.
+    let mut harness = Harness::new(2);
+    harness.engine.submit(short(1), UnixMs(0)).unwrap();
+    let (op, dispatch, node, _) = try_create(&harness.round(10));
+    assert!(refused(&harness.round(50)).is_none());
+    assert!(refused(&harness.round(1_100)).is_none());
+    // Refused after all, it does not wait again.
+    let refusal = rejected(op, RejectionCode::CapacityUnavailable);
+    let effects = harness.result(answered(op, dispatch, node, refusal), 1_110);
+    assert_eq!(refused(&effects), Some(Err(&Reason::DeadlineExceeded)));
 }
 
 #[test]

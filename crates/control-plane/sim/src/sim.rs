@@ -431,7 +431,7 @@ impl Simulation {
                         count: plan.warm_count,
                         frozen_count: None,
                         network: None,
-                        budget: None,
+                        budget: u64::from(u32::MAX),
                     },
                 )?;
                 let key = WarmKeyText::parse(&format!(

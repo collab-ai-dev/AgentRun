@@ -24,7 +24,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request};
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
 pub const SDK_DOMAIN: &str = "sdk.cell.example";
@@ -34,6 +34,7 @@ pub const ENVD_RELEASE: &str = "0.5.28";
 pub const BASE_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef0";
 pub const SNAP_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef1";
 pub const PLAIN_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef2";
+pub const SLOTTED_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef3";
 /// The start of the in-memory clock, in Unix milliseconds.
 pub const START_MS: u64 = 1_780_000_000_000;
 
@@ -80,6 +81,7 @@ struct State {
     templates: Vec<(String, ResolvedTemplate)>,
     releases: HashMap<String, String>,
     default_network: Option<NetworkInput>,
+    network_sources: Vec<CreateSource>,
     epochs: HashMap<TenantId, u64>,
     revoked: Vec<TenantId>,
     rate: Option<RateDecision>,
@@ -150,17 +152,21 @@ impl Memory {
         state
             .releases
             .insert(TOOLS_IMAGE.to_owned(), ENVD_RELEASE.to_owned());
-        for (name, artifact, envd, startup_ready) in [
-            ("base", BASE_ARTIFACT, true, false),
-            ("snap", SNAP_ARTIFACT, true, true),
-            ("plain", PLAIN_ARTIFACT, false, false),
+        let work = json!([{"name": "work", "provider": "s3", "access": "exclusive",
+            "guest_path": "/mnt/work"}]);
+        for (name, artifact, envd, startup_restorable, slots) in [
+            ("base", BASE_ARTIFACT, true, false, json!([])),
+            ("snap", SNAP_ARTIFACT, true, true, json!([])),
+            ("plain", PLAIN_ARTIFACT, false, false, json!([])),
+            ("slotted", SLOTTED_ARTIFACT, true, false, work),
         ] {
             let resolved = ResolvedTemplate {
                 version: TemplateVersion::parse(&format!("tenant01/{name}@2")).unwrap(),
                 artifact_id: artifact.to_owned(),
                 envd,
                 envd_version: ENVD_RELEASE.to_owned(),
-                startup_ready,
+                startup_restorable,
+                mount_slots: serde_json::from_value(slots).unwrap(),
             };
             state
                 .templates
@@ -249,6 +255,11 @@ impl Memory {
 
     pub fn set_default_network(&self, network: NetworkInput) {
         self.state.lock().default_network = Some(network);
+    }
+
+    /// The sources whose network was asked, in order.
+    pub fn network_sources(&self) -> Vec<CreateSource> {
+        self.state.lock().network_sources.clone()
     }
 
     pub fn set_envd(&self, envd: Option<SandboxEnvdUsage>) {
@@ -476,12 +487,13 @@ impl FacadeBackend for Memory {
             .ok_or_else(|| refuse(PublicCode::NotFound, &format!("no template {text}")))
     }
 
-    async fn default_network(
+    fn default_network(
         &self,
         _caller: &Caller,
-        _source: &CreateSource,
+        source: &CreateSource,
     ) -> Result<NetworkInput, NativeError> {
-        let s = self.begin("default_network", None, None)?;
+        let mut s = self.begin("default_network", None, None)?;
+        s.network_sources.push(source.clone());
         Ok(s.default_network.clone().unwrap_or_else(|| {
             NetworkInput::new(
                 EgressMode::Native,

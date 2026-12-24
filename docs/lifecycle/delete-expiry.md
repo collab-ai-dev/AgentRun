@@ -78,7 +78,7 @@ checkpoint directory removes no byte a running guest reads.
 The TTL bounds **running time**. The node installs it at ready and starts it again at every restore
 that runs the sandbox. A paused sandbox has no deadline. `ttl_secs` is 1 to 604800. `on_expiry` is
 `kill` (default) or `pause`. A request that names no TTL takes the node's `lifecycle.expire_ttl`
-(24 h) on a standalone node, and the API servers' `api_server.default_lifecycle` (`ttl_secs` 3,600) on a managed cell.
+(24 h) on a standalone node, and the API servers' `api_server.default_ttl_secs` (3,600) on a managed cell.
 
 ### Expiry on the node
 

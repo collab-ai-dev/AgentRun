@@ -42,6 +42,16 @@ fn the_api_server_s_deploy_example_parses_and_checks() {
     );
 }
 
+/// The network the example offers in a comment is one a cell takes.
+#[test]
+fn the_example_s_default_network_checks() {
+    let text = EXAMPLE.replace("\n# default_network = ", "\ndefault_network = ");
+    assert_ne!(text, EXAMPLE);
+    let config = ServerConfig::parse(&text).unwrap();
+    config.check().unwrap();
+    assert!(config.api_server.default_network.is_some());
+}
+
 /// The example with each `key = from` line of its own set to `key = to`.
 fn edited(edits: &[(&str, &str, &str)]) -> String {
     let mut text = EXAMPLE.to_owned();

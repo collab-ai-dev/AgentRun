@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 
 use agentrun_api::models::{
-    BootSource, CreateSandboxRequest, CreateSource, ExpiryAction, LifecycleRequest, LiveFs,
-    MountDeclaration, NetworkInput, PauseKind, RestoreFrom, RestoreSource, StartupRestore,
-    boot_source, restore_source, startup_restore,
+    BootSource, CreateSandboxRequest, CreateSource, ExpiryAction, LifecycleRequest, NetworkInput,
+    PauseKind, RestoreFrom, RestoreSource, StartupRestore, boot_source, restore_source,
+    startup_restore,
 };
 use agentrun_domain::{TTL_SECS_MAX, TemplatePin, check_env, check_labels};
 use agentrun_identity::TenantId;
@@ -16,18 +16,9 @@ use crate::backend::ResolvedTemplate;
 use crate::config::DEFAULT_TIMEOUT_SECS;
 use crate::egress::{self, Egress};
 use crate::error::{FieldNotServedSnafu, InvalidFieldSnafu, Result, invalid};
-use crate::mounts;
+use crate::mounts::Volumes;
 use crate::template::template_pin;
 use crate::wire::models::NewSandbox;
-
-/// The most bytes of an environment variable's name.
-pub const ENV_NAME_MAX_BYTES: usize = 256;
-
-/// The most bytes of an environment variable's value.
-pub const ENV_VALUE_MAX_BYTES: usize = 32_768;
-
-/// The prefix of the names the platform keeps for itself.
-pub const RESERVED_ENV_PREFIX: &str = "AGENTRUN_INTERNAL_";
 
 /// A create, translated and checked, before its template is resolved.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,8 +33,8 @@ pub struct CreatePlan {
     pub labels: Option<HashMap<String, String>>,
     /// The environment; `None` for none, so the template's defaults apply.
     pub env: Option<HashMap<String, String>>,
-    /// The live mounts and the live filesystem that carries them.
-    pub mounts: Option<(Vec<MountDeclaration>, LiveFs)>,
+    /// The volumes it mounts.
+    pub volumes: Volumes,
     /// The egress the create asks.
     pub egress: Egress,
 }
@@ -74,19 +65,21 @@ impl CreatePlan {
         let lifecycle = lifecycle(&body)?;
         let labels = match body.metadata {
             Some(labels) if !labels.is_empty() => {
-                check_labels(labels.len()).context(InvalidFieldSnafu { field: "metadata" })?;
+                check_labels(labels.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                    .context(InvalidFieldSnafu { field: "metadata" })?;
                 Some(labels)
             }
             _ => None,
         };
         let env = match body.env_vars {
             Some(env) if !env.is_empty() => {
-                check_env_vars(&env)?;
+                check_env(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                    .context(InvalidFieldSnafu { field: "envVars" })?;
                 Some(env)
             }
             _ => None,
         };
-        let mounts = mounts::live_mounts(body.volume_mounts.as_deref().unwrap_or_default())?;
+        let volumes = Volumes::parse(body.volume_mounts.as_deref().unwrap_or_default())?;
         let egress = egress::translate(body.allow_internet_access, body.network.as_ref())?;
         Ok(CreatePlan {
             template,
@@ -94,42 +87,44 @@ impl CreatePlan {
             lifecycle,
             labels,
             env,
-            mounts,
+            volumes,
             egress,
         })
     }
 
-    /// The native create of the plan, starting from `source`, with `network` where the egress asks one.
+    /// The native create of the plan: a start of the resolved `template` under `network`, its volumes bound
+    /// to the version's mount slots.
     pub fn request(
         self,
-        source: CreateSource,
-        network: Option<NetworkInput>,
-    ) -> CreateSandboxRequest {
-        let mut request = CreateSandboxRequest::new(source);
+        template: &ResolvedTemplate,
+        network: NetworkInput,
+    ) -> Result<CreateSandboxRequest> {
+        let mounts = self.volumes.declared(&template.mount_slots)?;
+        let mut request = CreateSandboxRequest::new(source(template, template.version.to_string()));
         request.lifecycle = Some(self.lifecycle);
         request.labels = self.labels;
         request.env = self.env;
-        request.network = network;
-        if let Some((mounts, live_fs)) = self.mounts {
+        request.network = Some(network);
+        if let Some((mounts, live_fs)) = mounts {
             request.mounts = Some(mounts);
             request.live_fs = Some(live_fs);
         }
-        request
+        Ok(request)
     }
 }
 
-/// The start of a resolved template: a restore where a startup checkpoint of the version is ready on at
-/// least one node (a failed restore never falls back to a boot), otherwise a boot.
-pub fn source(template: &ResolvedTemplate) -> CreateSource {
-    let version = template.version.to_string();
-    if template.startup_ready {
+/// The start of a resolved template, spelled `reference`: a restore where a live node restores a startup
+/// checkpoint of the version, otherwise a boot. The choice is made once, before the create: a restore that
+/// failed is not repeated as a boot, for its caller would wait twice.
+pub fn source(template: &ResolvedTemplate, reference: String) -> CreateSource {
+    if template.startup_restorable {
         CreateSource::RestoreSource(RestoreSource::new(
             restore_source::Kind::Restore,
             RestoreFrom::StartupRestore(StartupRestore::new(startup_restore::Kind::Startup)),
-            version,
+            reference,
         ))
     } else {
-        CreateSource::BootSource(BootSource::new(boot_source::Kind::Boot, version))
+        CreateSource::BootSource(BootSource::new(boot_source::Kind::Boot, reference))
     }
 }
 
@@ -151,36 +146,6 @@ fn lifecycle(body: &NewSandbox) -> Result<LifecycleRequest> {
     }
     lifecycle.auto_resume = Some(body.auto_resume.as_ref().is_some_and(|r| r.enabled));
     Ok(lifecycle)
-}
-
-/// Checks an environment under the native rules: at most 128 entries, names of `[A-Za-z_][A-Za-z0-9_]*`
-/// and at most 256 bytes, values of at most 32,768 bytes, 131,072 bytes in all, and no reserved name.
-pub fn check_env_vars(env: &HashMap<String, String>) -> Result<()> {
-    for (name, value) in env {
-        let b = name.as_bytes();
-        let well_formed = !b.is_empty()
-            && b.len() <= ENV_NAME_MAX_BYTES
-            && (b[0].is_ascii_alphabetic() || b[0] == b'_')
-            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_');
-        if !well_formed {
-            return invalid(format!(
-                "envVars: the name {name:?} is not 1 to 256 bytes of [A-Za-z_][A-Za-z0-9_]*"
-            ));
-        }
-        if name.starts_with(RESERVED_ENV_PREFIX) {
-            return invalid(format!("envVars: the name {name:?} is reserved"));
-        }
-        if value.len() > ENV_VALUE_MAX_BYTES {
-            return invalid(format!(
-                "envVars: the value of {name:?} is longer than 32,768 bytes"
-            ));
-        }
-    }
-    check_env(
-        env.iter()
-            .map(|(name, value)| (name.as_str(), value.as_str())),
-    )
-    .context(InvalidFieldSnafu { field: "envVars" })
 }
 
 #[cfg(test)]

@@ -25,6 +25,9 @@ default_mem_mib = 2048
 default_disk_mib = 4096
 default_runtime_profile = "default"
 default_ttl_secs = 3600
+# The network of a create that names none and has no warm profile. It must be the same on every API
+# server of the cell: its egress mode and adapter profile are part of every warm key.
+# default_network = { egress_mode = "native", adapter_profile_version = 1, inspection = "http_tls_sni", policy = { restrictions = [] }, dns = { servers = [{ address = "1.1.1.1", port = 53 }] } }
 list_concurrency = 64
 list_deadline_ms = 2000
 # The replica's last view of the cell, read at start when the store is slow.

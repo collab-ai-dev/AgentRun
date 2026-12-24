@@ -114,7 +114,7 @@ digest is `409 idempotency_conflict`.
 
 | Route | Answer |
 |---|---|
-| Create | `201` with the record once the guest is ready; the caller waits at most `timeout_secs` (default and ceiling `placement.create_wait_timeout_secs`, 60) |
+| Create | `201` with the record once the guest is ready; the caller waits at most `timeout_secs` (default and ceiling `placement.create_wait_timeout_secs`, 60, and [what the start is known to need](../../lifecycle/create.md#cluster-side-managed-cell)) |
 | Local pause, resume (local or archived), rollback, resize, touch, patch, kill, delete, snapshot | `200` with the record; an archived resume whose restore outlasts the caller's wait answers `503 restoring`, retryable, and a retry joins it |
 | Archived pause, fork, template publication, template startup, toolkit build, migration | `202` with an operation resource; `Location` names `/v1/operations/{id}`. On a standalone node a fork answers `201` with `{operation_id, sandboxes}` once every child settled, and the node serves no operations route ([lifecycle/snapshot-fork.md](../../lifecycle/snapshot-fork.md#fork-on-a-standalone-node)) |
 

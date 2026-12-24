@@ -13,6 +13,7 @@ use agentrun_domain::{IdempotencyKey, TemplatePin};
 use agentrun_error::{OperationKind, PublicCode};
 use agentrun_identity::{SandboxId, TemplateVersion};
 
+use crate::answer::same_shape;
 use crate::auth::Auth;
 use crate::catalog::Catalog;
 use crate::clock::Clock;
@@ -117,18 +118,26 @@ impl FacadeBackend for FacadeService {
             envd_version: image
                 .and_then(|i| i.envd_version.clone())
                 .unwrap_or_default(),
-            // A create of a version with a ready startup checkpoint restores it, as a native
-            // startup restore does.
-            startup_ready: crate::create::has_ready_startup(&record),
+            startup_restorable: crate::create::has_ready_startup(&record),
+            mount_slots: record
+                .mount_slots
+                .as_ref()
+                .map(|slots| same_shape("mount slots", slots))
+                .transpose()
+                .map_err(other)?
+                .unwrap_or_default(),
         })
     }
 
-    async fn default_network(
+    fn default_network(
         &self,
-        _caller: &Caller,
-        _source: &public::CreateSource,
+        caller: &Caller,
+        source: &public::CreateSource,
     ) -> Result<public::NetworkInput, NativeError> {
-        Ok(crate::create::default_network())
+        self.service
+            .creator()
+            .network_of(caller.tenant, source)
+            .map_err(other)
     }
 
     async fn create(

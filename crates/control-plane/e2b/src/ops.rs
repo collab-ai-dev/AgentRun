@@ -96,22 +96,21 @@ impl<B: FacadeBackend> Facade<B> {
             }
             .fail();
         }
-        let source = create::source(&template);
+        let default = self
+            .backend
+            .default_network(
+                caller,
+                &create::source(&template, plan.template.to_string()),
+            )
+            .map_err(|e| FacadeError::native("network lookup", OperationKind::Other, e))?;
         let network = match &plan.egress {
-            Egress::Default => None,
-            Egress::Inline(policy) => {
-                let default = self
-                    .backend
-                    .default_network(caller, &source)
-                    .await
-                    .map_err(|e| FacadeError::native("network lookup", OperationKind::Other, e))?;
-                Some(egress::network_input(default, policy)?)
-            }
+            Egress::Default => default,
+            Egress::Inline(policy) => egress::network_input(default, policy)?,
         };
         let alias = plan.alias.clone();
         let record = self
             .backend
-            .create(caller, plan.request(source, network))
+            .create(caller, plan.request(&template, network)?)
             .await
             .map_err(|e| FacadeError::native("create", OperationKind::Create, e))?;
         let id = SandboxId::parse(&record.sandbox_id).map_err(|e| {

@@ -15,6 +15,7 @@ fn create(n: u8, tenant: usize) -> Create {
         tenant: testkit::tenant(tenant),
         arrival: UnixMs(0),
         not_after: UnixMs(1_000),
+        queue_until: UnixMs(u64::MAX),
         request: ResourceVector::of(&[("sandbox", 1)]).unwrap(),
         meanings: Vec::new(),
         constraints: PlacementConstraints::default(),

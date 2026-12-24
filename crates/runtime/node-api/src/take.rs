@@ -49,12 +49,6 @@ pub(crate) async fn run<D: Driver + 'static>(
             "a replica period is at least 30 seconds",
         ));
     }
-    let source_policy = take
-        .source_policy
-        .as_ref()
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(|error| NodeApiError::invalid(format!("a source policy: {error}")))?;
     let tenant = TenantId::parse(&take.tenant_id).context(IdentitySnafu { what: "tenant" })?;
     let budget = [take.budget_ms.map(Duration::from_millis), left]
         .into_iter()
@@ -98,7 +92,6 @@ pub(crate) async fn run<D: Driver + 'static>(
         early_kill: take.memory_guard.as_ref().map(|guard| guard.early_kill),
         diagnostics,
         replica_period_secs: take.replica_period_secs,
-        source_policy,
         ..StartOptions::default()
     };
     let owner = shared.owner.clone();

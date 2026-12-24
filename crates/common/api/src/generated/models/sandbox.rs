@@ -41,7 +41,7 @@ pub struct Sandbox {
     pub class: models::SandboxClass,
     #[serde(rename = "limits")]
     pub limits: models::SandboxLimits,
-    /// At most 128 string labels.
+    /// At most 128 string labels, and 16,384 bytes of names and values.
     #[serde(rename = "labels")]
     pub labels: std::collections::HashMap<String, String>,
     #[serde(rename = "effective_lifecycle")]

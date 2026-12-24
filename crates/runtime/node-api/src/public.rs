@@ -465,7 +465,7 @@ async fn patch<D: Driver + 'static>(
             &request,
         )?;
         if let Some(labels) = &request.labels {
-            agentrun_domain::check_labels(labels.len()).context(DomainSnafu)?;
+            crate::start::check_labels(labels)?;
         }
         let patch = PatchRequest {
             mutation,
@@ -716,7 +716,7 @@ async fn fork<D: Driver + 'static>(
         ));
     }
     if let Some(labels) = &request.labels {
-        agentrun_domain::check_labels(labels.len()).context(DomainSnafu)?;
+        crate::start::check_labels(labels)?;
     }
     let mutation = mutation_of(
         headers,

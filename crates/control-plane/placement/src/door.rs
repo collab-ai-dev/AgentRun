@@ -189,6 +189,12 @@ impl Door {
         }
     }
 
+    /// The terms of `tenant`: those installed, else the default.
+    pub(crate) fn terms(&self, tenant: TenantId) -> TenantTerms {
+        let desk = self.desk.lock();
+        desk.terms.get(&tenant).copied().unwrap_or_default()
+    }
+
     /// Takes what came in, for the engine.
     pub(crate) fn take(&self) -> CameIn {
         let mut desk = self.desk.lock();

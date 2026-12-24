@@ -784,16 +784,24 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Step 7: `running` and the take's operation in one write; the run binds the take's labels,
-    /// lifecycle, network and a TTL counted from the take.
+    /// lifecycle, network and a TTL counted from the take. A take whose time is over is not
+    /// written: whoever asked stopped looking for what it took, so nobody would own the run.
     fn commit_take(
         &self,
         entry: &Arc<SandboxEntry>,
         request: &TakeRequest,
         options: &StartOptions,
         restored: Option<(&OperationDraft, agentrun_identity::ExecutionId, BackendId)>,
+        deadline: Instant,
     ) -> std::result::Result<CreateOutcome, TakeFailure> {
         let core = &self.core;
         let sandbox = entry.sandbox_id;
+        if Instant::now() > deadline {
+            return Err(TakeFailure::Destroy(EngineError::BudgetExhausted {
+                what: "the take was ready after its time".to_owned(),
+                location: snafu::location!(),
+            }));
+        }
         let operation = request.operation_id;
         let now = core.now_ms();
         let mut draft = entry.to_draft();
@@ -894,7 +902,7 @@ impl<D: Driver + 'static> Engine<D> {
         timeline.lap(PhaseLabel::Mount);
         let bound = self.bind_take(entry, request, options, &mounted, generation, deadline)?;
         timeline.lap(PhaseLabel::CreateGuestSetup);
-        let committed = self.commit_take(&bound, request, options, None);
+        let committed = self.commit_take(&bound, request, options, None, deadline);
         timeline.lap(PhaseLabel::RunningCommit);
         committed
     }
@@ -1018,6 +1026,7 @@ impl<D: Driver + 'static> Engine<D> {
             request,
             options,
             Some((&restoring, execution, backend)),
+            deadline,
         );
         timeline.lap(PhaseLabel::RunningCommit);
         committed
@@ -1421,9 +1430,6 @@ fn bind_protection<D: Driver + 'static>(
             &template,
             disk_mib,
         );
-    }
-    if let Some(policy) = &options.source_policy {
-        record.start.source_policy = agentrun_node_store::Section::new(policy.clone());
     }
 }
 

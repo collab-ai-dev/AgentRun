@@ -18,7 +18,8 @@ an error, never a boot.
 ## Cluster side (managed cell)
 
 1. The API server authenticates the tenant, checks the per-tenant rate limit, and validates the
-request ([contracts/api/sandboxes.md](../contracts/api/sandboxes.md#create)).
+request ([contracts/api/sandboxes.md](../contracts/api/sandboxes.md#create)). Every rule that needs no lookup comes first,
+so a request that is wrong whatever the store holds costs no read.
 
 2. It resolves the start from its template catalog in memory: the template version, the startup
 checkpoint of each node class, the warm key ([control-plane/templates.md](../control-plane/templates.md#the-template-catalog)).
@@ -32,7 +33,14 @@ refuses to read a condemned copy, so no kept answer outlives the copies it names
 `quota_limit + quota_margin` ([control-plane/scheduling.md](../control-plane/scheduling.md#approximate-quota)).
 A derived-state failure follows the tenant's degradation policy; it never waits for a complete view.
 
-4. It computes the node budget: `timeout` less the time spent less the return margin. The return
+4. It sets the ceiling of the caller's wait: `placement.create_wait_timeout_secs` and what the start is known to need.
+A boot needs its template's readiness timeout. A restore needs a synchronous `after_restore` hook's timeout and 10 s, and with
+`restart_application` the application's stop timeout, its readiness timeout and 20 s; 1,860 s at most. The wait for a node keeps
+the bound of `placement.create_wait_timeout_secs`: a create still queued then ends `capacity_unavailable`, and one a node has goes on.
+No dependency (the tenancy, the template, a snapshot, a policy, a toolkit) may take more than half of the time left; past it the
+create answers a retryable refusal that names the dependency, while there is still time to answer.
+
+   It computes the node budget: `timeout` less the time spent less the return margin. The return
 margin is `placement.create_return_margin_ms` (1000) when `timeout` is at least
 `placement.create_return_margin_from_ms` (3000), and 0 below. With no budget left it answers
 `503 capacity_unavailable`.
@@ -262,11 +270,11 @@ on the stock's node:
 |---|---|---|
 | 1 | Compare the target instance | Refused `owner_unavailable`, retryable |
 | 2 | Mark the take's operation running in the warm index. A second delivery in flight gets a retryable refusal. A committed take answers the sandbox it took. | — |
-| 3 | Validate tenant, key, shape, policy, source policy, effective network, DNS servers and live mounts with each provider's room | `no_warm`, costs nothing |
+| 3 | Validate tenant, key, shape, policy, effective network, DNS servers and live mounts with each provider's room | `no_warm`, costs nothing |
 | 4 | Move one sandbox from idle to taken by compare-and-swap in the warm index; pick again if it ended, at most 3 picks | `no_warm` |
 | 5 | Under the sandbox lock: acquire the live mounts' servers; keep the stock's open admission where the take's network digest equals the stock's and it forwards no live mount and serves no toolkit, otherwise close it, bind the request's policy and open a new admission; hold toolkit images; have the guest mount; bind labels, lifecycle and a TTL counted from the take | Room or toolkit failure: give the stock back (unpick). Any other failure: destroy the taken sandbox |
 | 6 | Run the owed `after_restore` hook, on **every** take of stock that owes it, running or frozen, with or without a restart (key `<op>:after_restore`, reason `restored`; after the mounts, the admission, the memory guard and the restart intent; 60 s for a take of running stock without a restart, else the lesser of 60 s and the budget left); clear the flag before the commit. Where the take asks for an application restart: record the configuration intent in the row, deliver the environment, restart the application with its readiness check | An aborting hook or a failed restart: destroy the taken sandbox; the caller goes on with a create |
-| 7 | **Commit `running` and the take's operation in one write**. The commit changes the stock's `creating` route to `running`, which wakes a request that followed the take's answer | — |
+| 7 | Check the take's budget once more: a take ready after it is destroyed and answers `budget_exhausted`. **Commit `running` and the take's operation in one write**. The commit changes the stock's `creating` route to `running`, which wakes a request that followed the take's answer | — |
 
 A take of running stock needs no VM admission and works at any host pressure. A take of frozen
 stock restores the stock's checkpoint under the restore gate and in a place of the starts lane, within the caller's budget; its resume

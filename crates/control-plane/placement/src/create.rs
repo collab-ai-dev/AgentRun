@@ -82,6 +82,7 @@ impl Create {
                 tenant: self.request.tenant,
                 arrival: self.request.arrival,
                 not_after: self.request.not_after,
+                queue_until: self.request.queue_until,
                 request: self.request.request.clone(),
                 meanings: Vec::new(),
                 constraints: PlacementConstraints::default(),

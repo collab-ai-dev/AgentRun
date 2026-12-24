@@ -1572,6 +1572,8 @@ pub struct Script {
     pub restarts: Vec<(SandboxId, String, BTreeMap<String, String>)>,
     /// Guests whose application does not restart.
     pub fail_restart: Vec<SandboxId>,
+    /// How long an application restart takes, whatever its deadline.
+    pub restart_takes: Duration,
     /// Each guest's environment: its epoch, revision and map.
     pub environments: BTreeMap<SandboxId, (String, u64, BTreeMap<String, String>)>,
     /// Every environment delivery that changed a map: the sandbox, its key and its mode.
@@ -2045,6 +2047,9 @@ impl GuestAgent for FakeGuest {
                 reason: "the application did not become ready".to_owned(),
             });
         }
+        let takes = script.restart_takes;
+        drop(script);
+        std::thread::sleep(takes);
         Ok(())
     }
 

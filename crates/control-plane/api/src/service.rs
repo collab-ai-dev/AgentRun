@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::answer::same_shape;
 use crate::clock::Clock;
 use crate::convert;
-use crate::create::CreateBoundary;
+use crate::create::{CreateBoundary, narrowed};
 use crate::error::{ApiError, Result};
 use crate::nodes::{self, NodeAnswer, NodeClient, NodeEntry, NodeTable};
 use crate::owner::{OwnerResolution, Resolved};
@@ -642,7 +642,7 @@ impl ApiService {
         key: &IdempotencyKey,
     ) -> Result<Reply<public::Sandbox>> {
         if let Some(labels) = &request.labels {
-            agentrun_domain::check_labels(labels.len())
+            agentrun_domain::check_labels(labels.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
         }
         let (_, mutation) = mutation(
@@ -974,14 +974,11 @@ impl ApiService {
             &request,
             key,
         )?;
-        let remote_memory = match &request.remote_memory {
-            Some(asked) => same_shape("remote memory", asked)?,
-            None => caller.policy.remote_memory.clone(),
-        };
-        let rootfs = match &request.root {
-            Some(asked) => same_shape("root", asked)?,
-            None => caller.policy.rootfs.clone(),
-        };
+        let (remote_memory, rootfs) = narrowed(
+            &caller.policy,
+            request.remote_memory.as_deref(),
+            request.root.as_deref(),
+        )?;
         let body = internal::NodeResumeRequest {
             restart_application: request.restart_application,
             request_id: mutation.request_id,
@@ -1148,14 +1145,11 @@ impl ApiService {
             operation,
             agentrun_identity::ArtifactPurpose::ForkSource,
         );
-        let remote_memory = match &request.remote_memory {
-            Some(asked) => same_shape("remote memory", asked)?,
-            None => policy.remote_memory.clone(),
-        };
-        let rootfs = match &request.root {
-            Some(asked) => same_shape("root", asked)?,
-            None => policy.rootfs.clone(),
-        };
+        let (remote_memory, rootfs) = narrowed(
+            policy,
+            request.remote_memory.as_deref(),
+            request.root.as_deref(),
+        )?;
         if let Some(spread) = &request.spread
             && !request.publish
             && request.count > spread.max_per_node
@@ -1374,14 +1368,11 @@ impl ApiService {
         let ready = convert::ready_descriptor(&record).ok_or_else(|| {
             ApiError::refused(PublicCode::SnapshotNotReady, "the snapshot is not ready")
         })?;
-        let remote_memory = match &request.remote_memory {
-            Some(asked) => same_shape("remote memory", asked)?,
-            None => caller.policy.remote_memory.clone(),
-        };
-        let rootfs = match &request.root {
-            Some(asked) => same_shape("root", asked)?,
-            None => caller.policy.rootfs.clone(),
-        };
+        let (remote_memory, rootfs) = narrowed(
+            &caller.policy,
+            request.remote_memory.as_deref(),
+            request.root.as_deref(),
+        )?;
         let path = InternalPath::new("/internal/v1/sandboxes")
             .segment(sandbox)
             .verb("rollback");

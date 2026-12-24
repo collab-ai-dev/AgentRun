@@ -4664,12 +4664,6 @@ components:
         auto_resume: {type: boolean, default: true}
         expiry_pause_kind: {$ref: "#/components/schemas/PauseKind"}
         idle_timeout_secs: {type: integer, format: int64, minimum: 0, maximum: 604800}
-    LocalOnlySourcePolicy:
-      type: object
-      additionalProperties: false
-      required: [kind]
-      properties:
-        kind: {type: string, enum: [local_only]}
     ManifestDigest: {type: string, pattern: "^sha256:[0-9a-f]{64}$"}
     MemResize:
       type: object
@@ -6219,10 +6213,6 @@ components:
         labels:
           type: object
           additionalProperties: {type: string}
-        source_policy:
-          oneOf:
-            - {$ref: "#/components/schemas/SourcePolicy"}
-            - {type: "null"}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
         memory_guard: {$ref: "#/components/schemas/SandboxMemoryGuardRequest"}
@@ -6950,17 +6940,6 @@ components:
       maxItems: 1
       uniqueItems: true
       items: {$ref: "#/components/schemas/RemoteMemoryBackend"}
-    RemoteSourcePolicy:
-      type: object
-      additionalProperties: false
-      required: [kind, allowed]
-      properties:
-        kind: {type: string, enum: [remote]}
-        allowed:
-          type: array
-          minItems: 1
-          maxItems: 5
-          items: {$ref: "#/components/schemas/SourceClass"}
     ReplicaCommitAnswer:
       type: object
       additionalProperties: false
@@ -7402,14 +7381,6 @@ components:
       enum: [once, many]
       description: |
         How often the caller intends to restore the snapshot this request produces. The node cannot know: it can watch a source be cloned and price it, but only after the restores it should have been ready for have started, which is where the cost of getting ready then lands. `many` lets it lay the snapshot's private contiguous copy out ahead of the first restore. A hint and never a promise -- the node still prices one clone and copies only if that clone was slow.
-    SourceClass: {type: string, enum: [local_complete, local_sparse, peer, oci_registry, object_store]}
-    SourcePolicy:
-      oneOf:
-        - {$ref: "#/components/schemas/LocalOnlySourcePolicy"}
-        - {$ref: "#/components/schemas/RemoteSourcePolicy"}
-      discriminator:
-        propertyName: kind
-        mapping: {local_only: "#/components/schemas/LocalOnlySourcePolicy", remote: "#/components/schemas/RemoteSourcePolicy"}
     StartupSnapshotOf: {type: string, enum: [source, version]}
     StoreArchiveAbandon:
       type: object
@@ -7656,7 +7627,11 @@ components:
         count: {type: integer, format: int32, minimum: 1}
         frozen_count: {type: integer, format: int32, minimum: 0, default: 0}
         network: {$ref: "#/components/schemas/NetworkInput"}
-        budget: {type: [integer, "null"], format: int64, minimum: 0}
+        budget:
+          type: integer
+          format: int64
+          minimum: 0
+          description: The most the counts of all the tenant's profiles may add up to. A write that lowers a count is taken whatever the sum is.
     TcpReadiness:
       type: object
       additionalProperties: false

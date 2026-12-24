@@ -163,6 +163,17 @@ impl<D: Driver + 'static> Engine<D> {
                 "the budget is above 0 and at most the node's longest create budget",
             ));
         }
+        // A boot starts its application once, with this create's environment: what a restart is
+        // asked for. A template that declares none has nothing to start again.
+        if options.restart_application
+            && let StartSource::Template { reference } = &request.source
+            && options.start.is_none()
+            && self.template_start(reference).is_none()
+        {
+            return Err(EngineError::invalid(
+                "restart_application: the template declares no application",
+            ));
+        }
         if let Some(not_after) = request.not_after_ms
             && core.now_ms() > not_after
         {

@@ -45,17 +45,25 @@ use crate::nodes::NodeTable;
 use crate::owner::OwnerResolution;
 use crate::placement::Placer;
 use crate::policy::TenantCaller;
+use crate::profiles::SourceText;
 use crate::quota::{Charged, QuotaGate};
 use crate::tickets::TicketIssue;
 
+#[path = "wait.rs"]
+mod wait;
 #[path = "warm.rs"]
 pub mod warm;
+
+use wait::{Waited, millis};
 
 /// The most mounts one create declares.
 const MOUNTS_MAX: usize = 16;
 
 /// The longest bound of a cached live mount's attributes, in seconds.
 const CACHE_SECS_MAX: u32 = 3_600;
+
+/// The most policy versions a selection names, its restrictions and its grants together.
+const POLICY_REFERENCES_MAX: usize = 16;
 
 /// The longest hold before a pause a live filesystem may ask, in milliseconds.
 const HOLD_BUDGET_MAX_MS: u32 = 600_000;
@@ -282,14 +290,15 @@ pub fn live_mounts_of(
 }
 
 /// The largest encoded start a node takes.
-pub const WORKLOAD_MAX_BYTES: usize = 64 << 10;
+pub const WORKLOAD_MAX_BYTES: usize = agentrun_domain::WORKLOAD_BYTES_MAX;
 
 const MIB: u64 = 1 << 20;
 
 /// What a create resolves its defaults from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CreateSettings {
-    /// The default and ceiling of a caller's wait.
+    /// The cell's wait budget: how long a create may wait for a node and a guest. A caller waits
+    /// this and what its start is known to need, at most and where it names no wait.
     pub wait_ceiling_secs: u64,
     /// The time kept back from the node to answer in.
     pub margin: ReturnMargin,
@@ -303,6 +312,8 @@ pub struct CreateSettings {
     pub default_ttl_secs: u64,
     /// The largest resizable vCPU count.
     pub resizable_vcpus_max: u32,
+    /// The network of a create that names none and that no profile of its tenant gives one.
+    pub default_network: public::NetworkInput,
     /// Each class's limits per vCPU.
     pub classes: BTreeMap<String, ClassLimits>,
     /// How far a node's clock may be from this replica's: how long past its budget a create may
@@ -333,8 +344,8 @@ fn resized_rate(
     })
 }
 
-/// The deployment's default network: native egress, adapter profile 1, `http_tls_sni`
-/// inspection, an empty selection.
+/// The default network of a deployment that configures none: native egress, adapter profile 1,
+/// `http_tls_sni` inspection, an empty selection.
 pub fn default_network() -> public::NetworkInput {
     public::NetworkInput {
         egress_mode: public::EgressMode::Native,
@@ -357,6 +368,233 @@ fn unsupported(message: impl Into<String>) -> ApiError {
     ApiError::refused(PublicCode::UnsupportedCombination, message)
 }
 
+/// The least of a caller's wait a create is still placed with, once a take has used the rest.
+const PLACE_WAIT_MIN: Duration = Duration::from_secs(1);
+
+fn no_time_left() -> ApiError {
+    ApiError::refused(
+        PublicCode::CapacityUnavailable,
+        "no time is left to place the create",
+    )
+}
+
+/// What `read` answers within `share` of a create's wait, else the retryable refusal of a
+/// dependency that did not answer.
+async fn answered_within<T>(share: Duration, read: impl Future<Output = Result<T>>) -> Result<T> {
+    match tokio::time::timeout(share, read).await {
+        Ok(answer) => answer,
+        Err(_) => Err(ApiError::refused_when(
+            PublicCode::Internal,
+            Condition::RetryableDependency,
+            "what the create starts from could not be read in time",
+        )),
+    }
+}
+
+/// Refuses a size above the tenant's plan.
+fn check_plan(policy: &internal::TenantPolicy, vcpus: u32, mem_mib: u64) -> Result<()> {
+    if vcpus > policy.sandbox_vcpus_max || mem_mib > policy.sandbox_mem_mib_max {
+        return Err(invalid(format!(
+            "a sandbox of the tenant has at most {} vCPUs and {} MiB",
+            policy.sandbox_vcpus_max, policy.sandbox_mem_mib_max
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a selection that names more than [`POLICY_REFERENCES_MAX`] policy versions.
+fn check_references(selection: &public::NetworkPolicySelection) -> Result<()> {
+    let named = selection.restrictions.len() + selection.grants.as_ref().map_or(0, Vec::len);
+    if named > POLICY_REFERENCES_MAX {
+        return Err(invalid(format!(
+            "network.policy: a selection names at most {POLICY_REFERENCES_MAX} policy versions"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a network no node could run, by what it says alone: its shape, its DNS servers, the
+/// count of the policies it names and its inline policy.
+pub fn check_network(network: &public::NetworkInput) -> Result<()> {
+    let egress = agentrun_domain::parse_egress_mode(&network.egress_mode.to_string());
+    egress
+        .and_then(|mode| {
+            agentrun_domain::GuestNetworkShape::new(mode, network.adapter_profile_version)
+        })
+        .map_err(|e| invalid(format!("network: {e}")))?;
+    if let Some(dns) = &network.dns {
+        agentrun_domain::check_dns_servers(
+            dns.servers
+                .iter()
+                .map(|server| (server.address.as_str(), server.port)),
+        )
+        .map_err(|e| invalid(e.to_string()))?;
+    }
+    check_references(&network.policy)?;
+    inline_digest(&network.policy).map(|_| ())
+}
+
+/// Refuses a default network no create could run under. It is every tenant's, so it names no
+/// policy version, which belongs to one.
+pub fn check_default_network(network: &public::NetworkInput) -> Result<()> {
+    let named =
+        network.policy.restrictions.len() + network.policy.grants.as_ref().map_or(0, Vec::len);
+    if named > 0 {
+        return Err(ApiError::config(
+            "api_server.default_network.policy: a policy version belongs to one tenant; the default holds an inline policy",
+        ));
+    }
+    check_network(network)
+        .map_err(|error| ApiError::config(format!("api_server.default_network: {error}")))
+}
+
+/// The digest of a selection's inline policy, which must be a policy document.
+fn inline_digest(selection: &public::NetworkPolicySelection) -> Result<Option<String>> {
+    let Some(document) = &selection.inline else {
+        return Ok(None);
+    };
+    let bytes = serde_json::to_vec(document).map_err(|error| ApiError::Encode {
+        what: "inline policy",
+        error,
+        location: snafu::location!(),
+    })?;
+    let parsed = agentrun_network_policy::PolicyDocument::from_json(&bytes)
+        .map_err(|e| invalid(format!("network.policy.inline: {e}")))?;
+    Ok(Some(parsed.digest().to_string()))
+}
+
+/// Every rule of a create that its request alone decides, before anything is read or charged. A
+/// refusal names the field.
+fn check_request(request: &public::CreateSandboxRequest) -> Result<()> {
+    // Each field is named: a new one does not compile until somebody decides who honours it.
+    let public::CreateSandboxRequest {
+        // Resolved by `CreateBoundary::start`, and narrowed by `narrowed_sources`.
+        source: _,
+        // Read by `CreateBoundary::covering_profile`.
+        delivery: _,
+        // Read by `CreateBoundary::create_as`, and carried to the node.
+        restart_application: _,
+        // Resolved by `CreateBoundary::lifecycle`, `class` and `limits`.
+        lifecycle,
+        class: _,
+        limits: _,
+        network,
+        labels,
+        env,
+        timeout_secs,
+        // Bound by `bind_mounts`.
+        mounts,
+        live_fs: _,
+        // Bound by `CreateBoundary::bind_toolkits`.
+        toolkits,
+        exports: _,
+        // Carried to the node, which checks them.
+        diagnostics: _,
+        memory_guard: _,
+        source_policy,
+    } = request;
+    if *timeout_secs == Some(0) {
+        return Err(invalid("timeout_secs is at least 1"));
+    }
+    if source_policy.is_some() {
+        return Err(unsupported(
+            "source_policy: no node keeps a start off a class of source; a snapshot restore's remote_memory and root narrow what it reads",
+        ));
+    }
+    if mounts.as_ref().is_some_and(|m| m.len() > MOUNTS_MAX) {
+        return Err(invalid(format!(
+            "a create declares at most {MOUNTS_MAX} mounts"
+        )));
+    }
+    for (i, mount) in mounts.iter().flatten().enumerate() {
+        if mount.source.kind == public::MountSourceKind::Provider && mount.source.access.is_none() {
+            return Err(invalid(format!(
+                "mounts[{i}].source.access: a provider's mount names its access"
+            )));
+        }
+    }
+    agentrun_domain::check_toolkit_mounts(toolkits.as_ref().map_or(0, Vec::len))
+        .map_err(|e| invalid(e.to_string()))?;
+    if let Some(labels) = labels {
+        agentrun_domain::check_labels(labels.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .map_err(|e| invalid(e.to_string()))?;
+    }
+    if let Some(env) = env {
+        agentrun_domain::check_env(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .map_err(|e| invalid(e.to_string()))?;
+        let encoded = serde_json::to_vec(env)
+            .map_err(|error| ApiError::Encode {
+                what: "env",
+                error,
+                location: snafu::location!(),
+            })?
+            .len();
+        if encoded > agentrun_domain::ENV_ENCODED_BYTES_MAX {
+            return Err(invalid(format!(
+                "env: {encoded} bytes as JSON, where escapes count, and at most {}",
+                agentrun_domain::ENV_ENCODED_BYTES_MAX
+            )));
+        }
+    }
+    if let Some(ttl) = lifecycle.as_ref().and_then(|l| l.ttl_secs) {
+        agentrun_domain::TtlSecs::new(ttl).map_err(|e| invalid(e.to_string()))?;
+    }
+    if let Some(network) = network {
+        check_network(network)?;
+    }
+    Ok(())
+}
+
+/// The memory backends and root realizations a create's start may use: what a restore of a named
+/// snapshot names of the tenant's, else all of the tenant's. Any other start that names a root or
+/// a memory backend is refused, and so is a member the tenant's policy does not allow.
+fn narrowed_sources(
+    policy: &internal::TenantPolicy,
+    source: &public::CreateSource,
+) -> Result<(
+    Vec<internal::RemoteMemoryBackend>,
+    Vec<internal::RootfsRealization>,
+)> {
+    let (memory, root) = match source {
+        public::CreateSource::BootSource(_) => (None, None),
+        public::CreateSource::RestoreSource(restore) => {
+            let (memory, root) = (&restore.remote_memory, &restore.root);
+            if matches!(restore.from, public::RestoreFrom::StartupRestore(_))
+                && (memory.is_some() || root.is_some())
+            {
+                return Err(invalid(
+                    "source.remote_memory and source.root are of a restore of a named snapshot",
+                ));
+            }
+            (memory.as_deref(), root.as_deref())
+        }
+    };
+    narrowed(policy, memory, root)
+}
+
+/// The memory backends and root realizations of `policy`, or the members of them a request names;
+/// a member the policy does not allow is refused by name, never left out.
+pub(crate) fn narrowed(
+    policy: &internal::TenantPolicy,
+    memory: Option<&[public::RemoteMemoryBackend]>,
+    root: Option<&[public::RootfsRealization]>,
+) -> Result<(
+    Vec<internal::RemoteMemoryBackend>,
+    Vec<internal::RootfsRealization>,
+)> {
+    let memory: Option<Vec<internal::RemoteMemoryBackend>> = memory
+        .map(|asked| same_shape("remote memory", &asked))
+        .transpose()?;
+    let root: Option<Vec<internal::RootfsRealization>> =
+        root.map(|asked| same_shape("root", &asked)).transpose()?;
+    let refused = |e: agentrun_domain::DomainError| invalid(e.to_string());
+    Ok((
+        agentrun_domain::narrowed(&policy.remote_memory, memory.as_deref(), "remote_memory")
+            .map_err(refused)?,
+        agentrun_domain::narrowed(&policy.rootfs, root.as_deref(), "root").map_err(refused)?,
+    ))
+}
+
 /// A start the boundary resolved: what the node runs, and what placement must know of it.
 #[derive(Clone, Debug)]
 struct Start {
@@ -366,6 +604,8 @@ struct Start {
     disk_mib: u64,
     served_from: public::ServedFrom,
     constraints: PlacementConstraints,
+    /// The version it starts from; none for a bare name's, which the node resolves.
+    template: Option<Arc<internal::StoreTemplateRecord>>,
 }
 
 /// The synchronous create.
@@ -458,42 +698,47 @@ impl CreateBoundary {
     async fn create_as(
         self: &Arc<Self>,
         caller: &TenantCaller,
-        mut request: public::CreateSandboxRequest,
+        request: public::CreateSandboxRequest,
         mode: warm::CreateMode,
     ) -> Result<Created> {
-        let received_ns = self.clock.monotonic_ns();
-        let arrival_ms = self.clock.unix_ms();
-        let timeout_secs = request
-            .timeout_secs
-            .unwrap_or(self.settings.wait_ceiling_secs);
-        if timeout_secs == 0 || timeout_secs > self.settings.wait_ceiling_secs {
-            return Err(invalid(format!(
-                "timeout_secs is not 1 to {}",
-                self.settings.wait_ceiling_secs
-            )));
-        }
-        let timeout_ms = timeout_secs.saturating_mul(1_000);
         let policy = &caller.policy;
-        self.refuse_unserved(&request)?;
-        let covering = self.covering_profile(caller.tenant, &request);
-        if request.network.is_none()
-            && let Some(network) = covering.as_ref().and_then(|p| p.network.clone())
-        {
-            request.network = Some(same_shape("network", &network)?);
-        }
-        let mut start = self.start(caller, &request).await?;
+        check_request(&request)?;
+        let arrival_ms = self.clock.unix_ms();
+        let asked = request.timeout_secs.map(Duration::from_secs);
+        let ceiling = Duration::from_secs(self.settings.wait_ceiling_secs);
+        let waited = Waited::begin(asked.map_or(ceiling, |asked| asked.min(ceiling)));
+        // Decided first, and by the tenant and the source alone: the network of a create never
+        // depends on whether stock could serve it.
+        let input = match (&request.network, &mode.profile) {
+            (Some(network), _) => network.clone(),
+            (None, Some(profile)) => profile
+                .network()?
+                .unwrap_or(&self.settings.default_network)
+                .clone(),
+            (None, None) => self.network_of(caller.tenant, &request.source)?,
+        };
+        let (remote_memory, rootfs) = narrowed_sources(policy, &request.source)?;
+        let mut start =
+            answered_within(waited.share(), self.start(caller, &request, &input)).await?;
         bind_mounts(&mut start, &request)?;
-        self.bind_toolkits(caller.tenant, &mut start, &request)
-            .await?;
+        answered_within(
+            waited.share(),
+            self.bind_toolkits(caller.tenant, &mut start, &request),
+        )
+        .await?;
+        let restart = request.restart_application == Some(true);
+        if restart && start.template.is_some() && wait::application_of(&start.start).is_none() {
+            return Err(invalid(
+                "restart_application: the template declares no application",
+            ));
+        }
+        // The start is known, and so is what it needs beyond the cell's wait budget.
+        let ceiling = ceiling.saturating_add(wait::start_allowance(&start.start, restart));
+        let waited = waited.of(asked.map_or(ceiling, |asked| asked.min(ceiling)));
         if let Some(spec) = &mode.warm {
             warm::set_warm(&mut start.start, spec.clone())?;
         }
-        if start.vcpus > policy.sandbox_vcpus_max || start.mem_mib > policy.sandbox_mem_mib_max {
-            return Err(invalid(format!(
-                "a sandbox of the tenant has at most {} vCPUs and {} MiB",
-                policy.sandbox_vcpus_max, policy.sandbox_mem_mib_max
-            )));
-        }
+        check_plan(policy, start.vcpus, start.mem_mib)?;
         let class = self.class(policy, request.class)?;
         let limits = self.limits(&class, start.vcpus, request.limits.as_ref())?;
         if let Some(spec) = &mode.warm {
@@ -502,35 +747,18 @@ impl CreateBoundary {
                 spec,
                 &class,
                 &limits,
-                covering.as_ref(),
-                &request,
+                mode.profile.as_deref(),
+                &input,
             )?;
         }
         let lifecycle = self.lifecycle(request.lifecycle.as_ref())?;
-        let network = self
-            .network(caller.tenant, policy, request.network.as_ref())
-            .await?;
+        let network =
+            answered_within(waited.share(), self.network(caller.tenant, policy, &input)).await?;
         let labels = request.labels.clone().unwrap_or_default();
-        agentrun_domain::check_labels(labels.len()).map_err(|e| invalid(e.to_string()))?;
-        if let Some(env) = &request.env {
-            agentrun_domain::check_env(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-                .map_err(|e| invalid(e.to_string()))?;
-        }
-        let mut remote_memory = policy.remote_memory.clone();
-        if matches!(
-            request.source_policy,
-            Some(public::SourcePolicy::LocalOnlySourcePolicy(_))
-        ) {
-            remote_memory.clear();
-        }
-        let spent_ms = self.clock.monotonic_ns().saturating_sub(received_ns) / 1_000_000;
-        let budget =
-            Budget::for_create(timeout_ms, spent_ms, self.settings.margin).map_err(|_| {
-                ApiError::refused(
-                    PublicCode::CapacityUnavailable,
-                    "no time is left to place the create",
-                )
-            })?;
+        let timeout_ms = millis(waited.total());
+        let spent_ms = millis(waited.spent());
+        let budget = Budget::for_create(timeout_ms, spent_ms, self.settings.margin)
+            .map_err(|_| no_time_left())?;
         let workload = internal::NodeWorkload {
             restart_application: request.restart_application,
             tenant_id: caller.tenant.to_string(),
@@ -552,7 +780,7 @@ impl CreateBoundary {
                 .map(|m| same_shape("memory guard", m))
                 .transpose()?,
             remote_memory,
-            rootfs: policy.rootfs.clone(),
+            rootfs,
             archive_target: policy.archive_target,
             archive_after_secs: (policy.archive_after_secs > 0)
                 .then_some(policy.archive_after_secs),
@@ -570,7 +798,12 @@ impl CreateBoundary {
                     .map_err(|error| invalid(format!("the start does not encode: {error}")))
             })?;
         if encoded.len() > WORKLOAD_MAX_BYTES {
-            return Err(invalid("the start is larger than 64 KiB"));
+            // Each part of a start is held to its own bound where it enters the system, so this
+            // is the last net.
+            return Err(invalid(format!(
+                "the start is larger than {} KiB",
+                WORKLOAD_MAX_BYTES >> 10
+            )));
         }
         let mut constraints = start.constraints.clone();
         constraints.virt = crate::policy::virt_of(policy);
@@ -579,16 +812,18 @@ impl CreateBoundary {
             .map_err(|e| invalid(format!("the placement constraints: {e}")))?;
         let (resources, meanings) = self.resources(&start, network.native)?;
         let mut operation = mode.operation.unwrap_or_else(OperationId::new_create);
-        let plan = match &covering {
-            Some(profile) if mode.warm.is_none() => self
-                .take_plan(caller, &request, &start, profile, &workload, operation)
-                .await
-                .map(|plan| (profile, plan)),
-            _ => None,
+        let covering = match &mode.warm {
+            Some(_) => None,
+            None => self.covering_profile(caller.tenant, &request, &start),
         };
+        let plan = covering.as_ref().and_then(|profile| {
+            self.take_plan(
+                caller, &request, &start, profile, &input, &workload, operation,
+            )
+            .map(|plan| (profile, plan))
+        });
         if let Some((profile, plan)) = &plan {
-            let left = Duration::from_millis(timeout_ms.saturating_sub(spent_ms));
-            match self.take_first(caller, profile, plan, left).await {
+            match self.take_first(caller, profile, plan, waited.left()).await {
                 warm::TakeEnd::Taken(sandbox) => return Ok(Created::Sandbox(sandbox)),
                 warm::TakeEnd::NotTaken => {}
                 // Its node may hold a sandbox of the take, which is looked for by the take's
@@ -599,6 +834,10 @@ impl CreateBoundary {
                     tracing::info!(%take, %operation, "a take went unanswered; the create goes on under an operation of its own");
                 }
                 warm::TakeEnd::Forbidden(error) => return Err(error),
+            }
+            // A take that restarted an application may have used the caller's time.
+            if restart && waited.left() < PLACE_WAIT_MIN {
+                return Err(no_time_left());
             }
         }
         let kind = match &mode.warm {
@@ -622,6 +861,9 @@ impl CreateBoundary {
                     .not_after(arrival_ms.saturating_add(spent_ms))
                     .unix_ms(),
             ),
+            queue_until: UnixMs(
+                arrival_ms.saturating_add(self.settings.wait_ceiling_secs.saturating_mul(1_000)),
+            ),
             request: resources,
             meanings,
             constraints,
@@ -638,8 +880,7 @@ impl CreateBoundary {
                 + self.settings.clock_skew_allowance,
             self.quota.acquire(caller.tenant, &caller.policy, 1).await?,
         );
-        let wait = Duration::from_millis(timeout_ms.saturating_sub(spent_ms));
-        let why = match self.placer.place(place, wait).await {
+        let why = match self.placer.place(place, waited.left()).await {
             // Stock is not a public sandbox: its build answers the ID it built.
             Ok(placed) if mode.warm.is_some() => {
                 let stock = self.stock_built(caller.tenant, placed)?;
@@ -672,27 +913,30 @@ impl CreateBoundary {
         Err(refusal(&why.reason).with_sandbox_ids(attempts))
     }
 
-    /// The bounds of a create's mounts.
-    fn refuse_unserved(&self, request: &public::CreateSandboxRequest) -> Result<()> {
-        if request
-            .mounts
-            .as_ref()
-            .is_some_and(|m| m.len() > MOUNTS_MAX)
+    /// The network a create of `source` by `tenant` runs under when it names none: that of the
+    /// tenant's warm profile whose source is written the same, else the deployment's default.
+    /// Nothing else of the create is asked.
+    pub fn network_of(
+        &self,
+        tenant: TenantId,
+        source: &public::CreateSource,
+    ) -> Result<public::NetworkInput> {
+        let written = SourceText::of_create(source).and_then(|text| {
+            let view = self.warm.as_ref()?.policies.view()?;
+            view.warm().written(tenant, &text).cloned()
+        });
+        if let Some(profile) = written
+            && let Some(network) = profile.network()?
         {
-            return Err(invalid(format!(
-                "a create declares at most {MOUNTS_MAX} mounts"
-            )));
+            tracing::debug!(%tenant, profile = %profile.profile.id, "a create's network is its profile's");
+            return Ok(network.clone());
         }
-        if request
-            .toolkits
-            .as_ref()
-            .is_some_and(|t| t.len() > TOOLKIT_MOUNTS_MAX)
-        {
-            return Err(invalid(format!(
-                "a create mounts at most {TOOLKIT_MOUNTS_MAX} toolkits"
-            )));
-        }
-        Ok(())
+        Ok(self.settings.default_network.clone())
+    }
+
+    /// The network of a create that names none.
+    pub fn default_network(&self) -> &public::NetworkInput {
+        &self.settings.default_network
     }
 
     /// Binds a create's toolkit mounts and export path to its start: each toolkit the caller's
@@ -747,6 +991,7 @@ impl CreateBoundary {
         &self,
         caller: &TenantCaller,
         request: &public::CreateSandboxRequest,
+        network: &public::NetworkInput,
     ) -> Result<Start> {
         match &request.source {
             public::CreateSource::BootSource(boot) => self.boot(caller, boot).await,
@@ -773,13 +1018,14 @@ impl CreateBoundary {
                             disk_mib: self.settings.default_disk_mib,
                             served_from: public::ServedFrom::Snapshot,
                             constraints: PlacementConstraints::default(),
+                            template: None,
                         })
                     }
                     (public::RestoreFrom::StartupRestore(_), registered) => {
                         let pin = registered
                             .registered()
                             .map_err(|e| invalid(format!("template: {e}")))?;
-                        self.startup_start(caller, request, &pin).await
+                        self.startup_start(caller, network, &pin).await
                     }
                     (public::RestoreFrom::SnapshotRestore(from), pin) => {
                         self.snapshot_start(caller, &from.snapshot, pin).await
@@ -828,6 +1074,7 @@ impl CreateBoundary {
             ready: Some(ready),
             held: None,
         };
+        let mut registered_template = None;
         let start = match pin {
             TemplatePin::Local(name) => internal::NodeStart::NodeRestoreSnapshotConfigured(
                 internal::NodeRestoreSnapshotConfigured {
@@ -845,7 +1092,7 @@ impl CreateBoundary {
                     .registered()
                     .map_err(|e| invalid(format!("template: {e}")))?;
                 let template = self.catalog.template(caller.tenant, &pin).await?;
-                internal::NodeStart::NodeRestoreSnapshotRegistered(
+                let start = internal::NodeStart::NodeRestoreSnapshotRegistered(
                     internal::NodeRestoreSnapshotRegistered {
                         kind: internal::node_restore_snapshot_registered::Kind::RestoreSnapshotRegistered,
                         registered: registered_ref(&template),
@@ -854,7 +1101,9 @@ impl CreateBoundary {
                         mounts: None,
                         live_fs: None,
                     },
-                )
+                );
+                registered_template = Some(template);
+                start
             }
         };
         Ok(Start {
@@ -867,6 +1116,7 @@ impl CreateBoundary {
                 cpu_template: record.cpu_template.clone(),
                 ..PlacementConstraints::default()
             },
+            template: registered_template,
         })
     }
 
@@ -877,10 +1127,9 @@ impl CreateBoundary {
     async fn startup_start(
         &self,
         caller: &TenantCaller,
-        request: &public::CreateSandboxRequest,
+        wanted: &public::NetworkInput,
         pin: &agentrun_domain::RegisteredPin,
     ) -> Result<Start> {
-        let wanted = request.network.clone().unwrap_or_else(default_network);
         let shape = internal::GuestNetworkShape {
             egress_mode: same_shape("egress mode", &wanted.egress_mode)?,
             adapter_profile_version: wanted.adapter_profile_version,
@@ -927,6 +1176,7 @@ impl CreateBoundary {
             disk_mib: record.virtual_size.div_ceil(MIB).max(1),
             served_from: public::ServedFrom::Snapshot,
             constraints,
+            template: Some(record),
         })
     }
 
@@ -1047,6 +1297,7 @@ impl CreateBoundary {
                 disk_mib: self.settings.default_disk_mib,
                 served_from: public::ServedFrom::Template,
                 constraints: PlacementConstraints::default(),
+                template: None,
             }),
             registered => {
                 let pin = registered
@@ -1085,6 +1336,7 @@ impl CreateBoundary {
                     disk_mib: record.virtual_size.div_ceil(MIB).max(1),
                     served_from: public::ServedFrom::Template,
                     constraints,
+                    template: Some(record),
                 })
             }
         }
@@ -1125,15 +1377,15 @@ impl CreateBoundary {
         if vcpus == 0 || mem_mib == 0 {
             return Err(invalid("a build has at least one vCPU and 1 MiB"));
         }
-        if vcpus > policy.sandbox_vcpus_max || mem_mib > policy.sandbox_mem_mib_max {
-            return Err(invalid(format!(
-                "a sandbox of the tenant has at most {} vCPUs and {} MiB",
-                policy.sandbox_vcpus_max, policy.sandbox_mem_mib_max
-            )));
-        }
+        check_plan(policy, vcpus, mem_mib)?;
         let class = self.class(policy, request.class)?;
         let limits = self.limits(&class, vcpus, None)?;
-        let network = self.network(caller.tenant, policy, None).await?;
+        let network = self
+            .network(caller.tenant, policy, &self.settings.default_network)
+            .await?;
+        // Nobody waits for a build: it has what any boot of the template may take.
+        let budget = Duration::from_secs(self.settings.wait_ceiling_secs)
+            .saturating_add(wait::readiness_time(record.start.as_ref()));
         let view = self.nodes.view();
         let nodes: Vec<&crate::nodes::NodeEntry> = view.nodes().map(|n| &**n).collect();
         let facts = self.placer.node_facts();
@@ -1162,7 +1414,7 @@ impl CreateBoundary {
                 vcpus_max: None,
                 mem_resize: None,
             }),
-            budget_ms: self.settings.wait_ceiling_secs.saturating_mul(1_000),
+            budget_ms: millis(budget),
             effective_lifecycle: self.lifecycle(None)?,
             network: network.input,
             labels: std::collections::HashMap::new(),
@@ -1412,9 +1664,8 @@ impl CreateBoundary {
         &self,
         tenant: TenantId,
         policy: &internal::TenantPolicy,
-        requested: Option<&public::NetworkInput>,
+        input: &public::NetworkInput,
     ) -> Result<ResolvedNetwork> {
-        let input = requested.cloned().unwrap_or_else(default_network);
         let (binding, inline) = self.selection(tenant, policy, &input.policy).await?;
         let native = input.egress_mode == public::EgressMode::Native;
         Ok(ResolvedNetwork {
@@ -1446,10 +1697,7 @@ impl CreateBoundary {
         internal::NetworkPolicyBinding,
         Option<internal::NetworkPolicyDocument>,
     )> {
-        let named = selection.restrictions.len() + selection.grants.as_ref().map_or(0, Vec::len);
-        if named > 16 {
-            return Err(invalid("a selection names at most 16 policy versions"));
-        }
+        check_references(selection)?;
         let pin =
             async |reference: &public::NetworkPolicyReference| self.pin(tenant, reference).await;
         let mut restrictions = Vec::with_capacity(selection.restrictions.len());
@@ -1472,19 +1720,7 @@ impl CreateBoundary {
             .as_ref()
             .map(|document| same_shape("inline policy", document))
             .transpose()?;
-        let inline_digest = match &selection.inline {
-            Some(document) => {
-                let bytes = serde_json::to_vec(document).map_err(|error| ApiError::Encode {
-                    what: "inline policy",
-                    error,
-                    location: snafu::location!(),
-                })?;
-                let parsed = agentrun_network_policy::PolicyDocument::from_json(&bytes)
-                    .map_err(|e| invalid(format!("network.policy.inline: {e}")))?;
-                Some(parsed.digest().to_string())
-            }
-            None => None,
-        };
+        let inline_digest = inline_digest(selection)?;
         Ok((
             internal::NetworkPolicyBinding {
                 mandatory_epoch: policy.auth_epoch,

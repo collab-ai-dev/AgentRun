@@ -54,6 +54,7 @@ async fn a_replica_with_no_placement_names_no_attempt() {
                 tenant: TenantId::parse("tenant01").unwrap(),
                 arrival: agentrun_scheduling::UnixMs(0),
                 not_after: agentrun_scheduling::UnixMs(1),
+                queue_until: agentrun_scheduling::UnixMs(u64::MAX),
                 request: agentrun_scheduling::ResourceVector::new(),
                 meanings: Vec::new(),
                 constraints: agentrun_scheduling::PlacementConstraints::default(),

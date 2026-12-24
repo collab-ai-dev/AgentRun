@@ -493,7 +493,6 @@ async fn a_take_of_a_key_no_stock_holds_answers_no_warm() {
         "effective_lifecycle": {"ttl_secs": 600, "on_expiry": "kill", "auto_resume": true},
         "network": network(),
         "labels": {},
-        "source_policy": null,
         "env": {"A": "1"},
     });
     valid::<internal::NodeTakeRequest>(&body);
@@ -765,7 +764,6 @@ async fn disposition_answers_the_sandbox_a_take_of_running_stock_took() {
         "effective_lifecycle": {"ttl_secs": 600, "on_expiry": "kill", "auto_resume": true},
         "network": network(),
         "labels": {},
-        "source_policy": null,
     });
     let taken = call(
         &router,

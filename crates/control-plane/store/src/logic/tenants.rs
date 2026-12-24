@@ -254,16 +254,14 @@ pub fn put_profile(
             format!("a tenant holds at most {WARM_PROFILES_MAX} warm profiles"),
         );
     }
-    if let Some(budget) = set.budget {
-        let budget = i64::try_from(budget).unwrap_or(i64::MAX);
-        let total = others + i64::from(set.count);
-        let lowering = previous.as_ref().is_some_and(|p| set.count <= p.count);
-        if total > budget && !lowering {
-            return refuse(
-                Refusal::QuotaExceeded,
-                format!("the profiles' counts ({total}) exceed the budget {budget}"),
-            );
-        }
+    let budget = i64::try_from(set.budget).unwrap_or(i64::MAX);
+    let total = others + i64::from(set.count);
+    let lowering = previous.as_ref().is_some_and(|p| set.count <= p.count);
+    if total > budget && !lowering {
+        return refuse(
+            Refusal::QuotaExceeded,
+            format!("the profiles' counts ({total}) exceed the budget {budget}"),
+        );
     }
     let now = tx.now_ms()?;
     let profile = StoreWarmProfile {

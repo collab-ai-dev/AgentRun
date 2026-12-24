@@ -10,7 +10,7 @@ use agentrun_api::models::{
     Operation, PatchSandboxRequest, PauseRequest, ResumeRequest, Sandbox, SandboxList,
     SandboxState, SandboxUsage,
 };
-use agentrun_domain::{IdempotencyKey, PageLimit, TemplatePin};
+use agentrun_domain::{IdempotencyKey, MountSlots, PageLimit, TemplatePin};
 use agentrun_identity::{SandboxId, TemplateVersion, TenantId};
 
 use crate::auth::{KeyEntry, KeyRing};
@@ -96,9 +96,11 @@ pub struct ResolvedTemplate {
     pub envd: bool,
     /// The SDK daemon release the version pins.
     pub envd_version: String,
-    /// Whether a startup checkpoint of the version is ready on at least one node: the start is then a
-    /// restore, which never falls back to a boot; otherwise a boot.
-    pub startup_ready: bool,
+    /// Whether a live node restores a ready startup checkpoint of the version under the deployment's guest
+    /// network: the start is then a restore, which never falls back to a boot; otherwise a boot.
+    pub startup_restorable: bool,
+    /// The mounts the version leaves for a create to bind.
+    pub mount_slots: MountSlots,
 }
 
 /// A native list query.
@@ -153,13 +155,14 @@ pub trait FacadeBackend: Send + Sync + 'static {
         template: &TemplatePin,
     ) -> impl Future<Output = Result<ResolvedTemplate, NativeError>> + Send;
 
-    /// The network a native create of `source` takes when it names none: the tenant's warm profile's, else
-    /// the deployment's default.
+    /// The network a create of `source` takes when it names none: that of the tenant's warm profile of the
+    /// same source, else the deployment's default. `source` spells the template as the SDK sent it: a
+    /// profile is written for a name, and the start pins the version the name resolved to.
     fn default_network(
         &self,
         caller: &Caller,
         source: &CreateSource,
-    ) -> impl Future<Output = Result<NetworkInput, NativeError>> + Send;
+    ) -> Result<NetworkInput, NativeError>;
 
     /// Creates a sandbox and answers its record once the guest is ready.
     fn create(

@@ -144,6 +144,7 @@ fn create(now: UnixMs) -> PlaceRequest {
         tenant: testkit::tenant(0),
         arrival: now,
         not_after: now.plus(60_000),
+        queue_until: UnixMs(u64::MAX),
         request: agentrun_scheduling::ResourceVector::of(&[("sandbox", 1), ("memory", 1)]).unwrap(),
         meanings: Vec::new(),
         constraints: agentrun_scheduling::PlacementConstraints::default(),

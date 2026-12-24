@@ -366,9 +366,6 @@ pub struct StartOptions {
     /// boot launches its application and hands its hooks over. None takes the start of the
     /// template the node's configuration registered.
     pub start: Option<serde_json::Value>,
-    /// The source policy a take names (`local_only`, or the remote sources it allows): its
-    /// row records it. Stock is built from what the node holds, so every policy admits it.
-    pub source_policy: Option<serde_json::Value>,
     /// The root realizations the start allows.
     pub roots: RootSet,
     /// What the sandbox is to the node, which its row records: a startup build's sandbox is a
@@ -435,7 +432,6 @@ impl StartOptions {
             && self.diagnostics.is_none()
             && self.toolkits.is_empty()
             && self.start.is_none()
-            && self.source_policy.is_none()
             && self.roots == RootSet::default()
     }
 }

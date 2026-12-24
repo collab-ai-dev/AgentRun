@@ -45,3 +45,41 @@ fn serde_goes_through_the_checks() {
         .is_err()
     );
 }
+
+#[test]
+fn a_network_names_one_to_three_servers_a_node_may_ask() {
+    let one = |address: &'static str| check_dns_servers([(address, None)]);
+    assert_eq!(one("9.9.9.9").unwrap(), ["9.9.9.9:53".parse().unwrap()]);
+    assert_eq!(
+        check_dns_servers([("2620:fe::fe", Some(5353))]).unwrap(),
+        ["[2620:fe::fe]:5353".parse().unwrap()]
+    );
+    for address in [
+        "127.0.0.53",
+        "0.0.0.0",
+        "169.254.169.254",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::1",
+        "::",
+        "fe80::1",
+        "ff02::1",
+        "::ffff:127.0.0.1",
+        "dns.example",
+        "",
+    ] {
+        assert!(is_invalid(one(address)), "{address}");
+    }
+    assert!(is_invalid(check_dns_servers([("9.9.9.9", Some(0))])));
+    assert!(is_invalid(check_dns_servers([("9.9.9.9", Some(65_536))])));
+    // Two ports of one address are two servers; one server twice is a mistake.
+    assert!(check_dns_servers([("9.9.9.9", Some(53)), ("9.9.9.9", Some(54))]).is_ok());
+    assert!(is_invalid(check_dns_servers([
+        ("9.9.9.9", None),
+        ("9.9.9.9", Some(53))
+    ])));
+    let four = ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"].map(|a| (a, None));
+    assert!(check_dns_servers(four.into_iter().take(3)).is_ok());
+    assert!(is_invalid(check_dns_servers(four)));
+    assert!(is_invalid(check_dns_servers([])));
+}

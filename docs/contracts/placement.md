@@ -21,8 +21,9 @@
 | `CancelCreate(CancelCreateRequest) → CancelCreateReply` | End the attempt of one operation for one tenant: `ended` or `ready` (too late) |
 
 Every request carries `version` (`ContractVersion`, field 1); another **major** fails `failed_precondition`. Types and field numbers: [schemas/placement.proto](schemas/placement.proto).
-`workload` and `take` are the canonical JSON ([identity.md](identity.md#canonical-request-digest)) of the node control API's start and take bodies, 1 byte to
-64 KiB, carried byte for byte; `record` is the node's sandbox record as JSON, 1 byte to 64 KiB ([node-control.md](node-control.md#bodies)).
+`workload` and `take` are the canonical JSON ([identity.md](identity.md#canonical-request-digest)) of the node control API's start and take bodies,
+carried byte for byte: a workload is 1 byte to 320 KiB, which an environment, labels, a template's start and a policy each at its own bound fit
+into together. `record` is the node's sandbox record as JSON, 1 byte to 128 KiB ([node-control.md](node-control.md#bodies)).
 
 ## The channel
 

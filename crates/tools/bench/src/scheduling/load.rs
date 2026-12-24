@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
-use agentrun_cp_placement::engine::{CreateKind, Outcome, PlaceRequest, Reason};
+use agentrun_cp_placement::delivered::Delivered;
+use agentrun_cp_placement::engine::{CreateKind, PlaceRequest, Reason, Unplaceable};
 use agentrun_identity::TenantId;
 use agentrun_scheduling::{
     PlacementConstraints, ResourceMeaning, ResourceVector, UnixMs, Unplaced,
@@ -265,6 +266,7 @@ impl Load {
             tenant,
             arrival: UnixMs(arrival),
             not_after: UnixMs(not_after),
+            queue_until: UnixMs(u64::MAX),
             request: shape.request.clone(),
             meanings: self.meanings.clone(),
             constraints: shape.constraints.clone(),
@@ -281,10 +283,18 @@ impl Load {
             std::task::Poll::Ready(outcome) => outcome,
             std::task::Poll::Pending => place.await,
         };
-        self.answer(index, &outcome, door, &clock);
+        // The load's caller takes each sandbox, so none is ended as a stray.
+        let outcome = outcome.map(Delivered::accept);
+        self.answer(index, outcome.as_ref(), door, &clock);
     }
 
-    fn answer(&self, index: u64, outcome: &Outcome, door: Duration, clock: &CellClock) {
+    fn answer(
+        &self,
+        index: u64,
+        outcome: std::result::Result<&(), &Unplaceable>,
+        door: Duration,
+        clock: &CellClock,
+    ) {
         let lost = self.loses_answers && mix(index).is_multiple_of(100);
         if let Some(slot) = usize::try_from(index)
             .ok()

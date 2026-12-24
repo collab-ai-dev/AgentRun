@@ -226,3 +226,58 @@ fn the_environment_overrides_the_replica_id() {
 fn classes_rank_best_effort_below_latency_sensitive() {
     assert!(class_rank(SandboxClass::BestEffort) < class_rank(SandboxClass::LatencySensitive));
 }
+
+#[test]
+fn the_default_network_is_a_creates_own_and_names_no_tenants_policy() {
+    let with = |network: &str| {
+        ServerConfig::parse(&MINIMAL.replace(
+            "[placement]",
+            &format!("[api_server.default_network]\n{network}\n[placement]"),
+        ))
+    };
+    let base = "egress_mode = \"native\"\nadapter_profile_version = 1\ninspection = \"packet\"";
+    let config = with(&format!(
+        "{base}\npolicy = {{ restrictions = [] }}\ndns = {{ servers = [{{ address = \"9.9.9.9\", port = 53 }}] }}"
+    ))
+    .unwrap();
+    let network = config.api_server.default_network.unwrap();
+    assert_eq!(network.inspection, public::NetworkInspectionProfile::Packet);
+    assert_eq!(network.dns.unwrap().servers[0].address, "9.9.9.9");
+    assert!(
+        ServerConfig::parse(MINIMAL)
+            .unwrap()
+            .api_server
+            .default_network
+            .is_none()
+    );
+
+    for (network, why) in [
+        (
+            format!(
+                "{base}\npolicy = {{ restrictions = [{{ policy_id = \"p\", version = \"1\" }}] }}"
+            ),
+            "one tenant",
+        ),
+        (
+            format!(
+                "{base}\npolicy = {{ restrictions = [] }}\ndns = {{ servers = [{{ address = \"localhost\", port = 53 }}] }}"
+            ),
+            "dns",
+        ),
+        (
+            format!("{base}\npolicy = {{ restrictions = [] }}\ndns = {{ servers = [] }}"),
+            "dns",
+        ),
+        (
+            format!(
+                "{}\npolicy = {{ restrictions = [] }}",
+                base.replace("= 1", "= 0")
+            ),
+            "adapter",
+        ),
+        (base.to_owned(), "policy"),
+    ] {
+        let error = with(&network).unwrap_err().to_string();
+        assert!(error.contains(why), "{why}: {error}");
+    }
+}

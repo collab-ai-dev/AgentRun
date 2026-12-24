@@ -75,7 +75,7 @@ The executable form of every route of this page, the node-to-cell calls and the 
 (JSON Schema 2020-12). The tables below summarize the bodies the lifecycle pages name. JSON as [contracts/README.md](README.md#shared-encodings)
 says: request objects refuse unknown fields, integers only, times in Unix milliseconds unless named `*_secs`. Types named here are the public API's where they share a name ([contracts/api/sandboxes.md](api/sandboxes.md)).
 
-**NodeStart** (the placement protocol's `workload`, canonical JSON, at most 64 KiB):
+**NodeStart** (the placement protocol's `workload`, canonical JSON, at most 320 KiB):
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -88,7 +88,7 @@ says: request objects refuse unknown fields, integers only, times in Unix millis
 | `class`, `limits` | object | The sandbox class and its limits |
 | `remote_memory`, `rootfs` | arrays of enum | The memory backends and root realizations the start accepts |
 | `archive_target` | `none` or an origin | Where a pause archives |
-| `restart_application` | bool, default false | Replace the template's application |
+| `restart_application` | bool, default false | Replace the application of a restore. A boot starts it once with the workload's environment, so the flag changes nothing there; a template that declares none is refused |
 | `diagnostics`, `memory_guard` | object, optional | As the create named them |
 | `archive_after_secs`, `replica_period_secs` | int, optional | Pause and protection timers |
 | `env` | map text → text, optional | The environment ([guest/linux-agent.md](../guest/linux-agent.md)) |
@@ -99,11 +99,11 @@ template start's shape: the node fills it from its configuration's template; a r
 
 **NodeTake** (the placement protocol's `take`): `request_id`, `expected_instance` (absent in a take the placement protocol carries, whose request
 names the node and the incarnation; required on the HTTP route), `operation_id`, `tenant_id`, `key` (the warm key), `resources`,
-`effective_lifecycle`, `network`, `labels`, `source_policy` (or null); optional `restart_application`, `env`, `budget_ms`, `replica_period_secs`,
+`effective_lifecycle`, `network`, `labels`; optional `restart_application`, `env`, `budget_ms`, `replica_period_secs`,
 `diagnostics`, `memory_guard`, `mounts` (at most 16), `live_fs`, `toolkit_mounts` (at most 8), `export_path`. Answer: `outcome` (`taken`, `no_warm`,
 `rejected`), `sandbox` (a NodeRecord, or null), `error` (or null).
 
-**NodeRecord** (at most 64 KiB): `sandbox_id`, `execution_id` (or null), `tenant_id`, `template_ref`, `tools_image?`, `backend`, `cpu_template`, `state`,
+**NodeRecord** (at most 128 KiB): `sandbox_id`, `execution_id` (or null), `tenant_id`, `template_ref`, `tools_image?`, `backend`, `cpu_template`, `state`,
 `tenancy`, `owner` (node and incarnation), `seq`, `resources`, `vcpus_max?`, `mem_resize?`, `class`, `limits`, `diagnostics?`, `memory_guard?`, `labels`,
 `effective_lifecycle`, `effective_network`, `pause_kind` (or null), `resume_mode` (or null), `checkpoint_artifact_id` (or null), `memory_base?`,
 `application_start?`, `warm_key?`, `end_reason?`, `ended_here?`, `archive_in_flight?`, `mounts?`, `live_fs?`, `toolkit_mounts?`, `export_path?`,

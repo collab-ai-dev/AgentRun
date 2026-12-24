@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchSandboxRequest {
-    /// At most 128 string labels.
+    /// At most 128 string labels, and 16,384 bytes of names and values.
     #[serde(rename = "labels", skip_serializing_if = "Option::is_none")]
     pub labels: Option<std::collections::HashMap<String, String>>,
     #[serde(rename = "lifecycle", skip_serializing_if = "Option::is_none")]

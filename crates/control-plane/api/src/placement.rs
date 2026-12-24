@@ -53,6 +53,12 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
     /// Installs the fairness terms of tenants: all of them, or none where one is refused.
     fn set_terms(&self, terms: &[(TenantId, TenantTerms)]) -> Result<()>;
 
+    /// A tenant's fairness terms: those installed, else the default.
+    fn terms(&self, tenant: TenantId) -> TenantTerms {
+        let _ = tenant;
+        TenantTerms::default()
+    }
+
     /// Reserves one idle sandbox of `key` for the take of `operation`, at the best node that
     /// holds one and is not among `asked`; none where the step reads no facts. No other take is
     /// given it, and the replacement of a take goes where the take left the stock short.
@@ -238,6 +244,10 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
                 })?;
         }
         Ok(())
+    }
+
+    fn terms(&self, tenant: TenantId) -> TenantTerms {
+        self.worker.terms(tenant)
     }
 }
 

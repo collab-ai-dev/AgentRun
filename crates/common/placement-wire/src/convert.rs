@@ -23,8 +23,9 @@ use snafu::ResultExt;
 use crate::error::{FactsSnafu, IdentitySnafu, Result, SchedulingSnafu, malformed};
 use crate::placement::v1 as wire;
 
-/// The largest encoded workload, record or take.
-pub const MAX_BODY_BYTES: usize = 64 << 10;
+/// The largest record a ready answer carries. It repeats what its create named of the sandbox: at
+/// most 16 KiB of labels, its mounts and its network.
+pub const RECORD_BYTES_MAX: usize = 128 << 10;
 
 /// A resource meaning from the wire.
 pub fn meaning(wire: &wire::ResourceMeaning) -> Result<ResourceMeaning> {
@@ -443,8 +444,8 @@ fn node_error_code(value: i32) -> NodeErrorCode {
 
 fn accepted(wire: &wire::CreateAccepted, ready: bool) -> Result<Accepted> {
     let sandbox = SandboxId::parse(&wire.sandbox_id).context(IdentitySnafu { what: "sandbox" })?;
-    if ready && (wire.record.is_empty() || wire.record.len() > MAX_BODY_BYTES) {
-        return malformed("ready reply", "a record that is not 1 byte to 64 KiB");
+    if ready && (wire.record.is_empty() || wire.record.len() > RECORD_BYTES_MAX) {
+        return malformed("ready reply", "a record that is not 1 byte to 128 KiB");
     }
     Ok(Accepted {
         node_operation: wire.node_operation_id.clone(),

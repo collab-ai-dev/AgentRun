@@ -471,6 +471,7 @@ fn configured_boot() -> Start {
         disk_mib: 1_024,
         served_from: public::ServedFrom::Template,
         constraints: PlacementConstraints::default(),
+        template: None,
     }
 }
 
@@ -679,4 +680,65 @@ fn a_cache_bound_on_an_uncached_mount_is_refused() {
         live_mounts_of(&start.start).1.unwrap().hold_budget_ms,
         Some(600_000)
     );
+}
+
+#[test]
+fn a_request_narrows_the_source_lists_of_its_tenant_and_never_widens_them() {
+    use public::{RemoteMemoryBackend::Device, RootfsRealization as Root};
+    let mut policy = crate::testkit::policy("tenant01", 1, false);
+    policy.remote_memory = vec![internal::RemoteMemoryBackend::Device];
+    policy.rootfs = vec![internal::RootfsRealization::Assembled];
+    let asked = |memory: Option<&[public::RemoteMemoryBackend]>, root: Option<&[Root]>| {
+        narrowed(&policy, memory, root)
+    };
+    let all = (policy.remote_memory.clone(), policy.rootfs.clone());
+    assert_eq!(asked(None, None).unwrap(), all);
+    assert_eq!(
+        asked(Some(&[Device]), Some(&[Root::Assembled])).unwrap(),
+        all
+    );
+    // One of two is allowed: a request that names both is refused, not cut to the one.
+    let error = asked(None, Some(&[Root::Served, Root::Assembled])).unwrap_err();
+    assert_eq!(
+        error.public_code(OperationKind::Create),
+        PublicCode::InvalidRequest
+    );
+    let message = error.public_message(OperationKind::Create);
+    assert!(message.contains("served"), "{message}");
+}
+
+#[test]
+fn a_start_from_a_template_names_no_source_lists() {
+    let policy = crate::testkit::policy("tenant01", 1, false);
+    let source = |from: serde_json::Value, root: bool| -> public::CreateSource {
+        let mut source =
+            serde_json::json!({"kind": "restore", "from": from, "template": "team/base"});
+        if root {
+            source["root"] = serde_json::json!(["served"]);
+        }
+        serde_json::from_value(source).unwrap()
+    };
+    let startup = serde_json::json!({"kind": "startup"});
+    let snapshot = serde_json::json!({"kind": "snapshot",
+        "snapshot": "art1-tenant01-0190f000aaaa7bbb8ccc000000000001"});
+    assert!(narrowed_sources(&policy, &source(startup.clone(), false)).is_ok());
+    assert!(narrowed_sources(&policy, &source(startup, true)).is_err());
+    assert!(narrowed_sources(&policy, &source(snapshot, true)).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lookup_that_does_not_end_is_a_retryable_refusal_and_its_own_answer_passes() {
+    let share = Duration::from_millis(500);
+    let answer = answered_within(share, async { Ok(7) }).await.unwrap();
+    assert_eq!(answer, 7);
+    let own = answered_within::<()>(share, async { Err(invalid("a rule")) }).await;
+    assert_eq!(own.unwrap_err().to_string(), invalid("a rule").to_string());
+
+    let began = tokio::time::Instant::now();
+    let late = answered_within::<()>(share, std::future::pending())
+        .await
+        .unwrap_err();
+    assert_eq!(began.elapsed(), share);
+    let answer = late.public_answer(OperationKind::Create);
+    assert!(answer.retryable, "{answer:?}");
 }

@@ -33,8 +33,6 @@ pub struct NodeTakeRequest {
     pub network: models::NodeNetworkInput,
     #[serde(rename = "labels")]
     pub labels: std::collections::HashMap<String, String>,
-    #[serde(rename = "source_policy", skip_serializing_if = "Option::is_none")]
-    pub source_policy: Option<models::SourcePolicy>,
     #[serde(
         rename = "replica_period_secs",
         skip_serializing_if = "Option::is_none"
@@ -78,7 +76,6 @@ impl NodeTakeRequest {
             effective_lifecycle,
             network,
             labels,
-            source_policy: None,
             replica_period_secs: None,
             diagnostics: None,
             memory_guard: None,

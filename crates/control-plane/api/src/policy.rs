@@ -20,12 +20,14 @@ use parking_lot::Mutex;
 use crate::error::{ApiError, Result};
 use crate::keyring::Credential;
 use crate::metrics::REPLICA_METRICS;
+use crate::profiles::WarmProfiles;
 
 /// One installed snapshot, indexed by tenant.
 #[derive(Debug)]
 pub struct PolicyView {
     snapshot: TenantPolicySnapshot,
     by_tenant: AHashMap<TenantId, Arc<TenantPolicy>>,
+    warm: WarmProfiles,
 }
 
 impl PolicyView {
@@ -40,6 +42,7 @@ impl PolicyView {
             })
             .collect();
         PolicyView {
+            warm: WarmProfiles::of(&snapshot),
             snapshot,
             by_tenant,
         }
@@ -53,6 +56,11 @@ impl PolicyView {
     /// The whole snapshot, as the store answered it.
     pub fn snapshot(&self) -> &TenantPolicySnapshot {
         &self.snapshot
+    }
+
+    /// The tenants' warm profiles.
+    pub fn warm(&self) -> &WarmProfiles {
+        &self.warm
     }
 
     /// A tenant's policy.

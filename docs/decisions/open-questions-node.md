@@ -829,12 +829,10 @@ that digest to a chain document. **Reading taken**:
 
 ## Found while lifting the small refusals of takes, restores and environment updates
 
-### A take's source policy, recording and protection
+### A take's recording and protection
 
-[contracts/node-control.md](../contracts/node-control.md) gives a take `source_policy`, `diagnostics`, `memory_guard` and
-`replica_period_secs`, and [node/warm-stock.md](../node/warm-stock.md#the-take) validates the source policy without saying what stock
-satisfies it. **Reading taken**: stock is built from what the node holds (a template it holds, or a local checkpoint of one), so every
-source policy admits it; the take records the policy in the row's start. A take with a memory guard tells the guest after the owed
+[contracts/node-control.md](../contracts/node-control.md) gives a take `diagnostics`, `memory_guard` and
+`replica_period_secs`. **Reading taken**: a take with a memory guard tells the guest after the owed
 `after_restore` hook and before an application restart; its replica period and its recording bind on the `running` commit, so the
 replica rounds and the diagnostics drain pick the run up as they do a create's. A row keeps no class, so a taken run's recording names
 `latency_sensitive`.

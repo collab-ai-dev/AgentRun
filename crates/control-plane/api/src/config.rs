@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agentrun_api::models as public;
 use agentrun_cp_placement::planner::PlannerSettings;
 use agentrun_internal_api::models::{
     ArchiveTarget, ArtifactSharing, NetworkPolicyReference, QuotaMode, RedisDegradeMode,
@@ -217,7 +218,7 @@ impl ClassLimits {
 }
 
 /// `[api_server]`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApiServerSection {
     /// The replica's ID; `AGENTRUN_API_SERVER_REPLICA_ID` overrides it.
@@ -241,6 +242,10 @@ pub struct ApiServerSection {
     /// A create's TTL when it names none.
     #[serde(default = "d_default_ttl_secs")]
     pub default_ttl_secs: u64,
+    /// The network of a create that names none, and that no warm profile of its tenant gives one:
+    /// a create's own `network`, without policy versions, which belong to one tenant.
+    #[serde(default)]
+    pub default_network: Option<public::NetworkInput>,
     /// Nodes a list asks at once.
     #[serde(default = "d_list_concurrency")]
     pub list_concurrency: usize,
@@ -1028,6 +1033,9 @@ impl ServerConfig {
             1,
             604_800,
         )?;
+        if let Some(network) = &s.default_network {
+            crate::create::check_default_network(network)?;
+        }
         if s.default_vcpus == 0 || s.default_mem_mib == 0 || s.default_disk_mib == 0 {
             return refuse("a create's default shape is zero".into());
         }
@@ -1054,6 +1062,13 @@ impl ServerConfig {
         {
             return refuse("a placement interval or timeout is zero".into());
         }
+        // With the longest readiness a template declares it stays within what a node takes.
+        bounded(
+            "placement.create_wait_timeout_secs",
+            p.create_wait_timeout_secs,
+            1,
+            1_800,
+        )?;
         if p.create_return_margin_ms >= p.create_return_margin_from_ms {
             return refuse(
                 "placement.create_return_margin_ms must be below create_return_margin_from_ms"

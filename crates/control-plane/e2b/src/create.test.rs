@@ -1,10 +1,14 @@
 use std::collections::HashMap;
 
-use agentrun_api::models::{CreateSource, ExpiryAction, PauseKind, RestoreFrom};
+use agentrun_api::models::{
+    CreateSource, EgressMode, ExpiryAction, NetworkInput, NetworkInspectionProfile,
+    NetworkPolicySelection, PauseKind, RestoreFrom,
+};
+use agentrun_domain::MountSlots;
 use agentrun_identity::{TemplateVersion, TenantId};
 use serde_json::json;
 
-use super::{CreatePlan, check_env_vars, source};
+use super::{CreatePlan, source};
 use crate::backend::ResolvedTemplate;
 use crate::egress::Egress;
 use crate::wire::decode;
@@ -44,7 +48,7 @@ fn the_sdk_default_create_translates_to_a_kill_at_fifteen_seconds() {
     // Empty maps are absent, so the template's defaults apply.
     assert_eq!(plan.labels, None);
     assert_eq!(plan.env, None);
-    assert_eq!(plan.mounts, None);
+    assert_eq!(plan.volumes, crate::mounts::Volumes::default());
     assert_eq!(plan.egress, Egress::Default);
 }
 
@@ -74,18 +78,24 @@ fn every_field_translates() {
     assert_eq!(plan.labels.as_ref().unwrap()["app"], "web");
     assert_eq!(plan.env.as_ref().unwrap()["MODE"], "prod");
     assert!(matches!(plan.egress, Egress::Inline(_)));
-    let (mounts, _) = plan.mounts.clone().unwrap();
-    assert_eq!(mounts[0].name, "vol0");
-
-    let source = CreateSource::BootSource(Default::default());
-    let request = plan.request(source.clone(), None);
-    assert_eq!(request.source, source);
+    let network = NetworkInput::new(
+        EgressMode::Native,
+        1,
+        NetworkInspectionProfile::HttpTlsSni,
+        NetworkPolicySelection::new(Vec::new()),
+    );
+    let template = resolved(true);
+    let request = plan.request(&template, network.clone()).unwrap();
+    assert_eq!(
+        request.source,
+        source(&template, "tenant01/base@2".to_owned())
+    );
     assert_eq!(request.lifecycle.unwrap().ttl_secs, Some(600));
     assert!(request.labels.is_some());
     assert!(request.env.is_some());
-    assert!(request.mounts.is_some());
+    assert_eq!(request.mounts.unwrap()[0].name, "vol0");
     assert!(request.live_fs.is_some());
-    assert!(request.network.is_none());
+    assert_eq!(request.network, Some(network));
     assert!(request.timeout_secs.is_none());
 }
 
@@ -124,6 +134,11 @@ fn refused_fields_name_themselves() {
 
 #[test]
 fn environment_names_values_and_totals_follow_the_native_rules() {
+    // The schema refuses some of these before the translation does; either way it is a 400.
+    let check_env_vars = |env: &HashMap<String, String>| -> crate::error::Result<()> {
+        let create = json!({"templateID": "base", "envVars": env}).to_string();
+        CreatePlan::new(decode(create.as_bytes())?, caller()).map(|_| ())
+    };
     let ok: HashMap<String, String> = [("A".to_owned(), "x".repeat(32_768))].into();
     assert!(check_env_vars(&ok).is_ok());
     for name in ["", "1A", "A-B", "A B", "\u{e9}", &"A".repeat(257)] {
@@ -154,28 +169,29 @@ fn environment_names_values_and_totals_follow_the_native_rules() {
     assert_eq!(check_env_vars(&many).unwrap_err().answer().status, 400);
 }
 
-fn resolved(startup_ready: bool) -> ResolvedTemplate {
+fn resolved(startup_restorable: bool) -> ResolvedTemplate {
     ResolvedTemplate {
         version: TemplateVersion::parse("tenant01/base@2").unwrap(),
         artifact_id: "art1-tenant01-0123456789ab7123a123456789abcdef0".to_owned(),
         envd: true,
         envd_version: "0.5.28".to_owned(),
-        startup_ready,
+        startup_restorable,
+        mount_slots: MountSlots::default(),
     }
 }
 
 #[test]
-fn a_ready_startup_checkpoint_makes_the_start_a_restore_of_the_exact_version() {
-    match source(&resolved(true)) {
+fn a_startup_checkpoint_a_live_node_restores_makes_the_start_a_restore() {
+    match source(&resolved(true), "tenant01/base@2".to_owned()) {
         CreateSource::RestoreSource(restore) => {
             assert_eq!(restore.template, "tenant01/base@2");
             assert!(matches!(restore.from, RestoreFrom::StartupRestore(_)));
         }
         other => panic!("expected a restore, got {other:?}"),
     }
-    match source(&resolved(false)) {
+    match source(&resolved(false), "tenant01/base".to_owned()) {
         CreateSource::BootSource(boot) => {
-            assert_eq!(boot.template, "tenant01/base@2");
+            assert_eq!(boot.template, "tenant01/base");
             assert!(boot.vcpus.is_none());
         }
         other => panic!("expected a boot, got {other:?}"),
