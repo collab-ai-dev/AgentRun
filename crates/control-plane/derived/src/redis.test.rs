@@ -136,6 +136,24 @@ async fn idle_stock_is_a_route_once_it_is_taken() {
     }
 }
 
+/// An entry of a node that died leaves by itself, and a publish that changes nothing keeps it.
+#[tokio::test]
+async fn an_entry_leaves_after_its_lifetime_unless_it_is_published_again() {
+    let Some((redis, config)) = backend("lifetime").await else {
+        return;
+    };
+    let key = config.sandbox_key(SANDBOX);
+    let round = [(key.clone(), Change::Publish(entry(version(1, "a", 1))))];
+    let held = async || redis.read(&key, SANDBOX).await.unwrap().is_some();
+    for _ in 0..2 {
+        redis.write_directory(&round, 1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(held().await);
+    }
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(!held().await);
+}
+
 /// A connection beside the backend's, to do to the server what an operator may.
 async fn raw() -> redis::aio::MultiplexedConnection {
     let url = std::env::var(URL_VARIABLE).unwrap();

@@ -5,7 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
-use crate::backend::DerivedBackend;
+use crate::backend::{DeadlineWrite, DerivedBackend, QuotaAsk};
 use crate::config::DerivedConfig;
 use crate::redis::RedisBackend;
 
@@ -181,6 +181,20 @@ async fn a_server_that_starts_later_is_used_and_nobody_waited_for_it() {
     for _ in 0..20 {
         assert!(!read(&backend).await.0);
     }
+    let ask = QuotaAsk {
+        ceiling: 10,
+        charges: 1,
+        returned: 0,
+    };
+    let write = DeadlineWrite {
+        fence: 1,
+        over: None,
+        set: Vec::new(),
+        remove: Vec::new(),
+    };
+    assert!(backend.quota_acquire("q", ask).await.is_err());
+    assert!(backend.write_deadlines("d", &write).await.is_err());
+    assert!(backend.read_deadlines("d").await.is_err());
     assert!(!backend.connected());
     assert!(began.elapsed() < DEADLINE * 5, "{:?}", began.elapsed());
     let server = Arc::new(Server::default());

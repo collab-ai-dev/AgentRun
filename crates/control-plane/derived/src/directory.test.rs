@@ -145,6 +145,40 @@ fn an_entry_round_trips_through_its_fields_with_padded_numbers() {
     );
 }
 
+/// Replicas of two builds share the directory while a cell is updated: a field that changes its
+/// name or its form hides the entries of each from the other.
+#[test]
+fn the_stored_form_of_an_entry_is_the_one_of_every_build() {
+    let stored = [
+        ("tenancy", "00000000000000000004"),
+        ("owner", "node-a/0190f0e87c1a70008000000000000001"),
+        ("seq", "00000000000000000812"),
+        ("data_plane", "https://10.0.0.7:8443"),
+        ("state", "running"),
+        ("warm", "taken"),
+    ];
+    let texts = stored.map(|(name, value)| (name.to_owned(), value.to_owned()));
+    let read = Entry::of_fields(SANDBOX, &texts).unwrap();
+    let expected = Entry {
+        sandbox_id: SANDBOX.to_owned(),
+        data_plane_address: "https://10.0.0.7:8443".to_owned(),
+        state: HintState::Running,
+        warm: Some(Warm::Taken),
+        version: Version {
+            tenancy: 4,
+            owner: Owner {
+                node_id: "node-a".to_owned(),
+                instance: "0190f0e87c1a70008000000000000001".to_owned(),
+            },
+            seq: 812,
+        },
+    };
+    assert_eq!(read, expected);
+    let written = read.fields();
+    let written: Vec<_> = written.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    assert_eq!(written, stored);
+}
+
 /// The scripts compare text: a number of Lua holds no more than 53 bits.
 #[test]
 fn the_order_of_padded_numbers_is_the_order_of_the_numbers() {
