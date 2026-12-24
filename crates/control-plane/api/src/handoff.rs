@@ -45,7 +45,6 @@ use agentrun_singleflight::{FlightGroup, Leader};
 use http::Method;
 use tokio::time::Instant;
 
-use crate::convert;
 use crate::error::{ApiError, Result};
 use crate::metrics::{API_METRICS, Doubt, LostTarget};
 use crate::nodes::{self, NodeEntry, NodeView};
@@ -837,11 +836,8 @@ impl Drive {
         if self.is_running()
             && let Some((node, ready)) = &word.ready
         {
-            let period = self.recovery.restore_plan.replica_period_secs;
-            let spec = active.restore_spec.clone();
-            let record = convert::restored(active, spec, ready, period, now);
             let owner = self.service.owner();
-            owner.publish_anchored(node, &record, &active.tenancy);
+            owner.publish_anchored(node, &ready.sandbox, &active.tenancy);
         }
         let run = ExecutionId::resume_execution(OperationId::from_uuid(pending.operation_id));
         let after_commit = self.committed.map(|at| at.elapsed().as_millis());

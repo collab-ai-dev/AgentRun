@@ -387,37 +387,30 @@ pub(crate) fn created_record(
     Ok(record)
 }
 
-/// The ready answer of a resume or a rollback.
+/// The ready answer of a resume, a rollback or an archived restore: the row as it stands.
+/// `restarted` where the caller asked for the application replaced, which the ready guest then
+/// started anew.
 pub(crate) fn resume_ready(
     view: &SandboxView,
     owner: &Owner,
     disk_mib: u64,
+    restarted: bool,
 ) -> Result<internal::NodeResumeReady> {
-    let record = node_record(view, owner, disk_mib)?;
-    let execution_id = record
-        .execution_id
-        .ok_or_else(|| NodeApiError::invalid("the resumed row holds no run"))?;
+    let mut sandbox = node_record(view, owner, disk_mib)?;
+    // A cold boot starts the application as a boot does.
+    sandbox.application_start = Some(if restarted || disks_alone(view) {
+        internal::ApplicationStart::Started
+    } else {
+        internal::ApplicationStart::Restored
+    });
     Ok(internal::NodeResumeReady {
-        sandbox_id: record.sandbox_id,
-        execution_id,
-        tenancy: record.tenancy,
-        seq: record.seq,
+        sandbox,
         resume_mode: pause_shape(view).1,
-        effective_lifecycle: record.effective_lifecycle,
-        effective_network: record.effective_network,
         data_plane: internal::DataPlaneEndpoint {
             mode: internal::data_plane_endpoint::Mode::Redirect,
             endpoint: owner.data_plane.clone(),
             protocol: internal::data_plane_endpoint::Protocol::SandboxVsockHttpUpgradeV1,
         },
-        expires_at: record.expires_at,
-        // A cold boot starts the application as a boot does.
-        application_start: if disks_alone(view) {
-            internal::ApplicationStart::Started
-        } else {
-            internal::ApplicationStart::Restored
-        },
-        resources: Some(record.resources),
     })
 }
 

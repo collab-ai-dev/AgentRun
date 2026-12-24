@@ -10526,51 +10526,19 @@
    "type": "object",
    "additionalProperties": false,
    "required": [
-    "sandbox_id",
-    "execution_id",
-    "tenancy",
-    "seq",
+    "sandbox",
     "resume_mode",
-    "effective_lifecycle",
-    "effective_network",
-    "data_plane",
-    "expires_at",
-    "application_start"
+    "data_plane"
    ],
    "properties": {
-    "sandbox_id": {
-     "$ref": "#/$defs/SandboxId"
-    },
-    "execution_id": {
-     "$ref": "#/$defs/ExecutionId"
-    },
-    "tenancy": {
-     "$ref": "#/$defs/Tenancy"
-    },
-    "seq": {
-     "$ref": "#/$defs/NodeSequence"
+    "sandbox": {
+     "$ref": "#/$defs/NodeSandboxRecord"
     },
     "resume_mode": {
      "$ref": "#/$defs/ResumeMode"
     },
-    "effective_lifecycle": {
-     "$ref": "#/$defs/LifecyclePolicy"
-    },
-    "effective_network": {
-     "$ref": "#/$defs/NodeEffectiveNetwork"
-    },
     "data_plane": {
      "$ref": "#/$defs/DataPlaneEndpoint"
-    },
-    "expires_at": {
-     "type": "integer",
-     "format": "int64"
-    },
-    "application_start": {
-     "$ref": "#/$defs/ApplicationStart"
-    },
-    "resources": {
-     "$ref": "#/$defs/ResourceRequest"
     }
    }
   },

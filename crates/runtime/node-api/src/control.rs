@@ -1105,23 +1105,11 @@ where
         .run(LaneKind::Starts, move |engine| {
             let replayed = journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
             let view = call(engine)?;
-            let ready = resume_ready(&view, &owner, disk_mib(engine, &view))?;
-            Ok((restarted_ready(ready, restarted), replayed))
+            let ready = resume_ready(&view, &owner, disk_mib(engine, &view), restarted)?;
+            Ok((ready, replayed))
         })
         .await?;
     Ok(replayable(StatusCode::OK, &ready, replayed))
-}
-
-/// `ready`, answering a started application where the verb replaced it: a ready guest started
-/// it anew, whether the run restored the guest or booted it cold.
-fn restarted_ready(
-    mut ready: internal::NodeResumeReady,
-    restarted: bool,
-) -> internal::NodeResumeReady {
-    if restarted {
-        ready.application_start = internal::ApplicationStart::Started;
-    }
-    ready
 }
 
 async fn resume<D: Driver + 'static>(
@@ -1159,15 +1147,17 @@ async fn resume<D: Driver + 'static>(
                 return Ok(None);
             };
             match archived_replay(&view, &mutation) {
-                Some(Ok(())) => Ok(Some(resume_ready(&view, &owner, disk_mib(engine, &view))?)),
+                // The replay answers as the restore it replays did.
+                Some(Ok(())) => {
+                    let disk = disk_mib(engine, &view);
+                    resume_ready(&view, &owner, disk, restart_application).map(Some)
+                }
                 Some(Err(error)) => Err(error),
                 None => Ok(None),
             }
         })
         .await?;
     if let Some(ready) = restored {
-        // The replay answers as the restore it replays did.
-        let ready = restarted_ready(ready, restart_application);
         return Ok(replayable(StatusCode::OK, &ready, true));
     }
     ready_verb(
@@ -1396,11 +1386,9 @@ async fn restore<D: Driver + 'static>(
             };
             let outcome = engine.restore_archived_from(create, lease, options, resolve)?;
             let view = outcome.sandbox;
-            let ready = resume_ready(&view, &owner, disk_mib(engine, &view))?;
-            Ok((
-                restarted_ready(ready, restart_application),
-                outcome.replayed,
-            ))
+            let disk = disk_mib(engine, &view);
+            let ready = resume_ready(&view, &owner, disk, restart_application)?;
+            Ok((ready, outcome.replayed))
         })
         .await?;
     Ok(replayable(StatusCode::OK, &ready, replayed))
@@ -1420,7 +1408,7 @@ async fn restore_status<D: Driver + 'static>(
             let ready = match state {
                 RestoreStatus::Running => {
                     let view = engine.get(sandbox)?;
-                    Some(resume_ready(&view, &owner, disk_mib(engine, &view))?)
+                    Some(resume_ready(&view, &owner, disk_mib(engine, &view), false)?)
                 }
                 _ => None,
             };
@@ -1454,7 +1442,7 @@ async fn fence_restore<D: Driver + 'static>(
                 FenceOutcome::Restoring => (internal::NodeRestoreFenceOutcome::Restoring, None),
                 FenceOutcome::Restored => {
                     let view = engine.get(sandbox)?;
-                    let ready = resume_ready(&view, &owner, disk_mib(engine, &view))?;
+                    let ready = resume_ready(&view, &owner, disk_mib(engine, &view), false)?;
                     (internal::NodeRestoreFenceOutcome::Running, Some(ready))
                 }
             };

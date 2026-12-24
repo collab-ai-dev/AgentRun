@@ -983,9 +983,12 @@ async fn an_archive_that_the_cell_does_not_hold_is_said_to_be_missing() {
     assert_eq!(refused.body["code"], "artifact_unavailable");
     assert!(!refused.status.is_success(), "{}", refused.body);
     let made = peers.take();
+    // The node that had it is asked to resume it, and says that it does not hold it.
+    let (asked, read) = made.split_first().unwrap();
+    assert_eq!(asked, "nodea POST resume");
     assert!(
-        made.iter().all(|call| call.contains(" GET ")),
-        "nothing is written, and no node is told: {made:?}"
+        read.iter().all(|call| call.contains(" GET ")),
+        "nothing is written, and no node is told to restore it: {made:?}"
     );
     assert_eq!(cell.anchor(&id).await, before);
 }

@@ -5,6 +5,9 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
 use agentrun_identity::SandboxId;
 use axum::http::{Method, StatusCode};
 use axum::response::{Html, IntoResponse};
@@ -28,7 +31,7 @@ async fn cell_with_a_sandbox(on: usize) -> (Cell, Calls, SandboxId) {
 
 async fn verb(cell: &Cell, id: &SandboxId, method: Method, what: &str, body: Value) -> Reply {
     let path = format!("/v1/sandboxes/{id}{what}");
-    let key = format!("{method}{what}");
+    let key = format!("{method}{what}{body}");
     let headers = [("idempotency-key", key.as_str())];
     let body = (!body.is_null()).then_some(body);
     cell.call_with(method, &path, Some(TENANT_TOKEN), body, &headers)
@@ -84,6 +87,13 @@ async fn a_verb_with_a_good_hint_is_one_call() {
             Method::POST,
             ":resume",
             json!({}),
+            vec!["nodea POST resume"],
+        ),
+        // The rates of new vCPUs follow from the record.
+        (
+            Method::POST,
+            ":resume",
+            json!({"vcpus": 1}),
             vec!["nodea GET sandboxes", "nodea POST resume"],
         ),
         (Method::DELETE, "", Value::Null, vec!["nodea POST kill"]),
@@ -97,6 +107,33 @@ async fn a_verb_with_a_good_hint_is_one_call() {
             .await;
         assert_eq!(reply.status, StatusCode::OK, "{key}: {}", reply.body);
         assert_eq!(calls.take(), sent, "{key}");
+    }
+}
+
+/// No look at a node is bounded more tightly than what follows it.
+#[tokio::test]
+async fn a_node_that_is_far_away_serves_every_verb() {
+    let (cell, calls, id) = cell_with_a_sandbox(0).await;
+    let far = axum::middleware::from_fn(
+        |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            next.run(request).await
+        },
+    );
+    let node = &cell.nodes[0];
+    calls.watch(&cell, &node.origin, node.router().layer(far), |_| None);
+    for (method, what, body) in [
+        (Method::GET, "", Value::Null),
+        (Method::POST, ":touch", Value::Null),
+        (Method::PATCH, "", json!({"lifecycle": {"ttl_secs": 60}})),
+        (Method::POST, ":resize", json!({"vcpus": 1})),
+        (Method::POST, ":pause", json!({"retention": "node_local"})),
+        (Method::POST, ":resume", json!({})),
+        (Method::POST, ":resume", json!({"vcpus": 1})),
+        (Method::DELETE, "", Value::Null),
+    ] {
+        let reply = verb(&cell, &id, method, what, body.clone()).await;
+        assert_eq!(reply.status, StatusCode::OK, "{what} {body}: {}", reply.body);
     }
 }
 
@@ -121,7 +158,7 @@ async fn a_node_that_disowns_the_run_is_not_asked_again() {
 async fn a_verb_follows_a_run_that_moved_once() {
     for (what, sent) in [
         ("pause", vec!["nodeb POST pause"]),
-        ("resume", vec!["nodeb GET sandboxes"]),
+        ("resume", vec!["nodeb POST resume"]),
     ] {
         let (cell, calls, id) = cell_with_a_sandbox(1).await;
         cell.nodes[1].records.lock().clear();
@@ -154,6 +191,40 @@ async fn a_verb_follows_a_run_that_moved_once() {
         let touched = verb(&cell, &id, Method::POST, ":touch", Value::Null).await;
         assert_eq!(touched.status, StatusCode::OK, "{}", touched.body);
         assert_eq!(calls.take(), ["nodea POST touch"]);
+    }
+}
+
+/// The node refuses the resume of a guest whose restore is under way there, and the restore may
+/// end before the anchor is read, which then names a node that runs the sandbox.
+#[tokio::test]
+async fn a_resume_refused_for_a_state_that_is_over_is_sent_once_more() {
+    for refusals in [1, 2] {
+        let (cell, calls, id) = cell_with_a_sandbox(0).await;
+        let anchor = anchored(&cell.nodes[0], &id);
+        calls.watch(&cell, STORE, cell.store.clone(), move |call| {
+            (call == "store GET anchors").then(|| axum::Json(anchor.clone()).into_response())
+        });
+        let left = AtomicUsize::new(refusals);
+        let origin = cell.nodes[0].origin.clone();
+        calls.watch(&cell, &origin, cell.nodes[0].router(), move |call| {
+            let refused = call.ends_with("resume")
+                && left
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
+            refused.then(|| refusal(StatusCode::CONFLICT, "lifecycle_conflict"))
+        });
+        let reply = verb(&cell, &id, Method::POST, ":resume", json!({})).await;
+        let want = match refusals {
+            1 => StatusCode::OK,
+            _ => StatusCode::CONFLICT,
+        };
+        assert_eq!(reply.status, want, "{}", reply.body);
+        let resumes = calls
+            .take()
+            .iter()
+            .filter(|c| c.ends_with("resume"))
+            .count();
+        assert_eq!(resumes, 2);
     }
 }
 

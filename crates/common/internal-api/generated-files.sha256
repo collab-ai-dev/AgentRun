@@ -1,5 +1,5 @@
 a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../package-lock.json
-45a0af53fa62dca80827e44b98fc51a6d56275e6ed1a0d48e146e396401f8a1a  ../../../specs/openapi/internal.yaml
+6197d791b66f16f2585e76a2972be2968cdebe0a3b75c336a083cddd46b6d740  ../../../specs/openapi/internal.yaml
 eb29365f7d1f9233a876a9799b4c5f1e64b4907151fa9bdbb249782caaa46085  ../../../tools/codegen/lib/checks.mjs
 8c7bcdffdf2b9d7e766b4d9b3780b530538642d4f41efea8c9a86cb1c2a4a9fb  ../../../tools/codegen/lib/document.mjs
 c565ecbf7b93a3a1db75f36c9c5e187fcfed6e349f39e2f2af2446ff5b4995b8  ../../../tools/codegen/lib/generate.mjs
@@ -280,7 +280,7 @@ b98caf5df0dc2e131eac6559c8a40f5112c98126035b0d631e952cc6201eea02  src/generated/
 a2151fa7de4b193b2b41c5739c621ecbf753f4436989aa15911e1d62d5deb263  src/generated/models/node_restore_startup_registered.rs
 43a86a5213fcde72958857b059b961d09b5b1b982ed1b869cac587c51e4795b2  src/generated/models/node_restore_state.rs
 e9a34160f1fd571ce0cf352e53207a033d1bee653d225bd90dee2653753f270a  src/generated/models/node_restore_status.rs
-e892324450ecacc57140cc6f8ad653c91c376249e826aba87f5e7130a916be68  src/generated/models/node_resume_ready.rs
+9b05b39025fdb7bf9867195b803ac10946d2c1fe2f9dcf83cb5f1b96e49138da  src/generated/models/node_resume_ready.rs
 8b92423bfeae750802503f21575d2821eff36dbeda5ab85c085b9bea8333070c  src/generated/models/node_resume_request.rs
 13464ce5e6b1d10f831699a48d536dea697787e6ce2de39a6a7852b8461cac25  src/generated/models/node_retirement.rs
 34d2127976a0a94e4d1da907f71908035d6ba706d4ad3a2ee4479417812e8b7b  src/generated/models/node_rollback_request.rs
@@ -517,4 +517,4 @@ beed2036d4a7847c068a9850e7a7c93df80919ea66d48c8be2442bde76dd3de6  src/generated/
 1bf1eaf2c418a7b3ff02f7bd7307e5dd0ad5caca1e27b11bb418757b643c3098  src/generated/models/warm_stock_listed.rs
 1aca10db665f9b7b9f1d2dc9f513d49287e54a0a9b391af31eb45891fd98390f  src/generated/models/warm_template_kind.rs
 80819dc3c04a5073a3c7752ce494f4c58fbfb335435fd5bff9ba9ad374a8f1f2  src/generated/models/warm_template_view.rs
-5d6f613ac4b703784dd66c5872532f5191eaa4b17d26ef61a7c0c958eebb1eb4  src/generated/validate.rs
+68b3296a52bf361a65eb5c8129ef0464c38fcf01940c577aeee2be04c2708b3f  src/generated/validate.rs

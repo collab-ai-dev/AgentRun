@@ -228,22 +228,16 @@ impl FakeNode {
 
     /// The ready answer of a resume that left `record`.
     pub fn ready(&self, record: &internal::NodeSandboxRecord) -> internal::NodeResumeReady {
+        let mut sandbox = record.clone();
+        sandbox.application_start = Some(internal::ApplicationStart::Restored);
         internal::NodeResumeReady {
-            sandbox_id: record.sandbox_id.clone(),
-            execution_id: record.execution_id.unwrap(),
-            tenancy: record.tenancy.clone(),
-            seq: record.seq.clone(),
+            sandbox,
             resume_mode: internal::ResumeMode::MemoryRestore,
-            effective_lifecycle: record.effective_lifecycle.clone(),
-            effective_network: record.effective_network.clone(),
             data_plane: internal::DataPlaneEndpoint {
                 mode: internal::data_plane_endpoint::Mode::Redirect,
                 endpoint: format!("https://{}.data.test:443", self.node_id),
                 protocol: internal::data_plane_endpoint::Protocol::SandboxVsockHttpUpgradeV1,
             },
-            expires_at: record.expires_at,
-            application_start: internal::ApplicationStart::Restored,
-            resources: Some(record.resources.clone()),
         }
     }
 
@@ -860,6 +854,10 @@ async fn node_verb(
             let request: internal::NodeResumeRequest = serde_json::from_slice(&body).unwrap();
             if let Some(answer) = node.runs_already(id, &request) {
                 return answer;
+            }
+            let row = node.records.lock().get(id).map(|record| record.state);
+            if row == Some(internal::NodeSandboxLifecycle::CreatingFromArtifact) {
+                return refusal(StatusCode::CONFLICT, "lifecycle_conflict");
             }
             (
                 internal::NodeMutationRequest {

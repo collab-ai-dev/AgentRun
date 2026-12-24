@@ -154,11 +154,11 @@ async fn a_moved_run_keeps_its_deadline_and_the_ttl_its_next_run_starts_with() {
     .await;
     assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
     assert_eq!(
-        restored.body["effective_lifecycle"]["ttl_secs"], 600,
+        restored.body["sandbox"]["effective_lifecycle"]["ttl_secs"], 600,
         "a move changes no lifecycle"
     );
     assert_eq!(
-        restored.body["expires_at"], deadline,
+        restored.body["sandbox"]["expires_at"], deadline,
         "the deadline is kept"
     );
     let row = node.engine().get(sandbox).unwrap();
@@ -184,7 +184,7 @@ async fn a_moved_run_whose_deadline_passed_on_its_way_ends_at_its_target() {
     let path = verb(&sandbox, "restore");
     let restored = call(&router, "POST", &path, Some(CONTROL), &[], Some(body)).await;
     assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
-    let ends = restored.body["expires_at"].as_i64().unwrap();
+    let ends = restored.body["sandbox"]["expires_at"].as_i64().unwrap();
     assert!((now + 1_000..=now_ms() + 1_000).contains(&ends), "{ends}");
 }
 
@@ -374,7 +374,7 @@ async fn an_archived_resume_restores_at_its_tenancy_and_its_status_and_fence_ans
     .await;
     assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
     valid::<internal::NodeResumeReady>(&restored.body);
-    assert_eq!(restored.body["tenancy"], "2");
+    assert_eq!(restored.body["sandbox"]["tenancy"], "2");
 
     let status = call(
         &router,
@@ -517,7 +517,7 @@ async fn a_restore_binds_the_network_its_checkpoint_s_run_was_bound_to() {
     let restored = restore(&inline).await;
     assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
     valid::<internal::NodeResumeReady>(&restored.body);
-    let network = &restored.body["effective_network"];
+    let network = &restored.body["sandbox"]["effective_network"];
     assert_eq!(network["policy"]["inline_digest"], json!(inline));
     let bound = catalog
         .binding(network["policy_digest"].as_str().unwrap())

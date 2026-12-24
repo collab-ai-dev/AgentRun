@@ -6663,19 +6663,12 @@ components:
     NodeResumeReady:
       type: object
       additionalProperties: false
-      required: [sandbox_id, execution_id, tenancy, seq, resume_mode, effective_lifecycle, effective_network, data_plane, expires_at, application_start]
+      description: The sandbox as its node runs it again, so that who asked needs no record of its own. `resume_mode` is how it was brought back; the record of a guest that runs has none.
+      required: [sandbox, resume_mode, data_plane]
       properties:
-        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
-        execution_id: {$ref: "#/components/schemas/ExecutionId"}
-        tenancy: {$ref: "#/components/schemas/Tenancy"}
-        seq: {$ref: "#/components/schemas/NodeSequence"}
+        sandbox: {$ref: "#/components/schemas/NodeSandboxRecord"}
         resume_mode: {$ref: "#/components/schemas/ResumeMode"}
-        effective_lifecycle: {$ref: "#/components/schemas/LifecyclePolicy"}
-        effective_network: {$ref: "#/components/schemas/NodeEffectiveNetwork"}
         data_plane: {$ref: "#/components/schemas/DataPlaneEndpoint"}
-        expires_at: {type: integer, format: int64}
-        application_start: {$ref: "#/components/schemas/ApplicationStart"}
-        resources: {$ref: "#/components/schemas/ResourceRequest"}
     NodeResumeRequest:
       type: object
       additionalProperties: false

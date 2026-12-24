@@ -16148,63 +16148,20 @@ fn check_node_restore_status(v: &Value, at: &At<'_>) -> R {
 
 fn check_node_resume_ready(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
-    refuse(missing(v, "sandbox_id"), at, "missing field sandbox_id")?;
-    refuse(missing(v, "execution_id"), at, "missing field execution_id")?;
-    refuse(missing(v, "tenancy"), at, "missing field tenancy")?;
-    refuse(missing(v, "seq"), at, "missing field seq")?;
+    refuse(missing(v, "sandbox"), at, "missing field sandbox")?;
     refuse(missing(v, "resume_mode"), at, "missing field resume_mode")?;
-    refuse(
-        missing(v, "effective_lifecycle"),
-        at,
-        "missing field effective_lifecycle",
-    )?;
-    refuse(
-        missing(v, "effective_network"),
-        at,
-        "missing field effective_network",
-    )?;
     refuse(missing(v, "data_plane"), at, "missing field data_plane")?;
-    refuse(missing(v, "expires_at"), at, "missing field expires_at")?;
-    refuse(
-        missing(v, "application_start"),
-        at,
-        "missing field application_start",
-    )?;
     for (k811, x812) in v.as_object().into_iter().flatten() {
         let at813 = &At::Key(at, k811);
         match k811.as_str() {
-            "sandbox_id" => {
-                check_sandbox_id(x812, at813)?;
-            }
-            "execution_id" => {
-                check_execution_id(x812, at813)?;
-            }
-            "tenancy" => {
-                check_tenancy(x812, at813)?;
-            }
-            "seq" => {
-                check_node_sequence(x812, at813)?;
+            "sandbox" => {
+                check_node_sandbox_record(x812, at813)?;
             }
             "resume_mode" => {
                 check_resume_mode(x812, at813)?;
             }
-            "effective_lifecycle" => {
-                check_lifecycle_policy(x812, at813)?;
-            }
-            "effective_network" => {
-                check_node_effective_network(x812, at813)?;
-            }
             "data_plane" => {
                 check_data_plane_endpoint(x812, at813)?;
-            }
-            "expires_at" => {
-                refuse(!(is_integer(x812)), at813, "not integer")?;
-            }
-            "application_start" => {
-                check_application_start(x812, at813)?;
-            }
-            "resources" => {
-                check_resource_request(x812, at813)?;
             }
             _ => {
                 return at813.fail("unknown field");

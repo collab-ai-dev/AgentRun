@@ -48,7 +48,7 @@ use crate::convert;
 use crate::error::{ApiError, Result};
 use crate::metrics::{API_METRICS, Doubt, LostTarget, SettleLabel};
 use crate::nodes::{self, NodeEntry};
-use crate::owner::{Asked, Unresolved, ask, restoring, unresolved};
+use crate::owner::{Unresolved, restoring, unresolved};
 use crate::policy::TenantCaller;
 use crate::registry::Incarnation;
 use crate::restores::{Awaited, Pauses, RestorePolicy, Sent, Silence, Word};
@@ -463,7 +463,7 @@ impl Drive {
         let word = match sent {
             Sent::Answered(answered) => match *answered {
                 Ok(answer) => {
-                    return Ok(self.ready(&active, &target, answer.body, answer.replayed));
+                    return Ok(self.runs(&active, &target, answer.body, answer.replayed));
                 }
                 Err(error) => {
                     let word = awaited.after(&error).await;
@@ -600,7 +600,7 @@ impl Drive {
                 .with(SettleLabel::of(action))
                 .inc();
             match action {
-                SettleAction::Confirm => return self.confirmed(active, word).await,
+                SettleAction::Confirm => return Ok(self.confirmed(active, word)),
                 SettleAction::Revert => {
                     // What another resume sent, or did not send, says little of the node: it is
                     // asked again where no other is left.
@@ -660,38 +660,11 @@ impl Drive {
     }
 
     /// The restore of `active` runs.
-    async fn confirmed(&mut self, active: &ActiveAnchor, word: Word) -> Result<Step> {
-        let (Some((node, ready)), Some(pending)) = (word.ready, &active.pending) else {
-            return Ok(Step::Look);
-        };
-        if self.own.contains(&pending.operation_id) {
-            return Ok(self.ready(active, &node, ready, false));
+    fn confirmed(&self, active: &ActiveAnchor, word: Word) -> Step {
+        match word.ready {
+            Some((node, ready)) => self.runs(active, &node, ready, false),
+            None => Step::Look,
         }
-        // Somebody else sent it, and knows alone at what size: its node's record says so.
-        let asked = ask(self.service.client(), &node, &self.sandbox, nodes::FAST).await;
-        let Asked::Holds(record) = asked else {
-            return Ok(Step::Look);
-        };
-        let record = Arc::unwrap_or_clone(record);
-        Ok(self.runs(active, &node, record, ready.data_plane.endpoint, false))
-    }
-
-    /// What the ready answer of this drive's own restore says of the sandbox.
-    fn ready(
-        &self,
-        active: &ActiveAnchor,
-        node: &NodeEntry,
-        ready: NodeResumeReady,
-        replayed: bool,
-    ) -> Step {
-        let now = i64::try_from(self.service.clock().unix_ms()).unwrap_or(i64::MAX);
-        let mode = ready.resume_mode;
-        // The restore was sent at this size, so it was one that could be worked out.
-        let spec = self.sized(&active.restore_spec, mode);
-        let spec = spec.unwrap_or_else(|_| active.restore_spec.clone());
-        let policy = RestorePolicy::of(&self.caller.policy);
-        let record = convert::restored(active, spec, &ready, policy.replica_period_secs, now);
-        self.runs(active, node, record, ready.data_plane.endpoint, replayed)
     }
 
     /// The sandbox runs at `node`: this replica's hints say so, and the anchor will. Nobody waits
@@ -700,13 +673,13 @@ impl Drive {
         &self,
         active: &ActiveAnchor,
         node: &NodeEntry,
-        record: internal::NodeSandboxRecord,
-        endpoint: String,
+        ready: NodeResumeReady,
         replayed: bool,
     ) -> Step {
         let Some(attempt) = active.pending.as_ref().map(|pending| pending.operation_id) else {
             return Step::Look;
         };
+        let record = ready.sandbox;
         let owner = self.service.owner();
         owner.publish_anchored(node, &record, &active.tenancy);
         let confirm = AnchorCommand::ConfirmAnchorCommand(internal::ConfirmAnchorCommand {
@@ -728,7 +701,7 @@ impl Drive {
         });
         Step::Ready(Arc::new(Restored {
             record,
-            endpoint,
+            endpoint: ready.data_plane.endpoint,
             attempt,
             replayed,
         }))

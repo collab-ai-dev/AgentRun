@@ -17,7 +17,7 @@ use agentrun_cp_rules::pause::{ArchivePolicy, PauseAsk, PausePlan, pause_plan};
 use agentrun_domain::IdempotencyKey;
 use agentrun_error::{OperationKind, PublicCode};
 use agentrun_identity::{DigestRoute, OperationId, SandboxId};
-use agentrun_internal_api::models as internal;
+use agentrun_internal_api::models::{self as internal, SandboxAnchor};
 use agentrun_internal_api::path::InternalPath;
 use http::{Method, StatusCode};
 
@@ -27,8 +27,7 @@ use crate::error::{ApiError, Result};
 use crate::nodes;
 use crate::policy::TenantCaller;
 use crate::service::{
-    ApiService, OwnerCall, Paused, Reply, Sent, explicit_resume, mutation, operation_deadline,
-    uuid_of,
+    ApiService, OwnerCall, Paused, Reply, Sent, mutation, no_node, operation_deadline, uuid_of,
 };
 use crate::store::{decode_reply, encode};
 
@@ -129,9 +128,9 @@ impl ApiService {
             };
             return self.pause_archived(&pause, call, body).await;
         }
-        let Sent::Node(node, reply) = self.send_owner(caller, sandbox, call, Some(body)).await?
-        else {
-            return Err(explicit_resume());
+        let (node, reply) = match self.send_owner(caller, sandbox, call, Some(body)).await? {
+            Sent::Node(node, reply) => (node, reply),
+            Sent::NoNode(anchor) => return Err(no_node(&anchor)),
         };
         let record: internal::NodeSandboxRecord = decode_reply(node.peer(), &reply)?;
         self.owner().publish(&node, &record);
@@ -180,32 +179,32 @@ impl ApiService {
                 self.create_pause(pause).await?
             }
         };
-        match self.send_owner(caller, sandbox, call, Some(body)).await {
+        let refused = match self.send_owner(caller, sandbox, call, Some(body)).await {
             Ok(Sent::Node(node, reply)) => {
                 if reply.status == StatusCode::OK {
                     self.owner()
                         .publish(&node, &decode_reply(node.peer(), &reply)?);
                 }
-                answer(&view, repeated || nodes::replayed(&reply))
+                return answer(&view, repeated || nodes::replayed(&reply));
             }
-            // The archive of this very pause may have committed since the operation was read: the
-            // commit ends the operation with the anchor. One that is still open is not the
-            // archive's, and no node will end it.
-            Ok(Sent::Archived) => match self.store().operation(view.operation_id).await? {
-                Some(view) if crate::migration::terminal(view.status) => answer(&view, true),
-                _ => {
-                    let refused = explicit_resume();
-                    self.end_pause(&view, &refused).await;
-                    Err(refused)
+            Ok(Sent::NoNode(anchor)) => {
+                // The archive of this very pause may have committed since the operation was read:
+                // the commit ends the operation with the anchor. One that is still open is not the
+                // archive's, and no node will end it.
+                if matches!(*anchor, SandboxAnchor::ArchivedAnchor(_))
+                    && let Some(view) = self.store().operation(view.operation_id).await?
+                    && crate::migration::terminal(view.status)
+                {
+                    return answer(&view, true);
                 }
-            },
-            Err(refused) => {
-                if refused.is_final() {
-                    self.end_pause(&view, &refused).await;
-                }
-                Err(refused)
+                no_node(&anchor)
             }
+            Err(refused) => refused,
+        };
+        if refused.is_final() {
+            self.end_pause(&view, &refused).await;
         }
+        Err(refused)
     }
 
     async fn create_pause(

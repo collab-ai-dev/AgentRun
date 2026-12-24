@@ -114,6 +114,9 @@ const ANCHOR_SEND_PAUSE: Duration = Duration::from_millis(50);
 /// The pause between two looks at a sandbox that is on its way without an anchor.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
+/// The node that resumed a sandbox, with its answer.
+type Resumed = (Arc<NodeEntry>, NodeAnswer<internal::NodeResumeReady>);
+
 /// What an owner answered: its entry, the record the call's body was built from, and the answer.
 type OwnerAnswer<T> = (
     Arc<NodeEntry>,
@@ -131,8 +134,16 @@ pub(crate) type Owned = (Arc<NodeEntry>, Arc<internal::NodeSandboxRecord>);
 pub(crate) enum Sent {
     /// The node did it, and answered this.
     Node(Arc<NodeEntry>, PeerReply),
-    /// No node runs the sandbox: it is archived.
-    Archived,
+    /// No node runs the sandbox, as this anchor says: it is archived, or on its way to a node.
+    NoNode(Box<SandboxAnchor>),
+}
+
+/// The refusal of a verb that only a node can do, of a sandbox that `anchor` says no node runs.
+pub(crate) fn no_node(anchor: &SandboxAnchor) -> ApiError {
+    match anchor {
+        SandboxAnchor::ArchivedAnchor(_) => explicit_resume(),
+        _ => restoring(),
+    }
 }
 
 /// One verb to an owner node.
@@ -637,8 +648,12 @@ impl ApiService {
                 let reply = send(&node).await?;
                 Ok(Sent::Node(node, reply))
             }
-            Resolved::Archived(_) => Ok(Sent::Archived),
-            Resolved::Restoring(_) => Err(restoring()),
+            Resolved::Archived(anchor) => Ok(Sent::NoNode(Box::new(
+                SandboxAnchor::ArchivedAnchor(anchor.as_ref().clone()),
+            ))),
+            Resolved::Restoring(anchor) => Ok(Sent::NoNode(Box::new(SandboxAnchor::ActiveAnchor(
+                anchor.as_ref().clone(),
+            )))),
         }
     }
 
@@ -655,7 +670,7 @@ impl ApiService {
                 let answer = nodes::answer_of(&node, &reply)?;
                 Ok((node, answer))
             }
-            Sent::Archived => Err(explicit_resume()),
+            Sent::NoNode(anchor) => Err(no_node(&anchor)),
         }
     }
 
@@ -867,51 +882,29 @@ impl ApiService {
         let path = InternalPath::new("/internal/v1/sandboxes")
             .segment(sandbox)
             .verb("resume");
-        let (node, before, answer) = loop {
-            let resolved = (self.owner)
-                .resolve(caller.tenant, sandbox, nodes::FAST)
-                .await?;
-            let found = match resolved {
-                Resolved::Archived(anchor) => {
-                    Some(SandboxAnchor::ArchivedAnchor(anchor.as_ref().clone()))
-                }
-                Resolved::Restoring(anchor) => {
-                    Some(SandboxAnchor::ActiveAnchor(anchor.as_ref().clone()))
-                }
-                Resolved::Node { .. } if resolved.is_restoring() => {
-                    self.store.anchor(&sandbox).await?
-                }
-                Resolved::Node { node, record } => {
-                    let call = OwnerCall {
-                        method: Method::POST,
-                        path: &path,
-                        deadline,
-                    };
-                    let resumed = self
-                        .on_owner_record::<internal::NodeResumeReady>(
-                            sandbox,
-                            (node, record),
-                            call,
-                            |owner| {
-                                let mut body = body.clone();
-                                if let Some(vcpus) = request.vcpus {
-                                    body.limits = Some(self.limits_at(owner, vcpus)?);
-                                }
-                                encode("resume", &body).map(Some)
-                            },
-                        )
-                        .await;
-                    match resumed {
-                        // The archive of a paused sandbox may commit between the two questions.
-                        Err(error) if is_of_the_state(&error) => {
-                            match self.store.anchor(&sandbox).await? {
-                                Some(anchor) if !has_owner(&anchor) => Some(anchor),
-                                _ => return Err(error),
-                            }
-                        }
-                        resumed => break resumed?,
+        let call = OwnerCall {
+            method: Method::POST,
+            path: &path,
+            deadline,
+        };
+        let mut refused = false;
+        let (node, answer) = loop {
+            let found = match self.resume_at_node(caller, sandbox, &call, &body).await {
+                Ok(ControlFlow::Break(resumed)) => break resumed,
+                Ok(ControlFlow::Continue(found)) => found,
+                // The restore that the node refused it for may have ended since: once more. What
+                // the node says of any other state stands.
+                Err(error) if is_of_the_state(&error) && !refused => {
+                    let now = (self.owner).resolve(caller.tenant, sandbox, nodes::FAST);
+                    match now.await {
+                        Ok(Resolved::Node { record, .. })
+                            if record.state == internal::NodeSandboxLifecycle::Running => {}
+                        _ => return Err(error),
                     }
+                    refused = true;
+                    None
                 }
+                Err(error) => return Err(error),
             };
             if let Some(found) = found
                 && let Some(reply) = self.restore_archived(&resume, found).await?
@@ -923,16 +916,86 @@ impl ApiService {
             }
             tokio::time::sleep(LOOK_AGAIN).await;
         };
-        let record = convert::ready_record(&before, &answer.body);
+        let internal::NodeResumeReady {
+            sandbox: record,
+            data_plane,
+            ..
+        } = answer.body;
         self.owner.publish(&node, &record);
         let record = self
             .resize_after_resume(caller, sandbox, operation, &request, record)
             .await?;
         Ok(Reply {
             status: StatusCode::OK,
-            body: convert::record(&record, Some(&answer.body.data_plane.endpoint))?,
+            body: convert::record(&record, Some(&data_plane.endpoint))?,
             replayed: answer.replayed,
         })
+    }
+
+    /// Has the node of the sandbox resume it, or says what stands where none can: the anchor of
+    /// one that is archived or on its way, or nothing where that is over by now.
+    ///
+    /// The node gets the resume at once. Only one that names vCPUs reads the record first, whose
+    /// class and rates say those of the new size.
+    async fn resume_at_node(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        call: &OwnerCall<'_>,
+        body: &internal::NodeResumeRequest,
+    ) -> Result<ControlFlow<Resumed, Option<SandboxAnchor>>> {
+        let sent = if let Some(vcpus) = body.vcpus {
+            match (self.owner)
+                .resolve(caller.tenant, sandbox, nodes::FAST)
+                .await?
+            {
+                Resolved::Node { record, .. }
+                    if record.state == internal::NodeSandboxLifecycle::CreatingFromArtifact =>
+                {
+                    return Ok(ControlFlow::Continue(self.store.anchor(&sandbox).await?));
+                }
+                Resolved::Node { node, record } => self
+                    .on_owner_record(sandbox, (node, record), call.clone(), |owner| {
+                        let limits = Some(self.limits_at(owner, vcpus)?);
+                        let body = internal::NodeResumeRequest {
+                            limits,
+                            ..body.clone()
+                        };
+                        encode("resume", &body).map(Some)
+                    })
+                    .await
+                    .map(|(node, _, answer)| (node, answer)),
+                Resolved::Archived(anchor) => {
+                    let anchor = SandboxAnchor::ArchivedAnchor(anchor.as_ref().clone());
+                    return Ok(ControlFlow::Continue(Some(anchor)));
+                }
+                Resolved::Restoring(anchor) => {
+                    let anchor = SandboxAnchor::ActiveAnchor(anchor.as_ref().clone());
+                    return Ok(ControlFlow::Continue(Some(anchor)));
+                }
+            }
+        } else {
+            let body = encode("resume", body)?;
+            match self
+                .send_owner(caller, sandbox, call.clone(), Some(body))
+                .await
+            {
+                Ok(Sent::Node(node, reply)) => {
+                    nodes::answer_of(&node, &reply).map(|answer| (node, answer))
+                }
+                Ok(Sent::NoNode(anchor)) => return Ok(ControlFlow::Continue(Some(*anchor))),
+                Err(error) => Err(error),
+            }
+        };
+        match sent {
+            Ok(resumed) => Ok(ControlFlow::Break(resumed)),
+            // It is on its way to the node, or the archive of a paused one was just committed.
+            Err(error) if is_of_the_state(&error) => match self.store.anchor(&sandbox).await? {
+                Some(anchor) if !has_owner(&anchor) => Ok(ControlFlow::Continue(Some(anchor))),
+                _ => Err(error),
+            },
+            Err(error) => Err(error),
+        }
     }
 
     /// The limits of `owner`'s sandbox at `vcpus`: its own as they are where that changes nothing.
@@ -1349,7 +1412,7 @@ impl ApiService {
             .segment(sandbox)
             .verb("rollback");
         let owner = self.owner_node(caller, sandbox).await?;
-        let (node, before, answer) = self
+        let (node, _, answer) = self
             .on_owner_record::<internal::NodeResumeReady>(
                 sandbox,
                 owner,
@@ -1376,11 +1439,11 @@ impl ApiService {
                 },
             )
             .await?;
-        let record = convert::ready_record(&before, &answer.body);
-        self.owner.publish(&node, &record);
+        let ready = answer.body;
+        self.owner.publish(&node, &ready.sandbox);
         Ok(Reply {
             status: StatusCode::OK,
-            body: convert::record(&record, Some(&answer.body.data_plane.endpoint))?,
+            body: convert::record(&ready.sandbox, Some(&ready.data_plane.endpoint))?,
             replayed: answer.replayed,
         })
     }
