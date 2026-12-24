@@ -114,7 +114,7 @@ spec:
               app.kubernetes.io/name: agentrun-desktop-gateway
       containers:
         - name: gateway
-          image: agentrun/agentrun-desktop-gateway:latest
+          image: agentrun/agentrun-desktop-gateway
           args:
             - --config=/etc/agentrun-desktop-gateway/gateway.toml
           ports:
@@ -154,7 +154,7 @@ spec:
               mountPath: /etc/agentrun-owner-ca
               readOnly: true
         - name: proxy
-          image: nginxinc/nginx-unprivileged:1.29-alpine
+          image: nginxinc/nginx-unprivileged
           command: ["nginx", "-c", "/etc/agentrun-desktop-gateway/nginx.conf", "-g", "daemon off;"]
           ports:
             - name: https

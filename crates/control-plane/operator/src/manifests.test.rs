@@ -380,3 +380,135 @@ fn the_control_plane_runs_its_replicas_with_disruption_budgets() {
             .contains("mode = \"dry_run\"")
     );
 }
+
+/// The containers of every pod that a manifest describes, a scheduled one's too, with its file.
+fn containers() -> Vec<(PathBuf, Value)> {
+    let mut out = Vec::new();
+    for (path, doc) in all() {
+        let pod = match doc["kind"].as_str() {
+            Some("Deployment") => &doc["spec"]["template"]["spec"],
+            Some("CronJob") => &doc["spec"]["jobTemplate"]["spec"]["template"]["spec"],
+            _ => continue,
+        };
+        for list in ["initContainers", "containers"] {
+            let list = pod[list].as_array().into_iter().flatten();
+            out.extend(list.map(|c| (path.clone(), c.clone())));
+        }
+    }
+    out
+}
+
+/// A pod that starts again tomorrow runs the build that its neighbour runs, and somebody can say
+/// later which one that was.
+#[test]
+fn every_image_is_named_by_the_digest_its_kustomization_gives() {
+    let containers = containers();
+    assert!(containers.len() >= 14, "{}", containers.len());
+    let mut used = std::collections::BTreeSet::new();
+    for (path, container) in &containers {
+        let image = container["image"].as_str().unwrap();
+        let shown = path.display();
+        assert!(
+            !image.contains([':', '@']),
+            "{shown}: {image} names a build"
+        );
+        let beside = path.with_file_name("kustomization.yaml");
+        let kustomization = documents(&beside).remove(0);
+        let pinned = named(&kustomization["images"], image);
+        let pinned = pinned.unwrap_or_else(|| panic!("{} pins no {image}", beside.display()));
+        assert!(pinned["newTag"].is_null(), "{image}");
+        let digest = pinned["digest"].as_str().unwrap();
+        let hex = digest.strip_prefix("sha256:").unwrap();
+        let is_hex = hex.bytes().all(|b| b.is_ascii_hexdigit());
+        assert!(hex.len() == 64 && is_hex, "{image}: {digest}");
+        used.insert((beside, image.to_owned()));
+    }
+    // And none is pinned that no pod runs.
+    let kustomizations = all()
+        .into_iter()
+        .filter(|(_, d)| d["kind"] == "Kustomization");
+    for (path, doc) in kustomizations {
+        for image in doc["images"].as_array().into_iter().flatten() {
+            let name = image["name"].as_str().unwrap().to_owned();
+            assert!(used.contains(&(path.clone(), name.clone())), "{name}");
+        }
+    }
+}
+
+/// Each image is a stage of the container file, with nothing in it but static binaries.
+#[test]
+fn the_container_file_builds_every_image_of_the_manifests() {
+    let text = std::fs::read_to_string(deploy().join("container/Containerfile")).unwrap();
+    let mut stages: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    let mut stage = "";
+    for line in text
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        if let Some(from) = line.strip_prefix("FROM ") {
+            let (base, name) = from.split_once(" AS ").unwrap();
+            assert!(["scratch", "process"].contains(&base), "{from}");
+            assert_eq!(base == "scratch", name == "process", "{from}");
+            stage = name;
+        }
+        stages.entry(stage).or_default().push(line);
+    }
+    let process = stages.remove("process").unwrap();
+    assert!(process.contains(&"USER 65532:65532"), "{process:?}");
+    let ours = |image: &str| Some(image.strip_prefix("agentrun/")?.to_owned());
+    for (path, container) in containers() {
+        let Some(name) = ours(container["image"].as_str().unwrap()) else {
+            continue;
+        };
+        let stage = &stages[&*name];
+        let copied = stage.iter().filter_map(|l| l.strip_prefix("COPY "));
+        let copied: Vec<&str> = copied.flat_map(|l| l.split(' ')).collect();
+        let entry = format!("ENTRYPOINT [\"{name}\"]");
+        assert!(
+            copied.contains(&&*name) && stage.contains(&&*entry),
+            "{name}"
+        );
+        // A container that runs another binary than the image's first.
+        for command in container["command"].as_array().into_iter().flatten() {
+            let command = command.as_str().unwrap();
+            assert!(copied.contains(&command), "{}: {command}", path.display());
+        }
+        assert_eq!(container["securityContext"]["readOnlyRootFilesystem"], true);
+    }
+}
+
+/// Whoever is not named is kept out: of the namespace by one policy, and of a Service by its own.
+#[test]
+fn every_service_has_a_policy_that_says_who_calls_it() {
+    let docs: Vec<Value> = all().into_iter().map(|(_, d)| d).collect();
+    let policies = |docs: &[Value]| -> Vec<Value> {
+        let policies = docs.iter().filter(|d| d["kind"] == "NetworkPolicy");
+        policies.map(|d| d["spec"].clone()).collect()
+    };
+    let policies = policies(&docs);
+    assert!(policies.iter().all(|p| p["policyTypes"][0] == "Ingress"));
+    let closes_all = |p: &&Value| {
+        p["podSelector"].as_object().is_some_and(|s| s.is_empty()) && p["ingress"].is_null()
+    };
+    assert_eq!(policies.iter().filter(closes_all).count(), 1);
+    let mut services = 0;
+    for service in docs.iter().filter(|d| d["kind"] == "Service") {
+        services += 1;
+        let (name, selector) = (&service["metadata"]["name"], &service["spec"]["selector"]);
+        let of_it = |p: &&Value| p["podSelector"]["matchLabels"] == *selector;
+        let policy = policies.iter().find(of_it);
+        let policy = policy.unwrap_or_else(|| panic!("{name} has no policy"));
+        for port in service["spec"]["ports"].as_array().unwrap() {
+            let mut rules = policy["ingress"].as_array().unwrap().iter();
+            let mut admits = |target: &Value| {
+                rules.any(|r| {
+                    let mut ports = r["ports"].as_array().unwrap().iter();
+                    ports.any(|p| p["port"] == *target)
+                })
+            };
+            let target = &port["targetPort"];
+            assert!(admits(target), "{name}: nobody may reach {target}");
+        }
+    }
+    assert!(services >= 4, "{services}");
+}

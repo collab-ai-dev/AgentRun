@@ -44,7 +44,7 @@ spec:
               type: RuntimeDefault
           initContainers:
             - name: secrets
-              image: agentrun/agentrun-store:latest
+              image: agentrun/agentrun-store
               args:
                 - --install-secrets=/run/secrets-in
                 - --into=/run/agentrun-store/secrets
@@ -60,7 +60,7 @@ spec:
                 - name: secrets
                   mountPath: /run/agentrun-store/secrets
             - name: backup
-              image: agentrun/agentrun-store:latest
+              image: agentrun/agentrun-store
               command: [agentrun-store-maintenance]
               args:
                 - --backend=postgres
@@ -79,7 +79,7 @@ spec:
                   mountPath: /var/lib/agentrun-store-backups
           containers:
             - name: drill
-              image: agentrun/agentrun-store:latest
+              image: agentrun/agentrun-store
               command: [agentrun-store-maintenance]
               args:
                 - --backend=postgres

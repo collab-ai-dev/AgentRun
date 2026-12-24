@@ -108,16 +108,23 @@ service account token except the operator's.
 | What a start needs while other processes are down is on a volume that outlives the container | The ingress's node table, the API server's boot snapshot |
 | Replicas spread over hosts, where they can | Two on one host end together |
 | A metrics listener that is not loopback stands behind a `NetworkPolicy` that admits the scraper alone | It has no authentication |
+| The namespace takes no connection that a `NetworkPolicy` does not name, and every Service has a policy that names its callers | A pod of somebody else cannot try tokens at the store. The network plugin has to enforce policies |
+| A manifest names an image, its kustomization the digest | Every pod runs the same build, and the build that ran can be named later |
 | A listener in cleartext has a `ClusterIP` Service, never a load balancer | Its requests carry credentials |
 
 Every manifest follows them. The API server's asks `/healthz` for liveness, which answers whatever the store, Redis or a node does, so that no outage of these restarts a replica; a new replica is
 ready once it can place a create, and serves 5 s before an old one stops. The probes of the admin worker and the collector are on their metrics listeners, and say whether the store answers them: a rollout with a token that the store refuses
 stops at its first pod. The operator's say that it read its resources and that its reconciles end. The ingress ships an `Ingress` object that ends TLS, whose pods' networks `trusted_proxy_cidrs` has to name, and placeholders that the binary refuses by name; so does the API server's, for its two public URLs. A manifest lists beside its Secret every key that a start needs.
 
+`deploy/container/Containerfile` has a stage for each image: static binaries under the account 65532, with no shell and no package; the collector's and the operator's also hold the build
+host's CA certificates. The digest of each AgentRun image is shipped as zeros, which no registry has, so a pod waits until the digest of the pushed image replaces it. The API server's policy
+opens its one port to everybody, for clients and nodes are no pods; behind a load balancer, name its range and the nodes'. No policy limits what a pod calls: the addresses of the database, Redis, the
+object store and the nodes are the cell's own.
+
 ## Checks
 
 A check parses every shipped configuration, also those inside a manifest, with its binary's `--check`, copies a Secret of the names that a manifest asks for as its pod does and reads it with
-`--check=full`, checks that a manifest mounts every path its configuration names, and checks that every flag a unit or manifest passes is one its binary accepts; a drill starts the control and
+`--check=full`, checks that a manifest mounts every path its configuration names, checks that every image has a digest and a stage in the container file, that every Service has a policy, and that every flag a unit or manifest passes is one its binary accepts; a drill starts the control and
 remote processes under exactly their unit's capability lines, so a capability a process uses and its unit drops fails the drill.
 The node's doctor reports a data directory that is not a mount point, and refuses a configuration whose node directories the
 network unit and the egress workers' units do not hide: the network unit mounts an empty read-only file system over the system

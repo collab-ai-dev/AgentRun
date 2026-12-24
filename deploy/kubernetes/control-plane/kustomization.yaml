@@ -12,3 +12,15 @@ resources:
   - api-server.yaml
   - admin.yaml
   - collector.yaml
+# Which build runs: a tag may name another one tomorrow. No registry has the digest of zeros, so a
+# pod waits with ErrImagePull until it is replaced by that of the image you pushed:
+#   kustomize edit set image agentrun/agentrun-store=<registry>/agentrun-store@sha256:<digest>
+images:
+  - name: agentrun/agentrun-store
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: agentrun/agentrun-api-server
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: agentrun/agentrun-admin
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: agentrun/agentrun-collector
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000

@@ -59,7 +59,7 @@ spec:
         # A mounted Secret is links that the pod's group may read, which no AgentRun process takes
         # for a secret file. This copy, in memory, is files of the process's own account.
         - name: secrets
-          image: agentrun/agentrun-store:latest
+          image: agentrun/agentrun-store
           args:
             - --install-secrets=/run/secrets-in
             - --into=/run/agentrun-store/secrets
@@ -82,7 +82,7 @@ spec:
               mountPath: /run/agentrun-store/secrets
       containers:
         - name: store
-          image: agentrun/agentrun-store:latest
+          image: agentrun/agentrun-store
           args:
             - --listen=0.0.0.0:2671
             - --transport=tls

@@ -143,7 +143,7 @@ spec:
         # A mounted Secret is links that the pod's group may read, which no AgentRun process takes
         # for a secret file. This copy, in memory, is files of the process's own account.
         - name: secrets
-          image: agentrun/agentrun-api-server:latest
+          image: agentrun/agentrun-api-server
           args:
             - --install-secrets=/run/secrets-in
             - --into=/run/agentrun-api-server/secrets
@@ -166,7 +166,7 @@ spec:
               mountPath: /run/agentrun-api-server/secrets
       containers:
         - name: api-server
-          image: agentrun/agentrun-api-server:latest
+          image: agentrun/agentrun-api-server
           args:
             - --config=/etc/agentrun-api-server/api-server.toml
           env:
@@ -252,6 +252,22 @@ spec:
     - name: api
       port: 8443
       targetPort: api
+---
+# Its callers are clients, the nodes, which are no pods, and the other processes of the cell: the
+# listener is open to all of them, has TLS and asks each route for the token of its role. Nothing
+# else in the pod is reached. Where a load balancer stands in front, name its range and the nodes'.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentrun-api-server
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentrun-api-server
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - port: api
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
