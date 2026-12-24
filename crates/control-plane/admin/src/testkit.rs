@@ -46,6 +46,8 @@ pub struct ManualClock {
     mono: AtomicU64,
     /// Where set, the clock also follows the runtime's time from here on.
     follows: Option<tokio::time::Instant>,
+    /// How often its wall clock was read.
+    pub reads: AtomicU64,
 }
 
 impl ManualClock {
@@ -54,6 +56,7 @@ impl ManualClock {
             now: AtomicI64::new(T0),
             mono: AtomicU64::new(1_000_000),
             follows: None,
+            reads: AtomicU64::new(0),
         })
     }
 
@@ -63,6 +66,7 @@ impl ManualClock {
             now: AtomicI64::new(T0),
             mono: AtomicU64::new(1_000_000),
             follows: Some(tokio::time::Instant::now()),
+            reads: AtomicU64::new(0),
         })
     }
 
@@ -84,6 +88,7 @@ impl ManualClock {
 
 impl Clock for ManualClock {
     fn now_ms(&self) -> i64 {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         self.now.load(Ordering::SeqCst) + self.followed_ms() as i64
     }
 

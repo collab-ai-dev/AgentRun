@@ -978,6 +978,32 @@ async fn a_concurrency_of_one_sends_one_child_after_the_other() {
     assert_eq!(rig.nodes.state.lock().starting["n1"].1, 1);
 }
 
+/// The first child's answer is lost, and the second one takes the only place for half a minute:
+/// the pass waits for it, and does not look at its children over and over meanwhile. The test
+/// moves the time, for a pass that never waits would keep it from moving by itself.
+#[tokio::test(start_paused = true)]
+async fn a_child_that_is_due_and_finds_no_place_costs_no_processor() {
+    let rig = one_by_one(2);
+    {
+        let mut nodes = rig.nodes.state.lock();
+        nodes.answers_lost.insert(0, 1);
+        nodes.materialize_takes.insert(1, Duration::from_secs(30));
+    }
+    let _worker = Passes::start(&rig, "w/1");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = rig.clock.reads.load(std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..200 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+    let reads = rig.clock.reads.load(std::sync::atomic::Ordering::SeqCst) - before;
+    assert!(reads < 500, "{reads} looks at the clock in 20 s");
+    assert_eq!(rig.nodes.state.lock().materialized.len(), 2);
+    let (view, after) = ended(&rig).await;
+    assert_eq!(ready(&view), 2);
+    assert!((30..=33).contains(&after), "{after} s");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_lease_that_is_lost_or_in_doubt_sends_no_further_child() {
     for is_taken in [true, false] {

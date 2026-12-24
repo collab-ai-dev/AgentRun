@@ -1158,7 +1158,11 @@ where
                 self.lease.check()?;
             }
             let publishing = self.publish && self.source == Source::ParentOnly;
-            let again = held.values().flatten().min().copied();
+            // A child that is due and was not sent found no place, or a lease in doubt: the end of a
+            // call wakes the pass for the one, and a look a little later finds the other settled.
+            let now = Instant::now();
+            let due = |at: &Instant| if *at > now { *at } else { now + ASK_AGAIN[0] };
+            let again = held.values().flatten().map(due).min();
             tokio::select! {
                 Some(joined) = calls.join_next(), if !calls.is_empty() => {
                     // What ended beside it goes into the same write.
