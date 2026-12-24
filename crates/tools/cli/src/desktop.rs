@@ -8,7 +8,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use agentrun_sdk::{CertificateDescriptor, Client, DesktopGrant, SandboxId, new_desktop_grant};
+use agentrun_sdk::{
+    BrowserOrigin, CertificateDescriptor, Client, DesktopGrant, SandboxId, new_desktop_grant,
+};
 use snafu::{ResultExt, ensure};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -34,6 +36,12 @@ pub async fn run(client: &Client, command: &DesktopCommand) -> Result<Outcome, C
             let descriptor = client.desktop_close(&sandbox, &grant.grant_id).await?;
             (path, descriptor)
         }
+        DesktopCommand::Browser {
+            grant: path,
+            gateway,
+            link,
+            ttl_secs,
+        } => return browser(client, path, gateway, link, *ttl_secs).await,
         DesktopCommand::Connect {
             grant: path,
             listen,
@@ -102,6 +110,33 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(path);
     }
     written
+}
+
+/// Opens the desktop and writes a browser's link to it to the new file `link`.
+async fn browser(
+    client: &Client,
+    path: &Path,
+    gateway: &BrowserOrigin,
+    link: &Path,
+    ttl_secs: u32,
+) -> Result<Outcome, CliError> {
+    // Before a ticket is made for nothing; the write below looks again.
+    ensure!(
+        !link.exists(),
+        UsageSnafu {
+            message: format!("{} exists already; name a new file", link.display()),
+        }
+    );
+    let (grant, _) = read_grant(path)?;
+    let made = client.desktop_link(&grant, gateway, Some(ttl_secs)).await?;
+    let link_file = link.display().to_string();
+    write_private(link, made.url.expose().as_bytes()).context(WriteFileSnafu {
+        path: link_file.clone(),
+    })?;
+    print(Output::DesktopLink {
+        link_file,
+        expires_at: made.expires_at,
+    })
 }
 
 /// Opens the desktop and carries each connection of a loopback port to it, until it is

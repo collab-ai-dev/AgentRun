@@ -766,6 +766,10 @@ pub struct TicketSection {
     /// any, a signing key that is not among them is refused.
     #[serde(default)]
     pub verifier_keys: Vec<VerifierKey>,
+    /// Whether the cell issues tickets for one port. A node whose build does not know them refuses
+    /// each: true once every node of the cell does.
+    #[serde(default)]
+    pub port_tickets: bool,
 }
 
 /// The public half of one ticket key.

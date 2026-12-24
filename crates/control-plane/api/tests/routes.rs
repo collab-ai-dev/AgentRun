@@ -1102,6 +1102,28 @@ async fn tickets_are_issued_and_rate_limited() {
     );
 }
 
+#[tokio::test]
+async fn a_port_ticket_names_its_port_and_lives_a_working_day() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let ask = async |port: &str, body| {
+        let path = format!("/v1/sandboxes/{id}/ports/{port}/ticket");
+        cell.call(Method::POST, &path, Some(TENANT_TOKEN), Some(body))
+            .await
+    };
+    let first = ask("3389", json!({})).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert_eq!(first.body["sandbox_id"], id.to_string());
+    assert_eq!(first.body["port"], 3389);
+    let token = first.body["ticket"].as_str().unwrap();
+    assert!(token.starts_with("atk1."), "{token}");
+    // The daemon's port has a ticket of its own.
+    let refused = ask("49983", json!({})).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    let limited = ask("3389", json!({"ttl_secs": 60})).await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
 /// A node whose control process says that it holds a sandbox, and whose network process has just told
 /// a proxy that it does not.
 #[tokio::test]

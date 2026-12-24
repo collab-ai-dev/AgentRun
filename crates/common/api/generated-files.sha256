@@ -1,5 +1,5 @@
 a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../package-lock.json
-0adf62ea152725c291c753c5d2f35b08569c87d55bf487df30d5dffbdd263cd5  ../../../specs/openapi/public.yaml
+3ea7e7958dea145a0931658a9dbd621be241542f4803b5c8c6d3b0aa8f1cf491  ../../../specs/openapi/public.yaml
 3e7645b00a5b332a5832e224e33ad55cf9993974dbe14cdcbf9c631249de841c  ../../../tools/codegen/lib/checks.mjs
 5e32db1fb48fc6580435c7a412026852a71e8f57cadbb29a78bfc955761b164b  ../../../tools/codegen/lib/document.mjs
 c565ecbf7b93a3a1db75f36c9c5e187fcfed6e349f39e2f2af2446ff5b4995b8  ../../../tools/codegen/lib/generate.mjs
@@ -65,7 +65,7 @@ f03e82ca5df7a44dfd649f451550fc02ad0910bb1ad71624a3dbf7443a851ed4  src/generated/
 fae3ac1c323d9f064bf751977f5f74fc596d4ab8756d3bb44215afcf9b3318c7  src/generated/models/mem_resize.rs
 162b2e739789abe99a7417ddfa6f6a7c840afcf5484ac4419f7fef6dfa4fd746  src/generated/models/mem_resize_mode.rs
 d7b5daf18aadaacec663a2c0b0d98e6f44c4979ce989bd3e36255fc159f8a230  src/generated/models/memory_compression.rs
-8597a93441fdb77fec13be95f4b37e531efcedb56ccb8828340c17b969145e9f  src/generated/models/mod.rs
+7ca5d9ae0d45f79a17b755cf3a11526a0a62f39e23508d0f02a1727f0fa95e84  src/generated/models/mod.rs
 2b9034bb786b1983dbc85ca03621c9ee0c293f11b117e74c53cffd3018820936  src/generated/models/mount_access.rs
 b0b1835f221df88dfc4a622cb7645a45da8cd449ffe98134d328b40a9053dad2  src/generated/models/mount_cache_lookups.rs
 85d30c47f67e6bb6d165ff29f339bc8aa5ca69f88142dd37df0fcee644fd869e  src/generated/models/mount_cache_preset.rs
@@ -106,6 +106,8 @@ e5c3de128f820405a911d2654d8538ffeb52c81b74c0eea824d9356da7ec53bb  src/generated/
 70d4bfcce78451a844ba0c62a7794c22c84368167aea0554aebfb37a596a656c  src/generated/models/pause_kind.rs
 8c2f67c310e9e05cde10f83fc4fb0b2195048d2fc04d887abb310b9c317f6acc  src/generated/models/pause_request.rs
 9906db7f573d782227bf33b4a5c7d072c35bf714e5cb28d35d1f44963a9eac2d  src/generated/models/pause_retention.rs
+adfddf8c8f0b7fa630f66a6cad67d874a2fe463adec5c71c53032cb9252f24e7  src/generated/models/port_ticket.rs
+99e15e0bacc954e4d54f317172a56df0dc551f1d40446734fdfa0b81362cb55c  src/generated/models/port_ticket_request.rs
 88f99477db7ec944190fa639fa37735df58026dd1ff93738f63f2e38f58fb4f9  src/generated/models/publish_template_request.rs
 8f077c3ccdc998e0c8ad4dd5deca5a6efd0c15aa0407c6fcee7588e5225f1001  src/generated/models/rate_request.rs
 621309ffcb38be309ce9bcb1d29bc63ab3c1a8898fb2a8752ec28bd7dc64bdd5  src/generated/models/readiness_probe.rs
@@ -208,4 +210,4 @@ af747082ae3548721379c0ee79fd676c4690a61fabd14397b1f934ad2f536dfc  src/generated/
 cc3996d8517102b5154512d07d7a5b2be759a6b5563eecee62216f7fc5abad2b  src/generated/models/warm_profile_request.rs
 5b373d86b1df3b1af3e9fec9841414d5bb268f823458e07ffad672dd4974e914  src/generated/models/warm_restore_start.rs
 2fd3d455d288e5f5e32c41ac3ffba9f50e32be447b6cd6caa05e8945825028cb  src/generated/models/warm_source.rs
-fe162fd5da91591b8b9003b7be1236f31142d966fb5d7896f86a897d3dcddf8f  src/generated/validate.rs
+f721c86b6be94259bcfeb4333b653cabcf8b7f91f4abcf60849a30b34652a18b  src/generated/validate.rs

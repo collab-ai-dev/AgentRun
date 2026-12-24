@@ -63,6 +63,20 @@ fn an_rdp_file_names_the_tunnel_and_shares_nothing_of_this_computer() {
 }
 
 #[tokio::test]
+async fn a_link_never_replaces_a_file() {
+    let client = Client::builder("http://127.0.0.1:1").build().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("link");
+    std::fs::write(&link, "an older link").unwrap();
+    let gateway = BrowserOrigin::parse("https://desktop.example.com").unwrap();
+    let nowhere = Path::new("/nonexistent/agentrun/desk.json");
+    let refused = browser(&client, nowhere, &gateway, &link, 60).await;
+    let refused = refused.unwrap_err();
+    assert!(refused.to_string().contains("exists already"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), "an older link");
+}
+
+#[tokio::test]
 async fn the_tunnel_listens_on_loopback_only() {
     let client = Client::builder("http://127.0.0.1:1").build().unwrap();
     let nowhere = Path::new("/nonexistent/agentrun/desk.json");

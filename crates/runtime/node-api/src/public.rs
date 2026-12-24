@@ -68,6 +68,10 @@ impl PublicRoutes {
             .route("/v1/sandboxes/{target}/connect", post(connect::<D>))
             .route("/v1/sandboxes/{target}/ingress", post(ingress::<D>))
             .route(
+                "/v1/sandboxes/{target}/ports/{port}/ticket",
+                post(port_ticket::<D>),
+            )
+            .route(
                 "/v1/sandboxes/{target}/environment",
                 get(environment_read::<D>).put(environment_update::<D>),
             )
@@ -900,6 +904,43 @@ async fn ingress<D: Driver + 'static>(
                 ),
                 expires_at_ms: expires_ms(issued.expires_at()),
                 ticket: token,
+            },
+            false,
+        ))
+    })();
+    answer(result, OperationKind::Other)
+}
+
+/// The node knows every profile that it signs, so this needs no setting as a cell does.
+async fn port_ticket<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path((target, port)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let result = (|| {
+        let (_, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let port: u16 = port
+            .parse()
+            .map_err(|_| NodeApiError::invalid("port is 1 to 65,535"))?;
+        let request: public::PortTicketRequest = decode(&body, false)?;
+        let tickets = shared
+            .tickets
+            .as_ref()
+            .ok_or_else(|| NodeApiError::unsupported("tickets: the node holds no signer"))?;
+        let ttl = request
+            .ttl_secs
+            .map(|secs| u32::try_from(secs).unwrap_or(u32::MAX));
+        let issued = tickets
+            .issue_port(sandbox, port, ttl, now_secs())
+            .context(TicketSnafu)?;
+        Ok(replayable(
+            StatusCode::OK,
+            &public::PortTicket {
+                sandbox_id: sandbox.to_string(),
+                port: u32::from(port),
+                expires_at_ms: expires_ms(issued.expires_at()),
+                ticket: issued.into_token(),
             },
             false,
         ))

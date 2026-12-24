@@ -13,7 +13,7 @@ mod wire;
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agentrun_api::models::Sandbox;
+use agentrun_api::models::{PortTicketRequest, Sandbox};
 use agentrun_error::{BodyCode, DataPlaneCode, ErrorExt, PublicCode};
 use agentrun_identity::{RequestId, SandboxId};
 use bytes::Bytes;
@@ -51,6 +51,14 @@ const STREAM_IDLE_HEADER: &str = "x-agentrun-stream-idle-secs";
 /// A ticket is renewed once less than this is left of it.
 const RENEW_MARGIN: Duration = Duration::from_secs(30);
 
+/// Which route renews a target's ticket: the one that issued it, so that a renewal never opens more
+/// than the first ticket did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetTicket {
+    Connect,
+    Port { port: u16, ttl_secs: Option<u32> },
+}
+
 /// Where a sandbox's data plane is and the ticket that opens it.
 #[derive(Clone)]
 pub struct DataPlaneTarget {
@@ -58,6 +66,7 @@ pub struct DataPlaneTarget {
     /// The owner's data-plane address.
     pub endpoint: Endpoint,
     ticket: String,
+    kind: TargetTicket,
     /// The ticket's end, in Unix milliseconds.
     pub expires_at_ms: u64,
 }
@@ -68,6 +77,7 @@ impl fmt::Debug for DataPlaneTarget {
             .field("sandbox_id", &self.sandbox_id)
             .field("endpoint", &self.endpoint)
             .field("ticket", &"<redacted>")
+            .field("kind", &self.kind)
             .field("expires_at_ms", &self.expires_at_ms)
             .finish()
     }
@@ -93,6 +103,7 @@ impl DataPlaneTarget {
             sandbox_id,
             endpoint,
             ticket: ticket.into(),
+            kind: TargetTicket::Connect,
             expires_at_ms,
         }
     }
@@ -111,6 +122,7 @@ impl DataPlaneTarget {
             sandbox_id: parse_sandbox_id(&sandbox.sandbox_id)?,
             endpoint: Endpoint::parse(&data_plane.endpoint)?,
             ticket: ticket.clone(),
+            kind: TargetTicket::Connect,
             expires_at_ms,
         }))
     }
@@ -183,15 +195,51 @@ impl Client {
     /// Resolves a sandbox's data plane: its owner's address from a fresh read of its record,
     /// and a renewed connect ticket.
     pub async fn data_plane(&self, id: &SandboxId) -> Result<DataPlaneTarget> {
+        self.target(id, TargetTicket::Connect).await
+    }
+
+    /// Resolves one guest port: the owner's address, and a ticket that opens a raw stream to this
+    /// port and nothing else, for `ttl_secs` (60 to 86,400; 28,800 where it is `None`).
+    pub async fn data_plane_port(
+        &self,
+        id: &SandboxId,
+        port: u16,
+        ttl_secs: Option<u32>,
+    ) -> Result<DataPlaneTarget> {
+        self.target(id, TargetTicket::Port { port, ttl_secs }).await
+    }
+
+    async fn target(&self, id: &SandboxId, kind: TargetTicket) -> Result<DataPlaneTarget> {
         let sandbox = self.get_sandbox(id).await?;
-        let endpoint = owner_endpoint(&sandbox)?;
-        let ticket = self.issue_connect_ticket(id).await?;
-        Ok(DataPlaneTarget {
+        let mut target = DataPlaneTarget {
             sandbox_id: *id,
-            endpoint,
-            ticket: ticket.ticket,
-            expires_at_ms: ticket.expires_at_ms,
-        })
+            endpoint: owner_endpoint(&sandbox)?,
+            ticket: String::new(),
+            kind,
+            expires_at_ms: 0,
+        };
+        self.renew(&mut target).await?;
+        Ok(target)
+    }
+
+    /// Takes a new ticket of the target's kind.
+    async fn renew(&self, target: &mut DataPlaneTarget) -> Result<()> {
+        (target.ticket, target.expires_at_ms) = match target.kind {
+            TargetTicket::Connect => {
+                let ticket = self.issue_connect_ticket(&target.sandbox_id).await?;
+                (ticket.ticket, ticket.expires_at_ms)
+            }
+            TargetTicket::Port { port, ttl_secs } => {
+                let request = PortTicketRequest {
+                    ttl_secs: ttl_secs.map(Into::into),
+                };
+                let ticket = self
+                    .issue_port_ticket(&target.sandbox_id, port, &request)
+                    .await?;
+                (ticket.ticket, ticket.expires_at_ms)
+            }
+        };
+        Ok(())
     }
 
     /// Opens the agent stream of `target`'s sandbox and runs the handshake. A ticket about to
@@ -249,9 +297,7 @@ impl Client {
         loop {
             attempt += 1;
             if !target.fresh() {
-                let ticket = self.issue_connect_ticket(&target.sandbox_id).await?;
-                target.ticket = ticket.ticket;
-                target.expires_at_ms = ticket.expires_at_ms;
+                self.renew(target).await?;
             }
             let error = match self.upgrade_once(target, path, headers).await {
                 Ok(io) => return Ok(io),

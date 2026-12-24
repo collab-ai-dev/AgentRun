@@ -111,6 +111,9 @@ signing_seed_file = "/etc/agentrun/api/ticket-cell-a-1.seed"
 # The public halves that the ingress's `ticket_keys` lists: a start or a reload refuses to sign with
 # a key that is not among them. Left out, nothing is compared.
 # verifier_keys = [{ kid = "cell-a-1", public_key = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo" }]
+# Whether the cell issues tickets for a raw stream to one port, which a browser's desktop link
+# carries. A node of an older build refuses them: set it once every node of the cell is new.
+port_tickets = false
 
 # The cell's services, each with the bearer it calls this server with.
 [data_plane]

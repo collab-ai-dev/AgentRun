@@ -1684,6 +1684,18 @@ impl ApiService {
         self.tickets.ingress(caller.tenant, sandbox, request)
     }
 
+    /// Issues a ticket for a raw stream to one port: reads no owner.
+    pub fn port_ticket(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        port: u16,
+        request: &public::PortTicketRequest,
+    ) -> Result<public::PortTicket> {
+        self.vouched_for()?;
+        self.tickets.port(caller.tenant, sandbox, port, request)
+    }
+
     /// Reads a cluster operation of the caller's.
     pub async fn operation(
         &self,

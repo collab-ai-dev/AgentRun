@@ -401,4 +401,19 @@ fn a_desktop_shows_its_certificate_and_where_its_login_is() {
     let json: Value = serde_json::from_str(&output.render(Format::Json)).unwrap();
     assert_eq!(json["certificate_sha256"], pin);
     assert_eq!(json["grant_file"], "desk.json");
+
+    let link = Output::DesktopLink {
+        link_file: "link".to_string(),
+        expires_at: 1_800_028_800,
+    };
+    let text = link.render(Format::Text);
+    assert!(
+        text.contains("link") && text.contains("1800028800"),
+        "{text}"
+    );
+    let json: Value = serde_json::from_str(&link.render(Format::Json)).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"link_file": "link", "expires_at": 1_800_028_800})
+    );
 }

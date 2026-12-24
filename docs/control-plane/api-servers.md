@@ -309,7 +309,7 @@ timeouts 5,000 ms each (the request timeout at most the create wait); `node_keep
 `node_keep_alive_timeout_ms` 5,000 on the placement channels; `replicas` 1 (1 to 1,024), the number of API servers until they [counted each other](#rate-limits); `create_return_margin_ms` below `create_return_margin_from_ms`;
 and what the scheduler decides by ([scheduling.md](scheduling.md#settings)).
 
-- `ticket`: `signing_key_id` (not empty) and `signing_seed_file` (32 bytes, unpadded base64url). `verifier_keys` (`{ kid, public_key }` each, as the
+- `ticket`: `port_tickets` (false): true once every node of the cell knows the `port` profile, for an older one refuses it. `signing_key_id` (not empty) and `signing_seed_file` (32 bytes, unpadded base64url). `verifier_keys` (`{ kid, public_key }` each, as the
 ingress's `ticket_keys`; none): where it lists any, a start and a reload refuse a signing key that is not among them.
 
 - `toolkits.seal_key_file`: 1 to 8 toolkit seal keys, each 32 bytes as unpadded base64url, separated by whitespace, the sealing one

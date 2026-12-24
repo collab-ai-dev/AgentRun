@@ -18,7 +18,7 @@ guests, and a reconnect opens another transport to the retained desktop session.
 The page is a small script around the pinned web component of the IronRDP project, which decodes frames in WebAssembly, draws them and sends input
 ([decisions/control-plane.md](../decisions/control-plane.md#cp-28-the-browsers-rdp-client-is-the-web-component-of-ironrdp)).
 
-1. The link is `browser_origin`, a `#` and the launch data: the unpadded base64url of a `BrowserDesktop`
+1. `agentrun desktop browser` opens the desktop and writes the link to a new file that only its owner reads; the SDK's `desktop_link` gives it to a program. The link is `browser_origin`, a `#` and the launch data: the unpadded base64url of a `BrowserDesktop`
 ([contracts/schemas/desktop.schema.json](../contracts/schemas/desktop.schema.json)). A browser sends what stands behind the `#` to no server.
 
 2. The page takes the launch data out of the address before it does anything else, and keeps it in memory only: no cookie, no storage. A reload forgets the desktop.
@@ -47,7 +47,7 @@ Nothing of the person's computer reaches the guest but keys, the pointer and the
 | Path | `/connect` with no query, 400 otherwise, and no file of the page with one, 404: a ticket in a query would stand in the log of a proxy |
 | Owner endpoint | One of the operator's ([Owner endpoints](#owner-endpoints)) |
 | Port | The fixed RDP port |
-| Ticket | The owner verifies the connect ticket for the named sandbox before it opens the guest port |
+| Ticket | The owner verifies it for the named sandbox and the RDP port before it opens the guest port. A link carries a `port` ticket of the RDP port, which lives a working day and opens nothing else ([contracts/tickets.md](../contracts/tickets.md)) |
 | Guest TLS | TLS with NLA required; the listener certificate's pin and the TLS handshake signatures verified |
 | Refused | Arbitrary destinations, preconnection blobs, VMConnect, server-authentication overrides |
 | Listener | Binds loopback; a reverse proxy on the same host or in the same pod terminates HTTPS and keeps the public origin; plain HTTP only for a loopback development origin |

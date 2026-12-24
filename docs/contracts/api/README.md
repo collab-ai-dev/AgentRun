@@ -23,7 +23,7 @@ one difference in shape is sandbox-lab's: a standalone fork answers `201` with i
 
 | Resource | Routes | Page |
 |---|---|---|
-| Sandboxes | `POST /v1/sandboxes`, `GET /v1/sandboxes`, `GET`, `PATCH`, `DELETE /v1/sandboxes/{id}`, actions `:pause`, `:resume`, `:snapshot`, `:fork`, `:rollback`, `:resize`, `:touch`, `:template`; `environment`, `application`, `network-policy`, `usage`, `diagnostics`, `exports`, `connect`, `ingress` | [sandboxes.md](sandboxes.md) |
+| Sandboxes | `POST /v1/sandboxes`, `GET /v1/sandboxes`, `GET`, `PATCH`, `DELETE /v1/sandboxes/{id}`, actions `:pause`, `:resume`, `:snapshot`, `:fork`, `:rollback`, `:resize`, `:touch`, `:template`; `environment`, `application`, `network-policy`, `usage`, `diagnostics`, `exports`, `connect`, `ingress`, `ports/{port}/ticket` | [sandboxes.md](sandboxes.md) |
 | Operations | `GET /v1/operations/{id}`, `GET /v1/operations/{id}/events` | [Operations](#synchronous-answers-and-operations) |
 | Snapshots | `GET /v1/snapshots`, `GET`, `DELETE /v1/snapshots/{artifact_id}` | [sandboxes.md](sandboxes.md#snapshots) |
 | Templates | `GET /v1/templates`, `PUT`, `GET`, `DELETE /v1/templates/{owner}/{name}`, `GET .../versions`, `POST .../startup`, `PUT`, `GET`, `DELETE .../distribution` | [templates.md](templates.md) |
@@ -93,7 +93,7 @@ One rule for the public API, the standalone node and the guest agent:
 | Request | `Idempotency-Key` |
 |---|---|
 | `POST /v1/sandboxes` (create) | **None**: every create mints a fresh sandbox ID; a failed create names its attempts in `sandbox_ids`, and a delete of each is safe |
-| Ticket issue (`connect`, `ingress`) | None: issuing has no effect to repeat |
+| Ticket issue (`connect`, `ingress`, `ports/{port}/ticket`) | None: issuing has no effect to repeat |
 | `PUT /v1/templates/{owner}/{name}` | None: content-idempotent; the same content answers the version that holds it ([templates.md](templates.md)) |
 | Every other mutation | **Required** |
 
@@ -139,8 +139,8 @@ answers `429 rate_limited` with `Retry-After`. A cluster operation is kept `oper
 ## Rate limits
 
 A tenant's `rate_limits` give each route group a GCRA budget (`rate` requests a `period_secs`, with a `burst`): `list` (the
-list `GET`s), `read` (every other `GET`), `create` (create and `:fork`), `delete` (every `DELETE`), `ticket` (`:connect` and
-`:ingress`), `pause_per_sandbox` (`:pause`, a budget per sandbox), and `mutate` (every other `POST`, `PUT` and `PATCH`). Each replica checks a request
+list `GET`s), `read` (every other `GET`), `create` (create and `:fork`), `delete` (every `DELETE`), `ticket` (the three
+ticket routes), `pause_per_sandbox` (`:pause`, a budget per sandbox), and `mutate` (every other `POST`, `PUT` and `PATCH`). Each replica checks a request
 after authentication and before its handler, in its own memory, holding the rate and burst divided by the number of replicas (the burst never
 below one; a pause budget is not divided): **no limiter is shared across replicas**, and the cell-wide rate is the budget when traffic
 spreads over the replicas ([control-plane/api-servers.md](../../control-plane/api-servers.md#rate-limits)). A request past its budget answers

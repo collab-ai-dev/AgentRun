@@ -94,6 +94,7 @@ pub fn public_router(state: &State) -> Router<State> {
         )
         .route("/v1/sandboxes/{id}/connect", post(connect))
         .route("/v1/sandboxes/{id}/ingress", post(ingress))
+        .route("/v1/sandboxes/{id}/ports/{port}/ticket", post(port_ticket))
         .route("/v1/operations/{id}", get(operation))
         .route("/v1/operations/{id}/events", get(operation_events))
         .route("/v1/snapshots", get(list_snapshots))
@@ -625,6 +626,23 @@ async fn ingress(
         let sandbox = sandbox_id(&id)?;
         let request: public::IngressTicketRequest = decode_public(body)?;
         Answer::ok(&s.service.ingress(&caller, sandbox, &request)?)
+    })
+    .await
+}
+
+async fn port_ticket(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    Path((id, port)): Path<(String, String)>,
+    body: Received,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        let sandbox = sandbox_id(&id)?;
+        let port = port
+            .parse()
+            .map_err(|_| ApiError::refused(PublicCode::InvalidRequest, "port is not 1 to 65535"))?;
+        let request: public::PortTicketRequest = decode_public(body)?;
+        Answer::ok(&s.service.port_ticket(&caller, sandbox, port, &request)?)
     })
     .await
 }

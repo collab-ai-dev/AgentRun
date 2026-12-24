@@ -839,6 +839,40 @@ paths:
         "429": {$ref: "#/components/responses/TooManyRequests"}
         "500": {$ref: "#/components/responses/ServerError"}
         "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}/ports/{port}/ticket:
+    post:
+      operationId: issuePortTicket
+      summary: Issue a ticket for a raw stream to one port
+      description: What leaves the caller's hands, a browser's desktop link or a forwarded port, carries this ticket and not a connect ticket, which also opens the agent.
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+        - name: port
+          in: path
+          required: true
+          schema: {type: integer, format: int32, minimum: 1, maximum: 65535}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PortTicketRequest"}
+      responses:
+        "200":
+          description: The ticket.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PortTicket"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
   /v1/operations/{id}:
     get:
       operationId: getOperation
@@ -2310,6 +2344,19 @@ components:
       properties:
         port: {type: integer, format: int32, minimum: 1, maximum: 65535}
         ttl_secs: {type: integer, format: int64, minimum: 1, maximum: 86400, default: 300}
+    PortTicket:
+      type: object
+      required: [sandbox_id, port, ticket, expires_at_ms]
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        port: {type: integer, format: int32, minimum: 1, maximum: 65535}
+        ticket: {type: string}
+        expires_at_ms: {type: integer, format: int64, minimum: 0}
+    PortTicketRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        ttl_secs: {type: integer, format: int64, minimum: 60, maximum: 86400, default: 28800}
     Labels:
       type: object
       maxProperties: 128

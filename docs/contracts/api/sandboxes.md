@@ -227,11 +227,15 @@ an ended one `410`. The node bounds the read at 30 s and the API server at 45 s;
 |---|---|---|
 | `POST /v1/sandboxes/{id}/connect` | — | `{sandbox_id, ticket, expires_at_ms}`: a renewed `connect` ticket. It names no endpoint |
 | `POST /v1/sandboxes/{id}/ingress` | `{port, ttl_secs?}` | `{ticket, expires_at_ms, url}`: an `ingress` ticket |
+| `POST /v1/sandboxes/{id}/ports/{port}/ticket` | `{ttl_secs?}` | `{sandbox_id, port, ticket, expires_at_ms}`: a `port` ticket. It is what may leave the caller's hands: a raw stream to one port and nothing else |
 
 Issuing reads no owner and no store: it checks the caller's tenant against the ID and signs ([contracts/tickets.md](../tickets.md)).
 **The first connect ticket comes with the create**: a create's answer, and a take's, carry `connect_ticket` and
 `ticket_expires_at` (issue time plus `api_server.ticket_ttl_secs`, 300). A resume's and a rollback's answers carry none. An ingress
-ticket without `ttl_secs` lives 300 s, at most 86,400.
+ticket without `ttl_secs` lives 300 s, at most 86,400; a port ticket 28,800 s, 60 to 86,400.
+
+A cell issues port tickets once its operator says that every node knows them (`ticket.port_tickets`): before, the route answers `400 unsupported_combination`, and no
+other ticket takes their place. A standalone node needs no such word. Port 49983, the SDK daemon's, has no port ticket: an `ingress` ticket opens it.
 
 ## Snapshots
 

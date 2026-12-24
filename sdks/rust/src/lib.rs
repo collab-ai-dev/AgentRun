@@ -31,7 +31,8 @@ mod transport;
 
 pub use agentrun_api::models;
 pub use agentrun_desktop_protocol::{
-    CertificateDescriptor, CertificatePin, DesktopGrant, DesktopState, GrantId, HelperExit,
+    BrowserOrigin, CertificateDescriptor, CertificatePin, DesktopGrant, DesktopState, GrantId,
+    HelperExit,
 };
 pub use agentrun_domain::IdempotencyKey;
 pub use agentrun_error::{BodyCode, DataPlaneCode, ErrorBody, ErrorExt, PublicCode};
@@ -40,7 +41,7 @@ pub use client::{
     AmbiguousCreate, Client, ClientBuilder, IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_REPLAYED_HEADER,
     REQUEST_ID_HEADER,
 };
-pub use desktop::{HELPER_TIMEOUT, new_desktop_grant};
+pub use desktop::{DesktopLink, HELPER_TIMEOUT, new_desktop_grant};
 pub use endpoint::Endpoint;
 pub use error::{Error, Result};
 pub use operations::{OperationEvents, is_terminal};

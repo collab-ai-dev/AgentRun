@@ -57,6 +57,27 @@ fn another_tenant_s_sandbox_is_absent() {
 }
 
 #[test]
+fn a_port_ticket_is_issued_once_the_operator_says_that_every_node_knows_it() {
+    let request = PortTicketRequest { ttl_secs: None };
+    let refused = issuer()
+        .port(tenant(), sandbox(), 3389, &request)
+        .unwrap_err();
+    assert!(refused.to_string().contains("port tickets"), "{refused}");
+    let issue = issuer().with_port_tickets(true);
+    let answer = issue.port(tenant(), sandbox(), 3389, &request).unwrap();
+    assert_eq!(answer.port, 3389);
+    for (port, ttl_secs) in [
+        (0, None),
+        (49_983, None),
+        (3389, Some(59)),
+        (3389, Some(86_401)),
+    ] {
+        let request = PortTicketRequest { ttl_secs };
+        assert!(issue.port(tenant(), sandbox(), port, &request).is_err());
+    }
+}
+
+#[test]
 fn an_ingress_ticket_names_its_url_and_port() {
     let issue = issuer();
     let ticket = issue

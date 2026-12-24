@@ -7,8 +7,10 @@ mod support;
 
 use std::time::Duration;
 
+use agentrun_desktop_protocol::BrowserDesktop;
 use agentrun_sdk::{
-    Client, DesktopGrant, DesktopState, Error, ErrorExt, HelperExit, SandboxId, new_desktop_grant,
+    BrowserOrigin, Client, DesktopGrant, DesktopState, Error, ErrorExt, HelperExit, SandboxId,
+    new_desktop_grant,
 };
 use serde_json::json;
 use support::agent::{DESKTOP_PIN, Hello};
@@ -38,6 +40,13 @@ async fn guest() -> (Mock, Client, DesktopGrant) {
                 ok(sandbox)
             }
             "POST" if request.path.ends_with("/connect") => ok(ticket(SANDBOX)),
+            "POST" if request.path.ends_with("/ports/3389/ticket") => match request.json() {
+                body if body["ttl_secs"] == 59 => error(400, "unsupported_combination", false),
+                _ => ok(
+                    json!({"sandbox_id": SANDBOX, "port": 3389, "ticket": "atk1.port.only",
+                        "expires_at_ms": 1_800_028_800_999u64}),
+                ),
+            },
             _ => error(404, "not_found", false),
         }
     })
@@ -127,6 +136,37 @@ async fn a_helper_s_refusal_and_a_false_answer_are_told_apart() {
         );
         assert!(!refused.is_retryable(), "{what}");
     }
+}
+
+#[tokio::test]
+async fn a_browser_s_link_opens_the_desktop_s_port_alone() {
+    let (mock, client, grant) = guest().await;
+    let gateway = BrowserOrigin::parse("https://desktop.example.com").unwrap();
+    let link = client.desktop_link(&grant, &gateway, Some(3_600)).await;
+    let link = link.unwrap();
+    assert_eq!(link.expires_at, 1_800_028_800);
+    let fragment = link
+        .url
+        .expose()
+        .strip_prefix("https://desktop.example.com/#");
+    let desktop = BrowserDesktop::from_fragment(fragment.unwrap()).unwrap();
+    assert_eq!(desktop.access.connect_ticket.expose(), "atk1.port.only");
+    assert_eq!(desktop.access.sandbox_id, SANDBOX);
+    assert_eq!(desktop.access.certificate_sha256.to_hex(), DESKTOP_PIN);
+    assert_eq!(desktop.password.expose(), grant.password.expose());
+    assert_eq!(desktop.ticket_expires_at, link.expires_at);
+    // Neither the ticket nor the password is in what a log would show.
+    let shown = format!("{link:?}");
+    assert!(!shown.contains(fragment.unwrap()), "{shown}");
+    // The desktop is open before its ticket is asked for, so the ticket's time is the page's.
+    let asked = mock.requests();
+    let last = asked.last().unwrap();
+    assert!(last.path.ends_with("/ports/3389/ticket"), "{last:?}");
+
+    // A cell without such tickets makes no link: the agent's ticket never takes its place.
+    let refused = client.desktop_link(&grant, &gateway, Some(59)).await;
+    let refused = refused.unwrap_err();
+    assert!(refused.to_string().contains("unsupported"), "{refused}");
 }
 
 #[tokio::test]

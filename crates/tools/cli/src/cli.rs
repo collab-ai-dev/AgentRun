@@ -10,7 +10,7 @@ use agentrun_sdk::models::{
     ResumeRequest, SnapshotRequest, SnapshotRestore, StartupRestore, TemplateStartupRequest,
     UpdateNetworkPolicyRequest,
 };
-use agentrun_sdk::{IdempotencyKey, SandboxId, TemplateName};
+use agentrun_sdk::{BrowserOrigin, IdempotencyKey, SandboxId, TemplateName};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::output::Format;
@@ -729,6 +729,22 @@ pub enum DesktopCommand {
         #[arg(long)]
         grant: PathBuf,
     },
+    /// Opens the desktop and writes a link that shows it in a browser to a new file. Whoever has the
+    /// link has the desktop, so it is not printed.
+    Browser {
+        /// The file `open` wrote.
+        #[arg(long)]
+        grant: PathBuf,
+        /// The origin of the desktop gateway, such as `https://desktop.example.com`.
+        #[arg(long, value_parser = parse_origin)]
+        gateway: BrowserOrigin,
+        /// The file to write the link to; there is none yet.
+        #[arg(long)]
+        link: PathBuf,
+        /// How long the page may connect, 60 to 86,400 seconds.
+        #[arg(long, default_value_t = 28_800, value_parser = clap::value_parser!(u32).range(60..=86_400))]
+        ttl_secs: u32,
+    },
     /// Serves the desktop on a loopback port for a native RDP client, until interrupted.
     Connect {
         /// The file `open` wrote.
@@ -759,6 +775,11 @@ pub enum OperationCommand {
 /// Parses a sandbox ID.
 pub fn parse_sandbox(text: &str) -> Result<SandboxId, String> {
     SandboxId::parse(text).map_err(|error| error.to_string())
+}
+
+/// Parses the origin of a desktop gateway.
+pub fn parse_origin(text: &str) -> Result<BrowserOrigin, String> {
+    BrowserOrigin::parse(text).map_err(|error| error.to_string())
 }
 
 /// Parses a template name `owner/name`.

@@ -175,6 +175,7 @@ pub fn sample_body(operation: &str, tenant: &str) -> Option<Value> {
         }),
         "createSandboxExport" => json!({"toolkit": sample("ArtifactId", tenant), "as": "kit"}),
         "issueIngressTicket" => json!({"port": 80}),
+        "issuePortTicket" => json!({"ttl_secs": 60}),
         "registerTemplate" => json!({
             "backend": "firecracker", "manifest_digest": format!("sha256:{}", "1".repeat(64)),
             "manifest": {}, "chain": "{}", "origin": "o1", "root": {"name": "a", "copy": "b"}, "copies": []

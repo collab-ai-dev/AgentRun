@@ -83,6 +83,11 @@ pub enum Output {
         descriptor: Box<CertificateDescriptor>,
         grant_file: String,
     },
+    /// The file that holds a browser's link to a desktop, and the link's end in Unix seconds.
+    DesktopLink {
+        link_file: String,
+        expires_at: i64,
+    },
     /// A command's whole output (JSON); text streams it as it runs instead.
     Exec(ExecOutput),
 }
@@ -302,6 +307,10 @@ impl Output {
                 shown["grant_file"] = json!(grant_file);
                 shown
             }
+            Output::DesktopLink {
+                link_file,
+                expires_at,
+            } => json!({"link_file": link_file, "expires_at": expires_at}),
             Output::Exec(output) => json!({
                 "execution_id": output.execution_id,
                 "exit_code": output.exit_code,
@@ -600,6 +609,13 @@ impl Output {
                 ("port", descriptor.port.to_string()),
                 ("certificate_sha256", crate::desktop::digest_of(descriptor)),
                 ("grant_file", grant_file.clone()),
+            ]),
+            Output::DesktopLink {
+                link_file,
+                expires_at,
+            } => pairs(&[
+                ("link_file", link_file.clone()),
+                ("expires_at", expires_at.to_string()),
             ]),
             Output::Stat(stat) => pairs(&[
                 ("path", stat.path.clone()),

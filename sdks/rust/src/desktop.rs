@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use agentrun_desktop_protocol::bounds::MAX_HELPER_ANSWER_BYTES;
 use agentrun_desktop_protocol::{
-    CertificateDescriptor, DesktopGrant, DesktopPassword, DesktopRequest, GrantId, Helper,
-    HelperAnswer, HelperExit, HelperRequest,
+    BrowserDesktop, BrowserOrigin, CertificateDescriptor, DesktopGrant, DesktopPassword,
+    DesktopProxyAccess, DesktopRequest, GrantId, Helper, HelperAnswer, HelperExit, HelperRequest,
+    Secret,
 };
 use agentrun_identity::SandboxId;
 use snafu::ResultExt;
@@ -47,6 +48,16 @@ pub fn new_desktop_grant(sandbox: &SandboxId) -> Result<DesktopGrant> {
     })
 }
 
+/// What opens a desktop in a browser: whoever has it has the desktop until it expires or the desktop
+/// is closed. It is a secret, and is not printed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopLink {
+    /// The page's address, with the login behind its `#`.
+    pub url: Secret,
+    /// Until when the page may connect, in Unix seconds.
+    pub expires_at: i64,
+}
+
 impl Client {
     /// Opens the desktop of `grant`, or finds it open: the account, the RDP listener and its
     /// certificate. The same grant always reaches the same account.
@@ -81,6 +92,49 @@ impl Client {
             grant_id: grant_id.clone(),
         };
         self.windows_helper(sandbox, request).await
+    }
+
+    /// Opens the desktop of `grant` and makes a link that shows it in a browser, through the
+    /// desktop gateway at `gateway`. Its ticket opens the desktop's port alone, for `ttl_secs` (60 to
+    /// 86,400; 28,800 where it is `None`): so long may the page connect again. A cell that issues no
+    /// such tickets makes no link: a connect ticket, which also opens the agent, never takes its
+    /// place.
+    pub async fn desktop_link(
+        &self,
+        grant: &DesktopGrant,
+        gateway: &BrowserOrigin,
+        ttl_secs: Option<u32>,
+    ) -> Result<DesktopLink> {
+        let descriptor = self.desktop_open(grant).await?;
+        let pin = descriptor.certificate_sha256.ok_or_else(|| {
+            HelperSnafu {
+                helper: Helper::Windows,
+                exit: Some(HelperExit::Answered),
+                message: "an open desktop has no certificate".to_string(),
+            }
+            .build()
+        })?;
+        // The ticket last: its time runs from here.
+        let sandbox = parse_sandbox_id(&grant.sandbox_id)?;
+        let port = descriptor.port.get();
+        let target = self.data_plane_port(&sandbox, port, ttl_secs).await?;
+        let expires_at = i64::try_from(target.expires_at_ms / 1_000).unwrap_or(i64::MAX);
+        let desktop = BrowserDesktop {
+            access: DesktopProxyAccess {
+                sandbox_id: grant.sandbox_id.clone(),
+                data_plane_endpoint: target.endpoint.to_string(),
+                connect_ticket: Secret::new(target.ticket()),
+                certificate_sha256: pin,
+            },
+            username: descriptor.username,
+            password: Secret::new(grant.password.expose()),
+            ticket_expires_at: expires_at,
+        };
+        let fragment = desktop.to_fragment().context(DesktopSnafu)?;
+        Ok(DesktopLink {
+            url: Secret::new(format!("{gateway}/#{}", fragment.expose())),
+            expires_at,
+        })
     }
 
     async fn windows_helper(

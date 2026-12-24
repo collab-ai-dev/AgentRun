@@ -487,6 +487,33 @@ async fn tickets_are_signed_by_the_standalone_signer() {
     .await;
     assert_eq!(ingress.status, StatusCode::OK, "{:#}", ingress.body);
     valid::<public::IngressTicket>(&ingress.body);
+    let port = call(
+        &router,
+        "POST",
+        &format!("/v1/sandboxes/{id}/ports/3389/ticket"),
+        Some(TENANT_TOKEN),
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(port.status, StatusCode::OK, "{:#}", port.body);
+    valid::<public::PortTicket>(&port.body);
+    assert_eq!(port.body["port"], 3389);
+    let token = port.body["ticket"].as_str().unwrap();
+    let ticket = verifier.verify(token, now).unwrap();
+    assert_eq!(ticket.kind().profile(), "port");
+    assert!((28_795..=28_805).contains(&(ticket.expires_at() - now)));
+    for (path, body) in [
+        ("ports/49983/ticket", json!({})),
+        ("ports/0/ticket", json!({})),
+        ("ports/70000/ticket", json!({})),
+        ("ports/3389/ticket", json!({"ttl_secs": 59})),
+    ] {
+        let path = format!("/v1/sandboxes/{id}/{path}");
+        let refused = call(&router, "POST", &path, Some(TENANT_TOKEN), &[], Some(body)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{path}");
+    }
+
     let url = ingress.body["url"].as_str().unwrap();
     assert!(
         url.starts_with(&format!(

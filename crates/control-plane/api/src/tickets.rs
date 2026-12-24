@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use agentrun_api::models::{ConnectTicket, IngressTicket, IngressTicketRequest};
+use agentrun_api::models::{
+    ConnectTicket, IngressTicket, IngressTicketRequest, PortTicket, PortTicketRequest,
+};
 use agentrun_error::PublicCode;
 use agentrun_identity::{SandboxId, TenantId};
 use agentrun_ticket::{IssuedTicket, IssuerKey, KeyId, KeySet, TTL_MAX_SECS, TicketIssuer};
@@ -19,6 +21,7 @@ pub struct TicketIssue {
     issuer: ArcSwap<TicketIssuer>,
     ingress_endpoint: String,
     browser: Option<BrowserOrigin>,
+    port_tickets: bool,
     clock: Arc<dyn Clock>,
 }
 
@@ -110,6 +113,7 @@ impl TicketIssue {
             issuer: ArcSwap::from_pointee(issuer_of(key_id, seed_text, connect_ttl_secs)?),
             ingress_endpoint: ingress_endpoint.trim_end_matches('/').to_owned(),
             browser: None,
+            port_tickets: false,
             clock,
         })
     }
@@ -118,6 +122,13 @@ impl TicketIssue {
     #[must_use]
     pub fn with_browser_domain(mut self, domain: Option<&str>) -> Self {
         self.browser = domain.map(|domain| BrowserOrigin::new(&self.ingress_endpoint, domain));
+        self
+    }
+
+    /// Issues `port` tickets where `enabled`: a node of an older build refuses their profile.
+    #[must_use]
+    pub fn with_port_tickets(mut self, enabled: bool) -> Self {
+        self.port_tickets = enabled;
         self
     }
 
@@ -223,6 +234,37 @@ impl TicketIssue {
             url,
             ticket: token,
             expires_at_ms,
+        })
+    }
+
+    /// `POST /v1/sandboxes/{id}/ports/{port}/ticket`: a ticket for a raw stream to one port.
+    pub fn port(
+        &self,
+        caller: TenantId,
+        sandbox: SandboxId,
+        port: u16,
+        request: &PortTicketRequest,
+    ) -> Result<PortTicket> {
+        check_tenant(caller, &sandbox)?;
+        if !self.port_tickets {
+            return Err(ApiError::refused(
+                PublicCode::UnsupportedCombination,
+                "this cell does not issue port tickets yet",
+            ));
+        }
+        let ttl = request
+            .ttl_secs
+            .map(|secs| u32::try_from(secs).unwrap_or(u32::MAX));
+        let ticket = self
+            .issuer
+            .load()
+            .issue_port(sandbox, port, ttl, self.now_secs())
+            .map_err(|error| ApiError::refused(PublicCode::InvalidRequest, error.to_string()))?;
+        Ok(PortTicket {
+            sandbox_id: sandbox.to_string(),
+            port: u32::from(port),
+            expires_at_ms: expires_ms(&ticket),
+            ticket: ticket.into_token(),
         })
     }
 }

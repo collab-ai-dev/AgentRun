@@ -669,7 +669,8 @@ impl ApiServer {
                 &config.api_server.ingress_endpoint,
                 Arc::clone(&parts.clock),
             )?
-            .with_browser_domain(config.api_server.browser_domain.as_deref()),
+            .with_browser_domain(config.api_server.browser_domain.as_deref())
+            .with_port_tickets(config.ticket.port_tickets),
         );
         check_listed(&tickets.issuer_key(), config.ticket.verifiers()?.as_ref())?;
         let catalog = Arc::new(Catalog::new(Arc::clone(&store), Arc::clone(&parts.clock)));

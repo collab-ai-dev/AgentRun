@@ -13,15 +13,15 @@ use agentrun_sdk::models::{
     self, ApplicationStatus, ConnectTicket, CreateSandboxRequest, CreateSource, EnvironmentStatus,
     ExportRequest, ForkRequest, ForkResult, IngressTicket, IngressTicketRequest,
     NetworkBindingStatus, NetworkPolicyDocument, NetworkPolicyVersion, NetworkPolicyVersionList,
-    Operation, OperationKind, OperationState, PatchSandboxRequest, PauseRequest,
-    PublishTemplateRequest, ResizeRequest, RestartApplicationRequest, ResumeRequest,
-    RollbackRequest, Sandbox, SandboxDiagnostics, SandboxExports, SandboxList, SandboxSentryDumps,
-    SandboxSentryDumpsRequest, SandboxState, SandboxUsage, Snapshot, SnapshotList, SnapshotRequest,
-    Template, TemplateDistribution, TemplateDistributionRequest, TemplateList,
-    TemplateRegistration, TemplateStartupRequest, TemplateVersion, TemplateVersionList, Toolkit,
-    ToolkitAccepted, ToolkitDistributionRequest, ToolkitList, ToolkitRequest,
-    UpdateEnvironmentRequest, UpdateNetworkPolicyRequest, WarmProfile, WarmProfileList,
-    WarmProfileRequest,
+    Operation, OperationKind, OperationState, PatchSandboxRequest, PauseRequest, PortTicket,
+    PortTicketRequest, PublishTemplateRequest, ResizeRequest, RestartApplicationRequest,
+    ResumeRequest, RollbackRequest, Sandbox, SandboxDiagnostics, SandboxExports, SandboxList,
+    SandboxSentryDumps, SandboxSentryDumpsRequest, SandboxState, SandboxUsage, Snapshot,
+    SnapshotList, SnapshotRequest, Template, TemplateDistribution, TemplateDistributionRequest,
+    TemplateList, TemplateRegistration, TemplateStartupRequest, TemplateVersion,
+    TemplateVersionList, Toolkit, ToolkitAccepted, ToolkitDistributionRequest, ToolkitList,
+    ToolkitRequest, UpdateEnvironmentRequest, UpdateNetworkPolicyRequest, WarmProfile,
+    WarmProfileList, WarmProfileRequest,
 };
 use agentrun_sdk::{
     Client, DiagnosticsQuery, ForkOutcome, IdempotencyKey, PageQuery, PauseOutcome, PolicyQuery,
@@ -609,6 +609,25 @@ async fn tickets_are_issued_without_a_key() {
         &format!("/v1/sandboxes/{SANDBOX}/ingress"),
         false,
         Some(json!({"port": 8080, "ttl_secs": 600})),
+    );
+    let port = PortTicket::new(SANDBOX.to_string(), 3389, "atk1.p.t".to_string(), 99);
+    let mock = self::mock(ok(value(&port))).await;
+    let request = PortTicketRequest {
+        ttl_secs: Some(3_600),
+    };
+    assert_eq!(
+        client(&mock)
+            .issue_port_ticket(&id(), 3389, &request)
+            .await
+            .unwrap(),
+        port
+    );
+    expect(
+        &mock.only(),
+        "POST",
+        &format!("/v1/sandboxes/{SANDBOX}/ports/3389/ticket"),
+        false,
+        Some(json!({"ttl_secs": 3_600})),
     );
 }
 

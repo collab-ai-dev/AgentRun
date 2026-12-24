@@ -1130,6 +1130,7 @@ transport = "trusted-proxy"
 token_file = "/s/store"
 
 [ticket]
+port_tickets = true
 signing_key_id = "k1"
 signing_seed_file = "/s/seed"
 

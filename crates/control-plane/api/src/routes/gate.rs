@@ -119,6 +119,7 @@ pub const PUBLIC: &[Row] = &[
     row("createSandboxExport",          POST,   "/v1/sandboxes/{id}/exports",                                 "",         Group::Mutate, body::SMALL),
     row("issueConnectTicket",           POST,   "/v1/sandboxes/{id}/connect",                                 "",         Group::Ticket, body::SMALL),
     row("issueIngressTicket",           POST,   "/v1/sandboxes/{id}/ingress",                                 "",         Group::Ticket, body::SMALL),
+    row("issuePortTicket",              POST,   "/v1/sandboxes/{id}/ports/{port}/ticket",                     "",         Group::Ticket, body::SMALL),
     row("getOperation",                 GET,    "/v1/operations/{id}",                                        "",         Group::Read,   body::SMALL),
     row("streamOperationEvents",        GET,    EVENTS,                                                       "",         Group::Read,   body::SMALL),
     row("listSnapshots",                GET,    "/v1/snapshots",                                              "",         Group::List,   body::SMALL),
