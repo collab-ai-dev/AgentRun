@@ -96,6 +96,19 @@ fn every_live_state_has_its_roster_number_and_an_ended_row_none() {
 }
 
 #[test]
+fn stock_no_caller_holds_is_shown_under_one_number_once_it_is_built() {
+    use NodeState as S;
+    for state in S::ALL.iter().copied() {
+        let shown = shown_state(state, true);
+        match state {
+            S::Creating | S::Restoring | S::Ended => assert_eq!(shown, state_number(state)),
+            _ => assert_eq!(shown, Some(14), "{state}"),
+        }
+        assert_eq!(shown_state(state, false), state_number(state), "{state}");
+    }
+}
+
+#[test]
 fn the_expiry_bucket_rounds_up_to_600_seconds() {
     assert_eq!(bucket_of(i64::MAX, false), 0);
     assert_eq!(
@@ -253,4 +266,109 @@ fn a_stream_that_named_more_tenants_than_it_has_ordinals_is_reset_and_goes_on() 
         assert_eq!(view.view.len(), 512);
     }
     assert_eq!(resets, 2, "one for each dictionary that filled");
+}
+
+/// A sandbox's row under a run, as a write at `seq` leaves it: its deadline in Unix seconds.
+fn row(key: u128, seq: u64, state: u8, deadline_secs: i64) -> FeedEntry {
+    let mut row = entry(key, tenant(0), seq, state);
+    row.canonical.expiry_bucket = bucket_of(deadline_secs * 1_000, false);
+    row.hash = row.canonical.hash();
+    row
+}
+
+/// Commits the writes of one row in turn from `before`; answers the last sequence.
+fn writes(feed: &RosterFeed, before: &mut FeedEntry, rows: &[(u8, i64)]) -> u64 {
+    for (state, deadline) in rows {
+        let seq = before.canonical.roster_seq + 1;
+        let after = row(before.canonical.sandbox_key, seq, *state, *deadline);
+        feed.record(seq, after.canonical.sandbox_key, Some(*before), Some(after));
+        *before = after;
+    }
+    before.canonical.roster_seq
+}
+
+/// A feed with one running sandbox whose run ends at `deadline_secs`, and a stream that has it.
+fn followed(deadline_secs: i64) -> (RosterFeed, View, FeedEntry) {
+    let feed = feed();
+    let first = row(1, 1, 3, deadline_secs);
+    feed.record(1, 1, None, Some(first));
+    feed.advance(1);
+    let mut view = View::new();
+    view.follow(&feed).unwrap();
+    (feed, view, first)
+}
+
+#[tokio::test]
+async fn a_touch_inside_one_bucket_sends_nothing_and_wakes_no_stream() {
+    let (feed, mut view, mut last) = followed(601);
+    let published = feed.digest();
+    let changed = feed.changed().notified();
+    tokio::pin!(changed);
+    changed.as_mut().enable();
+    let hidden = METRICS.node_roster_writes_total.get(RosterWrite::False);
+    let touches: Vec<(u8, i64)> = (0..100).map(|n| (3, 602 + n)).collect();
+    let cursor = writes(&feed, &mut last, &touches);
+    feed.advance(cursor);
+    assert!(METRICS.node_roster_writes_total.get(RosterWrite::False) >= hidden + 100);
+    assert_eq!(feed.digest(), published);
+    assert!(!feed.has_pending());
+    assert!(!feed.newer_than(view.cursor));
+    assert!(view.follow(&feed).is_none());
+    let woken = std::time::Duration::from_millis(20);
+    assert!(tokio::time::timeout(woken, changed).await.is_err());
+}
+
+#[test]
+fn a_deadline_that_crosses_two_buckets_is_sent_twice() {
+    // Ten renewals of 100 s, from a deadline at 300 s to one at 1,300 s.
+    let (feed, mut view, mut last) = followed(300);
+    let mut sent = Vec::new();
+    for deadline in (400..=1_300).step_by(100) {
+        let cursor = writes(&feed, &mut last, &[(3, deadline)]);
+        feed.advance(cursor);
+        if view.follow(&feed).is_some() {
+            sent.push(deadline);
+        }
+        let held = view.view.entries().next().unwrap().canonical;
+        assert_eq!(held.expiry_bucket, bucket_of(deadline * 1_000, false));
+        assert_eq!(view.view.digest(), feed.digest().1);
+    }
+    assert_eq!(sent, [700, 1_300]);
+}
+
+#[test]
+fn a_change_after_hidden_writes_is_one_entry_and_a_new_stream_agrees() {
+    let (feed, mut view, mut last) = followed(300);
+    let cursor = writes(
+        &feed,
+        &mut last,
+        &[(3, 310), (3, 320), (3, 330), (3, 340), (3, 350), (6, 350)],
+    );
+    feed.advance(cursor);
+    let Some(agentrun_fact_wire::RosterOutcome::Applied { upserted, removed }) = view.follow(&feed)
+    else {
+        panic!("the change is a delta of its own");
+    };
+    assert_eq!((upserted.len(), removed.len()), (1, 0));
+    assert_eq!(view.view.entries().next().unwrap().canonical.state, 6);
+    // Hidden writes after it: a stream that opens now holds the same set.
+    let cursor = writes(&feed, &mut last, &[(6, 360), (6, 370)]);
+    feed.advance(cursor);
+    let mut new = View::new();
+    new.follow(&feed).unwrap();
+    for view in [&view, &new] {
+        assert_eq!(view.view.digest(), feed.digest().1);
+        assert_eq!(view.view.len(), 1);
+    }
+    // The end of a row whose last writes were hidden goes out, and its removal after does not.
+    let ended = last.canonical.roster_seq + 1;
+    feed.record(ended, 1, Some(last), None);
+    feed.record(ended + 1, 1, None, None);
+    feed.advance(ended + 1);
+    for view in [&mut view, &mut new] {
+        view.follow(&feed).unwrap();
+        assert!(view.view.is_empty());
+        assert!(view.follow(&feed).is_none());
+    }
+    assert_eq!(feed.digest().0, ended);
 }

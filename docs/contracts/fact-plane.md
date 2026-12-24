@@ -82,8 +82,8 @@ those it holds no bytes of, and of too many checkpoints the oldest.
 ## Roster
 
 A **roster entry** has eight fields: the 128-bit sandbox key, the tenant ordinal, the execution UUID, the lifecycle state, the expiry rounded up to
-600 s, the birth node tag (empty when it is the reporting node's own), the tenancy, and the node's roster sequence at the change. Ended entries are not
-sent.
+600 s, the birth node tag (empty when it is the reporting node's own), the tenancy, and the node's roster sequence at the entry's last
+change. Ended entries are not sent.
 
 **Canonical bytes**: 73 fixed bytes, the same for every consumer (never the per-connection ordinals):
 
@@ -94,7 +94,7 @@ sent.
 | 24..40 | Execution | UUID bytes; zero where the entry has none (a paused sandbox) |
 | 40..48 | Tenancy | u64 little-endian |
 | 48..56 | Roster sequence | u64 little-endian |
-| 56 | State | u8: `creating` 1, `restoring` 2, `running` 3, `snapshotting` 4, `pausing` 5, `paused` 6, `resuming` 7, `forking` 8, `rolling_back` 9, `killing` 10, `archiving` 11, `quarantined` 13, `warm` 14 |
+| 56 | State | u8: `creating` 1, `restoring` 2, `running` 3, `snapshotting` 4, `pausing` 5, `paused` 6, `resuming` 7, `forking` 8, `rolling_back` 9, `killing` 10, `archiving` 11, `quarantined` 13, `warm` 14. Warm stock no take has handed to a caller is 14 from the end of its build, frozen stock too: a reader never takes it for a sandbox its tenant paused |
 | 57..65 | Expiry bucket | i64 little-endian, Unix seconds: `ceil(expires_at / 600) * 600` by Euclidean division; 0 for no expiry, and 0 also for a sandbox its node may pause with no caller (its lifecycle names `on_expiry: pause`, or a nonzero `idle_timeout_secs`) ([D-52](../decisions/register.md#deviations-from-sandbox-lab)) |
 | 65..73 | Birth node tag | 8 ASCII bytes, **always stated** (the wire form elides the reporting node's own tag; the canonical form never does) |
 
@@ -113,8 +113,12 @@ A `RosterDelta` states `from_seq`, `to_seq`, `reset`, upserts, removed keys, and
 | Otherwise | Applied |
 
 The node's journal coalesces changes by sandbox and holds at most 5,000; a cursor below its low-water mark is served a reset. A consumer that needs a resync
-drops the stream and dials again at cursor 0. **The expiry bucket** (seconds) can delay a reap and never brings one forward; a touch
-inside one bucket sends nothing.
+drops the stream and dials again at cursor 0. **The expiry bucket** (seconds) can delay a reap and never brings one forward.
+
+**A write the roster does not show sends nothing.** A touch inside one bucket, like every write of a row that changes none of the other
+fields, leaves the entry with its sequence, the digest and `to_seq` as they are, and wakes no stream: `to_seq` is the sequence of the roster's
+last change, not of the node's last write. An answer of the node to a verb states the row's own sequence, which may be above its
+entry's: the entry is then the older statement of the same facts, and the answer stands. A touch that crosses a bucket is one entry.
 
 ## Dictionaries
 

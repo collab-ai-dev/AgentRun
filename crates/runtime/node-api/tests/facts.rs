@@ -120,18 +120,17 @@ async fn opened(node: &TestNode) -> Stream {
     stream
 }
 
-fn kill(node: &TestNode, sandbox: agentrun_identity::SandboxId) {
+fn mutation() -> Mutation {
     let operation = OperationId::from_uuid(Uuid::now_v7());
-    node.engine()
-        .kill(
-            sandbox,
-            Mutation {
-                operation_id: operation,
-                digest: SemanticDigest::of_bytes(operation.to_string().as_bytes()),
-                run: None,
-            },
-        )
-        .unwrap();
+    Mutation {
+        operation_id: operation,
+        digest: SemanticDigest::of_bytes(operation.to_string().as_bytes()),
+        run: None,
+    }
+}
+
+fn kill(node: &TestNode, sandbox: agentrun_identity::SandboxId) {
+    node.engine().kill(sandbox, mutation()).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -539,6 +538,32 @@ async fn the_inventory_names_the_origin_the_restore_format_and_the_peer_key_and_
     assert!(holdings.templates.contains_key("t0a1b2c3/base@1"));
     assert_eq!(state.images().map(|images| images.len()), Some(0));
     assert_eq!(state.warm().len(), 0);
+}
+
+/// The path from the store to a stream: a touch writes the sandbox's row, and the roster shows
+/// none of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_touch_moves_the_row_and_not_the_roster() {
+    let (node, mut stream) = quiet().await;
+    // Its run has no deadline, so no touch of it can cross a bucket.
+    let sandbox = node.create();
+    let shown = |stream: &Stream| {
+        let mut entries = stream.consumer.roster().unwrap().entries();
+        entries
+            .any(|entry| entry.canonical.sandbox_key == sandbox.id() && entry.canonical.state == 3)
+    };
+    while !shown(&stream) {
+        stream.roster().await;
+    }
+    let published = node.api.roster().digest();
+    let seq = |node: &TestNode| node.engine().store().roster_cursor().0;
+    let before = seq(&node);
+    for _ in 0..20 {
+        node.engine().touch(sandbox, mutation()).unwrap();
+    }
+    assert!(seq(&node) > before, "each touch is a write of the row");
+    node.api.roster().advance(seq(&node));
+    assert_eq!(node.api.roster().digest(), published);
 }
 
 /// A stream of a node whose beat is a minute away: what it says before is said of a change.

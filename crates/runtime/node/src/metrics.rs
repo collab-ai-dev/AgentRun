@@ -91,6 +91,16 @@ pub enum FactPlane {
     Placement,
 }
 
+/// Whether a write of a sandbox's row changed what the roster shows of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "visible")]
+pub enum RosterWrite {
+    /// Its entry changed: every stream is sent it.
+    True,
+    /// Nothing the roster shows changed: nothing is sent.
+    False,
+}
+
 /// What on the node names an object it may still read. Every kind has its case in the tests of a
 /// condemnation's claims.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -329,6 +339,8 @@ pub struct EngineMetrics {
     pub lane_wait_seconds: Histogram<14, LaneLabel, { LaneLabel::CARDINALITY }>,
     /// The rows the node holds, by state; ended rows are not counted.
     pub sandboxes: Gauge<RowState, { RowState::CARDINALITY }>,
+    /// Writes of sandbox rows, by whether the roster shows them.
+    pub node_roster_writes_total: Counter<RosterWrite, { RosterWrite::CARDINALITY }>,
     /// Times a stream had given every tenant or warm key number it has and began its
     /// dictionaries again with a full message.
     pub stream_dictionary_restarts_total: Counter<FactPlane, { FactPlane::CARDINALITY }>,
