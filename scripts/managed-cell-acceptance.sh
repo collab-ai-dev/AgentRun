@@ -1553,6 +1553,10 @@ memtotal_mib="$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo)"
 
 write_api_config() { # <file> <port> <replica id> <boot snapshot file>
   local f="$1" port="$2" replica="$3" boot="$4" k quota_mode=off quota_limit=0 degrade=fail_closed
+  local running=16
+  # The limit is judged by what the nodes reported last, so a burst that kills as it creates needs
+  # room above what it holds at once.
+  (( burst )) && running=128
   cp deploy/api-server.example.toml "${f}"
   acc_api_network "${f}"
   acc_toml_set "${f}" api listen "$(toml_str "127.0.0.1:${port}")"
@@ -1618,7 +1622,7 @@ write_api_config() { # <file> <port> <replica id> <boot snapshot file>
     printf 'quota_mode = "%s"\nquota_limit = %s\nquota_margin = 0\nredis_degrade = "%s"\n' \
       "${quota_mode}" "${quota_limit}" "${degrade}"
     printf 'local_bucket_capacity = 10\nlocal_refill_per_second = 1.0\narchive_target = "object_storage"\n'
-    printf 'scheduling_weight = 1\nmax_queued_operations = 64\nmax_admitted_operations = 16\nmax_running_sandboxes = 16\n'
+    printf 'scheduling_weight = 1\nmax_queued_operations = 64\nmax_admitted_operations = 16\nmax_running_sandboxes = %s\n' "${running}"
     # A shape no node can host.
     (( warm )) && printf 'sandbox_mem_mib_max = %s\n' $(( 32 * memtotal_mib ))
     (( host_loss )) && printf 'replica_period_secs = 30\n'

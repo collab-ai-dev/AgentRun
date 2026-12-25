@@ -1147,7 +1147,7 @@ wait_new_token() { # <since> <secs> <known...>: the first token opened on A sinc
 section_network_profile() {
   acc_note "a profile that names a network"
   local witness prefix doc_a doc_b net_a net_b source since stock_token token second third fourth
-  local take_one take_two t1 t2 t3 c0 c1 answer before applog outcome deadline silent
+  local take_one take_two t1 t2 t3 c0 c1 answer before applog outcome deadline silent q0 held0
   if [[ -z "${CELL_DNS_WITNESS_V4:-}" || -z "${CELL_DNS_WITNESS_V6:-}" || -z "${CELL_DNS_WITNESS_PORT:-}" \
         || -z "${CELL_DNS_WITNESS_ANSWER:-}" || -z "${CELL_DNS_WITNESS_LOG:-}" \
         || -z "${CELL_DNS_WITNESS_ALLOWED_PORT:-}" || -z "${CELL_DNS_WITNESS_DENIED_PORT:-}" ]]; then
@@ -1184,6 +1184,9 @@ print(json.dumps({"start": {
 PY
 )" || return
   room_for 4 "a profile that names a network" || return
+  q0="$(quota_used)"
+  scrape_nodes net-before
+  held0="$(stock_at net-before)"
   source="{\"kind\":\"boot\",\"template\":\"${tenant}/warm-net\",\"vcpus\":${vcpus},\"mem_mib\":${mem}}"
 
   since="$(now_s)"
@@ -1231,9 +1234,9 @@ PY
   fi
 
   # A take under a network allowing only B: the same stock, its held connection silenced.
-  since="$(now_s)"
+  # The refill begins with the take, so its token may be older than the checks above.
   wait_profile warm-net "d['ready'] >= 1" 180 || acc_fail "the refill after the take did not come within 180 s: $(profile_reads)"
-  second="$(wait_new_token "${since}" 60 "${stock_token}")"
+  second="$(wait_new_token "${t1}" 60 "${stock_token}")"
   ready_for_take warm-net 1 || { delete_profile warm-net > /dev/null; return; }
   t2="$(now_s)"
   create "$(merge "{\"source\":${source}}" "{\"network\":${net_b}}")"
@@ -1286,9 +1289,8 @@ PY
   end_sandbox "${take_two}"
 
   # A changed network retires the stock built under the old one; the new stock reaches only B.
-  since="$(now_s)"
   wait_profile warm-net "d['ready'] >= 1" 180 || acc_fail "the refill after the second take did not come within 180 s: $(profile_reads)"
-  third="$(wait_new_token "${since}" 60 "${stock_token}" "${second}")"
+  third="$(wait_new_token "${t2}" 60 "${stock_token}" "${second}")"
   t3="$(now_s)"
   acc_expect "the profile's network changes to one allowing only B" 200 \
     "$(set_profile warm-net "{\"source\":${source},\"count\":1,\"network\":${net_b}}")"
@@ -1326,6 +1328,13 @@ PY
     acc_fail "no stock under the new network reached B within 240 s: $(profile_reads)"
   fi
   acc_expect "the profile naming a network is deleted" 200 "$(delete_profile warm-net)"
+  # What reads the stock and the counter next reads them without this profile's.
+  wait_stock "${held0}" 90
+  acc_expect "and the last of its stock goes with it" "${held0}" "${stock_now}"
+  if numeric "${q0}"; then
+    wait_quota "${q0}" 150
+    acc_expect "and the tenant is charged for none of it" "${q0}" "${quota_now}"
+  fi
 }
 
 # ---------------------------------------------------------------------------------------------

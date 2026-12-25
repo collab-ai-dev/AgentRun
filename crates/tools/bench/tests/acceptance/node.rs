@@ -512,6 +512,8 @@ fn node_file(
         || format!("{}/origin", root.display()),
         |managed| managed.origin.display().to_string(),
     );
+    // The default port is one that the shell drills on this host give a node of theirs.
+    let network_metrics = free_port()?;
     let root_path = root;
     let root = root.display();
     let advertise = managed
@@ -575,6 +577,9 @@ control_token_file = "{root}/control.token"
 {tenants}
 [remote]
 metrics_listen = "127.0.0.1:{remote_metrics}"
+
+[network]
+metrics_listen = "127.0.0.1:{network_metrics}"
 
 [network.ingress]
 listen = "127.0.0.1:{data}"
