@@ -660,6 +660,29 @@ acc_unported() {{ :; }}
         for schema in ("NodeCreateRequest", "NodeWorkload"):
             self.assertEqual(unnamed(schema, create), [], schema)
 
+    def test_the_load_of_the_renewals_knows_the_guest_s_answer(self):
+        section = function(CELL, "section_renewals")
+        call = eval(re.search(r'\{"name": "ingress".*\}', section).group(), {"url": "URL"})  # the drill's own line
+        with tempfile.TemporaryDirectory() as folder:
+            with socket.socket() as free:
+                free.bind(("127.0.0.1", 0))
+                port = free.getsockname()[1]
+            serve = [sys.executable, os.path.join(SCRIPTS, "public-path.py"), "serve", "--port", str(port)]
+            guest = subprocess.Popen(serve, stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertIn("ready", guest.stdout.readline())
+                stop = os.path.join(folder, "stop")
+                calls = json.dumps([{**call, "url": f"http://127.0.0.1:{port}/"}])
+                load = [sys.executable, os.path.join(SCRIPTS, "steady-load.py"), calls, stop]
+                running = subprocess.Popen(load, stdout=subprocess.PIPE, text=True)
+                threading.Timer(1.0, lambda: open(stop, "w").close()).start()
+                result = json.loads(running.communicate(timeout=30)[0])["ingress"]
+            finally:
+                guest.kill()
+                guest.communicate()
+        self.assertEqual((result["failed"], result["faults"]), (0, []))
+        self.assertGreater(result["served"], 0)
+
     def test_a_skip_that_no_line_lists_does_not_pass(self):
         suite = "agentrun-vmm-firecracker|--test binary|"
         listed = "test linux::a ... skipped: AGENTRUN_FIRECRACKER_BINARY is not set\n"

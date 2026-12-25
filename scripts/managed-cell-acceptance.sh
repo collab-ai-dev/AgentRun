@@ -3984,7 +3984,7 @@ url, api, token, certs = sys.argv[1:]
 bearer = {"Authorization": "Bearer " + open(token).read().strip()}
 files = {"ca": f"{certs}/ca.crt", "cert": f"{certs}/drill.crt", "key": f"{certs}/drill.key"}
 print(json.dumps([
-    {"name": "ingress", "url": url, "rate": 50, "holds": "guest"},
+    {"name": "ingress", "url": url, "rate": 50, "holds": '"method": "GET"'},
     {"name": "api", "url": api + "/v1/snapshots", "rate": 20, "holds": "{", "headers": bearer, **files},
 ]))
 PY
