@@ -421,7 +421,8 @@ mod linux {
         if steps.is_empty() {
             return Ok(());
         }
-        crate::net::run(&steps).map_err(|e| e.to_string())?;
+        // Android's guest is no sentry guest, and these steps write no resolver file.
+        crate::net::run(&steps, crate::net::ResolverFile::default()).map_err(|e| e.to_string())?;
         if !*stored {
             in_android(&[IPCONFIGSTORE])?;
             *stored = true;

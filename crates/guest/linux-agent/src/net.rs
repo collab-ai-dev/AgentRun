@@ -6,11 +6,14 @@ use std::net::IpAddr;
 
 use agentrun_rtnl::{Ipv6AddrGenMode, LinkRequest};
 
+use agentrun_guest_wire::BootArguments;
 use agentrun_guest_wire::boot::NetworkArguments;
+
+use crate::tenant::{RANGE_FIRST, TENANT_TREE, passes_link};
 
 /// The host name of every Linux guest.
 pub const HOST_NAME: &str = "sandbox";
-/// The resolver file.
+/// The resolver file, in the root that the workload sees.
 pub const RESOLVER_FILE: &str = "/etc/resolv.conf";
 /// The native link.
 pub const LINK: &str = "eth0";
@@ -128,10 +131,71 @@ pub trait NetSystem {
     fn write_resolver(&mut self, text: &str) -> std::io::Result<()>;
 }
 
+/// Where the resolver file of a guest is. The workload of a sentry guest sees the tenant's tree,
+/// and that guest's own root is read-only and has no `/etc`. The default is the guest's own root.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolverFile {
+    /// The root that the workload sees; empty for the guest's own.
+    root: String,
+    /// Who a file made here belongs to, for users and for groups alike; the guest's root if none.
+    owner: Option<u32>,
+}
+
+impl ResolverFile {
+    /// The file of a guest that booted with `boot`.
+    pub fn of(boot: &BootArguments) -> Self {
+        match boot.sentry {
+            None => ResolverFile::default(),
+            Some(sentry) => ResolverFile {
+                root: TENANT_TREE.to_owned(),
+                owner: sentry.user_namespace.then_some(RANGE_FIRST),
+            },
+        }
+    }
+
+    /// Writes the file whole, in place of a link at it. A tenant's tree is an image's: where its
+    /// `/etc` is a link, which could name a place of the guest's own, it keeps what it has.
+    pub fn write(&self, text: &str) -> std::io::Result<()> {
+        let path = format!("{}{RESOLVER_FILE}", self.root);
+        let path = std::path::Path::new(&path);
+        if !self.root.is_empty() {
+            let is_link = |path: &str| {
+                std::fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_symlink())
+            };
+            let etc = format!("{}/etc", self.root);
+            if passes_link(&self.root, &etc, is_link) {
+                return Ok(());
+            }
+            match std::fs::create_dir(&etc) {
+                Ok(()) => self.give(std::path::Path::new(&etc))?,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let is_new = !std::fs::symlink_metadata(path).is_ok_and(|found| found.is_file());
+        replace_file(path, text.as_bytes())?;
+        match is_new {
+            true => self.give(path),
+            false => Ok(()),
+        }
+    }
+
+    /// Gives what was made at `path` to the tenant's root, which may then change it as in a guest
+    /// of its own.
+    fn give(&self, path: &std::path::Path) -> std::io::Result<()> {
+        match self.owner {
+            Some(owner) => std::os::unix::fs::lchown(path, Some(owner), Some(owner)),
+            None => Ok(()),
+        }
+    }
+}
+
 /// The guest kernel and its files.
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct KernelSystem;
+#[derive(Clone, Debug)]
+pub struct KernelSystem {
+    resolver: ResolverFile,
+}
 
 #[cfg(target_os = "linux")]
 impl NetSystem for KernelSystem {
@@ -144,19 +208,19 @@ impl NetSystem for KernelSystem {
     }
 
     fn write_resolver(&mut self, text: &str) -> std::io::Result<()> {
-        replace_file(std::path::Path::new(RESOLVER_FILE), text.as_bytes())
+        self.resolver.write(text)
     }
 }
 
-/// Runs the steps.
+/// Runs the steps in a guest whose resolver file is `resolver`.
 #[cfg(target_os = "linux")]
-pub fn run(steps: &[NetStep]) -> Result<(), crate::error::Error> {
+pub fn run(steps: &[NetStep], resolver: ResolverFile) -> Result<(), crate::error::Error> {
     use snafu::ResultExt;
 
     let mut socket = agentrun_rtnl::NetlinkSocket::open().context(crate::error::NetworkSnafu {
         step: "the netlink socket",
     })?;
-    run_over(&mut socket, &mut KernelSystem, steps)
+    run_over(&mut socket, &mut KernelSystem { resolver }, steps)
 }
 
 /// Runs the steps over `socket` and `system`, in order; the first that fails stops the rest.
@@ -272,7 +336,7 @@ pub fn replace_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 
 /// Runs the steps: this system has no rtnetlink.
 #[cfg(not(target_os = "linux"))]
-pub fn run(_steps: &[NetStep]) -> Result<(), crate::error::Error> {
+pub fn run(_steps: &[NetStep], _resolver: ResolverFile) -> Result<(), crate::error::Error> {
     crate::error::UnsupportedSnafu {
         action: "configure a guest's network",
     }
