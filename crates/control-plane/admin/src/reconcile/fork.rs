@@ -16,14 +16,16 @@
 //! | Child deadline, unknown | Cancelled at its node: ended is `rejected` (`attempt_cancelled`), ready counts as ready, no answer owes the cancel as a node notice |
 //! | Publication failed | Every child not yet sent goes to the parent's node where that is one of its candidates, else it is `rejected` with `publication_failed` |
 //!
-//! A child that may wait at its node is cancelled there before it moves, so no slot gets two.
+//! A child that may wait at its node is cancelled there before it moves, and none is sent to a node
+//! before the operation's record names it there: a worker that takes the fork over asks that node,
+//! and no other. So no slot gets two.
 //!
 //! The deadlines hold whatever the parent's node answers. The fork completes when every child is
 //! settled and, with publication, the artifact is ready, its publication failed or the
 //! operation's deadline passed. Without publication the checkpoint is released at the parent's
 //! node; where that does not answer, the release is owed to it as a node notice.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -133,9 +135,18 @@ pub fn settled(child: &InternalOperationChild) -> bool {
     ) || cancel_owed(child)
 }
 
-/// The child to send next: never sent, or unknown and not `held` back, with a head candidate that
-/// the source can serve and that `calls` leaves under [`NODE_CONCURRENCY`]; the one whose node has
-/// the fewest, then the lowest slot.
+/// Whether the node that is next for `child` can read the checkpoint from `source`.
+fn servable(child: &InternalOperationChild, parent: &NodeInstanceKey, source: Source) -> bool {
+    child.nodes.first().is_some_and(|head| match source {
+        Source::Waiting => false,
+        Source::ParentOnly | Source::PublicationFailed => head == parent,
+        Source::Everywhere => true,
+    })
+}
+
+/// The child to send next: named at its node, its outcome unknown and not `held` back, with a head
+/// candidate that the source can serve and that `calls` leaves under [`NODE_CONCURRENCY`]; the one
+/// whose node has the fewest, then the lowest slot.
 pub fn next_to_send(
     children: &[InternalOperationChild],
     parent: &NodeInstanceKey,
@@ -145,21 +156,16 @@ pub fn next_to_send(
 ) -> Option<u32> {
     let mut best: Option<(usize, u32)> = None;
     for child in children {
-        let open = owed(child) || (unknown(child) && !cancel_owed(child));
-        if !open || held(child.slot) {
+        let open = unknown(child) && !cancel_owed(child);
+        if !open || held(child.slot) || !servable(child, parent, source) {
             continue;
         }
         let Some(head) = child.nodes.first() else {
             continue;
         };
-        let servable = match source {
-            Source::Waiting => false,
-            Source::ParentOnly | Source::PublicationFailed => head == parent,
-            Source::Everywhere => true,
-        };
         let running = calls.get(&NodeIdentity::of_key(head)).copied();
         let place = (running.unwrap_or(0), child.slot);
-        if servable && place.0 < NODE_CONCURRENCY && best.is_none_or(|best| place < best) {
+        if place.0 < NODE_CONCURRENCY && best.is_none_or(|best| place < best) {
             best = Some(place);
         }
     }
@@ -801,12 +807,7 @@ where
 
     /// Settles the children past their deadline; answers whether one changed.
     async fn expire_children(&mut self) -> Result<bool> {
-        let error = internal_error(
-            InternalErrorCode::AttemptExpired,
-            "the fork's child deadline passed",
-            false,
-        );
-        let mut changed = reject_owed(&mut self.view.children, &error);
+        let mut changed = reject_owed(&mut self.view.children, &child_late());
         let slots = to_cancel(&self.view.children);
         if slots.is_empty() {
             return Ok(changed);
@@ -1053,33 +1054,50 @@ where
         }
     }
 
-    /// Names the child in `slot` at its head candidate and builds its request; none where the
-    /// candidate cannot be asked, which the next pass settles.
-    fn prepare(&mut self, slot: u32) -> Option<(NodeTarget, NodeMaterializeRequest, bool)> {
-        let at = self.view.children.iter().position(|c| c.slot == slot)?;
-        let child = &self.view.children[at];
+    /// Names every child that a node can be asked for now, each at its head candidate. Answers the
+    /// slots of the named, and of those whose candidate cannot be asked, which the next pass
+    /// settles.
+    fn name_children(&mut self, held: impl Fn(u32) -> bool) -> (Vec<u32>, Vec<u32>) {
+        let (mut named, mut left) = (Vec::new(), Vec::new());
+        for at in 0..self.view.children.len() {
+            let child = &self.view.children[at];
+            let slot = child.slot;
+            if !owed(child) || held(slot) || !servable(child, &self.parent_node, self.source) {
+                continue;
+            }
+            let head = child.nodes.first();
+            let record = head.and_then(|head| self.registry.get(head));
+            let id = record
+                .filter(|record| record.admitted)
+                .and_then(|record| child_id(&self.view, self.accepted_at, slot, record));
+            if id.is_none() {
+                left.push(slot);
+                continue;
+            }
+            let operation = self.view.operation_id;
+            let child = &mut self.view.children[at];
+            child.sandbox_id = id;
+            child.node_operation_id = Some(operation);
+            named.push(slot);
+        }
+        (named, left)
+    }
+
+    /// The request for the child in `slot` as it is named, and whom to ask; none where its node
+    /// cannot be asked, which the next pass settles.
+    fn prepare(&self, slot: u32) -> Option<(NodeTarget, NodeMaterializeRequest)> {
+        let child = self.view.children.iter().find(|c| c.slot == slot)?;
         let head = child.nodes.first()?.clone();
         let record = self.registry.get(&head).filter(|r| r.admitted)?;
-        let sent_before = child.sandbox_id.clone();
-        let sandbox_id = match &sent_before {
-            Some(id) => id.clone(),
-            None => child_id(&self.view, self.accepted_at, slot, record)?,
-        };
-        let sources = self.sources.as_ref()?;
         let request = materialize_request(
             &self.view,
             child,
-            sandbox_id.clone(),
+            child.sandbox_id.clone()?,
             head,
             &self.parent_node,
-            sources,
+            self.sources.as_ref()?,
         )?;
-        let target = NodeTarget::of(record);
-        let operation = self.view.operation_id;
-        let child = &mut self.view.children[at];
-        child.sandbox_id = Some(sandbox_id);
-        child.node_operation_id = Some(operation);
-        Some((target, request, sent_before.is_some()))
+        Some((NodeTarget::of(record), request))
     }
 
     /// Sends the children until none is left that can be sent now.
@@ -1090,6 +1108,11 @@ where
         // The children that this pass must not send now: under way, or asked a moment ago.
         let mut held: BTreeMap<u32, Option<Instant>> = BTreeMap::new();
         let mut asked: BTreeMap<u32, (NodeIdentity, usize)> = BTreeMap::new();
+        // The children that this pass named and did not send yet; those of them whose names wait
+        // for a write, and those that the write under way takes along.
+        let mut unsent: BTreeSet<u32> = BTreeSet::new();
+        let mut unwritten: Vec<u32> = Vec::new();
+        let mut carried: Vec<u32> = Vec::new();
         let mut writing: Option<Write> = None;
         let mut dirty = false;
         let mut write_wait = WRITE_AGAIN_FIRST;
@@ -1097,11 +1120,17 @@ where
         let mut look =
             tokio::time::interval_at(Instant::now() + PUBLICATION_PERIOD, PUBLICATION_PERIOD);
         look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut first = true;
         loop {
+            let open = self.lease.valid() && !self.children_late();
+            if open {
+                let (named, left) = self.name_children(|slot| held.contains_key(&slot));
+                held.extend(named.iter().chain(&left).map(|slot| (*slot, None)));
+                dirty |= !named.is_empty();
+                unsent.extend(&named);
+                unwritten.extend(named);
+            }
             // Fill the places.
-            let mut batch = Vec::new();
-            while self.lease.valid() && !self.children_late() && calls.len() + batch.len() < limit {
+            while open && calls.len() < limit {
                 let now = Instant::now();
                 let back = |slot: u32| match held.get(&slot) {
                     Some(Some(until)) => *until > now,
@@ -1114,25 +1143,25 @@ where
                     break;
                 };
                 held.insert(slot, None);
-                let Some((node, request, sent_before)) = self.prepare(slot) else {
+                let Some((node, request)) = self.prepare(slot) else {
                     continue;
                 };
-                dirty |= !sent_before;
+                let sent_before = !unsent.remove(&slot);
                 let at = NodeIdentity::of_key(&request.expected_instance);
                 *at_node.entry(at.clone()).or_default() += 1;
                 let attempts = asked.get(&slot).map_or(0, |(_, attempts)| *attempts);
                 asked.insert(slot, (at, attempts));
-                batch.push((slot, node, request, sent_before));
-            }
-            if first && dirty {
-                // One write names the first children before any is sent.
-                self.write(|_| {}).await?;
-                dirty = false;
-            }
-            first = false;
-            for (slot, node, request, sent_before) in batch {
                 let nodes = self.ctx.nodes.clone();
                 calls.spawn(async move { (slot, ask(&nodes, &node, &request, sent_before).await) });
+            }
+            if !open && self.lease.valid() && calls.is_empty() && writing.is_none() {
+                // Their deadline passed, and nothing is to be cancelled of a child never sent.
+                let children = self.view.children.iter_mut();
+                for child in children.filter(|child| unsent.contains(&child.slot)) {
+                    reject(child, child_late());
+                    dirty = true;
+                }
+                unsent.clear();
             }
             // One write at a time; the next one takes along what settles while it runs.
             if dirty && writing.is_none() && self.lease.writable() && write_at <= Instant::now() {
@@ -1143,6 +1172,7 @@ where
                     store.update_operation(id, &update).await
                 }));
                 dirty = false;
+                carried = std::mem::take(&mut unwritten);
             }
             if !self.lease.writable() {
                 // Another worker has the fork: what runs goes on at its node, and that worker
@@ -1203,6 +1233,9 @@ where
                             // The children may have moved on since: only the revision is taken.
                             self.view.revision = next.revision;
                             write_wait = WRITE_AGAIN_FIRST;
+                            for slot in carried.drain(..) {
+                                held.remove(&slot);
+                            }
                         }
                         Err(error) => {
                             if error.is_final() {
@@ -1210,6 +1243,7 @@ where
                             }
                             tracing::debug!(operation_id = %self.view.operation_id, error = %error, "a fork's children were not written");
                             dirty = true;
+                            unwritten.append(&mut carried);
                             write_at = Instant::now() + write_wait;
                             write_wait = (write_wait * 2).min(WRITE_AGAIN_MAX);
                         }
@@ -1308,6 +1342,14 @@ where
         .await?;
         Ok(Outcome::Done)
     }
+}
+
+fn child_late() -> InternalError {
+    internal_error(
+        InternalErrorCode::AttemptExpired,
+        "the fork's child deadline passed",
+        false,
+    )
 }
 
 fn parent_gone() -> InternalError {

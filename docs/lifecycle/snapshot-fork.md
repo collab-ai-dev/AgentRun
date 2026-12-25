@@ -53,7 +53,7 @@ acceptance time, which every child ID derives from.
 
 3. The fork source runs on the parent's node (above).
 
-4. The coordinator sends each child to its candidate. Each child's ID is the fork child ID for the
+4. The coordinator sends each child to its candidate, once the operation names the child there. Each child's ID is the fork child ID for the
 candidate ([contracts/identity.md](../contracts/identity.md#how-a-sandbox-id-is-born)).
 
 5. A child on the parent's node restores the sealed checkpoint. A child on another node restores

@@ -31,6 +31,14 @@ fn child(slot: u32, nodes: Vec<NodeInstanceKey>) -> InternalOperationChild {
     }
 }
 
+/// A child that the operation's record names at its node.
+fn named(slot: u32, node: NodeInstanceKey) -> InternalOperationChild {
+    InternalOperationChild {
+        sandbox_id: Some(format!("child-{slot}")),
+        ..child(slot, vec![node])
+    }
+}
+
 /// The order in which children are sent whose calls never end, at most `limit`.
 fn order(
     children: &[InternalOperationChild],
@@ -60,11 +68,13 @@ fn order(
 fn the_node_with_the_fewest_calls_takes_the_next_child() {
     let parent = key("n1", 1);
     let children = vec![
-        child(0, vec![key("n1", 1)]),
-        child(1, vec![key("n1", 1)]),
-        child(2, vec![key("n2", 2)]),
-        child(3, vec![key("n2", 2)]),
-        child(4, vec![key("n3", 3)]),
+        named(0, key("n1", 1)),
+        named(1, key("n1", 1)),
+        named(2, key("n2", 2)),
+        named(3, key("n2", 2)),
+        named(4, key("n3", 3)),
+        // Nobody could tell which node may run it.
+        child(5, vec![key("n4", 4)]),
     ];
     let everywhere = |limit| order(&children, &parent, Source::Everywhere, limit);
     assert_eq!(everywhere(4), vec![0, 2, 4, 1]);
@@ -77,9 +87,7 @@ fn the_node_with_the_fewest_calls_takes_the_next_child() {
 #[test]
 fn one_node_starts_eight_children_of_a_fork_at_once() {
     let parent = key("n1", 1);
-    let children: Vec<_> = (0..20)
-        .map(|slot| child(slot, vec![parent.clone()]))
-        .collect();
+    let children: Vec<_> = (0..20).map(|slot| named(slot, parent.clone())).collect();
     let sent = order(&children, &parent, Source::ParentOnly, 32);
     assert_eq!(sent, (0..8).collect::<Vec<u32>>());
 }
@@ -792,6 +800,63 @@ async fn a_worker_may_die_at_any_call_of_a_fork() {
         });
         assert!(calls.await > 15);
     }
+}
+
+/// A node that refuses a child remembers nothing of it, and has room for it a moment later. The
+/// worker that takes the fork over asks the node that the child went on to, not the first one again.
+#[tokio::test(start_paused = true)]
+async fn a_child_that_went_on_to_the_next_node_is_made_once_wherever_its_worker_dies() {
+    let fork = || {
+        let (rig, view) = cell(vec![child(0, vec![key("n1", 1), key("n2", 2)])], 2);
+        publish_ready(&rig);
+        let full = refusal(InternalErrorCode::CapacityUnavailable);
+        let first = ("n1".to_owned(), 0);
+        rig.nodes.state.lock().materialize.insert(first, vec![full]);
+        (rig, view.operation_id)
+    };
+    let calls = die_at_each_call(fork, |rig, view, _| {
+        assert_eq!(view.status, OperationStatus::Completed);
+        assert_eq!(ready(view), 1);
+        let made: Vec<_> = rig.nodes.state.lock().children.iter().cloned().collect();
+        let recorded = view.children[0].sandbox_id.clone();
+        assert_eq!(made, Vec::from_iter(recorded), "a child was made twice");
+    });
+    assert!(calls.await > 5);
+}
+
+/// While the store takes no write, no child goes on to a node that the record does not name.
+#[tokio::test(start_paused = true)]
+async fn a_child_waits_for_the_write_that_names_it_at_its_next_node() {
+    let (rig, _) = cell(vec![child(0, vec![key("n1", 1), key("n2", 2)])], 2);
+    publish_ready(&rig);
+    let full = refusal(InternalErrorCode::CapacityUnavailable);
+    {
+        let mut nodes = rig.nodes.state.lock();
+        nodes.materialize.insert(("n1".to_owned(), 0), vec![full]);
+        nodes.materialize_takes.insert(0, Duration::from_secs(2));
+    }
+    let _worker = Passes::start(&rig, "w/1");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    rig.store
+        .state
+        .lock()
+        .unavailable
+        .insert("update_operation");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let sent = || -> Vec<String> {
+        let nodes = rig.nodes.state.lock();
+        nodes.materialized.iter().map(|(n, _)| n.clone()).collect()
+    };
+    assert_eq!(sent(), ["n1"]);
+    rig.store
+        .state
+        .lock()
+        .unavailable
+        .remove("update_operation");
+    let (view, after) = ended(&rig).await;
+    assert_eq!(ready(&view), 1);
+    assert_eq!(sent(), ["n1", "n2"]);
+    assert!(after <= 10, "{after} s");
 }
 
 #[tokio::test(start_paused = true)]
