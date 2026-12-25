@@ -799,6 +799,39 @@ async fn rounds_that_find_the_same_cost_a_number_and_not_a_list() {
     assert_eq!(list.as_array().unwrap().len(), 1, "the latest purged one");
     assert_eq!(list[0]["condemnation_id"], 20);
     assert_eq!(list[0]["candidate_count"], 1_000);
+    // The list of a dry run is what its operator reads: whole, from the first round and the last.
+    for (id, status) in [(1, 200), (20, 200), (21, 404)] {
+        let read = h
+            .get(&format!("{ORIGIN}/condemnations/{id}"), COLLECTOR)
+            .await;
+        if status == 404 {
+            read.refused(404, "not_found");
+            continue;
+        }
+        let read = read.expect(status);
+        assert_eq!(read["condemnation_id"], id);
+        assert_eq!(read["mode"], "dry_run");
+        let mut wanted = taken.clone();
+        wanted.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+        assert_eq!(read["candidates"], json!(wanted), "round {id}");
+        assert_eq!(read["doomed"], json!([]), "a dry run dooms nothing");
+    }
+    // An observing round takes the same and dooms it: its lists are not the dry run's.
+    for round in [21, 22] {
+        let c = record(&h, "observe", round, &taken).await;
+        decide(&h, &c, &[], &[]).await.expect(200);
+        purge(&h, &c, false).await.expect(200);
+        let id = &c["condemnation_id"];
+        let path = format!("{ORIGIN}/condemnations/{id}");
+        let read = h.get(&path, COLLECTOR).await.expect(200).clone();
+        for list in ["candidates", "doomed"] {
+            assert_eq!(
+                read[list].as_array().unwrap().len(),
+                1_000,
+                "{list} of {id}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

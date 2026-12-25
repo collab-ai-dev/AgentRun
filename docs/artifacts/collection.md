@@ -216,7 +216,7 @@ The ready record names `K.c2`, which exists. An acceptance scenario drives this 
 A new origin is rolled out to destructive collection in three steps
 ([operations/runbooks.md](../operations/runbooks.md#enable-collection-on-an-origin)):
 
-1. Run `dry_run` until its ledger has been read.
+1. Run `dry_run` until its ledger has been read (the store answers one condemnation with all it took; a round that found the same as an earlier one answers that one's list).
 
 2. Run `observe` until no node counts a touch of a condemned copy (`agentrun_condemned_object_touches_total` stays at zero) and
 every admitted node answered every round.

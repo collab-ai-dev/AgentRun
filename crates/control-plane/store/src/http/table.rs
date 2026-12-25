@@ -140,6 +140,7 @@ pub const ROUTES: &[Route] = routes! {
     GET "/internal/v1/origins/{origin_id}/lost-artifacts" => get_lost_artifacts [Collector AdminWorker];
     GET "/internal/v1/origins/{origin_id}/condemnations" => get_condemnations [Collector];
     POST "/internal/v1/origins/{origin_id}/condemnations" => post_condemnation [Collector] Round;
+    GET "/internal/v1/origins/{origin_id}/condemnations/{condemnation_id}" => get_condemnation [Collector];
     PUT "/internal/v1/origins/{origin_id}/condemnations/{condemnation_id}/decision" => put_decision [Collector] Round;
     PUT "/internal/v1/origins/{origin_id}/condemnations/{condemnation_id}/purge" => put_purge [Collector] Round;
     GET "/internal/v1/decided-condemnations" => get_decided [ApiServer];

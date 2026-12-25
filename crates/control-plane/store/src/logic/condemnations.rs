@@ -35,6 +35,9 @@ pub const RELEASE_GRACE_MS: i64 = 3_600_000;
 /// The released records one condemnation takes at most.
 pub const RELEASED_MAX: i64 = 2_000;
 
+/// Before the digest of a row that left its lists to the row with that digest.
+const SAME: char = '=';
+
 fn tenure_name(origin: &str) -> String {
     format!("{}{origin}", tenures::COLLECTOR_PREFIX)
 }
@@ -194,6 +197,36 @@ pub fn list(tx: &mut dyn Tx, origin: &str) -> Result<CondemnationList> {
     })
 }
 
+/// The condemnation `id` of `origin` with all it took: one that ended with the list of an earlier
+/// round reads it there, while the store keeps that row.
+pub fn read(tx: &mut dyn Tx, origin: &str, id: i64) -> Result<Condemnation> {
+    let key = [Value::text(origin), Value::Int(id)];
+    let Some(row) = tx.get(Table::Condemnations, &key, Lock::None)? else {
+        return missing(origin, id);
+    };
+    let mut c = of_row(&row)?;
+    let Some(same) = row.opt_text("digest")?.and_then(|d| d.strip_prefix(SAME)) else {
+        return Ok(c);
+    };
+    let first = Select::from(Table::Condemnations)
+        .when(Cond::Eq("origin", Value::text(origin)))
+        .when(Cond::Eq("digest", Value::text(same)))
+        .limit(1);
+    if let Some(row) = tx.select(&first)?.first() {
+        let first = of_row(row)?;
+        c.candidates = first.candidates;
+        c.doomed = first.doomed;
+    }
+    Ok(c)
+}
+
+fn missing<T>(origin: &str, id: i64) -> Result<T> {
+    refuse(
+        Refusal::NotFound,
+        format!("no condemnation {id} of {origin}"),
+    )
+}
+
 /// Every decided, unpurged condemnation a node must hold.
 pub fn decided(tx: &mut dyn Tx) -> Result<CondemnationList> {
     let rows = tx.select(
@@ -273,15 +306,20 @@ fn move_records(tx: &mut dyn Tx, ids: &[String], from: &str, to: &str) -> Result
     .map(drop)
 }
 
-/// A digest of what a condemnation takes.
-fn digest_of(candidates: &[CondemnedObject]) -> String {
+/// A digest of the lists of a condemnation: what it took, and what of that it doomed.
+fn digest_of(of: &Condemnation) -> String {
     let mut hash = Sha256::new();
-    for c in candidates {
+    for c in &of.candidates {
         hash.update(c.key.as_bytes());
         for copy in &c.copies {
             hash.update(b" ");
             hash.update(copy.as_bytes());
         }
+        hash.update(b"\n");
+    }
+    for key in &of.doomed {
+        hash.update(b"-");
+        hash.update(key.as_bytes());
         hash.update(b"\n");
     }
     hex::encode(hash.finalize())
@@ -296,7 +334,7 @@ fn end(tx: &mut dyn Tx, mut c: Condemnation, deleted: bool) -> Result<Condemnati
     c.purged_at = Some(tx.now_ms()?);
     let mut digest = None;
     if c.mode != CondemnationMode::Enforce {
-        let of = digest_of(&c.candidates);
+        let of = digest_of(&c);
         let same = [
             Cond::Eq("origin", Value::text(&c.origin_id)),
             Cond::Eq("digest", Value::text(&of)),
@@ -304,6 +342,7 @@ fn end(tx: &mut dyn Tx, mut c: Condemnation, deleted: bool) -> Result<Condemnati
         if tx.count(Table::Condemnations, &same)? > 0 {
             c.candidates.clear();
             c.doomed.clear();
+            digest = Some(format!("{SAME}{of}"));
         } else {
             digest = Some(of);
         }
@@ -459,10 +498,7 @@ fn load(tx: &mut dyn Tx, origin: &str, id: i64) -> Result<Condemnation> {
         Lock::Update,
     )? {
         Some(row) => of_row(&row),
-        None => refuse(
-            Refusal::NotFound,
-            format!("no condemnation {id} of {origin}"),
-        ),
+        None => missing(origin, id),
     }
 }
 

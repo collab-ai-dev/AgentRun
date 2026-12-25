@@ -13,6 +13,7 @@ fn of(role: AccessRole) -> BTreeSet<&'static str> {
 fn a_role_is_granted_what_its_process_calls() {
     assert_eq!(of(AccessRole::Scraper), ["metrics"].into());
     let collector = [
+        "get_condemnation",
         "get_condemnations",
         "get_copies",
         "get_lost_artifacts",

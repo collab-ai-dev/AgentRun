@@ -3228,6 +3228,32 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Condemnation"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/origins/{origin_id}/condemnations/{condemnation_id}:
+    get:
+      operationId: getInternalOriginsOriginIdCondemnationsCondemnationId
+      summary: Read a condemnation with all it took, the list of a dry run too
+      description: >-
+        What an operator reads of a dry run. A round that found the same as an earlier one of its
+        origin answers that one's lists, while the store keeps it.
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [collector]
+      parameters:
+        - name: origin_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/OriginId"}
+        - name: condemnation_id
+          in: path
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 256}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Condemnation"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/origins/{origin_id}/condemnations/{condemnation_id}/decision:
     put:
       operationId: putInternalOriginsOriginIdCondemnationsCondemnationIdDecision

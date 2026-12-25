@@ -712,6 +712,12 @@ pub(super) fn get_condemnations(c: &Call<'_>) -> Result<Reply> {
     c.read(|tx| condemnations::list(tx, origin_id))
 }
 
+pub(super) fn get_condemnation(c: &Call<'_>) -> Result<Reply> {
+    let origin_id = c.param("origin_id")?;
+    let id = c.number("condemnation_id", "a condemnation ID")?;
+    c.read(|tx| condemnations::read(tx, origin_id, id))
+}
+
 pub(super) fn post_condemnation(c: &Call<'_>) -> Result<Reply> {
     let origin_id = c.param("origin_id")?;
     let request: models::CondemnationRecordRequest = c.body()?;

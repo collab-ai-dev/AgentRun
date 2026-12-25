@@ -25,7 +25,9 @@ holds every image and level (or reports what it could not). Then start the units
 
 ## Enable collection on an origin
 
-1. Read the `dry_run` ledger of what a round would condemn.
+1. Read the `dry_run` ledger of what a round would condemn: with the collector's store token,
+`GET /internal/v1/origins/{origin_id}/condemnations` names the latest condemnation and how many objects it took, and
+`GET /internal/v1/origins/{origin_id}/condemnations/{condemnation_id}` answers each with its copies.
 
 2. Set the origin's collector mode to `observe` and let it run.
 
