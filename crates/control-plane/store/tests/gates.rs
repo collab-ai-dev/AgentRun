@@ -45,11 +45,8 @@ fn admitted(route: &Route) -> &'static str {
 
 /// The operations of the internal contract, a method and a path with its verb, and their callers.
 fn contract() -> BTreeMap<(String, String), BTreeSet<String>> {
-    let file = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../specs/openapi/internal.yaml"
-    );
-    let text = std::fs::read_to_string(file).unwrap();
+    // Built in: the test program may run as an account that reads no checkout.
+    let text = include_str!("../../../../specs/openapi/internal.yaml");
     let mut found = BTreeMap::new();
     let (mut path, mut last) = ("", None);
     for line in text.lines().take_while(|line| *line != "components:") {

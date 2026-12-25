@@ -2076,32 +2076,21 @@ def gate_store_postgres():
             # of the cluster holds back, so a test that reads its own write must not share the
             # cluster with another test's open transaction.
             arguments = ["--nocapture", "--test-threads=1"]
-            if account is None:
-                out = run(
-                    ["cargo", "test", "--locked", "-p", "agentrun-cp-store", "--tests", "--", *arguments],
-                    capture=True,
-                    env=dict(ENV, **variables),
-                )
+            suites = [
+                (["-p", "agentrun-cp-store", "--tests"], []),
                 # A simulated run must do on PostgreSQL what it does on SQLite.
-                out += run(
-                    ["cargo", "test", "--locked", "-p", "agentrun-cp-sim", "--lib", "on_postgresql", "--", *arguments],
-                    capture=True,
-                    env=dict(ENV, **variables),
-                )
-                # The bench of the store's calls starts a server of its own, which refuses to run as
-                # the superuser: the two databases must accept and refuse the same calls.
-                run(
-                    ["cargo", "test", "--locked", "-p", "agentrun-bench", "--test", "control", "both_databases"],
-                    capture=True,
-                    env=dict(ENV, **variables),
-                )
+                (["-p", "agentrun-cp-sim", "--lib"], ["on_postgresql"]),
+            ]
+            # The bench of the store's calls starts a server of its own, which refuses to run as the
+            # superuser: the two databases must accept and refuse the same calls.
+            bench = (["-p", "agentrun-bench", "--test", "control"], ["both_databases"])
+            out = ""
+            if account is None:
+                for target, names in [*suites, bench]:
+                    out += run(["cargo", "test", "--locked", *target, *names, "--", *arguments], capture=True, env=dict(ENV, **variables))
             else:
                 # Built by the caller, run by the account, which reaches neither the toolchain nor
                 # the target directory: each test executable is copied where it can read it.
-                built = run(["cargo", "test", "--locked", "-p", "agentrun-cp-store", "--tests", "--no-run", "--message-format=json"], capture=True)
-                binaries = store_test_binaries(built)
-                if not binaries:
-                    raise GateFailure("cargo built no test executable of the store")
                 tests = os.path.join(scratch, "tests")
                 temporary = os.path.join(scratch, "tmp")
                 os.mkdir(tests, 0o755)
@@ -2109,11 +2098,17 @@ def gate_store_postgres():
                 os.chown(temporary, account.pw_uid, account.pw_gid)
                 variables["TMPDIR"] = temporary
                 setting = [f"{name}={value}" for name, value in variables.items()]
-                out = ""
-                for binary in binaries:
-                    copy = shutil.copy(binary, tests)
-                    os.chmod(copy, 0o755)
-                    out += run(as_account(account, ["env", *setting, copy, *arguments]), cwd=scratch, capture=True)
+                for target, names in suites:
+                    built = run(["cargo", "test", "--locked", *target, "--no-run", "--message-format=json"], capture=True)
+                    binaries = store_test_binaries(built)
+                    if not binaries:
+                        raise GateFailure(f"cargo built no test executable of {' '.join(target)}")
+                    for binary in binaries:
+                        copy = shutil.copy(binary, tests)
+                        os.chmod(copy, 0o755)
+                        out += run(as_account(account, ["env", *setting, copy, *names, *arguments]), cwd=scratch, capture=True)
+                # It runs the bench's own program out of the target directory.
+                print("  not run as root: the bench of the store's calls on both databases")
         finally:
             subprocess.run(as_account(account, [os.path.join(tools, "pg_ctl"), "-D", data, "-m", "fast", "-w", "stop"]), env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     finally:

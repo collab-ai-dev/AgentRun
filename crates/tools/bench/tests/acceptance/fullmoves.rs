@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use agentrun_launch::Charge;
 use agentrun_sdk::{Client, SandboxId};
 use serde_json::json;
 
@@ -33,8 +34,13 @@ const RIVALS_FOR: Duration = Duration::from_secs(30);
 
 /// The memory that `node` sells, and what of it is not sold, in MiB.
 fn memory(node: &Node) -> Result<(u64, u64), String> {
+    room(node, Charge::memory_mib)
+}
+
+/// What `node` sells of one resource, and what of it is not sold.
+fn room(node: &Node, quantity: fn(&Charge) -> u64) -> Result<(u64, u64), String> {
     let view = node.control()?.engine().ledger_view();
-    let sold = view.ceiling.memory_mib();
+    let sold = quantity(&view.ceiling);
     let taken = [
         view.committed,
         view.offered,
@@ -42,14 +48,14 @@ fn memory(node: &Node) -> Result<(u64, u64), String> {
         view.admitting,
         view.exiting,
     ];
-    let taken: u64 = taken.iter().map(agentrun_launch::Charge::memory_mib).sum();
+    let taken: u64 = taken.iter().map(quantity).sum();
     Ok((sold, sold.saturating_sub(taken)))
 }
 
 /// Creates a guest of `mem_mib`; the refusal's words where no node has room for it.
 async fn create(client: &Client, mem_mib: u64) -> Result<Result<SandboxId, String>, String> {
     let request = model(json!({"source": {
-        "kind": "boot", "template": crate::node::TEMPLATE, "mem_mib": mem_mib,
+        "kind": "boot", "template": crate::node::TEMPLATE, "vcpus": 1, "mem_mib": mem_mib,
     }}))?;
     match client.create_sandbox(&request).await {
         Ok(created) => Ok(Ok(id_of(&created)?)),
@@ -101,21 +107,25 @@ pub fn full_targets() -> Outcome {
     let client = cell.client_once(0)?;
     let (source, targets) = (&cell.nodes[0], [&cell.nodes[1], &cell.nodes[2]]);
     // One guest says what a guest that moves is charged; then the source gets as many as the
-    // targets will have room for beside what the others ask for.
+    // targets will have memory for beside what the others ask for, or as many as its own
+    // processors take where the host has few for its memory.
     for node in targets {
         drain(node, "POST")?;
     }
     let (_, before) = memory(source)?;
+    let (_, processors) = room(source, Charge::vcpu_millicores)?;
     let made = |mem_mib| {
         let made = cell.block_on(create(&client, mem_mib))?;
         made.map_err(|why| format!("the source has no room for {mem_mib} MiB: {why}"))
     };
     let mut movers = vec![made(MOVER_MIB)?];
     let charge = before - memory(source)?.1;
+    let of_processors = processors - room(source, Charge::vcpu_millicores)?.1;
     let mut places = 0;
     for node in targets {
         places += memory(node)?.0 * (1_000 - FULL_PERMILLE) / 1_000 / charge;
     }
+    places = places.min(processors / of_processors.max(1));
     ensure!(
         places >= 20,
         "the targets keep room for {places} guests alone"

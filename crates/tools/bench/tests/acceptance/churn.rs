@@ -189,9 +189,11 @@ pub fn churn() -> Outcome {
             sizes.sample(began.elapsed().as_secs_f64(), &name, rule, value);
         }
         if began.elapsed() >= restart_at {
-            restarts.push(began.elapsed().as_secs_f64());
+            let killed = began.elapsed();
             cell.kill_replica(1);
             cell.start_replica(1)?;
+            let took_ms = (began.elapsed() - killed).as_millis() as u64;
+            restarts.push(json!({"at_secs": killed.as_secs_f64(), "took_ms": took_ms}));
             restart_at += Duration::from_secs(plan.restart_secs);
         }
     }
@@ -228,7 +230,7 @@ pub fn churn() -> Outcome {
             "lives_per_sec": lives as f64 / plan.secs as f64,
             "create_ms": create_ms,
             "slowest_creates_at_secs_and_ms": creates,
-            "restarts_at_secs": restarts,
+            "restarts": restarts,
             "failures": failures,
             "slopes": slopes,
             "left_after_the_end": left,
@@ -254,7 +256,7 @@ pub fn churn() -> Outcome {
     let failed: u64 = failures.values().sum();
     ensure!(
         failed * 20 <= lives,
-        "{failed} steps failed in {lives} lives: {failures:?}"
+        "{failed} steps failed in {lives} lives, with the restarts {restarts:?}: {failures:?}"
     );
     Ok(())
 }
@@ -330,7 +332,12 @@ async fn live_once(clients: &[Client; 2], turn: u64, plan: &Plan, tally: &Tally)
     let created = client.create_sandbox(&request).await;
     let id = match created.as_ref().map_err(code_of).and_then(id_of) {
         Ok(id) => id,
-        Err(why) => return tally.failed("create", &why),
+        Err(why) => {
+            tally.failed("create", &why);
+            // As a caller that asks again: a refused connection answers in no time, and slots that
+            // spin on one take the processors from the replica that starts.
+            return tokio::time::sleep(Duration::from_millis(plan.dwell_ms)).await;
+        }
     };
     let at = began.duration_since(tally.began).as_secs_f64();
     let took = began.elapsed().as_secs_f64() * 1e3;
