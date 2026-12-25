@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_error::Disposition;
 use agentrun_identity::{BackendId, OperationId};
@@ -82,6 +82,8 @@ pub(crate) struct SimProcess {
     pub netns: FileIdentity,
     pub guest: Arc<SimulatedGuest>,
     pub state: Mutex<ProcState>,
+    /// When the process started.
+    began: Instant,
     exit: ExitSignal,
     servers: Mutex<Vec<Server>>,
 }
@@ -136,6 +138,8 @@ struct Inner {
     round_pages: Mutex<Vec<(Option<BackendId>, u64)>>,
     /// The bytes in use of the host's filesystems, as a scenario filled them.
     disk_used: Mutex<Option<u64>>,
+    /// The thousandths of one CPU that each guest uses.
+    work_permille: AtomicU64,
 }
 
 /// The size of each filesystem of the simulated host: 1 TiB.
@@ -308,6 +312,19 @@ impl SimHost {
         (SIM_DISK_BYTES, SIM_DISK_BYTES - used)
     }
 
+    /// Has every guest of the host use `permille` thousandths of one CPU since its VMM started, as
+    /// the VMM's usage states it. Until a scenario says so they use none.
+    pub fn work(&self, permille: u64) {
+        self.inner.work_permille.store(permille, Ordering::Relaxed);
+    }
+
+    /// The CPU time that the VMM of `process` has used.
+    pub(crate) fn cpu_usec(&self, process: &SimProcess) -> u64 {
+        let ran = u64::try_from(process.began.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let permille = self.inner.work_permille.load(Ordering::Relaxed);
+        ran.saturating_mul(permille) / 1_000
+    }
+
     /// Scripts the pages the next rounds copy, one value a round, for one VM or (none) any: the
     /// guest's write rate as the rounds see it. A round with no scripted value copies the
     /// default: an eighth of the guest's pages at its first round, 64 pages at each later one.
@@ -476,6 +493,7 @@ impl SimHost {
                 captured: false,
                 rounds: SimRounds::default(),
             }),
+            began: Instant::now(),
             exit,
             servers: Mutex::new(servers),
         });

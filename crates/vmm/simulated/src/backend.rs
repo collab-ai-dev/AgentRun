@@ -850,9 +850,10 @@ impl Driver for SimBackend {
     }
 
     fn vm_usage(&self, vm: &SimVm) -> Option<UsageRead> {
-        let process = Arc::clone(&vm.process);
+        let (process, host) = (Arc::clone(&vm.process), self.host.clone());
         Some(UsageRead::new(move || {
             (!process.exited()).then(|| VmUsage {
+                cpu_usec: host.cpu_usec(&process),
                 memory_bytes: process.description().memory_bytes(),
                 ..VmUsage::default()
             })

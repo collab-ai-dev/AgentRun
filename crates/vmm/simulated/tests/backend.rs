@@ -1024,7 +1024,11 @@ fn optional_operations_keep_their_defaults() {
     assert!(node.backend.exit_fd(&vm).is_none());
     assert!(node.backend.tap_queues(&vm).unwrap().is_empty());
     let usage = node.backend.vm_usage(&vm).unwrap().read().unwrap();
-    assert_eq!(usage.memory_bytes, 2048 << 20);
+    assert_eq!((usage.memory_bytes, usage.cpu_usec), (2048 << 20, 0));
+    node.backend.host().work(500);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let usage = node.backend.vm_usage(&vm).unwrap().read().unwrap();
+    assert!(usage.cpu_usec >= 10_000, "{usage:?}");
     for error in [
         node.backend.cut_root(op(), &vm).unwrap_err(),
         node.backend.start_pool_refill().unwrap_err(),

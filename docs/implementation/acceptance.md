@@ -41,7 +41,9 @@ A scenario passes only on the host its release names, recorded as [test-strategy
 |---|---|
 | Paused and running migration | Each step interrupted on either side: the sandbox ends on exactly one node, or rolls back |
 | Evacuation | A drained node empties within its deadline; failures are named |
+| Evacuation into full nodes | 42 guests leave a drained node for two that have sold 95 % of their memory, while others ask for the same room: each guest is given to one node only, so none is stopped for a node that then has no room (simulated backend) |
 | Host loss | A withdrawn host's replicated sandboxes restore elsewhere with what their last delta round held, on disk and in memory, and not only with the first full copy; nothing restores for a node that is only silent |
+| Protected guests | 100 busy guests of one node, each with a period of 30 s: every one gets its replica within its period and a tenth, and the node's own metrics say so (simulated backend; `AGENTRUN_PROTECTION_SECS` and `_PERIOD_SECS` make it longer) |
 | Cloud Hypervisor, PVM | The R1 scenarios each backend admits |
 
 ## R4: other guests and the sentry

@@ -57,12 +57,26 @@ fn r3() -> Vec<Scenario> {
             evacuation,
         ),
         Scenario::run(
+            "r3.evacuation.full-targets",
+            "R3",
+            "A drained node empties into nodes that sold 95 % of their memory; no guest is stopped for a node that then refuses it",
+            crate::fullmoves::full_targets,
+        )
+        .within(Duration::from_secs(480)),
+        Scenario::run(
             "r3.host-loss",
             "R3",
             "A withdrawn host's replicated sandboxes restore elsewhere; nothing restores for a silent node",
             host_loss,
         )
         .within(Duration::from_secs(300)),
+        Scenario::run(
+            "r3.protected-guests",
+            "R3",
+            "A node full of busy guests that are protected keeps the replica of each within its period",
+            crate::protection::busy_guests,
+        )
+        .within(crate::protection::bound()),
         Scenario::after(
             "r3.cloud-hypervisor-pvm",
             "R3",
@@ -4128,7 +4142,7 @@ fn v16() -> Outcome {
     );
     let id = id_of(&created)?;
     // A round's commit is held on the node's path to the cell: the round is published, and the
-    // commit the next pass sends waits on the link. (The simulated guest reads no CPU time, so
+    // commit the next pass sends waits on the link. (The simulated guest uses no CPU time, so
     // only its first round is busy: that round is the one delayed.)
     let started = std::time::Instant::now();
     while replica_stage(&cell, 0, &id).as_deref() != Some("committing") || link.holds() == 0 {
