@@ -396,6 +396,9 @@ async fn attempt(
             let len = frame.len() as u64;
             flight.deliver_counted(offset, frame, |kept| {
                 broker.stats.count(Read::FetchedBytes, kept);
+                if slot.provider.is_some() {
+                    crate::metrics::METRICS.peer_fetched(kept);
+                }
             });
             offset += len;
             if flight.end().is_some() {

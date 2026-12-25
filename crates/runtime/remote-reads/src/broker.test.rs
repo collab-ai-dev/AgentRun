@@ -706,11 +706,14 @@ async fn a_foreground_read_races_the_origin_and_a_peer() {
     peer.behavior.lock().latency = Duration::from_millis(5);
     let rig = peer_rig(o, &origin, &[(endpoint.clone(), Arc::clone(&peer))]);
     let started = Instant::now();
+    let from_peers = crate::metrics::METRICS.peer_fetched_bytes();
     let got = read(&rig.broker, &o, 0, 100, ReadKind::Guest)
         .await
         .unwrap();
     assert_eq!(got, &data[..100]);
     assert!(started.elapsed() < Duration::from_millis(50));
+    // At least this read's: the process's other tests count there too.
+    assert!(crate::metrics::METRICS.peer_fetched_bytes() - from_peers >= 100);
     assert_eq!(origin.requests().len(), 1);
     assert_eq!(peer.requests().len(), 1);
     // The peer's record learned its latency.
