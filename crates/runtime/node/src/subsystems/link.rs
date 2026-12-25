@@ -16,6 +16,7 @@ use agentrun_guest_wire::operations::{
 use agentrun_guest_wire::{Hello, HelloAck, IdempotencyKey, ReclaimGuestRequest, ReclaimStep};
 use tokio::runtime::Handle;
 
+use crate::metrics::{PHASES, PhaseLabel};
 use crate::subsystems::{
     ApplicationRestart, CancelFlag, CommandEnd, EnvdLaunch, EnvdWatchEnd, EnvironmentDelivery,
     EnvironmentMode, GuestAgent, GuestApplication, GuestEnvironment, GuestError, GuestTarget,
@@ -300,9 +301,13 @@ impl GuestAgent for LinkedGuest {
                 .collect(),
         };
         let key = mount_key(target, &format!("mount-nfs:{generation}"));
-        let bound = deadline.saturating_duration_since(Instant::now());
+        let asked = Instant::now();
+        let bound = deadline.saturating_duration_since(asked);
         match self.ask(target, &key, AgentRequest::MountNfs(request), bound)? {
-            AgentResponse::NfsMounted(_) => Ok(()),
+            AgentResponse::NfsMounted(_) => {
+                PHASES.observe(PhaseLabel::LiveMountGuest, asked.elapsed());
+                Ok(())
+            }
             other => Err(unexpected(&other)),
         }
     }
@@ -342,9 +347,13 @@ impl GuestAgent for LinkedGuest {
             mounts: mounts.to_vec(),
         };
         let key = mount_key(target, "mount-toolkits");
-        let bound = deadline.saturating_duration_since(Instant::now());
+        let asked = Instant::now();
+        let bound = deadline.saturating_duration_since(asked);
         match self.ask(target, &key, AgentRequest::MountToolkits(request), bound)? {
-            AgentResponse::ToolkitsMounted(_) => Ok(()),
+            AgentResponse::ToolkitsMounted(_) => {
+                PHASES.observe(PhaseLabel::ToolkitMountGuest, asked.elapsed());
+                Ok(())
+            }
             other => Err(unexpected(&other)),
         }
     }

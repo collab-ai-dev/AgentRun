@@ -31,6 +31,8 @@ pub struct Wanted {
     /// The checkpoint the image realizes, as its last restore named it: the image is made in
     /// its data directory. None for a chain only a push names, made in the first.
     pub beside: Option<PathBuf>,
+    /// The last push names the chain.
+    pub pushed: bool,
 }
 
 /// How one build ended.
@@ -183,6 +185,7 @@ impl Builds {
                         chain: *chain,
                         tenant: want.tenant,
                         beside: want.beside.clone(),
+                        pushed: want.pushed.is_some(),
                     },
                 )
             })

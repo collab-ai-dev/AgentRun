@@ -991,6 +991,16 @@ impl<D: Driver + 'static> Engine<D> {
 }
 
 impl<D: Driver + 'static> Core<D> {
+    /// The checkpoint a memory chain is of, where a restore or a push named it here.
+    pub(crate) fn checkpoint_of(
+        &self,
+        chain: &agentrun_identity::ChainIdentity,
+    ) -> Option<ArtifactId> {
+        self.checkpoint_chains
+            .restored_of(chain)
+            .or_else(|| self.hydration.pushed_of(chain))
+    }
+
     /// Admits `what`, which adds bytes to the node's disk: refused `disk_full` while the disk's
     /// pressure is critical.
     pub(crate) fn admit_disk(&self, what: &'static str) -> Result<()> {

@@ -165,7 +165,7 @@ sandbox, binds the control listener and serves nothing (which refuses a warm-up 
 control process), starts no pool refill, no control-plane client and no placement, gives the set to
 the owners a push gives it to, reads where the set stands every 2 s until it is complete, the
 deadline passes or a stop arrives, prints the last report as JSON and exits zero only when the set
-is complete. An item is complete when it is held or refused ([operations/runbooks.md](../operations/runbooks.md#warm-up-a-node)).
+is complete. An item is complete when it is held or refused; a held template's item names the tools image and the kernel held with it (`tools`) and the startup checkpoints the control process lays out and fills once it runs (`startups_to_fill`) ([operations/runbooks.md](../operations/runbooks.md#warm-up-a-node)).
 
 ## APIs
 

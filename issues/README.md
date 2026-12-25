@@ -357,4 +357,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0266](feature/0266-a-checkpoint-carries-no-network-policy-document.md) | feature | A checkpoint's closure carries no network policy document, so a restore reads an inline policy from the control plane | open | p2 | none |
 | [0267](feature/0267-a-template-version-does-not-record-its-layers.md) | feature | A template version's record does not name its layers | open | p3 | none |
 | [0268](bug/0268-the-published-environment-is-not-in-the-tenant-s-run.md) | bug | The published environment file is not in the tenant's /run | open | p3 | none |
-| [0269](feature/0269-drill-steps-wait-for-something-the-node-does-not-say.md) | feature | Drill steps wait for something the node does not say | open | p2 | none |
+| [0269](feature/0269-drill-steps-wait-for-something-the-node-does-not-say.md) | feature | Drill steps wait for something the node does not say | closed | p2 | none |

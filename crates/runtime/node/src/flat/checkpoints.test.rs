@@ -22,3 +22,15 @@ fn the_checkpoints_restored_last_come_first_and_the_oldest_go() {
     assert_eq!(recent[1], (artifact(KEPT + 2), chain(KEPT + 2)));
     assert!(!recent.iter().any(|(kept, _)| *kept == artifact(1)));
 }
+
+#[test]
+fn a_chain_is_named_by_the_checkpoint_restored_last_over_it() {
+    let chains = CheckpointChains::default();
+    assert_eq!(chains.restored_of(&chain(1)), None);
+    chains.note(artifact(1), chain(1));
+    chains.note(artifact(2), chain(1));
+    chains.note(artifact(3), chain(3));
+    assert_eq!(chains.restored_of(&chain(1)), Some(artifact(2)));
+    chains.note(artifact(1), chain(1));
+    assert_eq!(chains.restored_of(&chain(1)), Some(artifact(1)));
+}

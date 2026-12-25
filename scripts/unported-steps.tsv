@@ -22,47 +22,13 @@ guest-health-acceptance	its last end is its exit	0092
 guest-health-acceptance	a command whose check fails is ended	0092
 guest-health-acceptance	and started again	0092
 guest-health-acceptance	a resumed guest goes on supervising	0092
-hydration-acceptance	step 4: the next fills resumed the bytes the stopped ones had written	0269
 linux-kvm-acceptance	the sandboxed-exec level	0099
 linux-kvm-acceptance	the guest * bench	0262
 linux-kvm-acceptance	the address-space switcher's self-tests	0262
-managed-cell-acceptance	and sealed the guest's memory at the stop with no join	0269
-managed-cell-acceptance	a restarted node offers again the checkpoints it holds for peers	0269
-managed-cell-acceptance	handoff-stops.tsv's image column: whether a move's target restored over the part its rounds filled	0269
-managed-cell-acceptance	a move of a guest at the deepest chain	0269
-managed-cell-acceptance	each node that holds the startup snapshot whole and did not build it decodes it into a flat image	0269
-managed-cell-acceptance	and each of its rounds cut the guest's disk	0269
-managed-cell-acceptance	its target placed the rounds into a part over its image of the template	0269
-managed-cell-acceptance	the template at hot, laid out on two nodes that did not build it, and guests moved there over its base's device	0269
-managed-cell-acceptance	the template at head, laid out on two nodes that did not build it, holding its chain and filling none of its data	0269
-managed-cell-acceptance	and its new node started no VM for it	0269
-managed-cell-acceptance	the node phase of a guest's toolkit mounts	0269
-managed-cell-acceptance	every node runs a build of the same agent wire major at a newer minor	0269
-managed-cell-acceptance	a startup snapshot laid out, and its fills in	0269
-managed-cell-acceptance	the tools image the templates pin	0269
-managed-cell-acceptance	its remote process fetched nothing from a source for the set	0269
-managed-cell-acceptance	the node keeps every template it pulled across the restart	0269
-managed-cell-acceptance	and pulls none again	0269
 managed-cell-acceptance	its new node read the policy from the checkpoint's closure	0266
 managed-cell-acceptance	* read no inline policy from the control plane	0266
 managed-cell-acceptance	the take and snapshot populations with a toolkit mount and an export path	0263
-managed-cell-e2b-acceptance	the API server follows the generation announced through Redis	0269
-managed-cell-e2b-acceptance	the API server announced the store's generation through Redis	0269
-managed-cell-e2b-acceptance	and a subscriber heard it announced	0269
 managed-cell-e2b-acceptance	an inline policy's cost through agentrun-bench	0263
-managed-cell-warm-acceptance	a held connection's ticks	0269
-managed-cell-warm-acceptance	the servers' acquire and the guests' mount at the takes, timed	0269
-managed-cell-warm-acceptance	the live mount servers' count	0269
-managed-template-acceptance	*: the snapshot is the capture, made from its source	0269
-managed-template-acceptance	node_a pulled the template's manifest	0269
-managed-template-acceptance	node_b had pulled the template ahead of the start	0269
-managed-template-acceptance	its node naming why	0269
-managed-template-acceptance	and names the version it registered	0269
-managed-template-acceptance	naming the startup snapshot the node built	0269
-managed-template-acceptance	the deadline passes, after the publication was accepted	0269
-managed-template-acceptance	with its outcome unknown	0269
-managed-template-acceptance	the ended operation stays ended	0269
-managed-template-acceptance	and registered no version	0269
 managed-template-acceptance	*: the version keeps its source's layers	0267
 managed-template-acceptance	*: and its disk stands on its source's	0267
 managed-template-acceptance	the version keeps its source's layer and adds one	0267
@@ -75,8 +41,6 @@ native-egress-acceptance	the transport probes' protocol targets	0262
 native-egress-acceptance	guest SSH, MySQL/TLS and QUIC probes at boot	0262
 native-egress-acceptance	guest SSH, MySQL/TLS and QUIC probes after resume	0262
 native-egress-acceptance	failed egress candidate is rejected without replacing the active version	0261
-native-egress-acceptance	*: how long after the network process heard from the control process it was asked	0269
-native-egress-acceptance	the server-side create time of the population	0269
 origin-populations	--prefault-threads *	0264
 origin-populations	--prefault-threads-node *	0264
 origin-populations	--ublk-copy *	0264
@@ -94,13 +58,9 @@ origin-populations	--registered-template	0264
 origin-populations	--aio's registered templates	0264
 origin-populations	memory=*	0264
 origin-populations	*: --*	0264
-overlay-template-acceptance	*: the disk its cut was taken from	0269
-paged-checkpoint-acceptance	step 4: the pause merged the 3,072 runs it was handed	0269
-paged-checkpoint-acceptance	step 8: no stop measured a pager journal on a device	0269
 scratch-disk-acceptance	put a template with a scratch disk	0265
 scratch-disk-acceptance	the template put built the base ext4-1g.img	0265
 scratch-disk-acceptance	the base is read-only	0265
-scratch-disk-acceptance	the scratch phases of the node's perf lines	0269
 sentry-acceptance	the published environment is a file of the tenant's /run	0268
 sentry-acceptance	a hardened command is refused	0099
 sentry-acceptance	a bubblewrap sandbox is refused	0099

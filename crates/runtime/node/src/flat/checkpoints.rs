@@ -40,6 +40,15 @@ impl CheckpointChains {
         }
     }
 
+    /// The checkpoint with `chain` that was restored last.
+    pub(crate) fn restored_of(&self, chain: &ChainIdentity) -> Option<ArtifactId> {
+        let state = self.0.lock();
+        let of_chain = state.chains.iter().filter(|(_, (of, _))| of == chain);
+        of_chain
+            .max_by_key(|(_, (_, restored))| *restored)
+            .map(|(artifact, _)| *artifact)
+    }
+
     /// The checkpoints and their chains, the one restored last first.
     pub(crate) fn recent(&self) -> Vec<(ArtifactId, ChainIdentity)> {
         let state = self.0.lock();

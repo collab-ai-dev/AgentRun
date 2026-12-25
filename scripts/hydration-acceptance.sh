@@ -927,7 +927,7 @@ await_filled() {
 
 step_4() {
   acc_note "step 4: the chain is filled"
-  local filled
+  local filled resumed
   await_filled
   unshape_store
   if (( served_disk )); then
@@ -939,8 +939,12 @@ step_4() {
       acc_fail "step 4: no fill of the disk's chain filled an object"
     fi
   fi
-  acc_unported "step 4: the next fills resumed the bytes the stopped ones had written" \
-    "the remote process keeps what a stopped fill wrote and resumes from it, but reports the bytes it resumed nowhere"
+  resumed=$(remote_metric agentrun_remote_fill_resumed_bytes_total)
+  if (( ${resumed:-0} > 0 )); then
+    acc_pass "step 4: the next fills resumed the ${resumed} bytes the stopped ones had written"
+  else
+    acc_fail "step 4: the next fills resumed ${resumed:-no counted} bytes of the stopped ones"
+  fi
 }
 
 step_5() {

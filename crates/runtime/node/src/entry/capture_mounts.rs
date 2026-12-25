@@ -34,6 +34,7 @@ use agentrun_vmm_ir::VmDescription;
 
 use crate::engine::Core;
 use crate::error::{EngineError, NotCapturableSnafu, Result};
+use crate::metrics::{PHASES, PhaseLabel};
 use crate::subsystems::{GuestTarget, LiveMounts};
 
 /// The bound on the guest's unmounts before a capture, and on its mounts again after one.
@@ -110,6 +111,7 @@ pub(crate) fn unmount<D: Driver + 'static>(
         }
     }
     let mut parked = Vec::with_capacity(plan.scratch.len());
+    let asked = Instant::now();
     for disk in &plan.scratch {
         let request = UnmountBlockRequest {
             generation: target.generation.0,
@@ -140,6 +142,9 @@ pub(crate) fn unmount<D: Driver + 'static>(
                 .fail();
             }
         }
+    }
+    if !plan.scratch.is_empty() {
+        PHASES.observe(PhaseLabel::ScratchUnmount, asked.elapsed());
     }
     core.mounts.hold_remounts(sandbox, parked);
     Ok(())
@@ -237,7 +242,8 @@ pub(crate) fn mount_again<D: Driver + 'static>(
         tracing::warn!(%sandbox, "a run that goes on names no execution: its guest keeps its mounts parked");
         return;
     };
-    let deadline = Instant::now() + MOUNTS_BOUND;
+    let asked = Instant::now();
+    let deadline = asked + MOUNTS_BOUND;
     let mounted_again = core
         .guest
         .mount_again(
@@ -253,8 +259,14 @@ pub(crate) fn mount_again<D: Driver + 'static>(
                 .activate(sandbox)
                 .map_err(|error| error.to_string())
         });
-    if let Err(error) = mounted_again {
-        tracing::warn!(%sandbox, %error, "a guest that runs on did not mount its mounts again");
+    match mounted_again {
+        Ok(()) if !blocks.is_empty() => {
+            PHASES.observe(PhaseLabel::ScratchMount, asked.elapsed());
+        }
+        Ok(()) => {}
+        Err(error) => {
+            tracing::warn!(%sandbox, %error, "a guest that runs on did not mount its mounts again");
+        }
     }
 }
 
@@ -383,12 +395,17 @@ pub(crate) fn mount_restored_scratch<D: Driver + 'static>(
     core.mounts.take_remounts(sandbox);
     let scratch = core.mounts.capture_unmounts(sandbox, true).scratch;
     let blocks = restored_scratch(core, sandbox, vm, &scratch, target.generation.0);
-    let deadline = Instant::now() + MOUNTS_BOUND;
+    if blocks.is_empty() {
+        return;
+    }
+    let asked = Instant::now();
+    let deadline = asked + MOUNTS_BOUND;
     for block in &blocks {
         if let Err(error) = core.guest.mount_block(target, block, deadline) {
             tracing::warn!(%sandbox, disk = %block.name, %error, "a restored guest did not mount a scratch disk");
         }
     }
+    PHASES.observe(PhaseLabel::ScratchMount, asked.elapsed());
 }
 
 /// The scratch disks a capture of `entry` dropped, which its checkpoint names: none where it

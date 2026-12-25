@@ -808,6 +808,7 @@ impl<D: Driver + 'static> Engine<D> {
                     // A VMM of the paused run still exits: it is ended again and the row stays.
                     if let Some(live) = self.adopt(&vm, claim) {
                         let backend = live.backend_id;
+                        tracing::info!(%sandbox, vm = %backend, "a paused sandbox is kept on its checkpoint: the VM its pause or its move held is ended");
                         let full = core.with_book(|book| {
                             book.charge_in(&entry.record, agentrun_node_store::ChargeClass::Full)
                         });

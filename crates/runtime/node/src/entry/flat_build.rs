@@ -281,7 +281,14 @@ fn build_one<D: Driver + 'static>(
     }
     match core.flat.install(&staged) {
         Ok(Installed::Offered(_)) => {
-            tracing::info!(chain = %wanted.chain, image = %id, "a flat memory image is built");
+            let artifact = core.checkpoint_of(&wanted.chain);
+            tracing::info!(
+                artifact = artifact.map(tracing::field::display),
+                chain = %wanted.chain,
+                image = %id,
+                pushed = wanted.pushed,
+                "a flat memory image is built"
+            );
             Step::Installed
         }
         Ok(Installed::Duplicate(_)) => Step::Offered,

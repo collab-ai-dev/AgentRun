@@ -151,6 +151,7 @@ impl<D: GuestDial> ChannelServer<D> {
         }
         let (sender, outbound) = mpsc::channel(OUTBOUND_QUEUE);
         self.ingress.link.attach(id, sender);
+        tracing::info!(connection = id, "a control process is connected");
         let beats = Arc::clone(self);
         let writing = tokio::spawn(beats.write_loop(outbound, writer, ended.clone()));
 

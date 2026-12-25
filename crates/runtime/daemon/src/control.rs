@@ -1586,6 +1586,7 @@ impl<B: Backend> ControlProcess<B> {
             PublishedResolver::new(published)
                 .with_node(&api_settings.agent_wires, &api_settings.cpu_template),
         ));
+        tracing::info!(agent_wires = %api_settings.agent_wires.join(","), "the guest agent wires the node speaks");
         let api = NodeApi::new(engine.clone(), api_settings, credentials, tickets)
             .map_err(boxed("build the node's interfaces"))?;
         let _ = interfaces.set(api.downgrade());

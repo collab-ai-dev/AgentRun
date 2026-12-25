@@ -759,6 +759,7 @@ impl Staging {
         if verify && whole > 0 {
             staging.rehash()?;
         }
+        METRICS.fill_resumed_bytes_total.add(whole);
         Ok(Some(staging))
     }
 

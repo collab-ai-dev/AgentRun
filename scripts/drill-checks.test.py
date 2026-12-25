@@ -21,6 +21,7 @@ WARM = "managed-cell-warm-acceptance.sh"
 BURST = "managed-cell-burst-acceptance.sh"
 REPLICA = "replica-acceptance.sh"
 FAULT = "managed-cell-fault-acceptance.sh"
+TEMPLATE = "managed-template-acceptance.sh"
 
 # What every case starts from. A wait asks a few times and never sleeps.
 COMMON = r"""
@@ -504,6 +505,109 @@ printf 'torn' > "${T}/node/vms/vm-1/torn.json"
         self.sound(self.served())
         self.broken(self.served("71"), "store-a ran no store call")
         self.broken(self.served("72"), "store-b ran no store call")
+
+    # -- what the nodes say of a move
+
+    LINES = ["node_lines", "line_field"]
+
+    def climbed(self, generations, folds="0"):
+        """The guest of the deepest chain, whose stops log `generations`, one a move."""
+        stubs = f"""
+moves=0
+levels=({generations})
+tenant_id=t
+boot_body() {{ echo '{{}}'; }}
+new_sandbox() {{ echo sbx; }}
+kill_sandbox() {{ :; }}
+next_node() {{ echo 0; }}
+guest() {{ echo same; }}
+move() {{
+  local n; n="$(cat "${{T}}/moves" 2>/dev/null || echo 0)"; echo "$(( n + 1 ))" > "${{T}}/moves"
+  [[ -n "${{levels[n]:-}}" ]] && echo "INFO x: a handoff's memory is sealed artifact=art1 sealed_bytes=5 join_pages=0 runs=1 generations=${{levels[n]}} folds={folds}" >> "${{T}}/node.log"
+  echo "completed running_on_target"
+}}
+"""
+        return self.verdicts(CELL, self.LINES + ["section_deepest_chain"], stubs, "section_deepest_chain")
+
+    def test_a_chain_that_no_move_finds_folded_does_not_pass(self):
+        self.sound(self.climbed("0 3 4 5 6 7 8 2"))
+        self.broken(self.climbed(" ".join(str(n) for n in range(1, 71))), "no move found")
+        os.remove(os.path.join(self.dir.name, "moves"))
+        os.remove(os.path.join(self.dir.name, "node.log"))
+        self.broken(self.climbed(""), "logged no a handoff's memory is sealed")
+
+    def hot(self, ready, rose):
+        self.write("node.log", ready)
+        stubs = f"""
+tenant_id=t
+new_sandbox() {{ echo sbx; }}
+kill_sandbox() {{ :; }}
+guest() {{ :; }}
+remote_metric() {{ local n; n="$(cat "${{T}}/founds" 2>/dev/null || echo 4)"; echo "$(( n + {rose} ))" > "${{T}}/founds"; echo "${{n}}"; }}
+"""
+        names = self.LINES + ["pushed_ready", "pushed_at_hot"]
+        return self.verdicts(CELL, names, stubs, "pushed_at_hot art1-a")
+
+    def test_a_second_guest_at_hot_that_founds_a_device_does_not_pass(self):
+        ready = "INFO x: a pushed startup checkpoint is ready artifact=art1-a level=Hot memory=sha256:aa\n"
+        self.sound(self.hot(ready, 0))
+        self.broken(self.hot(ready, 1), "founds no device")
+        self.broken(self.hot(ready.replace("Hot", "Head"), 0), "laid out the template at hot")
+
+    def head(self, filled):
+        self.write(
+            "node.log",
+            "INFO x: a pushed startup checkpoint is ready artifact=art1-h level=Head memory=sha256:bb\n"
+            f"INFO x: a hydration fill ended key=memory-sha256:bb objects=1 filled={filled} held=0\n",
+        )
+        stubs = """
+tenant_id=t
+default_vcpus=1
+default_mem_mib=512
+sleep() { :; }
+register_pushed() { :; }
+api() { if [[ "$2" == *:startup || "$2" == */startup ]]; then echo 202; else echo 200; fi; }
+operation_wait() { echo succeeded; }
+echo '{"operation_id":"1","startups":[{"artifact_id":"art1-h"}]}' > "${last}"
+"""
+        names = self.LINES + ["pushed_ready", "pushed_startup", "section_pushed_at_head"]
+        return self.verdicts(CELL, names, stubs, "section_pushed_at_head")
+
+    def test_a_template_at_head_whose_data_is_filled_does_not_pass(self):
+        self.sound(self.head(0))
+        self.broken(self.head(1), "no node filled the data")
+
+    # -- a phase timed between two scrapes
+
+    def test_a_phase_is_counted_between_two_scrapes_alone(self):
+        series = 'agentrun_phase_duration_seconds_%s{phase="live_mount_guest"} %s\n'
+        self.write("a-0.prom", series % ("count", 5) + series % ("sum", "1.0"))
+        self.write("b-0.prom", series % ("count", 7) + series % ("sum", "1.5"))
+        body = """
+acc_expect "two of 250 ms" "2 250.0" "$(phase_between a b live_mount_guest)"
+acc_expect "none of another" "0 0.0" "$(phase_between a b live_mount_acquire)"
+"""
+        self.sound(self.verdicts(WARM, ["phase_between"], 'dir="${T}"', body))
+
+    # -- what a publication made
+
+    def published(self, producer):
+        record = json.dumps({"startups": [{"artifact_id": "art1-s", "producer": producer}]})
+        stubs = f"""
+ops_dir="${{T}}"
+pub_op=op
+store_url=http://store
+tenant_id=t
+echo '{{"result":{{"template":{{"startup_artifact_id":"art1-s"}}}}}}' > "${{T}}/op.json"
+http() {{ echo '{record}' > "$1"; }}
+layers_unported=""
+acc_unported() {{ :; }}
+"""
+        return self.verdicts(TEMPLATE, ["operation_names", "captured"], stubs, "captured drill-held drill-held")
+
+    def test_a_checkpoint_built_by_a_start_is_no_capture(self):
+        self.sound(self.published("source"))
+        self.broken(self.published("start"), "made from its source")
 
     # The suites that a runner may leave out.
 

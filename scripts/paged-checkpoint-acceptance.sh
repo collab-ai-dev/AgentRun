@@ -1095,7 +1095,7 @@ step_3() {
 
 step_4() {
   acc_note "step 4: a larger guest keeps more runs before its pause merges them"
-  local big before after planned runs
+  local big before after planned runs merged
   big=$(create acceptance --boot --mem-mib 8192)
   if [[ -z ${big} ]]; then
     acc_fail "step 4: the 8192 MiB guest is not created"
@@ -1120,8 +1120,13 @@ step_4() {
   else
     acc_fail "step 4: the 8192 MiB guest's pause keeps ${runs:-no} runs; more than 1024 and at most 2048 were expected"
   fi
-  acc_unported "step 4: the pause merged the 3,072 runs it was handed" \
-    "the node logs the runs a seal keeps and never the runs it merged them from"
+  merged=$(acc_log_plain "${node_log}" | grep -F "a memory layer's runs planned" \
+    | sed -n "$((planned + 1))p" | grep -oE 'merged_from=[0-9]+' | cut -d= -f2)
+  if (( ${merged:-0} >= 3072 && ${merged:-0} > ${runs:-0} )); then
+    acc_pass "step 4: the pause merged the ${merged} runs it was handed into ${runs}"
+  else
+    acc_fail "step 4: the pause was handed ${merged:-no} runs; at least 3072 were expected"
+  fi
   succeeds "step 4: it resumes over that layer" tenant_settled resume "${big}"
   after=$(guest "${big}" 'md5sum /mnt/big/file' | awk '{ print $1; exit }')
   if [[ -n ${before} && ${before} == "${after}" ]]; then
@@ -1251,8 +1256,6 @@ step_8() {
   gaps=$(awk 'NF { t = $1 + 0; if (n++) { g = t - p; if (g > m) m = g; if (g > 0.05) over++ } p = t }
     END { printf "longest %.2f, gaps over 0.05: %d, ticks: %d", m, over, n }' "${report_dir}/ticks.txt")
   acc_note "step 8: ${gaps}"
-  acc_unported "step 8: no stop measured a pager journal on a device" \
-    "the node measures no pager's removal journal and logs no line of one: its memory backings are devices"
   publish online-5 || return 1
   release online-5
   copy=$(restore online-5) || return 1

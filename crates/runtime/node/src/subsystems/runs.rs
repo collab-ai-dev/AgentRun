@@ -267,6 +267,15 @@ pub struct RunPlan {
     pub zero: Vec<Range<u64>>,
     /// The runs the chain's table counts once the plan is written.
     pub runs: u64,
+    /// The runs the chain had before the merges.
+    pub merged_from: u64,
+}
+
+impl RunPlan {
+    /// The pages copied up into the layer so that runs join.
+    pub fn joined_pages(&self) -> u64 {
+        self.copy.iter().map(|range| range.end - range.start).sum()
+    }
 }
 
 /// A span of a plan: what it maps from, whether the writer owns it after the plan, and the
@@ -479,6 +488,7 @@ pub fn plan_with(
     // below holds data there, and marked owned zero otherwise.
     let mut planned = RunPlan {
         runs,
+        merged_from: u64::try_from(count).unwrap_or(u64::MAX),
         ..RunPlan::default()
     };
     let push = push_block;

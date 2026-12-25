@@ -493,7 +493,7 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
                 }
                 Err(error) => {
                     // The root's chain has no room for another cut beside the stop's seal.
-                    tracing::debug!(%sandbox, %error, "a round's root cut was refused");
+                    tracing::info!(%sandbox, round = number, %error, "a round's root cut was refused");
                     deepest = true;
                     cuts = false;
                     None
@@ -556,7 +556,15 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
     let (Some(end), Some(memory_chain)) = (end, chain) else {
         return give_back(core, live, operation, &dir, RoundsOutcome::None);
     };
-    tracing::info!(%sandbox, rounds = record.rounds, end = end.as_str(), "a handoff's rounds ended");
+    tracing::info!(
+        %sandbox,
+        migration = %handoff.migration,
+        artifact = %run.artifact_id,
+        rounds = record.rounds,
+        root_cuts = cuts,
+        end = end.as_str(),
+        "a handoff's rounds ended"
+    );
     if end != RoundsEnd::Converged && budget.on_timeout == OnTimeout::Abort {
         return give_back(
             core,

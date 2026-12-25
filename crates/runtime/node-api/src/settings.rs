@@ -4,6 +4,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use agentrun_guest_wire::GuestWireVersion;
 use agentrun_internal_api::models as internal;
 use agentrun_node::policies::PolicyCatalog;
 
@@ -237,7 +238,7 @@ impl Default for NodeApiSettings {
             data_plane_address: String::new(),
             domain_id: String::new(),
             capabilities: Vec::new(),
-            agent_wires: vec!["1.0".to_owned()],
+            agent_wires: vec![GuestWireVersion::CURRENT.to_string()],
             cpu_template: String::new(),
             host: HostFacts::default(),
             beat_interval: agentrun_domain::NODE_BEAT,

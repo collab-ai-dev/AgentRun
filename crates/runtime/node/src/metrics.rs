@@ -617,6 +617,16 @@ pub enum PhaseLabel {
     CreateScratchMount,
     /// The live, placeholder and toolkit mounts, within the guest's setup.
     CreateLiveMounts,
+    /// The servers of a run's live mounts, acquired: at a start, a take, or after a capture.
+    LiveMountAcquire,
+    /// A guest's mount of its live mounts.
+    LiveMountGuest,
+    /// A guest's mount of its toolkits.
+    ToolkitMountGuest,
+    /// A guest's unmounts of its scratch disks before a capture that drops them.
+    ScratchUnmount,
+    /// A guest's mounts of its scratch disks again, after such a capture or a restore.
+    ScratchMount,
     /// The start's environment delivered with its memory guard, within the guest's setup.
     CreateEnvironment,
     /// The disks laid out in their order.

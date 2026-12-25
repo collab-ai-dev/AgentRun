@@ -732,8 +732,12 @@ publish() { # <new version> <sandbox> <source version>
   printf '%s\n' "${manifest}" > "${versions}/${version}.manifest"
   verdicts "${version} published as" < <(drill published-as "${versions}/${version}.published.json" \
     "${versions}/${source}.layers" "${snapshot}" "${mount_dir}/versions/${version}/blobs")
-  acc_unported "${version}: the disk its cut was taken from" \
-    "the node's one line of a publication is 'a sandbox's change encoded', which names no disk"
+  encoded="$(acc_log_plain "${report_dir}/node.log" | grep -F "a sandbox's change encoded" | tail -1)"
+  if [[ "${encoded}" =~ \ disk=\"([^\"]+)\"\ over=\"(device|file)\" ]]; then
+    acc_pass "${version}: its cut was taken from the disk ${BASH_REMATCH[1]}, over a base read from its ${BASH_REMATCH[2]}"
+  else
+    acc_fail "${version}: the node named no disk its cut was taken from: ${encoded:-no line}"
+  fi
   drill source-of-publication "${versions}/${version}.published.json" "${origin_id}" "${versions}/tools.json" \
     "${versions}/${version}.source.json"
 }

@@ -649,6 +649,12 @@ unit_of_pid() { # <pid>: the systemd service a process runs in, from its cgroup
 mc_log_has() { # <log> <fixed text>
   acc_log_plain "$1" 2>/dev/null | grep -qF -- "$2"
 }
+node_lines() { # <index> <fixed text> [another]: the lines of the node's control log that hold each
+  acc_log_plain "$(node_log "$1")" 2>/dev/null | grep -F -- "$2" | grep -F -- "${3-}"
+}
+line_field() { # <name>: the field's value in each log line on standard input, without its quotes
+  sed -nE "s/.* $1=\"?([^ \"]*)\"?.*/\1/p"
+}
 mc_logs_have() { # <fixed text>: some node's control log holds it
   local k
   for (( k = 0; k < nodes; k++ )); do
@@ -4076,7 +4082,7 @@ section_migration() {
   node_record_state "${k}" "${id}" > /dev/null
   expires="$(field expires_at)"
   check "the running sandbox has a deadline" test "${expires:-9223372036854775807}" != 9223372036854775807
-  local api_log_size key imports_before
+  local api_log_size key imports_before sealed_before
   api_log_size="$(stat -c %s "$(api_log)")"
   imports_before="$(peer_imports "${t}")"
   key="move-${id}-$(acc_now_ms)"
@@ -4091,8 +4097,6 @@ section_migration() {
   else
     acc_fail "the API server logged no a handoff's target holds its closure"
   fi
-  acc_unported "and sealed the guest's memory at the stop with no join" \
-    "agentrund logs no line for a sealed memory layer, nor the pages its stop joined (join_pages)"
   # The target imports the closure from the source while the guest is stopped; its remote process
   # logs each import from a peer.
   local imports
@@ -4121,8 +4125,16 @@ section_migration() {
   migrate "${id}" "${node_ids[t]}" "" "${key}" > /dev/null
   acc_expect "a repeat under the same key answers the same migration" "${mid}" "$(field migration_id)"
   section_public_path_moved "${id}" "${moving_url}" "${staying_url}"
+  # The guest that came here runs over memory layers, which a booted one does not.
+  sealed_before="$(node_lines "${t}" "a handoff's memory is sealed" | wc -l)"
   read -r status outcome <<< "$(move "${id}" "${k}")"
   acc_expect "the move back completes" completed "${status}"
+  if (( $(node_lines "${t}" "a handoff's memory is sealed" | wc -l) > sealed_before )); then
+    acc_expect "and sealed the guest's memory at the stop with no join (pages joined)" 0 \
+      "$(node_lines "${t}" "a handoff's memory is sealed" | tail -1 | line_field join_pages)"
+  else
+    acc_fail "the source logged no a handoff's memory is sealed"
+  fi
   # No request came in between, so the ingress still names the node it left.
   local once
   once="$(python3 scripts/public-path.py once "${moving_url}" 2>&1)"
@@ -4190,18 +4202,29 @@ section_source_lost() { # <id>: the source is lost after the handoff committed
   while (( $(acc_now_ms) < lost_at + 95000 )); do sleep 1; done
   # Its remote process died with its backings: nothing listens to close them, and the next one
   # recovers what is left.
+  local learned="published, fetched and imported manifests are learned as held" learned_before
+  learned_before="$(node_lines "$k" "${learned}" | wc -l)"
   start_remote "$k"
   start_control "$k"
   acc_wait_ready "$(node_api_port "$k")" "$(node_stem "$k")" 240 || acc_fail "the lost source did not end its recovery"
-  local state
+  local state offered
   state="$(node_record_state "$k" "${id}")"
   if [[ "${state}" == 404 ]] || ! [[ "${state}" =~ ^(running|pausing|resuming|starting)$ ]]; then
     acc_pass "the restarted source runs no guest of the moved sandbox (${state})"
   else
     acc_fail "the restarted source runs the moved sandbox (${state})"
   fi
-  acc_unported "a restarted node offers again the checkpoints it holds for peers" \
-    "agentrund writes no published/*.peer.json record and logs no line when it offers its held checkpoints again"
+  if mc_until 60 eval "(( \$(node_lines '$k' '${learned}' | wc -l) > ${learned_before} ))"; then
+    offered="$(node_lines "$k" "${learned}" | tail -1)"
+    offered="$(( $(line_field learned <<< "${offered}") + $(line_field fetched <<< "${offered}") + $(line_field imported <<< "${offered}") ))"
+    if (( offered > 0 )); then
+      acc_pass "a restarted node offers again the checkpoints it holds for peers (${offered} manifests)"
+    else
+      acc_fail "the restarted source holds no manifest to offer its peers"
+    fi
+  else
+    acc_fail "the restarted source learned nothing it holds within 60 s"
+  fi
   # Placement weighs a node that came back once its next state frame arrived and its fault score
   # decayed.
   local deadline moved=0
@@ -4277,21 +4300,23 @@ moves_its_memory() { # <id> <what it resumed from> <digest>: the memory it had b
 section_handoff_stops() {
   (( ${#stop_rows[@]} > 0 )) || return
   acc_note "handoff stops"
-  local tsv="${report_dir}/handoff-stops.tsv" spec mib dirty rate id k t ids=() images_before
+  local tsv="${report_dir}/handoff-stops.tsv" spec mib dirty rate id k t ids=() images_before with_rounds over_part
   printf 'mem_mib\tdirty_mib\tmove\tstatus\tsource_ms\tafter_commit_ms\twall_ms\toutcome\terror\trate_mib_s\trounds\twhy\timage\ttouch_ms\tused_mib\n' > "${tsv}"
   images_before="$(find "$(node_data_dir 0)"/flat-memory/images -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)"
   local dir="/dev/shm"
   [[ -n "${ACC_HANDOFF_DIR:-}" ]] && dir="${ACC_HANDOFF_DIR}"
   row() { # <mib> <dirty> <move> <rate> <image> <id> <source index> <target index> <began>
-    local wall=$(( $(acc_now_ms) - $9 )) rounds why line touch used
-    line="$(grep -F "a handoff's rounds ended" "$(node_log "$7")" | grep -F "$6" | tail -1)"
-    rounds="$(sed -n 's/.*rounds=\([0-9]*\).*/\1/p' <<< "${line}")"
-    why="$(sed -n 's/.*end=\([a-z_]*\).*/\1/p' <<< "${line}")"
+    local wall=$(( $(acc_now_ms) - $9 )) rounds why line touch used image="$5" artifact
+    line="$(node_lines "$7" "a handoff's rounds ended" "$6" | tail -1)"
+    rounds="$(line_field rounds <<< "${line}")"
+    why="$(line_field end <<< "${line}")"
+    artifact="$(line_field artifact <<< "${line}")"
+    [[ -n "${artifact}" && -n "$(node_lines "$8" "the rounds' part is sealed and installed" "${artifact}")" ]] && image+=+part
     touch="$(handoff_touch_ms "$6" "${dir}/dirty")"
     used="$(guest "$6" "df -m ${dir} | awk 'NR==2 { print \$3 }'" | tr -d '\r')"
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$(field status)" \
       "$(field stop.source_ms)" "$(field stop.after_commit_ms)" "${wall}" "$(field outcome)" "$(field error.reason)" \
-      "${4:-0}" "${rounds}" "${why}" "$5" "${touch}" "${used}" >> "${tsv}"
+      "${4:-0}" "${rounds}" "${why}" "${image}" "${touch}" "${used}" >> "${tsv}"
     [[ "$(field status)" == completed ]] || acc_fail "handoff stops: the ${3} move of ${1} MiB with ${2} MiB dirty ended $(field status) $(field error.reason)"
   }
   for spec in "${stop_rows[@]}"; do
@@ -4340,9 +4365,15 @@ section_handoff_stops() {
   else
     acc_fail "handoff stops: a move did not complete (handoff-stops.tsv)"
   fi
-  # The image column names the kind of move only.
-  acc_unported "handoff-stops.tsv's image column: whether a move's target restored over the part its rounds filled" \
-    "agentrund's line for an installed rounds' part (\"the rounds' part is sealed and installed\") names the checkpoint, never the migration"
+  # The image column: the kind of move, with +part where the target restored over the part that the
+  # move's rounds had filled.
+  with_rounds="$(awk -F'\t' 'NR > 1 && $11 > 0' "${tsv}" | wc -l)"
+  over_part="$(awk -F'\t' 'NR > 1 && $11 > 0 && $13 ~ /\+part$/' "${tsv}" | wc -l)"
+  if (( with_rounds == 0 || over_part > 0 )); then
+    acc_pass "handoff stops: ${over_part} of ${with_rounds} moves with rounds were restored over the part their rounds filled"
+  else
+    acc_fail "handoff stops: none of ${with_rounds} moves with rounds was restored over the part its rounds filled"
+  fi
   for id in "${ids[@]}"; do kill_sandbox "${id}" > /dev/null; done
   if mc_until 60 eval "(( \$(find '$(node_data_dir 0)'/flat-memory/images -mindepth 1 -maxdepth 1 2>/dev/null | wc -l) <= ${images_before} ))"; then
     acc_pass "handoff stops: no decoded image of a guest that left stays"
@@ -4359,25 +4390,44 @@ handoff_touch_ms() { # <id> <file>: the host-timed read of the file minus an emp
 }
 
 section_deepest_chain() {
-  local step="a move of a guest at the deepest chain"
-  if ! acc_ported "${step}"; then
-    acc_unported "${step}" \
-      "agentrund logs no depth (generations) of the memory chain it encodes for a guest, nor a fold of a handoff's first round"
-    return
-  fi
-  # A climb to 63 of 64 generations by moving a guest back and forth, then one more move that must
-  # fold the chain.
-  local id k t i depth
-  id="$(new_sandbox "$(boot_body)")" || return
-  for (( i = 0; i < 63; i++ )); do
-    guest "${id}" "head -c 1048576 /dev/urandom > /dev/shm/g${i}" > /dev/null
-    k="$(owner_index "${id}")"; t="$(next_node "${k}")"
-    move "${id}" "${t}" > /dev/null
+  acc_note "a move of a guest at the deepest chain"
+  # Each move adds a layer to the guest's memory chain. The chain is folded before it has no room
+  # for another: while its guest runs, or by the stop that finds it at its limit.
+  local id k t i line status before after generations deepest=0 folded=""
+  id="$(new_sandbox "$(boot_body)")" || { acc_fail "the guest of the deepest chain was not served"; return; }
+  guest "${id}" 'head -c 16777216 /dev/urandom > /dev/shm/kept' > /dev/null
+  before="$(guest "${id}" 'sha256sum /dev/shm/kept | cut -d" " -f1' | tr -d '\r')"
+  # A booted guest has no layers yet: its first move gives it some.
+  k="$(owner_index "${id}")"
+  move "${id}" "$(next_node "${k:-0}")" > /dev/null
+  for (( i = 2; i <= 70; i++ )); do
+    guest "${id}" "head -c 1048576 /dev/urandom > /dev/shm/written" > /dev/null
+    k="$(owner_index "${id}")"; k="${k:-0}"
+    t="$(next_node "${k}")"
+    read -r status _ <<< "$(move "${id}" "${t}")"
+    if [[ "${status}" != completed ]]; then
+      acc_fail "move ${i} of the guest at ${deepest} generations ended ${status:-unanswered}"
+      break
+    fi
+    line="$(node_lines "${k}" "a handoff's memory is sealed" | tail -1)"
+    generations="$(line_field generations <<< "${line}")"
+    if [[ ! "${generations}" =~ ^[0-9]+$ ]]; then
+      acc_fail "the source of move ${i} logged no a handoff's memory is sealed"
+      break
+    fi
+    if (( generations < deepest )) || (( $(line_field folds <<< "${line}") > 0 )); then
+      folded="${i}"
+      break
+    fi
+    deepest="${generations}"
   done
-  depth="$(grep -F 'chain depth' "$(node_log "${t}")" | tail -1 | sed -n 's/.*generations=\([0-9]*\).*/\1/p')"
-  acc_expect "the chain climbed to 63 of 64 generations" 63 "${depth}"
-  move "${id}" "${k}" > /dev/null
-  check "the next move folds the chain" mc_logs_have "a handoff's first round folds"
+  if [[ -n "${folded}" ]]; then
+    acc_pass "a guest's memory chain climbs to ${deepest} generations and move ${folded} finds it folded to ${generations}"
+  else
+    acc_fail "no move found the guest's memory chain folded (${deepest} generations)"
+  fi
+  after="$(guest "${id}" 'sha256sum /dev/shm/kept | cut -d" " -f1' | tr -d '\r')"
+  acc_expect "the 16 MiB it wrote before the climb are unchanged" "${before:-unread}" "${after}"
   kill_sandbox "${id}" > /dev/null
 }
 
@@ -4406,7 +4456,7 @@ operation_wait() { # <operation id> [secs]: polls until it settles; prints the s
 section_pushed_template() {
   acc_note "a pushed template"
   register_pushed pushed || return
-  local status op id k t sum before
+  local status op id k t sum before artifact line
   status="$(api POST "/v1/templates/${tenant_id}/pushed/startup" "{\"vcpus\":${default_vcpus},\"mem_mib\":${default_mem_mib}}")"
   status_is "the pushed template's startup build is accepted" 202 "${status}"
   op="$(field operation_id)"
@@ -4414,12 +4464,23 @@ section_pushed_template() {
   # The build's node records the order a first restore reads the checkpoint's memory in, before
   # the build ends.
   check "a node recorded the pushed startup checkpoint's first reads" eval '(( $(recorded_orders) > 0 ))'
-  pushed_at_hot
-  pushed_at_head
+  artifact="$(pushed_startup pushed)"
+  pushed_at_hot "${artifact:-none}"
+  section_pushed_at_head
   status="$(api PUT "/v1/templates/${tenant_id}/pushed/distribution" '{"level":"full"}')"
   status_is "the template goes to full" 200 "${status}"
-  acc_unported "each node that holds the startup snapshot whole and did not build it decodes it into a flat image" \
-    "agentrund's line for a decode (\"a flat memory image is built\" chain= image=) names no checkpoint"
+  local decoded=0
+  for (( k = 0; k < nodes; k++ )); do
+    mc_until 300 pushed_ready "$k" "${artifact:-none}" Full || continue
+    [[ -n "$(node_lines "$k" "a flat memory image is built" "artifact=${artifact:-none}" | grep -F 'pushed=true')" ]] \
+      && decoded=$(( decoded + 1 ))
+  done
+  # The build's node may hold the image its own build decoded.
+  if (( decoded >= nodes - 1 && decoded > 0 )); then
+    acc_pass "each node that holds the startup snapshot whole and did not build it decodes it into a flat image (${decoded} of ${nodes})"
+  else
+    acc_fail "${decoded} of ${nodes} nodes decoded the startup snapshot they hold whole into a flat image"
+  fi
   if ! id="$(new_sandbox "{\"source\":{\"kind\":\"restore\",\"from\":{\"kind\":\"startup\"},\"template\":\"${tenant_id}/pushed\"}}")"; then
     acc_fail "a restore of the pushed template was not served: $(head -c 300 "${last}")"
     return
@@ -4435,43 +4496,88 @@ section_pushed_template() {
     else
       acc_fail "its source logged no a handoff's rounds ended with rounds 1 to 9"
     fi
-    acc_unported "and each of its rounds cut the guest's disk" \
-      "agentrund logs a round's refused cut (\"a round's root cut was refused\") only at debug, below the node's log filter"
-    acc_unported "its target placed the rounds into a part over its image of the template" \
-      "agentrund's line for it (\"the rounds' part is sealed and installed\" artifact= chain=) names no migration"
+    line="$(node_lines "${k}" "a handoff's rounds ended" "${id}" | tail -1)"
+    acc_expect "and each of its rounds cut the guest's disk" true "$(line_field root_cuts <<< "${line}")"
+    if [[ -n "$(node_lines "${t}" "the rounds' part is sealed and installed" "artifact=$(line_field artifact <<< "${line}")")" ]]; then
+      acc_pass "its target placed the rounds into a part over its image of the template"
+    else
+      acc_fail "its target logged no part of the rounds of $(line_field artifact <<< "${line}")"
+    fi
   done
   sum="$(guest "${id}" 'sha256sum /dev/shm/pushed | cut -d" " -f1' | tr -d '\r')"
   acc_expect "the 64 MiB the guest wrote is unchanged" "${before}" "${sum}"
   kill_sandbox "${id}" > /dev/null
 }
 
-pushed_at_hot() {
-  local step="the template at hot, laid out on two nodes that did not build it, and guests moved there over its base's device"
-  if ! acc_ported "${step}"; then
-    acc_unported "${step}" \
-      "agentrund's line for a pushed startup checkpoint it laid out (\"a pushed startup checkpoint is ready\" artifact=) does not say whether it holds only the memory chain, and no line says how a restore maps a part over its base's device"
-    return
-  fi
-  # Two guests at hot must map one base device.
-  api PUT "/v1/templates/${tenant_id}/pushed/distribution" '{"level":"hot"}' > /dev/null
-  local a b
-  a="$(new_sandbox "{\"source\":{\"kind\":\"restore\",\"from\":{\"kind\":\"startup\"},\"template\":\"${tenant_id}/pushed\"}}")"
-  b="$(new_sandbox "{\"source\":{\"kind\":\"restore\",\"from\":{\"kind\":\"startup\"},\"template\":\"${tenant_id}/pushed\"}}")"
-  acc_expect "two guests at hot map one base device" 1 "$(grep -F 'maps a part over its base' "$(node_log 0)" | sort -u | wc -l)"
-  kill_sandbox "${a}" > /dev/null
-  kill_sandbox "${b}" > /dev/null
+pushed_ready() { # <index> <artifact> <level>: the node holds the pushed checkpoint, laid out at that level
+  [[ -n "$(node_lines "$1" "a pushed startup checkpoint is ready" "artifact=$2 level=$3")" ]]
 }
 
-pushed_at_head() {
-  local step="the template at head, laid out on two nodes that did not build it, holding its chain and filling none of its data"
-  if ! acc_ported "${step}"; then
-    acc_unported "${step}" \
-      "agentrund's line for a pushed startup checkpoint it laid out (\"a pushed startup checkpoint is ready\" artifact=) does not say whether it holds only the memory chain, and no line names a chain's fill by its job (job=memory-...)"
-    return
+remote_metric() { # <index> <family>: its value on the node's remote process, 0 where it has none
+  mc_http "${work}/remote-metric.prom" GET "$(acc_metrics_url "$(node_toml "$1")" remote)/metrics" - > /dev/null
+  metric_or_zero "${work}/remote-metric.prom" "$2"
+}
+
+pushed_at_hot() { # <artifact>: a template's level from its registration
+  local k held=0 i id founds seen=() ids=() second="" rose=""
+  for (( k = 0; k < nodes; k++ )); do
+    mc_until 180 pushed_ready "$k" "$1" Hot && held=$(( held + 1 ))
+  done
+  acc_expect "every node laid out the template at hot" "${nodes}" "${held}"
+  # Among one more guest than there are nodes, two share a node: its second maps the devices that
+  # its first founded.
+  for (( i = 0; i <= nodes; i++ )); do
+    founds=()
+    for (( k = 0; k < nodes; k++ )); do founds[k]="$(remote_metric "$k" agentrun_remote_device_founds_total)"; done
+    id="$(new_sandbox "{\"source\":{\"kind\":\"restore\",\"from\":{\"kind\":\"startup\"},\"template\":\"${tenant_id}/pushed\"}}")" \
+      || { acc_fail "a guest of the template at hot was not served: $(head -c 300 "${last}")"; break; }
+    ids+=("${id}")
+    guest "${id}" true > /dev/null || acc_fail "a guest of the template at hot does not answer"
+    k="$(owner_index "${id}")"; k="${k:-0}"
+    if [[ -n "${seen[k]:-}" ]]; then
+      second="${k}"
+      rose=$(( $(remote_metric "$k" agentrun_remote_device_founds_total) - founds[k] ))
+      break
+    fi
+    seen[k]=1
+  done
+  if [[ -n "${second}" ]]; then
+    acc_expect "a second guest at hot on one node founds no device (it maps the first one's)" 0 "${rose}"
   fi
-  # Holders fill none of a chain at head.
-  api PUT "/v1/templates/${tenant_id}/pushed/distribution" '{"level":"head"}' > /dev/null
-  check "no holder filled the chain" eval "! mc_logs_have 'a decode fills the chain'"
+  for id in "${ids[@]}"; do kill_sandbox "${id}" > /dev/null; done
+}
+
+section_pushed_at_head() { # a template at head is held by its chain alone, with none of its data
+  local status artifact chain k held=0 filled=0 built=""
+  register_pushed pushed-head || return
+  status="$(api PUT "/v1/templates/${tenant_id}/pushed-head/distribution" '{"level":"head"}')"
+  status_is "a template goes to head before its startup build" 200 "${status}"
+  status="$(api POST "/v1/templates/${tenant_id}/pushed-head/startup" "{\"vcpus\":${default_vcpus},\"mem_mib\":${default_mem_mib}}")"
+  status_is "its startup build is accepted" 202 "${status}"
+  acc_expect "the startup build of the template at head succeeds" succeeded "$(operation_wait "$(field operation_id)")"
+  artifact="$(pushed_startup pushed-head)"
+  for (( k = 0; k < nodes; k++ )); do
+    mc_until 120 pushed_ready "$k" "${artifact:-none}" Head && held=$(( held + 1 ))
+  done
+  acc_expect "every node laid out the template at head" "${nodes}" "${held}"
+  chain="$(for (( k = 0; k < nodes; k++ )); do node_lines "$k" "a pushed startup checkpoint is ready" "artifact=${artifact:-none}"; done \
+    | line_field memory | tail -1)"
+  # Two hydration passes.
+  sleep 12
+  for (( k = 0; k < nodes; k++ )); do
+    [[ -n "$(node_lines "$k" "a hydration fill ended" "key=memory-${chain:-none}" | grep -E ' filled=[1-9]')" ]] \
+      && filled=$(( filled + 1 )) && built+=" ${k}"
+  done
+  if [[ -z "${chain}" ]]; then
+    acc_fail "no node named the memory chain of the checkpoint at head"
+  else
+    acc_expect "no node filled the data of the template at head (nodes that did:${built:- none})" 0 "${filled}"
+  fi
+}
+
+pushed_startup() { # <name>: the artifact of the template's first startup checkpoint
+  api GET "/v1/templates/${tenant_id}/$1" > /dev/null
+  field startups.0.artifact_id
 }
 
 section_live_mounts_migration() {
@@ -4601,8 +4707,6 @@ section_evacuation() {
     local owner
     owner="$(anchor_owner "${paused_id}")"
     if [[ -n "${owner}" && "${owner}" != "${node_ids[victim]}" ]]; then acc_pass "its anchor followed it to ${owner}"; else acc_fail "its anchor is at ${owner:-nothing}"; fi
-    acc_unported "and its new node started no VM for it" \
-      "agentrund logs no line when it keeps a handed-over checkpoint as a paused sandbox without a VM"
     resume "${paused_id}" > /dev/null
     if wait_state "${paused_id}" running 120; then acc_pass "it resumes on another node"; else acc_fail "it did not resume after the evacuation"; fi
   fi
@@ -4991,8 +5095,6 @@ section_toolkit_measure() {
   bench_population snapshot snapshot
   acc_unported "the take and snapshot populations with a toolkit mount and an export path" \
     "agentrun-bench sends each toolkit mount as {name}, which the API refuses (it takes toolkit, path and mode), and reads no --export-path"
-  acc_unported "the node phase of a guest's toolkit mounts" \
-    "agentrund records a guest's toolkit mounts inside create_live_mounts, with no phase of their own"
   local files=()
   for (( k = 0; k < nodes; k++ )); do
     node_up "$k" || continue
@@ -5000,18 +5102,22 @@ section_toolkit_measure() {
     node_metrics "$k" "${file}" > /dev/null
     files+=("${file}")
   done
-  # The nearest the node records: a guest's live, placeholder and toolkit mounts together.
-  acc_note "MEASURE toolkit measure: create_live_mounts $(python3 - "${files[@]}" <<'PY'
+  # The guest's own mounts of its toolkits, and with them its live and placeholder mounts.
+  acc_note "MEASURE toolkit measure: $(python3 - "${files[@]}" <<'PY'
 import re, sys
-total, count = 0.0, 0
-for path in sys.argv[1:]:
-    for line in open(path):
-        m = re.match(r'agentrun_phase_duration_seconds_(sum|count)\{[^}]*phase="create_live_mounts"[^}]*\}\s+(\S+)', line)
-        if m and m.group(1) == "sum":
-            total += float(m.group(2))
-        elif m:
-            count += int(float(m.group(2)))
-print("averages %.1f ms over %d" % (total * 1000 / count, count) if count else "was never recorded")
+def phase(name):
+    total, count = 0.0, 0
+    for path in sys.argv[1:]:
+        for line in open(path):
+            m = re.match(r'agentrun_phase_duration_seconds_(sum|count)\{[^}]*phase="%s"[^}]*\}\s+(\S+)' % name, line)
+            if m and m.group(1) == "sum":
+                total += float(m.group(2))
+            elif m:
+                count += int(float(m.group(2)))
+    return "%s averages %.1f ms over %d" % (name, total * 1000 / count, count) if count else "%s was never recorded" % name
+
+
+print("; ".join(phase(name) for name in ("toolkit_mount_guest", "create_live_mounts")))
 PY
 )"
 
@@ -5850,13 +5956,31 @@ section_tools_release() {
     pause "${paused}" '{"retention":"node_local"}' > /dev/null
     wait_state "${paused}" paused 60 || acc_fail "the first release's guest did not pause"
   fi
+  local before_wires="" after_wires=""
   for (( k = 0; k < nodes; k++ )); do
     node_up "$k" || continue
+    before_wires+="$(node_lines "$k" "the guest agent wires the node speaks" | tail -1 | line_field agent_wires) "
     stop_control "$k"
     start_control "$k" "${ACC_NODE_MINOR_BIN}"
+    after_wires+="$(node_lines "$k" "the guest agent wires the node speaks" | tail -1 | line_field agent_wires) "
   done
-  acc_unported "every node runs a build of the same agent wire major at a newer minor" \
-    "agentrund logs no line naming the agent wires it speaks (agent_wires=)"
+  # Each node's highest wire: the same major as before, at a newer minor.
+  if python3 -I - "${before_wires}" "${after_wires}" <<'PY'
+import sys
+
+
+def highest(text):
+    return [max(tuple(map(int, wire.split("."))) for wire in node.split(",")) for node in text.split()]
+
+
+before, after = highest(sys.argv[1]), highest(sys.argv[2])
+sys.exit(not (before and len(before) == len(after) and all(b[0] == a[0] and b[1] < a[1] for b, a in zip(before, after))))
+PY
+  then
+    acc_pass "every node runs a build of the same agent wire major at a newer minor (${before_wires}to ${after_wires})"
+  else
+    acc_fail "the nodes speak ${after_wires:-no wire they name}, not the major of ${before_wires:-none} at a newer minor"
+  fi
   if [[ -n "${paused}" ]]; then
     resume "${paused}" > /dev/null
     if wait_state "${paused}" running 120 && [[ "$(guest "${paused}" 'echo answered' | tr -d '\r')" == answered ]]; then
@@ -5958,19 +6082,26 @@ section_join_warmed() {
     "$(jpy "${report}" 'len([i for i in d["items"] if i["kind"] == "template" and i["state"] == "held"])')"
   acc_expect "it holds every pushed toolkit" "${ntoolkits}" \
     "$(jpy "${report}" 'len([i for i in d["items"] if i["kind"] == "toolkit" and i["state"] == "held"])')"
-  acc_unported "a startup snapshot laid out, and its fills in" \
-    "agentrund's warm-up report lists templates and toolkit images only, no startup snapshot or fill"
-  acc_unported "the tools image the templates pin" "agentrund's warm-up report lists no tools image"
+  # A startup snapshot is laid out and filled by the control process once it runs: the report names it.
+  acc_expect "it names each startup snapshot the node lays out once it runs" \
+    "$(jpy "${distributed}" '" ".join(sorted(s["artifact_id"] for t in d["templates"] if t["level"] != "head" for s in t["startups"]))')" \
+    "$(jpy "${report}" '" ".join(sorted(s for i in d["items"] for s in i.get("startups_to_fill", [])))')"
+  acc_expect "it holds the tools image and the kernel each template pins" \
+    "$(jpy "${distributed}" '" ".join(sorted({t[f]["digest"] for t in d["templates"] if t["level"] != "head" for f in ("tools", "kernel") if t.get(f)}))')" \
+    "$(jpy "${report}" '" ".join(sorted({x for i in d["items"] for x in i.get("tools", [])}))')"
   local hex
   hex="$(jpy "${pushed}" 'd["toolkits"][0]["digest"].split(":")[-1]' 2>/dev/null)"
   [[ -n "${hex}" ]] && kit_image="$(find "${mount_dir}/${stem}" -path '*/toolkits/*' -name "*${hex}*" -type f 2>/dev/null | head -1)"
   [[ -n "${kit_image}" ]] && kept_before="$(stat -c '%i %Y' "${kit_image}")"
+  # The remote process served the warm-up: what it fetched by then is the set's.
+  mc_http "${work}/joined-remote.prom" GET "$(acc_metrics_url "${toml}" remote)/metrics" - > /dev/null
+  local set_fetched
+  set_fetched=$(( $(metric_or_zero "${work}/joined-remote.prom" agentrun_remote_fetched_bytes_total 'kind="fill"') \
+    - $(metric_or_zero "${work}/joined-remote.prom" agentrun_remote_fill_bytes_total) ))
   start_control "${j}"
   live_nodes="${nodes}"
   if mc_until 120 join_held "${j}" "${ntemplates}"; then
     acc_pass "started for real, ${stem} holds every template at its first push (${ntemplates})"
-    acc_unported "its remote process fetched nothing from a source for the set" \
-      "agentrund's remote process counts no bytes its reads fetched from a source"
   else
     acc_fail "${stem} holds $(metric_value "${work}/join.prom" agentrun_template_targets 'state="held"') of ${ntemplates} templates"
   fi
@@ -5991,10 +6122,27 @@ section_join_warmed() {
   else
     acc_fail "the warm-up laid out no toolkit image under ${mount_dir}/${stem}"
   fi
+  # What its remote process fetched was the startup snapshots' data and documents, no file of the set.
+  mc_http "${work}/joined-remote.prom" GET "$(acc_metrics_url "${toml}" remote)/metrics" - > /dev/null
+  local refetched
+  refetched=$(( $(metric_or_zero "${work}/joined-remote.prom" agentrun_remote_fetched_bytes_total 'kind="fill"') \
+    - $(metric_or_zero "${work}/joined-remote.prom" agentrun_remote_fill_bytes_total) - set_fetched ))
+  if (( refetched < 1048576 )); then
+    acc_pass "its remote process fetched none of the set's files again (${refetched} bytes, its documents)"
+  else
+    acc_fail "its remote process fetched ${refetched} bytes beside the startup snapshots' fills"
+  fi
   # A restart of the joined node.
-  acc_unported "the node keeps every template it pulled across the restart" \
-    "agentrund logs no line when a saved template is not held again"
-  acc_unported "and pulls none again" "agentrund logs no line when it pulls a registered template"
+  local pulls_before
+  pulls_before="$(node_lines "${j}" "a pushed template's pull ended" | wc -l)"
+  stop_control "${j}"
+  start_control "${j}"
+  if mc_until 120 join_held "${j}" "${ntemplates}"; then
+    acc_pass "the node keeps every template it pulled across the restart (${ntemplates})"
+  else
+    acc_fail "after its restart ${stem} holds $(metric_value "${work}/join.prom" agentrun_template_targets 'state="held"') of ${ntemplates} templates"
+  fi
+  acc_expect "and pulls none again" "${pulls_before}" "$(node_lines "${j}" "a pushed template's pull ended" | wc -l)"
 }
 
 # ---------------------------------------------------------------------------------------------

@@ -503,14 +503,16 @@ acc_note "timings: $(tr '\n' ';' < "${report_dir}/timings.txt" 2>/dev/null)"
 acc_log_plain "${report_dir}/node.log" \
   | grep -E 'perf.*(vmm_checkpoint|sandbox_restore|vmm_create|scratch_mount|scratch_unmount)' \
   > "${report_dir}/perf.log"
-# The create phase create_scratch_mount times the scratch mount on the create path alone, and the
-# live mounts are timed around it: it is reported, never read as a scratch phase.
+# The create phase create_scratch_mount times the scratch mount on the create path alone; a capture
+# and a restore time the guest's unmounts and mounts as phases of their own.
 create_phase="$(grep -oE 'create_scratch_mount=[0-9]+us' "${report_dir}/perf.log" | tr '\n' ' ')"
 [[ -n "${create_phase}" ]] && acc_note "the node's create phases: ${create_phase}"
-phases="$(grep -oE '(^|[ =])scratch_(mount|unmount)=[0-9]+us' "${report_dir}/perf.log" \
-  | sed -E 's/^[ =]//' | tr '\n' ' ')"
-if [[ -n "${phases}" ]]; then
-  acc_note "the node's scratch phases: ${phases}"
-else
-  acc_unported "the scratch phases of the node's perf lines" "the node times no scratch_mount or scratch_unmount phase"
-fi
+for phase in scratch_mount scratch_unmount; do
+  timed="$(acc_metric "$(acc_metrics_url "${node_toml}" control)/metrics" "${secrets}/control-token" \
+    "agentrun_phase_duration_seconds_count{phase=\"${phase}\"}")"
+  if (( ${timed:-0} > 0 )); then
+    acc_pass "the node timed ${timed} ${phase} phases"
+  else
+    acc_fail "the node timed no ${phase} phase"
+  fi
+done

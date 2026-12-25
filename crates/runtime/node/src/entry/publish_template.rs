@@ -453,7 +453,14 @@ impl<D: Driver + 'static> Engine<D> {
         let report = tools
             .encode_layer(&cut.plan, &layer, &direct)
             .map_err(tooling("encode the sandbox's change"))?;
-        tracing::info!(%sandbox, %operation, ?report, "a sandbox's change encoded");
+        tracing::info!(
+            %sandbox,
+            %operation,
+            disk = cut.plan.disk.head.as_deref(),
+            over = if cut.reading.is_some() { "device" } else { "file" },
+            ?report,
+            "a sandbox's change encoded"
+        );
         let version = order.version.to_string();
         let images = work.join("images");
         std::fs::create_dir(&images).map_err(io("create the images' directory", &images))?;

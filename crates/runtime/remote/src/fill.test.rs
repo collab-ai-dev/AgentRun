@@ -7,6 +7,7 @@ use super::{
     CHUNK, Copied, FillSettings, FillSources, FillTarget, Fills, ObjectRef, RequestClass,
     STAGING_DIR, StoreDirs, copy_whole,
 };
+use crate::METRICS;
 use crate::records::RecordVersion;
 use crate::records::backing::LogicalExtent;
 use crate::records::jobs::{Fate, HydrationJob, JobKind, JobObject};
@@ -98,6 +99,42 @@ async fn an_object_fills_whole_then_is_held() {
         .await
         .unwrap();
     assert_eq!(outcome.objects[0].fate, Fate::Held);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_takes_up_the_whole_chunks_a_stopped_one_left_and_counts_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload((9 << 20) + 123, 5);
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    let fills = fills(dir.path(), Arc::clone(&source), true);
+    let staging = dir.path().join("hydrated").join(STAGING_DIR);
+    std::fs::create_dir_all(&staging).unwrap();
+    // Two whole chunks and a part of a third: the part is written again.
+    let whole = 2 * super::CHUNK;
+    std::fs::write(
+        staging.join(content(&bytes).to_string()),
+        &bytes[..whole as usize + 77],
+    )
+    .unwrap();
+    let before = METRICS.fill_resumed_bytes_total.value();
+    let outcome = fills
+        .fill(
+            job(
+                "rootfs-r",
+                JobKind::Rootfs,
+                vec![object_of(&bytes, Vec::new())],
+            ),
+            FillTarget::Hydration,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.objects[0].fate, Fate::Filled);
+    let stored = dir
+        .path()
+        .join("hydrated")
+        .join(content(&bytes).to_string());
+    assert_eq!(std::fs::read(&stored).unwrap(), bytes);
+    assert_eq!(METRICS.fill_resumed_bytes_total.value() - before, whole);
 }
 
 #[tokio::test(flavor = "multi_thread")]

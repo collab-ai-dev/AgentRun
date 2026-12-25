@@ -456,6 +456,15 @@ holds() { # <name> <any|level> <node id>...: every node named holds it at that l
   done
 }
 
+registered_artifact() { # <name>: the artifact of the template's latest version
+  call "${tenant_token}" GET "/v1/templates/${tenant_id}/$1"
+  jv "${last}" artifact_id
+}
+pulled() { # <index> <artifact>: the node's pull of the template ended with the node holding it
+  acc_log_plain "$(node_log "$1")" 2>/dev/null | grep -F "a pushed template's pull ended" \
+    | grep -F "template=${2:-none} " | grep -q 'end=Held'
+}
+
 op_state=""
 wait_operation() { # <operation id> <secs>: until it ends; its last state in ${op_state}, the answer in operations/
   local id="$1" secs="$2" out="${ops_dir}/$1.json" deadline
@@ -528,9 +537,15 @@ published() { # <label> <sandbox> <body>: a publication followed to its end; sta
 
 layers_unported="AgentRun's origin keeps no manifest and its template record names none, so a version's layers are not read"
 
-capture_unported() { # <label>: what a publication with its memory captured, which nothing names
-  acc_unported "$1: the snapshot is the capture, made from its source" \
-    "AgentRun's template_publish operation records no result and its startup checkpoint names no producer"
+operation_names() { # <field>: what the ended publication ${pub_op} made, by its result
+  jv "${ops_dir}/${pub_op}.json" "result.template.$1"
+}
+
+captured() { # <label> <name>: the version's one checkpoint is what the publication captured of its source
+  local record="${report_dir}/$2-registration.json"
+  http "${record}" GET "${store_url}/internal/v1/templates/${tenant_id}/$2" "${secrets}/store-token" > /dev/null
+  acc_expect "$1: the snapshot is the capture, made from its source" "$(operation_names startup_artifact_id) source" \
+    "$(jpy "${record}" '"%s %s" % (d["startups"][0]["artifact_id"], d["startups"][0]["producer"])')"
   acc_unported "$1: the version keeps its source's layers" "${layers_unported}"
   acc_unported "$1: and its disk stands on its source's" "${layers_unported}"
 }
@@ -985,8 +1000,7 @@ section_hot() {
   acc_note "hot: the level a name has from its first registration"
   check "within 60 s ${node_ids[0]} holds drill-base's manifest without being asked" \
     mc_until 60 holds drill-base any "${node_ids[0]}"
-  acc_unported "node_a pulled the template's manifest" \
-    "AgentRun's node logs no line naming a registered template it pulled"
+  check "node_a pulled the template's manifest" mc_until 10 pulled 0 "$(registered_artifact drill-base)"
   create "$(boot_body "$(tref drill-base)")"
   acc_expect "a boot of drill-base answers" 201 "${st}"
   acc_expect "it is served from the template" template "$(jv "${last}" served_from)"
@@ -1013,8 +1027,7 @@ section_full() {
   acc_note "${node_ids[1]} started at $(node_url 1)"
   check "within 120 s both nodes hold drill-base's manifest" \
     mc_until 120 holds drill-base any "${node_ids[0]}" "${node_ids[1]}"
-  acc_unported "node_b had pulled the template ahead of the start" \
-    "AgentRun's node logs no line naming a registered template it pulled"
+  check "node_b had pulled the template ahead of the start" mc_until 10 pulled 1 "$(registered_artifact drill-base)"
   check "within 600 s both nodes hold every block of drill-base" \
     mc_until 600 holds drill-base full "${node_ids[0]}" "${node_ids[1]}"
   local k fetched served=0 value
@@ -1178,8 +1191,11 @@ section_start() {
   for id in $(jpy "${last}" '" ".join(d.get("sandbox_ids") or [])'); do
     end_sandbox "${id}"
   done
-  acc_unported "its node naming why" \
-    "AgentRun's node logs no line naming a start whose application was never ready"
+  if acc_log_plain "$(node_log 0)" | grep -F "a started guest is ended: its start failed" | grep -qF "readiness check did not pass"; then
+    acc_pass "its node named why: the readiness check did not pass"
+  else
+    acc_fail "${node_ids[0]} named no start whose readiness check did not pass"
+  fi
 }
 
 section_no_start() {
@@ -1196,6 +1212,32 @@ section_no_start() {
 
 # ---------------------------------------------------------------------------------------------
 # Publication through the control plane.
+
+section_publication_deadline() { # <source>: a publication whose node answers nothing until its deadline, half an hour
+  if [[ "${ACC_PUBLICATION_DEADLINE:-0}" != 1 ]]; then
+    acc_skip "a publication's deadline: its half hour is waited for only with ACC_PUBLICATION_DEADLINE=1"
+    return
+  fi
+  local op ended
+  hold_process admin || acc_fail "agentrun-admin could not be stopped"
+  publish "$1" "{\"name\":\"drill-late\",\"origin\":\"${origin_id}\"}"
+  op="${pub_op}"
+  acc_expect "drill-late: the publication answers" 202 "${st}"
+  hold_process node-b || acc_fail "${node_ids[1]}'s control process could not be stopped"
+  release_process admin || acc_fail "agentrun-admin could not be let go"
+  wait_operation "${op:-none}" 1980
+  acc_expect "drill-late: the deadline passes, after the publication was accepted" failed "${op_state:-unanswered}"
+  acc_expect "drill-late: with its outcome unknown" operation_outcome_ambiguous "$(jv "${ops_dir}/${op}.json" error.code)"
+  ended="$(jv "${ops_dir}/${op}.json" revision)"
+  release_process node-b || acc_fail "${node_ids[1]}'s control process could not be let go"
+  check "${node_ids[1]} comes back (/livez 200)" mc_until 60 node_live 1
+  # Its node may go on with what it had taken: nothing of it is registered.
+  sleep 60
+  wait_operation "${op:-none}" 5
+  acc_expect "drill-late: the ended operation stays ended" "failed ${ended}" "${op_state} $(jv "${ops_dir}/${op}.json" revision)"
+  call "${tenant_token}" GET "/v1/templates/${tenant_id}/drill-late"
+  acc_expect "drill-late: and registered no version" 404 "${st}"
+}
 
 section_publication() {
   acc_note "publication through the control plane"
@@ -1218,10 +1260,9 @@ section_publication() {
   call "${tenant_token}" GET "/v1/templates/${tenant_id}/drill-published"
   acc_expect "drill-published: its record reads" 200 "${st}"
   acc_note "drill-published: version $(jv "${last}" version), startup snapshot $(jv "${last}" startups.0.artifact_id)"
-  acc_unported "and names the version it registered" \
-    "AgentRun's template_publish operation records no result: its resource is the sandbox it published"
-  acc_unported "naming the startup snapshot the node built" \
-    "AgentRun's template_publish operation records no result: its resource is the sandbox it published"
+  acc_expect "drill-published: the operation names the version it registered" "$(jv "${last}" version)" "$(operation_names version)"
+  acc_expect "drill-published: and the startup snapshot the node built" "$(jv "${last}" startups.0.artifact_id)" \
+    "$(operation_names startup_artifact_id)"
   publish "${source}" "${body}" "${key}"
   acc_expect "drill-published: a retry under the same key answers" 202 "${st}"
   acc_expect "drill-published: the same operation" "${op:-none}" "${pub_op}"
@@ -1256,14 +1297,7 @@ section_publication() {
     acc_note "drill-unanswered: the held publication then ended ${op_state:-unanswered}"
   fi
   published "drill-unanswered: a fresh publication" "${source}" "{\"name\":\"drill-unanswered\",\"origin\":\"${origin_id}\"}"
-  acc_unported "the deadline passes, after the publication was accepted" \
-    "AgentRun's template_publish operation carries no deadline"
-  acc_unported "with its outcome unknown" \
-    "AgentRun's template_publish operation carries no deadline, so none ends as operation_outcome_ambiguous"
-  acc_unported "the ended operation stays ended" \
-    "AgentRun's template_publish operation carries no deadline, so nothing ended it"
-  acc_unported "and registered no version" \
-    "AgentRun's template_publish operation carries no deadline, so nothing ends it before its node answers"
+  section_publication_deadline "${source}"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -1414,7 +1448,7 @@ section_memory() {
   fi
   guest "${source}" "echo ${token1} > /dev/shm/held && echo ${token1} > /root/held && sync" > /dev/null
   published "drill-held" "${source}" "{\"name\":\"drill-held\",\"origin\":\"${origin_id}\",\"memory\":\"source\"}"
-  capture_unported drill-held
+  captured drill-held drill-held
   end_sandbox "${source}"
   call "${tenant_token}" GET "/v1/templates/${tenant_id}/drill-held"
   acc_expect "drill-held: the version holds exactly one startup snapshot" 1 "$(jpy "${last}" 'len(d["startups"])')"
@@ -1436,7 +1470,7 @@ section_memory() {
     guest "${restored}" "echo ${token2} > /dev/shm/again && echo ${token2} > /root/again && sync" > /dev/null
     published "drill-held-again" "${restored}" \
       "{\"name\":\"drill-held-again\",\"origin\":\"${origin_id}\",\"memory\":\"source\"}"
-    capture_unported drill-held-again
+    captured drill-held-again drill-held-again
     end_sandbox "${restored}"
     create "$(restore_body "$(tref drill-held-again)")"
     again="${sid}"

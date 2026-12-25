@@ -291,6 +291,29 @@ scrape_nodes() { # <label>: each node's metrics into ${dir}/<label>-<index>.prom
   done
 }
 
+phase_between() { # <label before> <label after> <phase>: "<count> <mean ms>" of the phase over the nodes between two scrapes
+  python3 -I - "$3" "${dir}/$1" "${dir}/$2" "${nodes}" <<'PY'
+import sys
+
+phase, before, after, nodes = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+
+
+def read(stem):
+    total = {"count": 0.0, "sum": 0.0}
+    for k in range(nodes):
+        for line in open("%s-%d.prom" % (stem, k)):
+            for what in total:
+                if line.startswith('agentrun_phase_duration_seconds_%s{phase="%s"}' % (what, phase)):
+                    total[what] += float(line.split()[-1])
+    return total
+
+
+a, b = read(before), read(after)
+count = b["count"] - a["count"]
+print("%d %.1f" % (count, 1000 * (b["sum"] - a["sum"]) / count if count else 0))
+PY
+}
+
 node_counts() { # <label> <series>: its value at that scrape on each node, in their order; "?" where a node has none
   local k value values=()
   for (( k = 0; k < nodes; k++ )); do
@@ -1124,7 +1147,7 @@ wait_new_token() { # <since> <secs> <known...>: the first token opened on A sinc
 section_network_profile() {
   acc_note "a profile that names a network"
   local witness prefix doc_a doc_b net_a net_b source since stock_token token second third fourth
-  local take_one take_two t1 t2 t3 c0 c1 answer before applog outcome deadline silent witness_holds=1
+  local take_one take_two t1 t2 t3 c0 c1 answer before applog outcome deadline silent
   if [[ -z "${CELL_DNS_WITNESS_V4:-}" || -z "${CELL_DNS_WITNESS_V6:-}" || -z "${CELL_DNS_WITNESS_PORT:-}" \
         || -z "${CELL_DNS_WITNESS_ANSWER:-}" || -z "${CELL_DNS_WITNESS_LOG:-}" \
         || -z "${CELL_DNS_WITNESS_ALLOWED_PORT:-}" || -z "${CELL_DNS_WITNESS_DENIED_PORT:-}" ]]; then
@@ -1197,9 +1220,6 @@ PY
     applog="$(guest "${take_one}" 'cat /tmp/warm-app/log')"
     if (( c1 > c0 )); then
       acc_pass "its held connection's ticks keep coming (${c0} -> ${c1})"
-    elif (( $(witness_tool count "${port_a}" tick "${token}" 0) == 0 )) && [[ "${applog}" == *" a eof"* ]]; then
-      witness_holds=0
-      acc_unported "a held connection's ticks" "the DNS witness's TCP logger ends a connection after its first line, so a held connection cannot be witnessed"
     else
       acc_fail "its held connection's ticks stopped (${c0} -> ${c1}): ${applog//$'\n'/; }"
     fi
@@ -1227,13 +1247,7 @@ PY
     case $? in
       0) acc_pass "the held connection goes silent" ;;
       1) acc_fail "the held connection still ticks after the take (last at $(witness_tool last "${port_a}" tick "${token}"), take at ${t2})" ;;
-      *)
-        if (( witness_holds )); then
-          acc_fail "the stock's held connection never ticked, so its silence proves nothing"
-        else
-          acc_note "the held connection's silence is not judged: the witness held no connection"
-        fi
-        ;;
+      *) acc_fail "the stock's held connection never ticked, so its silence proves nothing" ;;
     esac
     # The node shuts the admission's gates before the network process closes the upstream socket,
     # so no FIN leaves the host.
@@ -1291,13 +1305,7 @@ PY
     case "${silent}" in
       0) acc_pass "the change retires the stock built under the old network: its connection goes silent" ;;
       1) acc_fail "the stock built under the old network still ticks 150 s after the change" ;;
-      *)
-        if (( witness_holds )); then
-          acc_fail "the stock built under the old network never ticked, so its silence proves nothing"
-        else
-          acc_note "the retired stock's silence is not judged: the witness held no connection"
-        fi
-        ;;
+      *) acc_fail "the stock built under the old network never ticked, so its silence proves nothing" ;;
     esac
   else
     acc_fail "no stock under the old network opened on A before the change"
@@ -1377,14 +1385,23 @@ section_mount_slots() {
 
   acc_expect "a profile of the slotted template is set" 200 "$(set_profile warm-slot "{\"source\":${source},\"count\":2}")"
   ready_for_take warm-slot 2 || { delete_profile warm-slot > /dev/null; return; }
+  scrape_nodes mounts-before
   create "$(merge "{\"source\":${source},\"mounts\":[$(slot_mount work /mnt/work users/alice shared_write),$(slot_mount ref /mnt/ref users/alice read_only)]}" "${live}")"
   alice="${sid}"
   acc_expect "a take binding the slot to users/alice is served warm" warm "${served:-${status} $(field 'd.get("code")')}"
   create "$(merge "{\"source\":${source},\"mounts\":[$(slot_mount work /mnt/work users/bob shared_write)]}" "${live}")"
   bob="${sid}"
   acc_expect "a take binding the slot to users/bob is served warm" warm "${served:-${status} $(field 'd.get("code")')}"
-  acc_unported "the servers' acquire and the guests' mount at the takes, timed" \
-    "the node times no live_mount_acquire or live_mount_guest phase, only a start's mounts as one"
+  scrape_nodes mounts-after
+  local phase timed took
+  for phase in live_mount_acquire live_mount_guest; do
+    read -r timed took <<< "$(phase_between mounts-before mounts-after "${phase}")"
+    if (( ${timed:-0} >= 2 )); then
+      acc_pass "the takes' ${phase} is timed: ${timed} of them, ${took} ms on average"
+    else
+      acc_fail "the nodes timed ${timed:-no} ${phase} at two takes with live mounts"
+    fi
+  done
   # No refill: what the section measures is the two guests' servers.
   delete_profile warm-slot > /dev/null
 
@@ -1416,11 +1433,7 @@ section_mount_slots() {
       "$(guest "${alice}" 'echo x > /mnt/ref/write-test 2>/dev/null && echo wrote || echo refused')"
   fi
   sessions1="$(mount_sessions)"
-  if [[ -z "${sessions1}" ]]; then
-    acc_unported "the live mount servers' count" "no node's control process exports agentrun_mount_sessions"
-  else
-    acc_expect "three servers serve the two guests" "$(( ${sessions0:-0} + 3 ))" "${sessions1}"
-  fi
+  acc_expect "three servers serve the two guests" "$(( ${sessions0:-0} + 3 ))" "${sessions1:-uncounted}"
   end_sandbox "${alice}"
   end_sandbox "${bob}"
   slot_writes_kept "${source}" "${live}"

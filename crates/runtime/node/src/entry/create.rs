@@ -1854,6 +1854,13 @@ impl<D: Driver + 'static> Engine<D> {
         match failure {
             StartFailed::NotStarted(error) => {
                 self.end_start(admitted, &error)?;
+                tracing::info!(
+                    sandbox = %admitted.entry.sandbox_id,
+                    operation = %admitted.operation,
+                    template = admitted.entry.record.start.template_version.as_deref(),
+                    %error,
+                    "a started guest is ended: its start failed"
+                );
                 Ok(error)
             }
             StartFailed::InDoubt { vm, error } => {

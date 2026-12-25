@@ -117,7 +117,17 @@ template_reads() { # <catalog|store>: the template versions the API server's cre
   acc_metric "${api}/internal/v1/metrics" "${CELL_METRICS_TOKEN_FILE}" \
     "agentrun_template_reads_total{source=\"$1\"}" 2>> "${dir}/curl.log" || echo '?'
 }
-generation_lack="the API server announces no template generation through Redis and subscribes to none"
+generation_key="${CELL_REDIS_KEY_PREFIX}:template-generation" # `<epoch>.<generation>`, and the channel it is announced on
+announced_generation() { # the generation Redis holds, 0 for none
+  local value
+  value="$(redis-cli -p "${CELL_REDIS_PORT}" GET "${generation_key}" 2>> "${dir}/redis.log")"
+  value="${value##*.}"
+  [[ "${value}" =~ ^[0-9]+$ ]] && echo "$(( 10#${value} ))" || echo 0
+}
+announcements() { # <announced|lost|heard>: how many the API server counted
+  acc_metric "${api}/internal/v1/metrics" "${CELL_METRICS_TOKEN_FILE}" \
+    "agentrun_template_announcements_total{event=\"$1\"}" 2>> "${dir}/curl.log" || echo '?'
+}
 
 generation() { # the store's template generation
   local out="${dir}/policies.json"
@@ -282,7 +292,21 @@ PY
 generation_before="$(generation)" || generation_before=""
 [[ "${generation_before}" =~ ^[0-9]+$ ]] \
   || acc_die "the store's policy snapshot names no template generation: $(head -c 300 "${dir}/policies.json" 2>/dev/null)"
-acc_unported "the API server follows the generation announced through Redis" "${generation_lack}"
+# A generation that another API server announces is heard: the store is asked for it at once.
+heard_before="$(announcements heard)"
+announced_before="$(announcements announced)"
+redis-cli -p "${CELL_REDIS_PORT}" SUBSCRIBE "${generation_key}" > "${dir}/generations.txt" 2>> "${dir}/redis.log" &
+subscriber=$!
+for _ in $(seq 50); do
+  grep -q '^subscribe$' "${dir}/generations.txt" && break
+  sleep 0.1
+done
+if [[ "${heard_before}" =~ ^[0-9]+$ ]] \
+  && (( $(redis-cli -p "${CELL_REDIS_PORT}" PUBSUB NUMSUB "${generation_key}" 2>> "${dir}/redis.log" | tail -1) >= 2 )); then
+  acc_pass "the API server follows the generation announced through Redis"
+else
+  acc_fail "no API server subscribes to ${generation_key} (heard: ${heard_before})"
+fi
 registered=1
 # `base` is the template the SDK creates when it names none.
 register e2b "$(start_of true)" || registered=0
@@ -303,8 +327,23 @@ if [[ "${generation_after}" =~ ^[0-9]+$ ]] && (( generation_after > generation_b
 else
   acc_fail "the store's template generation did not rise within 10 s (${generation_before}, then ${generation_after:-unread})"
 fi
-acc_unported "the API server announced the store's generation through Redis" "${generation_lack}"
-acc_unported "and a subscriber heard it announced" "${generation_lack}"
+for _ in $(seq 20); do
+  (( $(announced_generation) >= ${generation_after:-0} )) && break
+  sleep 0.5
+done
+if [[ "$(announcements announced)" =~ ^[0-9]+$ && "${announced_before}" =~ ^[0-9]+$ ]] \
+  && (( $(announcements announced) > announced_before && $(announced_generation) >= ${generation_after:-0} )); then
+  acc_pass "the API server announced the store's generation through Redis ($(announced_generation))"
+else
+  acc_fail "Redis holds generation $(announced_generation), the store ${generation_after:-none} (announced: ${announced_before}, then $(announcements announced))"
+fi
+kill "${subscriber}" 2>/dev/null
+wait "${subscriber}" 2>/dev/null
+if (( $(sed -nE 's/^.*\.0*([0-9]+)$/\1/p' "${dir}/generations.txt" | sort -n | tail -1) >= ${generation_after:-1} )); then
+  acc_pass "and a subscriber heard it announced"
+else
+  acc_fail "a subscriber heard no announcement of generation ${generation_after:-none}: $(tail -c 200 "${dir}/generations.txt" | tr '\n' ' ')"
+fi
 
 # Each start is ready only on its own drive: one create of each must be.
 for name in e2b e2b-start; do

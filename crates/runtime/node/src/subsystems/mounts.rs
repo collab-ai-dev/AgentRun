@@ -30,6 +30,7 @@ use snafu::ResultExt;
 
 use crate::engine::{Core, Engine};
 use crate::error::{HaltedSnafu, StoreSnafu};
+use crate::metrics::{PHASES, PhaseLabel};
 use crate::subsystems::planes::DEFAULT_LIVE_FS;
 use crate::subsystems::{CaptureUnmounts, LiveMounts, MountPlane, MountRefusal, MountedLive};
 
@@ -383,10 +384,12 @@ impl MountPlane for PlaneMounts {
         let Some(mounted) = self.mounted(&sandbox) else {
             return Ok(MountedLive::default());
         };
+        let asked = std::time::Instant::now();
         mounted
             .held()
             .and_then(|held| self.plane.prepare(sandbox, &held))
             .and_then(|()| self.plane.acquire(sandbox, operation))
+            .inspect(|()| PHASES.observe(PhaseLabel::LiveMountAcquire, asked.elapsed()))
             .and_then(|()| {
                 self.plane
                     .arm(sandbox, RemountGeneration::new(tenancy, generation))

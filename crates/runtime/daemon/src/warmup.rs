@@ -56,6 +56,27 @@ pub struct WarmUpItem {
     /// Why it is refused or pending.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The digests of the tools image and the kernel a template's starts open, held with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    /// The startup checkpoints of a template past `head`: the control process lays each out and
+    /// fills it once it runs, so none is held at a warm-up's end.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub startups_to_fill: Vec<String>,
+}
+
+impl WarmUpItem {
+    /// The item of `kind` named `id`, not held yet.
+    fn of(kind: &'static str, id: String) -> Self {
+        WarmUpItem {
+            kind,
+            id,
+            state: ItemState::Pending,
+            reason: None,
+            tools: Vec::new(),
+            startups_to_fill: Vec::new(),
+        }
+    }
 }
 
 /// The report a warm-up prints.
@@ -238,6 +259,20 @@ fn hold_template(
         .map_err(agentrun_error::BoxError::new)
 }
 
+/// The digests of the files of the tools pool a start of `template` opens, and the IDs of its
+/// startup checkpoints.
+fn opened_by_starts(template: &internal::RegisteredTemplateRef) -> (Vec<String>, Vec<String>) {
+    let tools = template.tools.iter().map(|image| image.digest.clone());
+    let kernel = template.kernel.iter().map(|kernel| kernel.digest.clone());
+    let startups = template.startups.iter();
+    (
+        tools.chain(kernel).collect(),
+        startups
+            .map(|startup| startup.artifact_id.clone())
+            .collect(),
+    )
+}
+
 /// Whether an error of a template's hold refuses it for good, rather than leaving it pending.
 fn refuses(error: &agentrun_error::BoxError) -> bool {
     agentrun_error::ErrorExt::as_any(error)
@@ -322,22 +357,20 @@ fn hold_set_noting(
         .map(|template| {
             let refusal = template_refusal(template, place);
             WarmUpItem {
-                kind: "template",
-                id: template.artifact_id.to_string(),
                 state: if refusal.is_some() {
                     ItemState::Refused
                 } else {
                     ItemState::Pending
                 },
                 reason: refusal,
+                ..WarmUpItem::of("template", template.artifact_id.to_string())
             }
         })
-        .chain(set.toolkits.iter().map(|toolkit| WarmUpItem {
-            kind: "toolkit",
-            id: toolkit.digest.clone(),
-            state: ItemState::Pending,
-            reason: None,
-        }))
+        .chain(
+            set.toolkits
+                .iter()
+                .map(|toolkit| WarmUpItem::of("toolkit", toolkit.digest.clone())),
+        )
         .collect();
     for item in items.iter().filter(|item| item.state == ItemState::Refused) {
         note(item);
@@ -359,6 +392,9 @@ fn hold_set_noting(
                 Err(error) if refuses(&error) => (ItemState::Refused, Some(error.to_string())),
                 Err(error) => (ItemState::Pending, Some(error.to_string())),
             };
+            if state == ItemState::Held && template.level != internal::DistributionLevel::Head {
+                (item.tools, item.startups_to_fill) = opened_by_starts(template);
+            }
             if settle(item, state, reason) {
                 note(item);
             }
