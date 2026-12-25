@@ -9,8 +9,9 @@
 //!
 //! Time is not modelled: whatever may be waited for may be over. One or two things go wrong in a
 //! case. Where two servers or a kill are at work, the settler waits for the servers and two nodes
-//! can be used, which keeps the states to those that a test can go through. A move and a fork are
-//! not here.
+//! can be used, which keeps the states to those that a test can go through. A move is its commit and
+//! what follows it: the rounds before its stop, and the room at its target, are not here. Nor is a
+//! fork.
 
 mod support;
 
@@ -19,6 +20,7 @@ use std::fmt;
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::{Arc, LazyLock};
 
+use agentrun_cp_rules::handoff::{Handoff, Source, Turn};
 use agentrun_cp_rules::kill::{
     Assignment, EndStep, Ended, FenceStep, KillStep, on_anchor, on_fence, on_report,
 };
@@ -27,8 +29,8 @@ use agentrun_cp_rules::settle::{Attempt, Evidence, SettleAction, settle};
 use agentrun_cp_store::anchor::{self, Command, Context, Decision, Refused, tenancy_of};
 use agentrun_identity::Uuid;
 use agentrun_internal_api::models::{
-    AnchorExpectation, DeletedReason, NodeInstanceKey, NodeRestoreFenceOutcome, NodeRestoreState,
-    ResumeMode, SandboxAnchor, SandboxRestoreSpec,
+    AnchorExpectation, DeletedReason, HandoffAttempt, NodeInstanceKey, NodeRestoreFenceOutcome,
+    NodeRestoreState, ResumeMode, SandboxAnchor, SandboxRestoreSpec,
 };
 
 const NODES: usize = 3;
@@ -40,6 +42,10 @@ const TARGETS: usize = 3;
 const MOST: usize = 1_000_000;
 /// How often a caller whose kill failed sends it again.
 const REPEATS: u8 = 1;
+/// How many nodes a move gives its sandbox to, its source among them.
+const MOVE_ATTEMPTS: u64 = 3;
+/// The operation of a move, which its restores are numbered under.
+const MOVE: u128 = 9;
 
 /// A rule that somebody forgot. A model that finds nothing proves nothing: each has to be found.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,6 +59,11 @@ enum Forgotten {
     ToKeepTheArchive,
     /// A target gets its restore before the anchor names it.
     TheAnchorFirst,
+    /// The source of a move runs its guest again once its commit was refused, and does not ask the
+    /// store for the commit's end.
+    TheAbandon,
+    /// The store lets a resume take the archive of a move that goes on.
+    TheMove,
 }
 
 fn key(node: usize) -> NodeInstanceKey {
@@ -120,6 +131,12 @@ enum State {
     Archives {
         sent: bool,
     },
+    /// Its machine is held for a move whose commit is undecided.
+    Moves {
+        sent: bool,
+        /// The commit was refused, or took too long: the store is asked to abandon it.
+        given_up: bool,
+    },
     Ended {
         by: Option<u128>,
         commit_may_land: bool,
@@ -160,7 +177,9 @@ impl Node {
     fn status(&self, tenancy: i64) -> NodeRestoreState {
         match self.row.filter(|row| row.tenancy == tenancy) {
             Some(row) => match row.state {
-                State::Runs | State::Archives { .. } => NodeRestoreState::Running,
+                State::Runs | State::Archives { .. } | State::Moves { .. } => {
+                    NodeRestoreState::Running
+                }
                 State::Restoring => NodeRestoreState::Restoring,
                 State::Ended { .. } | State::Left => NodeRestoreState::Failed,
             },
@@ -212,7 +231,7 @@ impl Node {
             State::Ended {
                 commit_may_land, ..
             } => return Some((row.tenancy, commit_may_land)),
-            State::Archives { sent } => sent,
+            State::Archives { sent } | State::Moves { sent, .. } => sent,
             State::Restoring | State::Runs => false,
         };
         if row.state == State::Restoring {
@@ -257,6 +276,55 @@ enum Put {
         expect: AnchorExpectation,
         op: Option<u128>,
     },
+    /// The commit of a move: the archive and its first target in one.
+    Move {
+        target: usize,
+    },
+    Abandon,
+    /// The next target of a move.
+    Assign {
+        target: usize,
+        tenancy: i64,
+        op: u128,
+        source_closed: bool,
+    },
+    ConfirmMove {
+        node: usize,
+        tenancy: i64,
+        op: u128,
+    },
+    GiveUpMove,
+}
+
+/// The open move of a sandbox, as the store keeps it.
+#[derive(Clone, Debug)]
+struct Move {
+    attempts: Vec<HandoffAttempt>,
+    /// Its window is spent.
+    is_late: bool,
+}
+
+/// The rules of a move, over what one of its drivers knows.
+fn rule_of<'a>(
+    source: &'a NodeInstanceKey,
+    attempts: &'a [HandoffAttempt],
+    is_late: bool,
+) -> Handoff<'a> {
+    Handoff {
+        source,
+        attempts,
+        retry_attempts: MOVE_ATTEMPTS,
+        retry_until_ms: if is_late { 0 } else { 2 },
+    }
+}
+
+fn attempt_of(target: usize, tenancy: i64, op: u128) -> HandoffAttempt {
+    HandoffAttempt {
+        owner: key(target),
+        tenancy: tenancy.to_string(),
+        operation_id: uuid(op),
+        lease_until: 2,
+    }
 }
 
 /// A call over the network.
@@ -289,11 +357,20 @@ enum Answer {
     Killed(Option<(i64, bool)>),
 }
 
-/// The resume of one server, or the settling of the admin worker, which starts nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Role {
+    /// The resume of one server.
+    Resumes,
+    /// The settling of the admin worker, which starts nothing.
+    Settles,
+    /// The drive of a committed move, by whichever server is asked to advance it.
+    Moves,
+}
+
 #[derive(Clone, Debug)]
 struct Drive {
     request: u128,
-    settles: bool,
+    role: Role,
     /// The owner whose host is gone, where its replica is restored.
     lost: Option<usize>,
     seen: Option<Held>,
@@ -302,6 +379,10 @@ struct Drive {
     send: Option<(usize, i64)>,
     own: BTreeSet<i64>,
     tried: BTreeSet<usize>,
+    /// The attempts of the move, as it was read.
+    attempts: Vec<HandoffAttempt>,
+    /// The restore of the last of them was sent by this drive.
+    sent: bool,
     over: Option<&'static str>,
 }
 
@@ -309,7 +390,7 @@ impl Drive {
     fn new(request: u128) -> Self {
         Drive {
             request,
-            settles: false,
+            role: Role::Resumes,
             lost: None,
             seen: None,
             word: None,
@@ -317,14 +398,23 @@ impl Drive {
             send: None,
             own: BTreeSet::new(),
             tried: BTreeSet::new(),
+            attempts: Vec::new(),
+            sent: false,
             over: None,
         }
     }
 
     fn settler() -> Self {
         Drive {
-            settles: true,
+            role: Role::Settles,
             ..Drive::new(0)
+        }
+    }
+
+    fn mover() -> Self {
+        Drive {
+            role: Role::Moves,
+            ..Drive::new(MOVE)
         }
     }
 
@@ -406,6 +496,10 @@ struct World {
     /// The assignments that were taken from a silent target.
     passed_over: BTreeSet<i64>,
     wrong: Option<&'static str>,
+    /// The open move of the sandbox.
+    moving: Option<Move>,
+    /// How the commit of the move ended at the store: whether it applied.
+    move_applied: Option<bool>,
     faults: u8,
     /// Whether a node may be cut off.
     cuts: bool,
@@ -456,6 +550,8 @@ impl World {
             killed: false,
             passed_over: BTreeSet::new(),
             wrong: None,
+            moving: None,
+            move_applied: None,
             faults,
             cuts: false,
             patient: false,
@@ -483,6 +579,16 @@ impl World {
         world.nodes[BIRTH].row.as_mut().unwrap().state = State::Runs;
         world.nodes[BIRTH].withdrawn = true;
         world
+    }
+
+    /// A sandbox whose guest its source has stopped for a move, driven by as many servers.
+    fn moving(faults: u8, servers: usize) -> Self {
+        let mut world = World::archiving(faults);
+        world.nodes[BIRTH].row.as_mut().unwrap().state = State::Moves {
+            sent: false,
+            given_up: false,
+        };
+        world.with(std::iter::repeat_n(Drive::mover(), servers))
     }
 
     fn with(mut self, drives: impl IntoIterator<Item = Drive>) -> Self {
@@ -515,7 +621,113 @@ impl World {
             caller_bears_tag: caller == Some(BIRTH),
             caller_withdrawn: caller.is_some_and(|node| self.nodes[node].withdrawn),
             owner_withdrawn: owner.is_some_and(|node| self.nodes[node].withdrawn),
-            handoff: false,
+            handoff: self.moving.is_some(),
+        }
+    }
+
+    /// What the store does of a move beside its anchor.
+    fn put_move(&mut self, put: &Put) -> Result<(), Refused> {
+        let source = key(BIRTH);
+        match *put {
+            Put::Move { target } => {
+                match self.move_applied {
+                    Some(true) => return Ok(()),
+                    Some(false) => return Err(Refused::Superseded),
+                    None => {}
+                }
+                let was = self.anchor.clone();
+                let archive = Put::Archive {
+                    node: BIRTH,
+                    tenancy: 0,
+                };
+                self.put(&archive, Forgotten::Nothing)?;
+                let resume = Put::Resume {
+                    target,
+                    artifact: "archive0".to_owned(),
+                    tenancy: 1,
+                    op: attempt(MOVE, 1),
+                    lost: None,
+                };
+                if let Err(refused) = self.put(&resume, Forgotten::Nothing) {
+                    self.anchor = was;
+                    return Err(refused);
+                }
+                self.move_applied = Some(true);
+                self.moving = Some(Move {
+                    attempts: vec![attempt_of(target, 1, attempt(MOVE, 1))],
+                    is_late: false,
+                });
+                Ok(())
+            }
+            Put::Abandon => match *self.move_applied.get_or_insert(false) {
+                true => Err(Refused::Superseded),
+                false => Ok(()),
+            },
+            Put::Assign {
+                target,
+                tenancy,
+                op,
+                source_closed,
+            } => {
+                let Some(moving) = &self.moving else {
+                    return Err(Refused::Superseded);
+                };
+                let is_open = !source_closed && !self.nodes[BIRTH].withdrawn;
+                let last = moving.attempts.last().unwrap();
+                // One that applied answers again, whatever is left of the move.
+                if last.operation_id != uuid(op) || last.owner != key(target) {
+                    rule_of(&source, &moving.attempts, moving.is_late)
+                        .check_assign(&key(target), &uuid(op), is_open, 1)
+                        .map_err(|_| Refused::Superseded)?;
+                }
+                let resume = Command::Resume(anchor::Resume {
+                    expect_artifact_id: "archive0".to_owned(),
+                    expect_tenancy: tenancy - 1,
+                    target: key(target),
+                    operation_id: uuid(op),
+                    lease_until: 2,
+                    replica_of: None,
+                    via_handoff: true,
+                });
+                match anchor::apply(self.anchor.get(), &resume, &self.context(None))? {
+                    Decision::Replay => {}
+                    Decision::Write(next) => {
+                        self.anchor = Held(next.map(Arc::new));
+                        let moving = self.moving.as_mut().unwrap();
+                        moving.attempts.push(attempt_of(target, tenancy, op));
+                    }
+                }
+                Ok(())
+            }
+            Put::ConfirmMove { node, tenancy, op } => {
+                let confirm = Command::Confirm(anchor::Settle {
+                    owner: key(node),
+                    tenancy,
+                    operation_id: uuid(op),
+                    via_handoff: true,
+                });
+                match anchor::apply(self.anchor.get(), &confirm, &self.context(None))? {
+                    Decision::Replay => {}
+                    Decision::Write(next) => self.anchor = Held(next.map(Arc::new)),
+                }
+                self.kept.clear();
+                self.moving = None;
+                // The migration says from now on that the sandbox runs there.
+                self.told = Some((node, tenancy));
+                Ok(())
+            }
+            Put::GiveUpMove => {
+                let archived = matches!(self.anchor.get(), Some(SandboxAnchor::ArchivedAnchor(_)));
+                if let Some(moving) = &self.moving {
+                    let rule = rule_of(&source, &moving.attempts, moving.is_late);
+                    if !archived || rule.check_exhaust(1).is_err() {
+                        return Err(Refused::Superseded);
+                    }
+                    self.moving = None;
+                }
+                Ok(())
+            }
+            _ => unreachable!("{put:?} is the anchor's alone"),
         }
     }
 
@@ -574,8 +786,15 @@ impl World {
                 };
                 (None, Command::Delete(delete))
             }
+            Put::Move { .. }
+            | Put::Abandon
+            | Put::Assign { .. }
+            | Put::ConfirmMove { .. }
+            | Put::GiveUpMove => return self.put_move(put),
         };
-        let decided = anchor::apply(self.anchor.get(), &command, &self.context(caller))?;
+        let mut context = self.context(caller);
+        context.handoff &= forgotten != Forgotten::TheMove;
+        let decided = anchor::apply(self.anchor.get(), &command, &context)?;
         let Decision::Write(next) = decided else {
             return Ok(());
         };
@@ -588,12 +807,19 @@ impl World {
                     self.kept.remove(artifact);
                 }
             }
-            Put::Confirm { .. } | Put::Delete { .. } => self.kept.clear(),
-            Put::Revert { tenancy, lost, .. } => {
-                if *lost {
-                    self.passed_over.insert(*tenancy);
-                }
+            Put::Confirm { .. } => self.kept.clear(),
+            Put::Delete { .. } => {
+                self.kept.clear();
+                self.moving = None;
             }
+            Put::Revert {
+                tenancy,
+                lost: true,
+                ..
+            } => {
+                self.passed_over.insert(*tenancy);
+            }
+            _ => {}
         }
         self.anchor = Held(next.map(Arc::new));
         Ok(())
@@ -644,6 +870,12 @@ impl World {
         };
         if needed.is_some_and(|artifact| !self.kept.contains(artifact)) {
             return Err("the anchor names a checkpoint that is gone".to_owned());
+        }
+        let at_source = self.nodes[BIRTH].row;
+        if self.move_applied == Some(true)
+            && at_source.is_some_and(|row| row.tenancy == 0 && row.state == State::Runs)
+        {
+            return Err("a guest runs at the source of its move, which committed".to_owned());
         }
         for (n, node) in self.nodes.iter().enumerate() {
             let Some(tenancy) = node.live() else { continue };
@@ -808,7 +1040,7 @@ impl Steps<'_> {
         let node = self.from.nodes[n];
         if node.cut {
             self.step(format!("n{n} is back"), |w| w.nodes[n].cut = false);
-        } else if self.from.cuts && n != BIRTH {
+        } else if self.from.cuts && (n != BIRTH || self.from.moving.is_some()) {
             self.fault(format!("n{n} is cut off"), |w| w.nodes[n].cut = true);
         }
         let Some(row) = node.row else { return };
@@ -840,7 +1072,9 @@ impl Steps<'_> {
                 w.nodes[n].row.as_mut().unwrap().state = state;
             });
         }
-        if let Some(tenancy) = node.live()
+        if let State::Moves { sent, given_up } = row.state {
+            self.source(n, sent, given_up);
+        } else if let Some(tenancy) = node.live()
             && let Verdict::Obsolete(why) = judge(self.from.anchor.get(), &run(n, tenancy))
         {
             self.step(format!("the run at n{n} is obsolete, {why:?}"), |w| {
@@ -874,19 +1108,75 @@ impl Steps<'_> {
         }
     }
 
+    /// The source of a move, with its guest stopped until the commit is decided.
+    fn source(&mut self, n: usize, sent: bool, given_up: bool) {
+        let who = format!("n{n}");
+        let set = move |w: &mut World, state: State| {
+            w.nodes[n].row.as_mut().unwrap().state = state;
+        };
+        if given_up {
+            self.call(&who, Call::Store(Put::Abandon), |w, answer| match answer {
+                Some(Answer::Written(Ok(()))) => set(w, State::Runs),
+                Some(_) => set(w, State::Left),
+                None => {}
+            });
+            return;
+        }
+        let target = 1;
+        self.call(&who, Call::Store(Put::Move { target }), |w, answer| {
+            let state = match answer {
+                Some(Answer::Written(Ok(()) | Err(Refused::Deleted))) => State::Left,
+                Some(_) => State::Runs,
+                None => State::Moves {
+                    sent: true,
+                    given_up: false,
+                },
+            };
+            set(w, state);
+        });
+        // Where an earlier copy applied, the server says so instead.
+        if self.from.move_applied != Some(true) {
+            let forgotten = self.forgotten;
+            self.step(format!("{who} hears that its commit is refused"), |w| {
+                let state = match forgotten {
+                    Forgotten::TheAbandon => State::Runs,
+                    _ => State::Moves {
+                        sent,
+                        given_up: true,
+                    },
+                };
+                set(w, state);
+            });
+        }
+    }
+
     fn drive(&mut self, i: usize) {
         let from = self.from;
         let drive = &from.drives[i];
-        let who = match drive.settles {
-            true => "the settler".to_owned(),
-            false => format!("server {i}"),
+        let role = drive.role;
+        let who = match role {
+            Role::Settles => "the settler".to_owned(),
+            Role::Resumes | Role::Moves => format!("server {i}"),
         };
-        let served = || from.drives.iter().any(|d| !d.settles && d.over.is_none());
-        if drive.over.is_some() || drive.settles && from.patient && served() {
+        let served = || {
+            let mut drives = from.drives.iter();
+            drives.any(|d| d.role == Role::Resumes && d.over.is_none())
+        };
+        // What a move has pending is the move's to settle.
+        let waits = from.moving.is_some() || from.patient && served();
+        if drive.over.is_some() || role == Role::Settles && waits {
             return;
         }
-        if !drive.settles {
-            self.fault(format!("{who} stops"), |w| w.drives[i].end("stopped"));
+        match role {
+            Role::Settles => {}
+            Role::Resumes => {
+                self.fault(format!("{who} stops"), |w| w.drives[i].end("stopped"));
+            }
+            // The admin worker asks for the next advance.
+            Role::Moves if drive.seen.is_none() => {}
+            Role::Moves => {
+                self.fault(format!("{who} stops"), |w| w.drives[i] = Drive::mover());
+            }
         }
         if let Some((node, tenancy)) = drive.send {
             self.call(&who, Call::Restore { node, tenancy }, |w, _| {
@@ -908,19 +1198,35 @@ impl Steps<'_> {
                 if written.is_err() {
                     return;
                 }
-                if !drive.settles {
+                if role != Role::Settles {
                     drive.seen = Some(held);
                 }
-                if let Put::Resume {
-                    target, tenancy, ..
-                } = put
-                {
-                    drive.own.insert(tenancy);
-                    if forgotten != Forgotten::TheAnchorFirst {
-                        drive.send = Some((target, tenancy));
+                match put {
+                    Put::Resume {
+                        target, tenancy, ..
+                    } => {
+                        drive.own.insert(tenancy);
+                        if forgotten != Forgotten::TheAnchorFirst {
+                            drive.send = Some((target, tenancy));
+                        }
                     }
+                    Put::Assign {
+                        target,
+                        tenancy,
+                        op,
+                        ..
+                    } => {
+                        drive.attempts.push(attempt_of(target, tenancy, op));
+                        (drive.send, drive.sent) = (Some((target, tenancy)), true);
+                    }
+                    Put::ConfirmMove { .. } | Put::GiveUpMove => *drive = Drive::mover(),
+                    _ => {}
                 }
             });
+            return;
+        }
+        if role == Role::Moves {
+            self.advance(i, &who);
             return;
         }
         let over = |why: &'static str| move |w: &mut World| w.drives[i].end(why);
@@ -928,7 +1234,7 @@ impl Steps<'_> {
             None => {
                 let pending = matches!(from.anchor.get(),
                     Some(SandboxAnchor::ActiveAnchor(a)) if a.pending.is_some());
-                if pending || !drive.settles {
+                if pending || role != Role::Settles {
                     self.step(format!("{who} reads the anchor"), |w| {
                         w.drives[i].seen = Some(w.anchor.clone());
                     });
@@ -951,6 +1257,102 @@ impl Steps<'_> {
             },
             Some(Some(SandboxAnchor::DeletedAnchor(_)) | None) => {
                 self.step(format!("{who}: there is no archive"), over("moved"));
+            }
+        }
+    }
+
+    /// The next step of a committed move.
+    fn advance(&mut self, i: usize, who: &str) {
+        let from = self.from;
+        let drive = &from.drives[i];
+        let Some(seen) = &drive.seen else {
+            if let Some(moving) = &from.moving {
+                self.step(format!("{who} reads the move"), |w| {
+                    let drive = &mut w.drives[i];
+                    drive.seen = Some(from.anchor.clone());
+                    drive.attempts.clone_from(&moving.attempts);
+                });
+                if !moving.is_late {
+                    self.fault("the window of the move ends", |w| {
+                        w.moving.as_mut().unwrap().is_late = true;
+                    });
+                }
+            }
+            return;
+        };
+        match seen.get() {
+            Some(SandboxAnchor::ActiveAnchor(a))
+                if let Some(pending) = &a.pending
+                    && let mut attempts = drive.attempts.iter()
+                    && attempts.any(|a| a.operation_id == pending.operation_id) =>
+            {
+                let at = (index(&a.owner), a.tenancy.parse().unwrap());
+                self.settle(i, who, at, pending.operation_id);
+            }
+            Some(SandboxAnchor::ArchivedAnchor(a)) => {
+                self.assign(i, who, a.tenancy.parse().unwrap());
+            }
+            _ => self.step(format!("{who}: the move is over"), |w| {
+                w.drives[i] = Drive::mover();
+            }),
+        }
+    }
+
+    /// Gives the sandbox of a move to the next node.
+    fn assign(&mut self, i: usize, who: &str, left: i64) {
+        let from = self.from;
+        let drive = &from.drives[i];
+        let source_key = key(BIRTH);
+        let is_late = from.moving.as_ref().is_some_and(|moving| moving.is_late);
+        let rule = rule_of(&source_key, &drive.attempts, is_late);
+        let home = &from.nodes[BIRTH];
+        // Of a source that says nothing, one server knows that it is silent and another does not.
+        let sources: &[Source] = match (home.withdrawn, home.cut) {
+            (true, _) => &[Source::Gone],
+            (_, true) => &[Source::Gone, Source::Unsure],
+            _ => &[Source::Open],
+        };
+        for source in sources {
+            let (or_source, is_open, source_closed) = match rule.turn(*source, 1) {
+                Turn::GiveUp => {
+                    self.step(format!("{who} gives the move up"), |w| {
+                        w.drives[i].writing = Some(Put::GiveUpMove);
+                    });
+                    continue;
+                }
+                Turn::Wait => {
+                    self.step(format!("{who} waits for the source"), |w| {
+                        w.drives[i] = Drive::mover();
+                    });
+                    continue;
+                }
+                Turn::Source => (true, false, false),
+                Turn::Another {
+                    or_source,
+                    source_closed,
+                } => (or_source, true, source_closed),
+            };
+            let had = |n: usize| drive.attempts.iter().any(|a| a.owner == key(n));
+            let others = (1..NODES).filter(|n| {
+                let node = &from.nodes[*n];
+                is_open && !had(*n) && !node.withdrawn && !node.cut
+            });
+            // Any of the others may have no room.
+            let targets: Vec<usize> = others.chain(or_source.then_some(BIRTH)).collect();
+            if targets.is_empty() {
+                self.step(format!("{who}: no node takes it now"), |w| {
+                    w.drives[i] = Drive::mover();
+                });
+            }
+            for target in targets {
+                self.step(format!("{who} chooses n{target}"), |w| {
+                    w.drives[i].writing = Some(Put::Assign {
+                        target,
+                        tenancy: left + 1,
+                        op: attempt(MOVE, left + 1),
+                        source_closed,
+                    });
+                });
             }
         }
     }
@@ -1017,10 +1419,22 @@ impl Steps<'_> {
             });
             return;
         };
+        let is_moving = drive.role == Role::Moves;
+        let unknown = word == Evidence::Status(NodeRestoreState::Unknown);
+        if is_moving && unknown && !drive.sent {
+            self.step(format!("{who}: n{node} was not asked"), |w| {
+                let drive = &mut w.drives[i];
+                (drive.send, drive.sent, drive.word) = (Some((node, tenancy)), true, None);
+            });
+            return;
+        }
         let known = Attempt {
             age_ms: 1,
             lease_over: false,
-            of_migration: false,
+            // A resume leaves to a move what the move began.
+            of_migration: drive.role == Role::Resumes
+                && !drive.own.contains(&tenancy)
+                && from.moving.is_some(),
             answered: from.told == Some((node, tenancy)),
         };
         let action = match settle(word, known, 0) {
@@ -1032,12 +1446,16 @@ impl Steps<'_> {
                 let confirm = Put::Confirm { node, tenancy, op };
                 let drive = &mut w.drives[i];
                 drive.word = None;
-                if drive.settles {
-                    drive.writing = Some(confirm);
-                } else {
-                    drive.end("ready");
-                    w.told = Some((node, tenancy));
-                    w.confirms.push((i, confirm));
+                match drive.role {
+                    Role::Settles => drive.writing = Some(confirm),
+                    Role::Moves => {
+                        drive.writing = Some(Put::ConfirmMove { node, tenancy, op });
+                    }
+                    Role::Resumes => {
+                        drive.end("ready");
+                        w.told = Some((node, tenancy));
+                        w.confirms.push((i, confirm));
+                    }
                 }
             }),
             SettleAction::Revert | SettleAction::PassOver => {
@@ -1045,7 +1463,7 @@ impl Steps<'_> {
                     let drive = &mut w.drives[i];
                     drive.word = None;
                     let lost = action == SettleAction::PassOver;
-                    if !drive.settles && (lost || drive.own.contains(&tenancy)) {
+                    if drive.role == Role::Resumes && (lost || drive.own.contains(&tenancy)) {
                         drive.tried.insert(node);
                     }
                     drive.writing = Some(Put::Revert {
@@ -1065,8 +1483,8 @@ impl Steps<'_> {
                 });
             }
             SettleAction::Wait => self.step(format!("{who} waits"), |w| {
-                w.drives[i].word = None;
-                w.drives[i].seen = None;
+                let drive = &mut w.drives[i];
+                (drive.word, drive.seen, drive.sent) = (None, None, false);
             }),
         }
     }
@@ -1348,6 +1766,34 @@ fn a_replica_is_restored_once_though_its_host_comes_back() {
 }
 
 #[test]
+fn a_move_ends_in_one_place_whatever_order_and_whatever_fails() {
+    holds("a move by one server", World::moving(2, 1));
+    holds("a move by two servers", World::moving(2, 2));
+}
+
+#[test]
+fn a_move_whose_nodes_are_cut_off_and_come_back_has_one_run() {
+    let of = |faults, servers| World {
+        cuts: true,
+        ..World::moving(faults, servers)
+    };
+    holds("a node cut off, one server", of(2, 1));
+    holds("a node cut off, two servers", of(1, 2));
+}
+
+#[test]
+fn a_kill_ends_a_sandbox_that_moves() {
+    let world = World::moving(1, 1).killed_by(&[1]);
+    holds("a kill and a move", world.of_two_nodes());
+}
+
+#[test]
+fn a_resume_takes_nothing_from_the_move_it_meets() {
+    let world = World::moving(1, 1).with([Drive::new(1)]);
+    holds("a resume and a move", world.of_two_nodes().patient());
+}
+
+#[test]
 fn a_rule_that_is_forgotten_is_found() {
     let resumed = World::archived(1).with([Drive::new(1), Drive::new(2)]);
     found(
@@ -1369,5 +1815,15 @@ fn a_rule_that_is_forgotten_is_found() {
         Forgotten::TheTombstone,
         World::archiving(1).killed_by(&[1]),
         "a kill was answered, and the sandbox has an anchor",
+    );
+    found(
+        Forgotten::TheAbandon,
+        World::moving(1, 1),
+        "a guest runs at the source of its move, which committed",
+    );
+    found(
+        Forgotten::TheMove,
+        World::moving(1, 1).with([Drive::new(1)]).patient(),
+        "no end is reached",
     );
 }
