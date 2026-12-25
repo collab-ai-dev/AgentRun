@@ -354,6 +354,50 @@ fn stock_keeps_its_class_until_far_fewer_nodes_restore_it() {
     assert_eq!(pick(10, 9, [0, 0]), 10);
 }
 
+/// A cell's eleven nodes are replaced two at a time, the new ones start once more, and two replicas
+/// answer in turn, one of them some steps behind the other. The warm controller makes stock of a class that two answers in a row
+/// name, and ends that of a class that two in a row do not: the stock turns over once.
+#[test]
+fn a_rolling_replacement_builds_the_stock_again_once() {
+    let record = version(&[
+        (class("fc", 1, "old"), 1, 10, true),
+        (class("fc", 1, "new"), 1, 20, true),
+    ]);
+    let node = |template: &'static [&'static str]| -> Seen {
+        (NodeKind::Hardware, ("fc", 1), template, true)
+    };
+    // Two join, two old ones leave, and the two that joined are away for a while.
+    let steps: Vec<_> = (0..6)
+        .flat_map(|pair| {
+            let (old, new) = (11_usize - 2 * pair, 2 * pair + 2);
+            let left = old.saturating_sub(2);
+            [(old, new), (left, new), (left, new - 2), (left, new)]
+        })
+        .collect();
+    for (behind, rounds_a_step) in [(0, 1), (1, 1), (6, 1), (0, 5), (1, 5), (6, 5)] {
+        let (mut stock, mut last, mut turns) = ([5_u64, 0], 0, Vec::new());
+        for round in 0..(steps.len() + behind + 10) * rounds_a_step {
+            let seen = (round / rounds_a_step).saturating_sub(behind * (round % 2));
+            let (old, new) = steps[seen.min(steps.len() - 1)];
+            let nodes = [alike(old, node(&["old"])), alike(new, node(&["new"]))].concat();
+            let held =
+                |startup: &internal::TemplateStartup| stock[usize::from(startup.built_at == 20)];
+            let nodes = || cell(&nodes);
+            let picked = pick_startup(&record, &shape(1), VirtRequirement::Any, nodes, held);
+            let named = usize::from(picked.unwrap().0.built_at == 20);
+            if named == last {
+                stock[named] = (stock[named] + 2).min(5);
+                stock[1 - named] = 0;
+                if turns.last() != Some(&named) {
+                    turns.push(named);
+                }
+            }
+            last = named;
+        }
+        assert_eq!((turns, stock), (vec![0, 1], [0, 5]), "{behind} behind");
+    }
+}
+
 /// A newer checkpoint of the class that is kept takes the place of the older one, stock or not.
 #[test]
 fn a_checkpoint_prepared_again_is_taken_though_there_is_stock_of_the_last() {
