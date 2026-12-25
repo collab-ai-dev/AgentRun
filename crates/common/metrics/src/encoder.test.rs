@@ -137,8 +137,8 @@ fn scaled_values_are_exact_decimals_and_zero_series_are_written() {
     registry.register(&BINARY);
     registry.register(&UNSEEN);
     BUSY.add_duration(Duration::from_millis(1500));
-    DRIFT.set(-250);
-    BINARY.set(512);
+    DRIFT.set_raw(-250);
+    BINARY.set_raw(512);
     let text = TextEncoder::encode_to_string(&registry);
     assert!(
         text.contains("\nagentrun_enc_busy_seconds_total 1.5\n"),

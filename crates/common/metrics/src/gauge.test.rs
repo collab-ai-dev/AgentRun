@@ -52,12 +52,30 @@ fn a_labelled_gauge_keeps_one_cell_per_value() {
     assert_eq!(SANDBOXES.label_names(), &["state"]);
 }
 
+/// What a scrape says of the gauge's only series.
+fn scraped(gauge: &'static Gauge) -> String {
+    let registry = crate::Registry::new();
+    assert!(registry.register(gauge));
+    let text = crate::TextEncoder::encode_to_string(&registry);
+    let line = text.lines().last().unwrap();
+    line.rsplit_once(' ').unwrap().1.to_owned()
+}
+
 #[test]
-fn a_seconds_gauge_holds_nanoseconds() {
+fn a_seconds_gauge_takes_whole_seconds_and_durations() {
+    LAG.set(30);
+    assert_eq!((LAG.value(), scraped(&LAG)), (30, "30".to_owned()));
+    LAG.add(-10);
+    assert_eq!((LAG.value(), scraped(&LAG)), (20, "20".to_owned()));
+    let now = 1_798_000_000;
+    LAG.set(now);
+    assert_eq!((LAG.value(), scraped(&LAG)), (now, now.to_string()));
     LAG.set_duration(Duration::from_micros(250));
-    assert_eq!(LAG.value(), 250_000);
+    assert_eq!((LAG.value(), scraped(&LAG)), (0, "0.00025".to_owned()));
     LAG.set_duration(Duration::MAX);
-    assert_eq!(LAG.value(), i64::MAX);
+    assert_eq!(LAG.value(), i64::MAX / 1_000_000_000);
+    LAG.set(i64::MAX);
+    assert_eq!(LAG.value(), i64::MAX / 1_000_000_000);
     SANDBOXES
         .with(SandboxState::Ended)
         .set_duration(Duration::from_secs(1));

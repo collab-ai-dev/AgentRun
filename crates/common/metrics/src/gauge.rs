@@ -11,8 +11,10 @@ use crate::label::{LabelSet, check_label_names};
 
 /// A gauge family: one series per member of the label set `L`, of which there are `N`.
 ///
-/// An update is one relaxed atomic operation. A gauge is not additive across threads, so there is
-/// no sharded gauge.
+/// A gauge is written and read in whole units of its name: a family in seconds takes seconds, and
+/// a Unix time in seconds, whatever it counts in; [`Gauge::set_duration`] and [`Gauge::set_raw`]
+/// keep the part of a unit. An update is one relaxed atomic operation. A gauge is not additive
+/// across threads, so there is no sharded gauge.
 pub struct Gauge<L: LabelSet = (), const N: usize = 1> {
     descriptor: Descriptor,
     cells: [AtomicI64; N],
@@ -45,11 +47,13 @@ impl<L: LabelSet, const N: usize> Gauge<L, N> {
         }
     }
 
-    /// The value of the series of `labels`, in raw units.
+    /// The value of the series of `labels`, in whole units.
     pub fn get(&self, labels: L) -> i64 {
-        self.cells
+        let raw = self
+            .cells
             .get(labels.index())
-            .map_or(0, |cell| cell.load(Ordering::Relaxed))
+            .map_or(0, |cell| cell.load(Ordering::Relaxed));
+        raw / scale_of(&self.descriptor)
     }
 
     /// The family's descriptor.
@@ -59,16 +63,22 @@ impl<L: LabelSet, const N: usize> Gauge<L, N> {
 }
 
 impl Gauge<(), 1> {
-    /// Sets the value, in raw units.
+    /// Sets the value, in whole units. Saturates.
     #[inline]
-    pub fn set(&self, raw: i64) {
+    pub fn set(&self, units: i64) {
+        self.set_raw(units_raw(&self.descriptor, units));
+    }
+
+    /// Sets the value in raw units, of which the family's scale makes one unit: for a fraction.
+    #[inline]
+    pub fn set_raw(&self, raw: i64) {
         self.cells[0].store(raw, Ordering::Relaxed);
     }
 
-    /// Sets the value to a duration, in the family's raw units. Saturates.
+    /// Sets the value to a duration, with its part of a unit. Saturates.
     #[inline]
     pub fn set_duration(&self, duration: Duration) {
-        self.set(duration_raw(&self.descriptor, duration));
+        self.set_raw(duration_raw(&self.descriptor, duration));
     }
 
     /// Adds one.
@@ -83,15 +93,15 @@ impl Gauge<(), 1> {
         self.add(-1);
     }
 
-    /// Adds `raw` raw units; a negative `raw` takes them away.
+    /// Adds whole units; a negative number takes them away.
     #[inline]
-    pub fn add(&self, raw: i64) {
-        self.cells[0].fetch_add(raw, Ordering::Relaxed);
+    pub fn add(&self, units: i64) {
+        self.cells[0].fetch_add(units_raw(&self.descriptor, units), Ordering::Relaxed);
     }
 
-    /// The value, in raw units.
+    /// The value, in whole units.
     pub fn value(&self) -> i64 {
-        self.cells[0].load(Ordering::Relaxed)
+        self.get(())
     }
 }
 
@@ -103,18 +113,20 @@ pub struct GaugeSeries<'a> {
 }
 
 impl GaugeSeries<'_> {
-    /// Sets the value, in raw units.
+    /// Sets the value, in whole units. Saturates.
     #[inline]
-    pub fn set(&self, raw: i64) {
+    pub fn set(&self, units: i64) {
         if let Some(cell) = self.cell {
-            cell.store(raw, Ordering::Relaxed);
+            cell.store(units_raw(self.descriptor, units), Ordering::Relaxed);
         }
     }
 
-    /// Sets the value to a duration, in the family's raw units. Saturates.
+    /// Sets the value to a duration, with its part of a unit. Saturates.
     #[inline]
     pub fn set_duration(&self, duration: Duration) {
-        self.set(duration_raw(self.descriptor, duration));
+        if let Some(cell) = self.cell {
+            cell.store(duration_raw(self.descriptor, duration), Ordering::Relaxed);
+        }
     }
 
     /// Adds one.
@@ -129,13 +141,22 @@ impl GaugeSeries<'_> {
         self.add(-1);
     }
 
-    /// Adds `raw` raw units; a negative `raw` takes them away.
+    /// Adds whole units; a negative number takes them away.
     #[inline]
-    pub fn add(&self, raw: i64) {
+    pub fn add(&self, units: i64) {
         if let Some(cell) = self.cell {
-            cell.fetch_add(raw, Ordering::Relaxed);
+            cell.fetch_add(units_raw(self.descriptor, units), Ordering::Relaxed);
         }
     }
+}
+
+/// The raw units in one unit: at most 10^9.
+fn scale_of(descriptor: &Descriptor) -> i64 {
+    descriptor.scale() as i64
+}
+
+fn units_raw(descriptor: &Descriptor, units: i64) -> i64 {
+    units.saturating_mul(scale_of(descriptor))
 }
 
 fn duration_raw(descriptor: &Descriptor, duration: Duration) -> i64 {
