@@ -154,7 +154,7 @@ async fn secret_on_disk(client: &Client, id: &SandboxId, word: &str) -> Result<u
 
 /// A boot of the registered template `template` (`<tenant>/<name>`, `@N` for a version: a name
 /// with no tenant is a node-local template).
-async fn boot(client: &Client, template: &str) -> Result<SandboxId, String> {
+pub(crate) async fn boot(client: &Client, template: &str) -> Result<SandboxId, String> {
     id_of(
         &client
             .create_sandbox(&model(
@@ -163,6 +163,52 @@ async fn boot(client: &Client, template: &str) -> Result<SandboxId, String> {
             .await
             .ctx("a boot of an overlay template")?,
     )
+}
+
+/// Publishes the sandbox `id` as the next version of `name`; answers the version it registered.
+pub(crate) async fn publish_version(
+    client: &Client,
+    id: &SandboxId,
+    name: &str,
+) -> Result<Value, String> {
+    let request = model(json!({"name": name, "origin": "origin-a", "memory": "none"}))?;
+    let operation = client
+        .publish_sandbox_template(id, &request)
+        .await
+        .ctx("publish the next version")?;
+    let operation = serde_json::to_value(&operation).ctx("operation")?;
+    let operation_id = operation["operation_id"]
+        .as_str()
+        .ok_or("the publication names no operation")?;
+    let waited = client
+        .wait_operation(
+            operation_id,
+            Duration::from_secs(2),
+            Duration::from_secs(1200),
+        )
+        .await;
+    let done = match waited {
+        Ok(done) => done,
+        Err(e) => {
+            // The operation's last view (its phase and artifact progress) says which step
+            // of the publication it stopped at.
+            let last = match client.get_operation(operation_id).await {
+                Ok(view) => serde_json::to_string(&view).unwrap_or_default(),
+                Err(error) => format!("unread: {error}"),
+            };
+            return Err(format!(
+                "the publication never ended: {e}; the operation's last view: {last}"
+            ));
+        }
+    };
+    let done = serde_json::to_value(&done).ctx("operation")?;
+    ensure!(
+        done["state"] == json!("succeeded"),
+        "the publication ends {}: {}",
+        done["state"],
+        done["error"]
+    );
+    Ok(done["result"]["template"].clone())
 }
 
 pub fn overlay_templates() -> Outcome {
@@ -261,48 +307,7 @@ pub fn overlay_templates() -> Outcome {
         pause_resume(&client, &id, json!({})).await?;
         Ok::<_, String>(id)
     })?;
-    // The next version, published from the sandbox.
-    let version = cell.block_on(async {
-        let request = model(json!({"name": "layered", "origin": "origin-a", "memory": "none"}))?;
-        let operation = client
-            .publish_sandbox_template(&id, &request)
-            .await
-            .ctx("publish the next version")?;
-        let operation = serde_json::to_value(&operation).ctx("operation")?;
-        let operation_id = operation["operation_id"]
-            .as_str()
-            .ok_or("the publication names no operation")?;
-        let waited = client
-            .wait_operation(
-                operation_id,
-                Duration::from_secs(2),
-                Duration::from_secs(1200),
-            )
-            .await;
-        let done = match waited {
-            Ok(done) => done,
-            Err(e) => {
-                // The operation's last view (its phase and artifact progress) says which step
-                // of the publication it stopped at.
-                let last = match client.get_operation(operation_id).await {
-                    Ok(view) => serde_json::to_string(&view).unwrap_or_default(),
-                    Err(error) => format!("unread: {error}"),
-                };
-                return Err(format!(
-                    "the publication never ended: {e}; the operation's last view: {last} \
-                     (issue 0182)"
-                ));
-            }
-        };
-        let done = serde_json::to_value(&done).ctx("operation")?;
-        ensure!(
-            done["state"] == json!("succeeded"),
-            "the publication ends {}: {}",
-            done["state"],
-            done["error"]
-        );
-        Ok::<Value, String>(done["result"].clone())
-    })?;
+    let version = cell.block_on(publish_version(&client, &id, "layered"))?;
     ensure!(
         version["version"] == json!(2),
         "the publication registered {}, not version 2",

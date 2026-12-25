@@ -40,6 +40,7 @@ mod ports;
 mod pressure;
 mod protection;
 mod public;
+mod published;
 mod r1;
 mod r2;
 mod raw;

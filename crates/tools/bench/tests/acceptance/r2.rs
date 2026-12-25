@@ -52,6 +52,7 @@ pub fn catalog() -> Vec<Scenario> {
         Scenario::run("r2.cold-restores", "R2", "Restores of published checkpoints on nodes that hold nothing, from the origin and a peer, under five bursts of 1,000", crate::cold::cold_restores).within(Duration::from_secs(5400)),
         Scenario::run("r2.churn", "R2", "A cell holds a population that turns over, with pauses, archives, forks, callers that leave and a replica that restarts: nothing it keeps grows, and it ends as it began", crate::churn::churn).within(crate::churn::bound()),
         Scenario::run("r2.encode-crash", "R2", "A crash at each step of the selected-result protocol installs exactly one chain", encode_crash),
+        Scenario::run("r2.published-trees", "R2", "A changed sandbox published as the next version, four times over: a boot of each version shows every path as its publisher's kernel showed it", crate::published::published_trees).within(Duration::from_secs(1200)),
         Scenario::run("r2.archived-resume-replay", "R2", "An exact replay of a completed archived resume answers its result", archived_resume_replay),
     ]
 }
