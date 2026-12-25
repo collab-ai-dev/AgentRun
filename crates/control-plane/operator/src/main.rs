@@ -64,7 +64,11 @@ fn main() -> ExitCode {
         None => {}
         Some(Check::Flags) => return ExitCode::SUCCESS,
         Some(Check::Full) => {
-            return say(secrets().map(|_| String::new()).map_err(|e| e.to_string()));
+            let read = secrets().map_err(|e| e.to_string()).and_then(|_| {
+                let access = flags.metrics_access();
+                access.check_file().map_err(|e| format!("{e}: {e:?}"))
+            });
+            return say(read.map(|()| String::new()));
         }
     }
     let style = match LogStyle::from_env() {
@@ -139,7 +143,8 @@ async fn serve(flags: Flags, settings: Settings, mut secrets: Secrets) -> Result
 
     let health = Arc::new(Health::default());
     let listen = flags.metrics_listen;
-    let listener = MetricsListener::bind(MetricsAddress::Tcp(listen), &REGISTRY)
+    let access = flags.metrics_access();
+    let listener = MetricsListener::bind(MetricsAddress::Tcp(listen), &access, &REGISTRY)
         .await
         .map_err(|e| format!("cannot serve metrics on {listen}: {e}"))?;
     let ready = {

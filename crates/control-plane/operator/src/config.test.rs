@@ -66,3 +66,22 @@ fn a_check_reads_the_flags_or_the_files_too() {
     assert_eq!(flags(&["--check=full"]).check, Some(Check::Full));
     assert_eq!(flags(&[]).check, None);
 }
+
+#[test]
+fn metrics_that_other_hosts_reach_need_a_token_or_a_word() {
+    let of = |more: &[&str]| {
+        let base = [
+            "agentrun-operator",
+            "--api-url=https://api",
+            "--token-file=/t",
+        ];
+        let flags = Flags::try_parse_from(base.iter().chain(more)).map_err(|e| e.to_string())?;
+        Settings::of(&flags)
+    };
+    let (exposed, token) = ("--metrics-listen=0.0.0.0:2675", "--metrics-token-file=/s");
+    of(&[]).unwrap();
+    assert!(of(&[exposed]).unwrap_err().contains("no token file"));
+    of(&[exposed, token]).unwrap();
+    of(&[exposed, "--metrics-open"]).unwrap();
+    of(&[exposed, token, "--metrics-open"]).unwrap_err();
+}

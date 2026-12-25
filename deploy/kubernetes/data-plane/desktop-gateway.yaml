@@ -23,8 +23,10 @@ data:
     owner_ca_file = "/etc/agentrun-owner-ca/ca.pem"
     assets_dir = "/usr/share/agentrun-desktop"
     listen = "127.0.0.1:2683"
-    # The kubelet's probes come from outside of the pod.
+    # The kubelet's probes come from outside of the pod. The gateway holds no secret, a scraper's
+    # token neither: the policy below says who reads its metrics.
     metrics_listen = "0.0.0.0:2684"
+    metrics_open = true
     trusted_proxy_cidrs = ["127.0.0.0/8"]
     lame_duck_secs = 5
     session_drain_secs = 0

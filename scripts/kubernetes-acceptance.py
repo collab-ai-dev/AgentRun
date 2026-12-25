@@ -106,6 +106,16 @@ def takes(address):
 print(json.dumps({name: takes(address) for name, address in json.loads(sys.argv[1]).items()}))
 """
 
+# What a scrape of an address answers, without a token and with the one given.
+SCRAPE = r"""
+import http.client, json, sys
+def scrape(headers):
+    listener = http.client.HTTPConnection(sys.argv[1], timeout=10)
+    listener.request("GET", "/metrics", headers=headers)
+    return listener.getresponse().status
+print(json.dumps([scrape({}), scrape({"Authorization": "Bearer " + sys.argv[2]})]))
+"""
+
 # What a browser does with the gateway: loads the page over HTTPS, and opens the WebSocket.
 BROWSER = r"""
 import json, socket, ssl, sys
@@ -320,14 +330,15 @@ class Drill:
                 f"{NODE}.control": token("control"), **self.tls("agentrun-api-server")},
             "admin": {
                 "store.token": token("store-admin"), "nodes.tokens": as_node, "warm-controller.token": token("warm"),
-                "migrator.token": token("migrator"), "toolkit-seal.key": seal, **self.tls("agentrun-admin")},
+                "migrator.token": token("migrator"), "toolkit-seal.key": seal, "metrics-scraper.token": token("scraper"),
+                **self.tls("agentrun-admin")},
             "collector": {
-                "store.token": token("store-collector"), "nodes.tokens": as_node,
+                "store.token": token("store-collector"), "nodes.tokens": as_node, "metrics-scraper.token": token("scraper"),
                 "origin-credentials": json.dumps({"Version": 1, "AccessKeyId": "drill", "SecretAccessKey": "drill-secret"}),
                 **self.tls("agentrun-collector")},
-            "operator": {"tenant.token": token("tenant"), "ca.crt": (kit / "ca.crt").read_bytes()},
+            "operator": {"tenant.token": token("tenant"), "metrics-scraper.token": token("scraper"), "ca.crt": (kit / "ca.crt").read_bytes()},
             "ingress": {
-                "forwarding.key": forwarding, "service.token": token("data-plane"),
+                "forwarding.key": forwarding, "service.token": token("data-plane"), "metrics-scraper.token": token("scraper"),
                 **{k.replace("tls.", "ingress."): v for k, v in self.tls("agentrun-ingress").items()}},
         }
         encode = lambda data: {k: base64.b64encode(v if isinstance(v, bytes) else v.encode()).decode()
@@ -526,9 +537,16 @@ class Drill:
         wrong = [f"another namespace reaches {name}" for name in closed if stranger[name]]
         wrong += [f"another namespace does not reach {name}" for name in opened if not stranger[name]]
         wrong += [f"the monitoring namespace does not reach {name}" for name in closed if not scraper[name]]
+        # The policy lets the scraper connect; the listener then asks for its token. The store's port is
+        # no metrics listener, and the gateway holds no secret.
+        listeners = {name: at for name, at in closed.items() if name.endswith("metrics") and "gateway" not in name}
+        for name, at in listeners.items():
+            without, shown = json.loads(self.python("monitoring", SCRAPE, at, self.tokens["scraper"]))
+            if (without, shown) != (401, 200):
+                wrong.append(f"{name} answer {without} without the token and {shown} with it")
         if wrong:
             raise Failed("; ".join(wrong))
-        return f"closed to another namespace, open to monitoring: {', '.join(closed)}"
+        return f"closed to another namespace, open to monitoring: {', '.join(closed)}; {len(listeners)} ask for the token"
 
     def hung(self, name, container):
         """A process that stands still leaves its Service, and comes back when it goes on."""

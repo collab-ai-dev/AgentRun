@@ -6,6 +6,7 @@
 #
 #   store.token          the token of the store's collector role
 #   nodes.tokens         each node's control token, a `node_id=token` line for each
+#   metrics-scraper.token   the token that a scraper of the metrics shows
 #   origin-credentials   the origin's credentials, as `credentials` below names them
 #   tls.crt, tls.key, ca.crt   the identity for calls to the store and the nodes
 #
@@ -39,6 +40,9 @@ data:
     region = "us-east-1"
     bucket = "agentrun-artifacts"
     credentials = { kind = "file", path = "/run/agentrun-collector/secrets/origin-credentials" }
+
+    [metrics]
+    token_file = "/run/agentrun-collector/secrets/metrics-scraper.token"
 
     [tls]
     certificate = "/run/agentrun-collector/secrets/tls.crt"
@@ -167,7 +171,7 @@ spec:
             medium: Memory
             sizeLimit: 8Mi
 ---
-# The metrics for the scraper alone: they have no authentication. The kubelet's probes come from
+# The metrics for the scraper alone, which shows its token too. The kubelet's probes come from
 # the pod's own node, which no policy keeps out.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

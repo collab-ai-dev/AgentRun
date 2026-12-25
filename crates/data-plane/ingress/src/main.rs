@@ -19,7 +19,7 @@ use agentrun_dp_ingress::{
 };
 use agentrun_metrics::{Exporter, Registry};
 use agentrun_secret_file::install_secrets;
-use agentrun_telemetry::{LogStyle, LogWriter, MetricsAddress, MetricsListener};
+use agentrun_telemetry::{LogStyle, LogWriter, MetricsAccess, MetricsAddress, MetricsListener};
 use clap::Parser;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
@@ -49,6 +49,23 @@ struct Flags {
     /// Where the metrics are served: never the public listener.
     #[arg(long, default_value = "127.0.0.1:2681")]
     metrics_listen: SocketAddr,
+    /// The secret file of the scraper's bearer tokens, one a line. A metrics listener that other
+    /// hosts reach needs it, or --metrics-open.
+    #[arg(long)]
+    metrics_token_file: Option<PathBuf>,
+    /// The metrics are for whoever reaches the listener.
+    #[arg(long, conflicts_with = "metrics_token_file")]
+    metrics_open: bool,
+}
+
+impl Flags {
+    /// Who may read the metrics.
+    fn metrics_access(&self) -> MetricsAccess {
+        MetricsAccess {
+            token_file: self.metrics_token_file.clone(),
+            is_open: self.metrics_open,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -72,6 +89,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Err(error) = flags.metrics_access().check(flags.metrics_listen) {
+        eprintln!("agentrun-ingress: {error}");
+        return ExitCode::FAILURE;
+    }
     let descriptors = descriptors_needed(config.max_client_connections, config.max_connections);
     if flags.check {
         // The limit of a service is its unit's, not that of the shell that checks its file.
@@ -150,6 +171,7 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
     let hangup = signal(SignalKind::hangup()).map_err(|e| format!("cannot catch signals: {e}"))?;
     let table_file = NodeTableFile::new(config.control_plane.node_table_file.clone());
     let (listen, metrics) = (config.listen, config.metrics.settings());
+    let metrics_access = flags.metrics_access();
     let drain = Drain::new();
     let reloader = Reloader::start(flags.config, config, table_file.load(), Arc::clone(&drain))
         .map_err(|e| format!("{e}\n{e:?}"))?;
@@ -163,7 +185,8 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
         .transpose()
         .map_err(|e| format!("the metrics export: {e:?}"))?;
     let (stop_tx, stop_rx) = watch::channel(false);
-    let metrics = MetricsListener::bind(MetricsAddress::Tcp(flags.metrics_listen), &REGISTRY)
+    let address = MetricsAddress::Tcp(flags.metrics_listen);
+    let metrics = MetricsListener::bind(address, &metrics_access, &REGISTRY)
         .await
         .map_err(|e| format!("cannot serve metrics on {}: {e}", flags.metrics_listen))?;
     let mut metrics_stop = stop_rx.clone();

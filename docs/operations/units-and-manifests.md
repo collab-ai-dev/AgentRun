@@ -108,7 +108,7 @@ service account token except the operator's.
 | `maxUnavailable: 0` where replicas serve | A rollout never has fewer replicas than it began with |
 | What a start needs while other processes are down is on a volume that outlives the container | The ingress's node table, the API server's boot snapshot |
 | Replicas spread over hosts, where they can | Two on one host end together |
-| A metrics listener that is not loopback stands behind a `NetworkPolicy` that admits the scraper alone | It has no authentication |
+| A metrics listener that is not loopback asks for the scraper's token, and stands behind a `NetworkPolicy` that admits the scraper alone | A network plugin may enforce no policy. The desktop gateway holds no secret and says that its own is open ([metrics.md](metrics.md#where-metrics-are-served)) |
 | The namespace takes no connection that a `NetworkPolicy` does not name, and every Service has a policy that names its callers | A pod of somebody else cannot try tokens at the store. The network plugin has to enforce policies |
 | A manifest names an image, its kustomization the digest | Every pod runs the same build, and the build that ran can be named later |
 | A listener in cleartext has a `ClusterIP` Service, never a load balancer | Its requests carry credentials |

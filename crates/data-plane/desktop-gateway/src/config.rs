@@ -10,6 +10,7 @@ use std::time::Duration;
 use agentrun_desktop_protocol::BrowserOrigin;
 use agentrun_desktop_protocol::bounds::{MAX_FIRST_FRAME_BYTES, MAX_SOCKET_MESSAGE_BYTES};
 use agentrun_http_server::TrustedProxies;
+use agentrun_telemetry::MetricsAccess;
 use ipnet::IpNet;
 use serde::Deserialize;
 use snafu::{ResultExt, ensure};
@@ -124,6 +125,8 @@ pub struct Settings {
     pub owner_ca_file: Option<PathBuf>,
     /// Where metrics are served.
     pub metrics_listen: SocketAddr,
+    /// Who may read them.
+    pub metrics_access: MetricsAccess,
     /// The proxies whose word about a client's address counts.
     pub trusted_proxies: TrustedProxies,
     /// The bounds of the sessions.
@@ -143,6 +146,8 @@ pub struct FileSettings {
     pub assets_dir: Option<PathBuf>,
     pub owner_ca_file: Option<PathBuf>,
     pub metrics_listen: Option<SocketAddr>,
+    pub metrics_token_file: Option<PathBuf>,
+    pub metrics_open: Option<bool>,
     pub trusted_proxy_cidrs: Option<Vec<String>>,
     pub max_connections: Option<usize>,
     pub max_negotiating: Option<usize>,
@@ -178,6 +183,8 @@ impl FileSettings {
             assets_dir: over.assets_dir.or(self.assets_dir),
             owner_ca_file: over.owner_ca_file.or(self.owner_ca_file),
             metrics_listen: over.metrics_listen.or(self.metrics_listen),
+            metrics_token_file: over.metrics_token_file.or(self.metrics_token_file),
+            metrics_open: over.metrics_open.or(self.metrics_open),
             trusted_proxy_cidrs: over.trusted_proxy_cidrs.or(self.trusted_proxy_cidrs),
             max_connections: over.max_connections.or(self.max_connections),
             max_negotiating: over.max_negotiating.or(self.max_negotiating),
@@ -278,6 +285,17 @@ impl FileSettings {
                 reason: "it is the gateway's own listener",
             }
         );
+        let metrics_access = MetricsAccess {
+            token_file: self.metrics_token_file,
+            is_open: self.metrics_open.unwrap_or(false),
+        };
+        metrics_access.check(metrics_listen).or_else(|error| {
+            SettingSnafu {
+                key: "metrics_token_file",
+                reason: error.to_string(),
+            }
+            .fail()
+        })?;
         let nets = self.trusted_proxy_cidrs.iter().flatten().map(|text| {
             text.parse::<IpNet>().map_err(|_| {
                 SettingSnafu {
@@ -300,6 +318,7 @@ impl FileSettings {
             assets_dir,
             owner_ca_file: self.owner_ca_file,
             metrics_listen,
+            metrics_access,
             trusted_proxies,
             limits,
             stop,

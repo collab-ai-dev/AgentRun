@@ -293,7 +293,7 @@ whose stream ends reconnects to another replica; replicas stand in for each othe
 
 The two health routes answer before every rule for requests, so a probe may be HTTP/1.0 without a `Host`. On a host that names a sandbox the paths are the sandbox's.
 
-Metrics are served on a second listener (`--metrics-listen`, `127.0.0.1:2681`) that only the operator's collector reaches.
+Metrics are served on a second listener (`--metrics-listen`, `127.0.0.1:2681`) that only the operator's collector reaches; off the loopback it needs `--metrics-token-file`, or `--metrics-open` ([operations/metrics.md](../operations/metrics.md#where-metrics-are-served)).
 
 ## Reload
 

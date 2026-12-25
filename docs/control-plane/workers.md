@@ -364,6 +364,7 @@ The admin worker's flags, with their defaults (design goals, not measured):
 | `redis_url`, `redis_key_prefix`, `redis_deadline_ms` | none, `cp`, 500 | The deadline mirror; without a URL it lives in memory; the prefix must equal the API servers' |
 | `check`, `install_secrets` with `into` | none | Check the settings and exit; copy the files of a mounted Secret where this process may read them, and exit |
 | `metrics_listen`, `metrics_exit_file`, `metrics_file`, `metrics_file_interval_secs` | `127.0.0.1:2672`, none, none, 60 | Metrics, served and written |
+| `metrics_token_file`, `metrics_open` (a flag) | none | One of them is needed where other hosts reach `metrics_listen` ([operations/metrics.md](../operations/metrics.md#where-metrics-are-served)) |
 
 The admin worker takes flags alone, with no configuration file; its unit keeps them in one variable of an environment file. Its secrets are [secret files](../security/keys-and-credentials.md#rules) that
 flags name:

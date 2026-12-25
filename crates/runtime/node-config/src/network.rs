@@ -28,6 +28,11 @@ pub struct NetworkSettings {
     /// The network process's metrics.
     #[serde(deserialize_with = "socket_address")]
     pub metrics_listen: SocketAddr,
+    /// The secret file of the scraper's bearer tokens for them, one a line. A listener that other
+    /// hosts reach needs one, or `metrics_open`.
+    pub metrics_token_file: Option<PathBuf>,
+    /// Whether they are for whoever reaches the listener, where other hosts do.
+    pub metrics_open: bool,
     /// Owner ingress.
     pub ingress: IngressSettings,
     /// The egress audit.
@@ -45,6 +50,8 @@ impl Default for NetworkSettings {
             internal_allow_file: None,
             serving_threads: 16,
             metrics_listen: SocketAddr::from(([127, 0, 0, 1], 2_676)),
+            metrics_token_file: None,
+            metrics_open: false,
             ingress: IngressSettings::default(),
             audit: AuditSettings::default(),
             probes: ProbeSettings::default(),
@@ -537,6 +544,13 @@ impl NetworkSettings {
         self.native.check(check);
         self.ingress.check(check);
         self.audit.check(check);
+        crate::metrics::check_listener(
+            check,
+            "network",
+            self.metrics_listen,
+            self.metrics_token_file.as_deref(),
+            self.metrics_open,
+        );
         check.at_least("network.serving_threads", self.serving_threads, 1);
         for (key, path) in [
             ("network.deny_always_file", &self.deny_always_file),

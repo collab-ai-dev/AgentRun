@@ -127,7 +127,7 @@ a read after the call. A kill carries `k8s:{uid}:kill:{sandbox_id}`.
 | Token | `--token-file`, a secret file; read again when it changes, on `SIGHUP`, and when the API answers `401` |
 | Trust | `--api-ca-file` names the certificate authority of the API's certificate, the only one trusted then; else the host's roots. Read again with the token, both or neither |
 | Transport | An `https` URL. An `http` URL reaches a loopback address only, unless `--api-transport=trusted-proxy` states that something else encrypts the path |
-| Metrics and health | `--metrics-listen` (`127.0.0.1:2675`): `/metrics` ([operations/metrics.md](../operations/metrics.md#operator)), `/livez`, and `/readyz`, which holds once the resources were read and while reconciles end |
+| Metrics and health | `--metrics-listen` (`127.0.0.1:2675`; off the loopback with `--metrics-token-file` or `--metrics-open`): `/metrics` ([operations/metrics.md](../operations/metrics.md#operator)), `/livez`, and `/readyz`, which holds once the resources were read and while reconciles end |
 | Stop | `SIGTERM` starts no reconcile and gives those on their way 20 s. A create that is cut off is found by its label |
 | Request ID | Each call carries `X-AgentRun-Request-Id`, which the operator logs with a refusal |
 

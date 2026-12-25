@@ -91,6 +91,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let listen = flags.metrics_listen.unwrap_or(config.metrics.listen);
+    if let Err(error) = config.metrics.access().check(listen) {
+        eprintln!("agentrun-collector: {error}");
+        return ExitCode::FAILURE;
+    }
     if let Some(check) = flags.check {
         if check == Check::Full
             && let Err(message) = check_files(&config)
@@ -148,6 +153,8 @@ fn main() -> ExitCode {
 fn check_files(config: &CollectorConfig) -> Result<(), String> {
     Secrets::read(config).map_err(|e| e.to_string())?;
     config.origin.check_secrets().map_err(|e| e.to_string())?;
+    let access = config.metrics.access();
+    access.check_file().map_err(|e| format!("{e}: {e:?}"))?;
     identity(config).map(drop)
 }
 
@@ -236,7 +243,8 @@ async fn run(flags: Flags, config: CollectorConfig) -> Result<ExitCode, String> 
         }
     });
     let listen = flags.metrics_listen.unwrap_or(config.metrics.listen);
-    let listener = MetricsListener::bind(MetricsAddress::Tcp(listen), &REGISTRY)
+    let access = config.metrics.access();
+    let listener = MetricsListener::bind(MetricsAddress::Tcp(listen), &access, &REGISTRY)
         .await
         .map_err(|e| format!("cannot serve metrics on {listen}: {e}"))?;
     let ready = {

@@ -68,6 +68,7 @@ fn put_secrets(dir: &Path, mode: u32) {
         ("nodes.tokens", "node-a=node-a-control-token\n"),
         ("warm-controller.token", "warm-token-0123456789"),
         ("migrator.token", "migrator-token-0123456789"),
+        ("metrics-scraper.token", "scraper-token-0123456789"),
         (
             "toolkit-seal.key",
             "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
@@ -110,7 +111,7 @@ fn a_pod_of_the_manifest_starts_with_the_secret_that_it_asks_for() {
     let public = ["tls.crt", "ca.crt"];
     assert_eq!(
         refuses_each_spoiled_secret(copied.path(), &public, start),
-        6
+        7
     );
     // The mounted Secret itself is no secret file, and one that is missing is named.
     let mut check = moved(worker, POD_SECRETS, mounted.path());

@@ -328,6 +328,7 @@ static REGISTRY: agentrun_metrics::Registry = agentrun_metrics::Registry::new();
 /// listener cannot bind: a guest's reads never wait on metrics.
 async fn serve_metrics(
     listen: std::net::SocketAddr,
+    access: &agentrun_telemetry::MetricsAccess,
 ) -> Option<(CancellationToken, tokio::task::JoinHandle<()>)> {
     for collection in agentrun_remote::metrics::collections() {
         REGISTRY.register_collection(*collection);
@@ -335,6 +336,7 @@ async fn serve_metrics(
     agentrun_tls::register_metrics(&REGISTRY);
     let listener = agentrun_telemetry::MetricsListener::bind(
         agentrun_telemetry::MetricsAddress::Tcp(listen),
+        access,
         &REGISTRY,
     )
     .await;
@@ -431,6 +433,10 @@ pub fn run(
 
     progress.enter("build the serving and background runtimes");
     let runtimes = Runtimes::build(&settings.bounds).map_err(boxed("build the runtimes"))?;
+    let metrics_access = agentrun_telemetry::MetricsAccess {
+        token_file: configuration.remote.metrics_token_file.clone(),
+        is_open: configuration.remote.metrics_open,
+    };
     let device_reads = runtimes.device_reads.handle().clone();
     let background = runtimes.background.handle().clone();
     let shared = &manager;
@@ -439,7 +445,7 @@ pub fn run(
         // Bound before the channel socket, so a process that can be dialled answers its
         // scrapes. A listener that cannot bind is logged and the process serves on without it.
         // No step of the start order: the order is the one a restart is read against.
-        let metrics = serve_metrics(settings.metrics_listen).await;
+        let metrics = serve_metrics(settings.metrics_listen, &metrics_access).await;
         progress.enter("bind the channel socket or take the kept one; send READY=1");
         let listener = match kept {
             Some(fd) => {

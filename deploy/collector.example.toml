@@ -48,6 +48,10 @@ require_name = false
 
 [metrics]
 listen = "127.0.0.1:2673"
+# A listener that other hosts reach needs the scraper's token, a secret file with one a line, or the
+# word that it is open.
+# token_file = "/etc/agentrun-collector/metrics-scraper.token"
+# open = false
 
 [tls]
 certificate = "/etc/agentrun-collector/tls.crt"

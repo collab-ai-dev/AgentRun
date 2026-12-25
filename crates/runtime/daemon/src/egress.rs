@@ -134,7 +134,8 @@ async fn serve_metrics(path: &Path) -> Option<(CancellationToken, tokio::task::J
     REGISTRY.register_collection(&agentrun_egress::METRICS);
     REGISTRY.register(&agentrun_telemetry::LOG_EVENTS_DROPPED);
     let address = agentrun_telemetry::MetricsAddress::Unix(path.to_path_buf());
-    match agentrun_telemetry::MetricsListener::bind(address, &REGISTRY).await {
+    let access = agentrun_telemetry::MetricsAccess::default();
+    match agentrun_telemetry::MetricsListener::bind(address, &access, &REGISTRY).await {
         Ok(listener) => {
             let stop = CancellationToken::new();
             let served = tokio::spawn(listener.serve(stop.clone().cancelled_owned()));

@@ -5,6 +5,7 @@
 # Before it starts, fill the Secret `agentrun-operator` with:
 #
 #   tenant.token   the tenant's bearer token
+#   metrics-scraper.token   the token that a scraper of the metrics shows
 #   ca.crt         the authority of the API server's certificate, the only one trusted
 #
 # A changed Secret needs a rollout: put its digest into the pod template's annotation
@@ -77,6 +78,7 @@ spec:
             - --api-ca-file=/run/agentrun-operator/secrets/ca.crt
             - --token-file=/run/agentrun-operator/secrets/tenant.token
             - --metrics-listen=0.0.0.0:2675
+            - --metrics-token-file=/run/agentrun-operator/secrets/metrics-scraper.token
           env:
             - name: POD_NAMESPACE
               valueFrom:
@@ -129,7 +131,7 @@ spec:
             medium: Memory
             sizeLimit: 8Mi
 ---
-# The metrics for the scraper alone: they have no authentication. The kubelet's probes come from
+# The metrics for the scraper alone, which shows its token too. The kubelet's probes come from
 # the pod's own node, which no policy keeps out.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

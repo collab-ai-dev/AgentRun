@@ -77,6 +77,7 @@ node that left the list included. A file that it refuses changes nothing. A chan
 |---|---|---|---|
 | `listen` | Loopback | `127.0.0.1:2683` | The page and the WebSocket |
 | `metrics_listen` | | `127.0.0.1:2684` | `/metrics`, `/livez`, `/readyz` |
+| `metrics_token_file`, `metrics_open` | | none, `false` | One of them is needed where other hosts reach `metrics_listen` ([operations/metrics.md](../operations/metrics.md#where-metrics-are-served)) |
 | `browser_origin` | One origin | Required | The page's origin |
 | `owner_endpoints` or `owner_table_file` | One of the two | Required | The nodes a browser may name |
 | `owner_ca_file` | Absolute | The host's roots | The authority of the owners' certificates |

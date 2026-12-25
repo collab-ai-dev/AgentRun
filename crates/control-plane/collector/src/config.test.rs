@@ -69,6 +69,7 @@ allowed_cidrs = ["10.0.0.0/8"]
 require_name = true
 [metrics]
 listen = "0.0.0.0:9000"
+token_file = "/etc/agentrun-collector/scraper.token"
 [tls]
 certificate = "/etc/agentrun-collector/cert.pem"
 key = "/etc/agentrun-collector/key.pem"
@@ -89,6 +90,9 @@ ca = "/etc/agentrun-collector/ca.pem"
         .unwrap();
     assert!(demand.name.is_some(), "no node was told");
     assert_eq!(config.metrics.listen.port(), 9000);
+    let access = config.metrics.access();
+    access.check(config.metrics.listen).unwrap();
+    assert!(access.token_file.unwrap().ends_with("scraper.token"));
     let files = config.tls.unwrap().files();
     assert!(files.key.ends_with("key.pem"));
 }

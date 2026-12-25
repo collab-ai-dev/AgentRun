@@ -6,6 +6,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_http_server::{ServeBounds, Stop};
@@ -13,11 +14,12 @@ use agentrun_metrics::{Registry, TextEncoder};
 use axum::Router;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use http::StatusCode;
-use http::header::CONTENT_TYPE;
+use http::header::{CONTENT_TYPE, WWW_AUTHENTICATE};
+use http::{HeaderMap, StatusCode};
 use snafu::ResultExt;
 use tokio::net::TcpListener;
 
+use crate::access::{Gate, MetricsAccess};
 use crate::error::{BindSnafu, Error};
 
 /// A scraper keeps its connection between two scrapes, a probe opens one each time.
@@ -63,15 +65,23 @@ pub struct MetricsListener {
     socket: Socket,
     address: MetricsAddress,
     registry: &'static Registry,
+    gate: Option<Arc<Gate>>,
     extra: Router,
 }
 
 impl MetricsListener {
-    /// Binds `address`. A Unix socket replaces a stale socket at its path (never another kind of
-    /// file) and is made private to the process's user.
-    pub async fn bind(address: MetricsAddress, registry: &'static Registry) -> Result<Self, Error> {
+    /// Binds `address` for the callers of `access`, which is refused first where it leaves a TCP
+    /// listener open by omission. A Unix socket replaces a stale socket at its path (never another
+    /// kind of file) and is private to the process's user, whatever `access` says.
+    pub async fn bind(
+        address: MetricsAddress,
+        access: &MetricsAccess,
+        registry: &'static Registry,
+    ) -> Result<Self, Error> {
         match address {
             MetricsAddress::Tcp(requested) => {
+                access.check(requested)?;
+                let gate = access.gate()?.map(Arc::new);
                 let listener = TcpListener::bind(requested).await.context(BindSnafu {
                     address: requested.to_string(),
                 })?;
@@ -82,6 +92,7 @@ impl MetricsListener {
                     socket: Socket::Tcp(listener),
                     address: MetricsAddress::Tcp(bound),
                     registry,
+                    gate,
                     extra: Router::new(),
                 })
             }
@@ -92,6 +103,7 @@ impl MetricsListener {
                     socket: Socket::Unix(listener),
                     address: MetricsAddress::Unix(path),
                     registry,
+                    gate: None,
                     extra: Router::new(),
                 })
             }
@@ -99,10 +111,11 @@ impl MetricsListener {
     }
 
     /// Serves on a TCP listener that is already bound: one the service manager kept for the
-    /// process across a restart, or one a predecessor handed to it. Called on the runtime that
-    /// serves it.
+    /// process across a restart, or one a predecessor handed to it. `access` is checked as at a
+    /// bind. Called on the runtime that serves it.
     pub fn from_tcp(
         listener: std::net::TcpListener,
+        access: &MetricsAccess,
         registry: &'static Registry,
     ) -> Result<Self, Error> {
         let adopt = |listener: std::net::TcpListener| -> std::io::Result<_> {
@@ -113,10 +126,12 @@ impl MetricsListener {
         let (listener, bound) = adopt(listener).context(BindSnafu {
             address: "a kept listener",
         })?;
+        access.check(bound)?;
         Ok(Self {
             socket: Socket::Tcp(listener),
             address: MetricsAddress::Tcp(bound),
             registry,
+            gate: access.gate()?.map(Arc::new),
             extra: Router::new(),
         })
     }
@@ -137,7 +152,11 @@ impl MetricsListener {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let router = metrics_router(self.registry).merge(self.extra);
+        let metrics = match self.gate {
+            Some(gate) => gated_router(self.registry, gate),
+            None => metrics_router(self.registry),
+        };
+        let router = metrics.merge(self.extra);
         let stop = Stop::default();
         let stopping = {
             let stop = stop.clone();
@@ -172,6 +191,7 @@ impl fmt::Debug for MetricsListener {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetricsListener")
             .field("address", &self.address)
+            .field("asks_for_a_token", &self.gate.is_some())
             .field("registry", self.registry)
             .finish()
     }
@@ -181,6 +201,24 @@ impl fmt::Debug for MetricsListener {
 /// process's control listener) or merge into its router.
 pub fn metrics_router(registry: &'static Registry) -> Router {
     Router::new().route("/metrics", get(move || render_metrics(registry)))
+}
+
+/// `GET /metrics` for the callers that `gate` admits.
+fn gated_router(registry: &'static Registry, gate: Arc<Gate>) -> Router {
+    let scrape = move |headers: HeaderMap| {
+        let gate = Arc::clone(&gate);
+        async move {
+            // The gate looks at its file, so it is asked where blocking is allowed.
+            match tokio::task::spawn_blocking(move || gate.admits(&headers)).await {
+                Ok(true) => render_metrics(registry).await,
+                Ok(false) => {
+                    (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]).into_response()
+                }
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
+    };
+    Router::new().route("/metrics", get(scrape))
 }
 
 /// The health routes of a process that serves nobody: `GET /livez` and `GET /readyz`, which answer

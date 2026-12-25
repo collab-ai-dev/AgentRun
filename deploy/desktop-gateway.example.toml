@@ -22,6 +22,10 @@ owner_ca_file = "/etc/agentrun-desktop-gateway/owner-ca.pem"
 
 # `/metrics`, `/livez` and `/readyz`.
 metrics_listen = "127.0.0.1:2684"
+# A listener that other hosts reach needs the scraper's token, a secret file with one a line, or the
+# word that it is open.
+# metrics_token_file = "/etc/agentrun-desktop-gateway/metrics-scraper.token"
+# metrics_open = false
 # Whose `X-Forwarded-For` names the browser's address: the proxy in front. It must write the header
 # itself, not pass on what a browser sends.
 trusted_proxy_cidrs = ["127.0.0.0/8", "::1/128"]

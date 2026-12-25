@@ -192,6 +192,7 @@ where
     .context(ListenSnafu)?;
     let metrics = MetricsListener::bind(
         MetricsAddress::Tcp(reloader.settings.metrics_listen),
+        &reloader.settings.metrics_access,
         registry,
     )
     .await

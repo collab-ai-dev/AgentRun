@@ -42,7 +42,11 @@ fn a_pod_of_the_manifest_starts_with_the_secret_that_it_asks_for() {
         .self_signed(&key)
         .unwrap()
         .pem();
-    for (name, text) in [("tenant.token", TOKEN), ("ca.crt", &authority)] {
+    for (name, text) in [
+        ("tenant.token", TOKEN),
+        ("metrics-scraper.token", "scraper-token-0123456789"),
+        ("ca.crt", &authority),
+    ] {
         let path = mounted.join(name);
         std::fs::write(&path, text).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o440)).unwrap();
@@ -64,7 +68,7 @@ fn a_pod_of_the_manifest_starts_with_the_secret_that_it_asks_for() {
     let output = check(&copied);
     assert!(output.status.success(), "{output:?}");
     let start = || check(&copied);
-    assert_eq!(refuses_each_spoiled_secret(&copied, &["ca.crt"], start), 1);
+    assert_eq!(refuses_each_spoiled_secret(&copied, &["ca.crt"], start), 2);
     // The mounted Secret itself is no secret file, and one that is missing is named.
     assert!(!check(&mounted).status.success());
     for name in ["ca.crt", "tenant.token"] {

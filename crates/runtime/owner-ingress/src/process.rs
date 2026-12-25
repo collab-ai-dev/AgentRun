@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agentrun_node_channel::net::v1 as wire;
+use agentrun_telemetry::MetricsAccess;
 use snafu::ResultExt;
 use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
@@ -135,7 +136,7 @@ pub struct NetworkProcess<D> {
     guard: Arc<UpgradeGuard>,
     executable: PathBuf,
     arguments: Vec<OsString>,
-    registry: Option<&'static agentrun_metrics::Registry>,
+    scraped: Option<(&'static agentrun_metrics::Registry, MetricsAccess)>,
 }
 
 impl<D> std::fmt::Debug for NetworkProcess<D> {
@@ -163,13 +164,18 @@ impl<D: GuestDial> NetworkProcess<D> {
             guard: Arc::new(UpgradeGuard::new()),
             executable,
             arguments,
-            registry: None,
+            scraped: None,
         }
     }
 
-    /// The same process serving `GET /metrics` of `registry` on its metrics listener.
-    pub fn with_metrics(mut self, registry: &'static agentrun_metrics::Registry) -> Self {
-        self.registry = Some(registry);
+    /// The same process serving `GET /metrics` of `registry` on its metrics listener, to the
+    /// callers of `access`.
+    pub fn with_metrics(
+        mut self,
+        registry: &'static agentrun_metrics::Registry,
+        access: MetricsAccess,
+    ) -> Self {
+        self.scraped = Some((registry, access));
         self
     }
 
@@ -226,8 +232,8 @@ impl<D: GuestDial> NetworkProcess<D> {
 
         // Served before the data plane: a process that takes sessions answers its scrapes.
         let scrapes = CancellationToken::new();
-        if let (Some(listener), Some(registry)) = (listeners.metrics, self.registry) {
-            serve_metrics(listener, registry, scrapes.clone());
+        if let (Some(listener), Some((registry, access))) = (listeners.metrics, &self.scraped) {
+            serve_metrics(listener, access, registry, scrapes.clone());
         }
         let channel_stop = CancellationToken::new();
         tokio::spawn(Arc::clone(&self.channel).serve(channel, channel_stop.clone()));
@@ -376,10 +382,11 @@ impl<D: GuestDial> NetworkProcess<D> {
 /// listener that cannot be served is logged: sessions never wait on metrics.
 fn serve_metrics(
     listener: std::net::TcpListener,
+    access: &MetricsAccess,
     registry: &'static agentrun_metrics::Registry,
     stop: CancellationToken,
 ) {
-    match agentrun_telemetry::MetricsListener::from_tcp(listener, registry) {
+    match agentrun_telemetry::MetricsListener::from_tcp(listener, access, registry) {
         Ok(listener) => {
             tracing::info!(address = %listener.local_address(), "the network process serves its metrics");
             tokio::spawn(listener.serve(stop.cancelled_owned()));

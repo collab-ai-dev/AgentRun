@@ -6,6 +6,7 @@
 #
 #   forwarding.key   the key that seals the metadata forwarded to the nodes
 #   service.token    the token for the API servers
+#   metrics-scraper.token   the token that a scraper of the metrics shows
 #   ingress.crt, ingress.key, ca.crt   the identity for dials to API servers and nodes
 #
 # A changed Secret or ConfigMap needs a rollout: put a digest of both into the pod template's
@@ -115,6 +116,7 @@ spec:
           args:
             - --config=/etc/agentrun-ingress/ingress.toml
             - --metrics-listen=0.0.0.0:2681
+            - --metrics-token-file=/run/agentrun-ingress/secrets/metrics-scraper.token
           ports:
             - name: public
               containerPort: 8080
@@ -214,7 +216,7 @@ spec:
                   name: http
     # With `browser_domain`, a second rule with the same paths: host "*.apps.cell-a.example.net".
 ---
-# The public port for everyone, the metrics for the scraper alone: they have no authentication.
+# The public port for everyone, the metrics for the scraper alone, which shows its token too.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

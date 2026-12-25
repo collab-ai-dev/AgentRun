@@ -24,6 +24,11 @@
 | Public ingress | `--metrics-listen` (`127.0.0.1:2681`), never the public listener |
 | Desktop gateway | `metrics_listen` (`127.0.0.1:2684`), with `/livez` and `/readyz` |
 
+**A metrics listener that other hosts reach asks for a token, or its settings say that it asks for none.** On a loopback address it asks for nothing. On any other address the process does not start (a node's network or remote process: the
+node file is refused) without a token file, the flag `--metrics-token-file` or the key `metrics_token_file` (`token_file` in the collector's `[metrics]`), or the word that it is open, `--metrics-open` or `metrics_open = true` (`open`); both together are
+refused. The file is a secret file of one to eight bearer tokens, one a line, and is looked at again at a scrape, at most once a second, so a rotation needs no signal; a file that is refused then leaves the tokens in use. Only `/metrics` asks: `/livez` and
+`/readyz` answer a probe, which shows nothing. In the shipped manifests the listeners ask for the token, except the desktop gateway's, which holds no secret and is open behind its `NetworkPolicy`.
+
 `agentrun metrics` prints the exposition of the process at `--endpoint`, or writes it with `--file` to a new file that only its owner reads: `--path` names where the process serves it (`/internal/v1/metrics` by default), the token file is a scraper's, and `--cert-file` with `--key-file` name the certificate that a cell's listeners ask for over TLS.
 
 Families are named `agentrun_<area>_<name>` and owned by the page of their area; a family's labels are bounded sets, never a sandbox ID or a tenant ID, with two exceptions: the five usage families of the control process (`agentrun_sandbox_cpu_seconds_total`, `agentrun_sandbox_memory_bytes`, `agentrun_sandbox_memory_peak_bytes`, `agentrun_sandbox_io_read_bytes_total`, `agentrun_sandbox_io_write_bytes_total`) carry `sandbox_id` and `tenant_id` and read each VMM's cgroup at a scrape, which is why a scrape renders on a blocking thread in the reads lane; and the warm controller's series by profile carry `tenant` and `profile`, at most 1,024 series together.

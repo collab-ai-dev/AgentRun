@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agentrun_telemetry::MetricsAccess;
 use agentrun_tls::DialMode;
 use clap::Parser;
 
@@ -36,6 +37,13 @@ pub struct Flags {
     /// Where the metrics and the health are served.
     #[arg(long, default_value = "127.0.0.1:2675")]
     pub metrics_listen: SocketAddr,
+    /// The secret file of the scraper's bearer tokens, one a line. A metrics listener that other
+    /// hosts reach needs it, or --metrics-open.
+    #[arg(long)]
+    pub metrics_token_file: Option<PathBuf>,
+    /// The metrics are for whoever reaches the listener.
+    #[arg(long, conflicts_with = "metrics_token_file")]
+    pub metrics_open: bool,
     /// Prints the resource definitions as YAML and exits.
     #[arg(long)]
     pub print_crds: bool,
@@ -50,6 +58,16 @@ pub struct Flags {
     /// Where `--install-secrets` puts them.
     #[arg(long, value_name = "DIR", requires = "install_secrets")]
     pub into: Option<PathBuf>,
+}
+
+impl Flags {
+    /// Who may read the metrics.
+    pub fn metrics_access(&self) -> MetricsAccess {
+        MetricsAccess {
+            token_file: self.metrics_token_file.clone(),
+            is_open: self.metrics_open,
+        }
+    }
 }
 
 /// What a check reads.
@@ -87,6 +105,10 @@ impl Settings {
         if !(1..=3_600).contains(&flags.call_timeout_secs) {
             return Err("--call-timeout-secs is 1 to 3600".to_owned());
         }
+        flags
+            .metrics_access()
+            .check(flags.metrics_listen)
+            .map_err(|e| e.to_string())?;
         Ok(Settings {
             api_url,
             api_ca_file: flags.api_ca_file.clone(),

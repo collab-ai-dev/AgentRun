@@ -23,6 +23,7 @@ use agentrun_owner_ingress::server::ListenerTransport;
 use agentrun_owner_ingress::{
     ControlLink, Ingress, IngressConfig, RouteTable, load_forwarding_keys, load_ticket_keys,
 };
+use agentrun_telemetry::MetricsAccess;
 use agentrun_tls::{HopIdentity, IdentityFiles};
 use tokio_util::sync::CancellationToken;
 
@@ -73,6 +74,8 @@ pub struct NetSettings {
     pub channel: PathBuf,
     /// Where the process serves `GET /metrics` (`network.metrics_listen`).
     pub metrics: std::net::SocketAddr,
+    /// Who may read them (`network.metrics_token_file`, `network.metrics_open`).
+    pub metrics_access: MetricsAccess,
     /// The data plane's transport and the process's own identity files.
     pub transport: agentrun_node_config::Transport,
     /// The identity, where the transport serves TLS.
@@ -99,6 +102,10 @@ impl NetSettings {
             data,
             channel: channel_socket(section.run_dir),
             metrics: network.metrics_listen,
+            metrics_access: MetricsAccess {
+                token_file: network.metrics_token_file.clone(),
+                is_open: network.metrics_open,
+            },
             transport: network.ingress.transport,
             identity: network.ingress.tls.as_ref().map(|tls| IdentityFiles {
                 certificate: tls.cert_file.clone(),
@@ -256,7 +263,7 @@ pub fn run(
             executable,
             arguments,
         )
-        .with_metrics(net_metrics());
+        .with_metrics(net_metrics(), settings.metrics_access.clone());
         let (upgrades, asked) = tokio::sync::mpsc::channel(1);
         let serving = CancellationToken::new();
         tokio::spawn(follow(

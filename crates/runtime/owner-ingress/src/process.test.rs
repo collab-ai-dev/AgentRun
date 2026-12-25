@@ -106,7 +106,7 @@ async fn the_process_serves_its_metrics_on_the_listener_it_binds_or_inherits() {
             PathBuf::from("true"),
             Vec::new(),
         )
-        .with_metrics(&REGISTRY),
+        .with_metrics(&REGISTRY, MetricsAccess::default()),
     );
     let (_upgrades, receiver) = tokio::sync::mpsc::channel(1);
     let stop = CancellationToken::new();

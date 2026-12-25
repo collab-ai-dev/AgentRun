@@ -20,6 +20,7 @@ impl Host {
         let at = |name: &str| root.path().join(name);
         for dir in [
             "etc/net/tickets",
+            "etc/scrape-net",
             "secret",
             "run/net",
             "system",
@@ -33,7 +34,9 @@ impl Host {
             "etc/net/node.toml",
             "etc/net/tickets/a.pub",
             "etc/net/forwarding.key",
+            "etc/scrape-net/scraper.token",
             "secret/control.token",
+            "secret/remote-scraper.token",
             "secret/tls.key",
             "bin/agentrund",
         ] {
@@ -45,6 +48,8 @@ impl Host {
         configuration.node.run_dir = at("run");
         configuration.pool.ublk.mark_directory = at("run/marks");
         configuration.auth.control_token_file = Some(at("secret/control.token"));
+        configuration.network.metrics_token_file = Some(at("etc/scrape-net/scraper.token"));
+        configuration.remote.metrics_token_file = Some(at("secret/remote-scraper.token"));
         configuration.auth.ticket_keys = vec![TicketKey {
             kid: "a".to_owned(),
             public_key_file: at("etc/net/tickets/a.pub"),
@@ -102,6 +107,7 @@ fn the_network_process_reads_its_keys_and_reaches_no_store_and_no_secret() {
         "etc/net/node.toml",
         "etc/net/forwarding.key",
         "etc/net/tickets/b.pub",
+        "etc/scrape-net/scraper.token",
     ] {
         assert!(may(file, access::READ_FILE), "{file}");
         assert!(!may(file, access::WRITE_FILE), "{file}");
@@ -117,6 +123,7 @@ fn the_network_process_reads_its_keys_and_reaches_no_store_and_no_secret() {
     assert!(may("bin/agentrund", access::EXECUTE));
     for file in [
         "secret/control.token",
+        "secret/remote-scraper.token",
         "secret/tls.key",
         "system/node.db",
         "data/x",

@@ -22,7 +22,8 @@
 //!   that reports its operation's duration and the time no phase claimed when it drops, so a
 //!   failed operation reports too; with `perf=debug` it logs one line of its timed parts.
 //! - **The `/metrics` listener** ([`MetricsListener`], [`metrics_router`]): a process's registry
-//!   served on its own address, TCP or a private Unix socket. Encoding is `agentrun-metrics`'s.
+//!   served on its own address, TCP or a private Unix socket, to whom its [`MetricsAccess`] says.
+//!   Encoding is `agentrun-metrics`'s.
 //! - **The export to files** ([`ExportSection`], [`finish_export`]): what a configuration states
 //!   of it, and its end at a stop, which it never fails.
 //!
@@ -30,6 +31,7 @@
 
 #![forbid(unsafe_code)]
 
+mod access;
 mod audit;
 mod error;
 mod events;
@@ -41,6 +43,7 @@ mod lossy;
 mod phase;
 mod request;
 
+pub use access::MetricsAccess;
 pub use agentrun_identity::RequestId;
 pub use audit::{AUDIT_EVENTS_DROPPED, AUDIT_FILES_KEPT, AUDIT_ROTATE_BYTES, AuditLog};
 pub use error::Error;

@@ -100,6 +100,8 @@ fn unknown_keys_values_out_of_range_and_bad_combinations_fail() {
         format!("{MINIMAL}\nmax_connections = 4097"),
         format!("{MINIMAL}\nlisten = \"0.0.0.0:2683\""),
         format!("{MINIMAL}\nlisten = \"127.0.0.1:2684\""),
+        format!("{MINIMAL}\nmetrics_listen = \"0.0.0.0:2684\""),
+        format!("{MINIMAL}\nmetrics_token_file = \"/etc/scraper.token\"\nmetrics_open = true"),
         format!("{MINIMAL}\nowner_ca_file = \"relative.pem\""),
         format!("{MINIMAL}\nowner_table_file = \"/run/nodes.json\""),
         format!("{MINIMAL}\ntrusted_proxy_cidrs = [\"localhost\"]"),

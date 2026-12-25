@@ -297,6 +297,7 @@ pub(crate) fn secrets(configuration: &NodeConfiguration) -> Vec<PathBuf> {
         auth.ticket_seed_file.as_ref(),
         configuration.mounts.credentials_dir.as_ref(),
         configuration.remote_block.range_identity_path.as_ref(),
+        configuration.remote.metrics_token_file.as_ref(),
         configuration.tls.as_ref().map(|tls| &tls.key_file),
         credentials_file(configuration),
     ];
@@ -355,6 +356,7 @@ pub fn network(
     if let Some(tls) = &settings.identity {
         rules.grant_beside([&*tls.certificate, &*tls.key, &*tls.ca]);
     }
+    rules.grant_beside(settings.metrics_access.token_file.as_deref());
     rules.grant([&configuration.node.run_dir], READ);
     rules.grant([directory_of(&settings.channel)], KEEP);
     rules.grants(
@@ -421,6 +423,7 @@ pub fn remote(
         tls.flat_map(|tls| [&tls.cert_file, &tls.key_file, &tls.ca_file])
             .chain(&node.node_token_file)
             .chain(&configuration.remote_block.range_identity_path)
+            .chain(&configuration.remote.metrics_token_file)
             .chain(credentials_file(configuration))
             .map(PathBuf::as_path),
     );

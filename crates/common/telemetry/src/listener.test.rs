@@ -31,7 +31,7 @@ async fn a_listener_bound_before_the_process_serves_the_registry() {
     let address = kept.local_addr().unwrap();
     // A connection made before the process serves waits in the kept listener's backlog.
     let early = tokio::net::TcpStream::connect(address).await.unwrap();
-    let listener = MetricsListener::from_tcp(kept, &REGISTRY).unwrap();
+    let listener = MetricsListener::from_tcp(kept, &MetricsAccess::default(), &REGISTRY).unwrap();
     assert_eq!(listener.local_address(), &MetricsAddress::Tcp(address));
     let (stop, stopped) = oneshot::channel::<()>();
     let server = tokio::spawn(listener.serve(async {
@@ -50,6 +50,7 @@ async fn a_tcp_listener_serves_the_registry() {
     SCRAPES.add(3);
     let listener = MetricsListener::bind(
         MetricsAddress::Tcp("127.0.0.1:0".parse().unwrap()),
+        &MetricsAccess::default(),
         &REGISTRY,
     )
     .await
@@ -116,7 +117,7 @@ async fn a_process_adds_its_health_routes() {
         false => Ok(()),
     };
     let any = MetricsAddress::Tcp("127.0.0.1:0".parse().unwrap());
-    let listener = MetricsListener::bind(any, &REGISTRY)
+    let listener = MetricsListener::bind(any, &MetricsAccess::default(), &REGISTRY)
         .await
         .unwrap()
         .with_routes(health_router(live, ready));
@@ -152,9 +153,13 @@ async fn a_process_adds_its_health_routes() {
 #[tokio::test]
 async fn a_port_in_use_is_refused() {
     let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let error = MetricsListener::bind(MetricsAddress::Tcp(taken.local_addr().unwrap()), &REGISTRY)
-        .await
-        .unwrap_err();
+    let error = MetricsListener::bind(
+        MetricsAddress::Tcp(taken.local_addr().unwrap()),
+        &MetricsAccess::default(),
+        &REGISTRY,
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(error, Error::Bind { .. }), "{error:?}");
 }
 
@@ -167,9 +172,13 @@ async fn a_unix_listener_is_private_and_replaces_a_stale_socket() {
     let path = dir.path().join("metrics.sock");
     // A stale socket from an earlier run.
     drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
-    let listener = MetricsListener::bind(MetricsAddress::Unix(path.clone()), &REGISTRY)
-        .await
-        .unwrap();
+    let listener = MetricsListener::bind(
+        MetricsAddress::Unix(path.clone()),
+        &MetricsAccess::default(),
+        &REGISTRY,
+    )
+    .await
+    .unwrap();
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
     assert!(format!("{listener:?}").contains("metrics.sock"));
@@ -196,9 +205,13 @@ async fn a_unix_listener_is_private_and_replaces_a_stale_socket() {
     // Another kind of file at the path is never replaced.
     let file = dir.path().join("not-a-socket");
     std::fs::write(&file, b"keep me").unwrap();
-    let error = MetricsListener::bind(MetricsAddress::Unix(file.clone()), &REGISTRY)
-        .await
-        .unwrap_err();
+    let error = MetricsListener::bind(
+        MetricsAddress::Unix(file.clone()),
+        &MetricsAccess::default(),
+        &REGISTRY,
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(error, Error::NotASocket { .. }), "{error:?}");
     assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
 }

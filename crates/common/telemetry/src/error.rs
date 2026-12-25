@@ -88,6 +88,30 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("the metrics listener on {listen} is refused: {reason}"))]
+    Access {
+        listen: std::net::SocketAddr,
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the scraper's token file is refused"))]
+    TokenFile {
+        source: agentrun_secret_file::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("{} holds {found} tokens, not 1 to {most}", path.display()))]
+    TokenList {
+        path: PathBuf,
+        found: usize,
+        most: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("cannot remove the stale metrics socket {}", path.display()))]
     RemoveStaleSocket {
         path: PathBuf,
@@ -130,6 +154,8 @@ impl ErrorExt for Error {
             | Error::NotUnicode { .. }
             | Error::InvalidSwitch { .. }
             | Error::InvalidFormat { .. }
+            | Error::Access { .. }
+            | Error::TokenList { .. }
             | Error::NotASocket { .. } => StatusCode::Public(PublicCode::InvalidRequest.answer()),
             Error::AlreadyInitialized { .. }
             | Error::SpawnWriter { .. }
@@ -137,6 +163,7 @@ impl ErrorExt for Error {
             | Error::RemoveStaleSocket { .. }
             | Error::SocketPermissions { .. } => StatusCode::Public(PublicCode::Internal.answer()),
             Error::ExportSettings { source, .. } => source.status_code(),
+            Error::TokenFile { source, .. } => source.status_code(),
         }
     }
 

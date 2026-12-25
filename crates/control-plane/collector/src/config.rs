@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use agentrun_internal_api::models::CondemnationMode;
 use agentrun_origin::OriginConfig;
+use agentrun_telemetry::MetricsAccess;
 use agentrun_tls::{AddressRule, DialMode, IdentityFiles, StatedNodes};
 use serde::Deserialize;
 use snafu::ResultExt;
@@ -183,17 +184,34 @@ pub struct NodeAddressSettings {
 }
 
 /// `[metrics]`: where the registry is served.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct MetricsSettings {
     /// The listener; the `--metrics-listen` flag overrides it.
     pub listen: SocketAddr,
+    /// The secret file of the scraper's bearer tokens, one a line. A listener that other hosts
+    /// reach needs it, or `open`.
+    pub token_file: Option<PathBuf>,
+    /// Whether the metrics are for whoever reaches the listener.
+    pub open: bool,
+}
+
+impl MetricsSettings {
+    /// Who may read them.
+    pub fn access(&self) -> MetricsAccess {
+        MetricsAccess {
+            token_file: self.token_file.clone(),
+            is_open: self.open,
+        }
+    }
 }
 
 impl Default for MetricsSettings {
     fn default() -> Self {
         MetricsSettings {
             listen: SocketAddr::from(([127, 0, 0, 1], 2673)),
+            token_file: None,
+            open: false,
         }
     }
 }

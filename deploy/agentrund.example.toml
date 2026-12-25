@@ -386,8 +386,12 @@ response_piece_mib = 2
 device_ring_threads = 64
 device_io_threads = 64
 device_read_threads = 64
-# Each node of a host takes a metrics port of its own.
+# Each node of a host takes a metrics port of its own. A listener that other hosts reach needs the
+# scraper's token, a secret file with one a line that this process can read, or the word that it is
+# open; so does the network process's below.
 metrics_listen = "127.0.0.1:2677"
+# metrics_token_file = "/etc/agentrun/remote-metrics.token"
+# metrics_open = false
 memory_read_ahead_kib = 128
 
 [remote_block]
@@ -501,6 +505,8 @@ deny_always_file = "/etc/agentrun/deny-always.list"
 internal_allow_file = "/etc/agentrun/internal-allow.list"
 serving_threads = 16
 metrics_listen = "127.0.0.1:2676"
+# metrics_token_file = "/etc/agentrun/net-metrics.token"
+# metrics_open = false
 
 # Native networking: off by default, and required with Firecracker. Its accounts, mark range and
 # claim directory have no default and are required with it.

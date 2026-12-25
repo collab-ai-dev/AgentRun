@@ -6,6 +6,7 @@
 #   nodes.tokens            each node's control token, a `node_id=token` line for each
 #   warm-controller.token   the token for the API servers under which warm stock is made
 #   migrator.token          the token for the API servers under which sandboxes move
+#   metrics-scraper.token   the token that a scraper of the metrics shows
 #   toolkit-seal.key        the API servers' key for the kept sources of toolkit builds
 #   tls.crt, tls.key, ca.crt   the identity for calls to the store, the API servers and the nodes
 #
@@ -87,6 +88,7 @@ spec:
             - --store-url=https://agentrun-store:2671
             - --api-server-url=https://agentrun-api-server:8443
             - --metrics-listen=0.0.0.0:2672
+            - --metrics-token-file=/run/agentrun-admin/secrets/metrics-scraper.token
             - --store-token-file=/run/agentrun-admin/secrets/store.token
             - --node-control-token-file=/run/agentrun-admin/secrets/nodes.tokens
             - --warm-controller-token-file=/run/agentrun-admin/secrets/warm-controller.token
@@ -144,7 +146,7 @@ spec:
             medium: Memory
             sizeLimit: 8Mi
 ---
-# The metrics for the scraper alone: they have no authentication. The kubelet's probes come from
+# The metrics for the scraper alone, which shows its token too. The kubelet's probes come from
 # the pod's own node, which no policy keeps out.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

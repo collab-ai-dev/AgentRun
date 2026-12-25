@@ -132,7 +132,8 @@ async fn serve(flags: Flags) -> Result<(), String> {
         Some(settings) => Some(Exporter::start(&REGISTRY, settings).map_err(|e| e.to_string())?),
         None => None,
     };
-    let listener = MetricsListener::bind(MetricsAddress::Tcp(flags.metrics_listen), &REGISTRY)
+    let address = MetricsAddress::Tcp(flags.metrics_listen);
+    let listener = MetricsListener::bind(address, &flags.metrics_access(), &REGISTRY)
         .await
         .map_err(|e| e.to_string())?;
     // A worker that cannot reach the store, or whose token it refuses, does not take the place of

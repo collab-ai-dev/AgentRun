@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use agentrun_internal_api::seal::SealKeys;
 use agentrun_secret_file::{FileMarks, NodeTokens, Token, read_secret_file};
+use agentrun_telemetry::MetricsAccess;
 use agentrun_tls::DialMode;
 use arc_swap::ArcSwap;
 use clap::Parser;
@@ -172,6 +173,13 @@ pub struct Flags {
     /// Where metrics are served.
     #[arg(long, default_value = "127.0.0.1:2672")]
     pub metrics_listen: SocketAddr,
+    /// The secret file of the scraper's bearer tokens, one a line. A metrics listener that other
+    /// hosts reach needs it, or --metrics-open.
+    #[arg(long)]
+    pub metrics_token_file: Option<PathBuf>,
+    /// The metrics are for whoever reaches the listener.
+    #[arg(long, conflicts_with = "metrics_token_file")]
+    pub metrics_open: bool,
     /// A file the metrics are written to at exit.
     #[arg(long)]
     pub metrics_exit_file: Option<PathBuf>,
@@ -190,6 +198,16 @@ pub struct Flags {
     /// The CA its peers' certificates chain to (PEM).
     #[arg(long)]
     pub tls_ca: Option<PathBuf>,
+}
+
+impl Flags {
+    /// Who may read the metrics.
+    pub fn metrics_access(&self) -> MetricsAccess {
+        MetricsAccess {
+            token_file: self.metrics_token_file.clone(),
+            is_open: self.metrics_open,
+        }
+    }
 }
 
 /// The secrets the worker holds, each replaced whole at a reload: every clone is the same.

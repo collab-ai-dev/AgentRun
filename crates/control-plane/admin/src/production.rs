@@ -68,6 +68,13 @@ pub fn check(flags: &Flags) -> Result<Settings> {
     let settings = settings(flags)?;
     let has_warm = flags.warm_controller_token_file.is_some();
     check_roles(flags, has_warm, flags.migrator_token_file.is_some())?;
+    flags
+        .metrics_access()
+        .check(flags.metrics_listen)
+        .or_else(|error| {
+            let reason = error.to_string();
+            ConfigSnafu { reason }.fail()
+        })?;
     Ok(settings)
 }
 
@@ -130,6 +137,10 @@ fn settings(flags: &Flags) -> Result<Settings> {
 /// worker is stopped.
 pub fn check_files(flags: &Flags) -> Result<()> {
     Tokens::read(flags)?;
+    flags.metrics_access().check_file().or_else(|error| {
+        let reason = format!("{error}: {error:?}");
+        ConfigSnafu { reason }.fail()
+    })?;
     identity(flags).map(drop)
 }
 

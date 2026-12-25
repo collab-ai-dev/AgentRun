@@ -56,6 +56,7 @@ fn put_secrets(dir: &Path, mode: u32) {
     for (name, text) in [
         ("store.token", "store-token-0123456789"),
         ("nodes.tokens", "node-a=node-a-control-token\n"),
+        ("metrics-scraper.token", "scraper-token-0123456789"),
         (
             "origin-credentials",
             r#"{"Version": 1, "AccessKeyId": "origin-key-0123456789", "SecretAccessKey": "origin-secret-0123456789"}"#,
@@ -114,7 +115,7 @@ fn a_pod_of_the_manifest_starts_with_the_secret_that_it_asks_for() {
     let copied = dir.path().join("copied");
     let start = || check(&at("copied"));
     let public = ["tls.crt", "ca.crt"];
-    assert_eq!(refuses_each_spoiled_secret(&copied, &public, start), 4);
+    assert_eq!(refuses_each_spoiled_secret(&copied, &public, start), 5);
     // The mounted Secret itself is no secret file, and one that is missing is named.
     assert!(!check(&at("mounted")).status.success());
     std::fs::remove_file(dir.path().join("copied/nodes.tokens")).unwrap();

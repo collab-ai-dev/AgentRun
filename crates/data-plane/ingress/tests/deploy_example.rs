@@ -157,6 +157,33 @@ fn the_manifest_is_refused_for_its_placeholders_alone() {
     check(args, "/etc/agentrun-ingress/ingress.toml", &filled);
 }
 
+/// The metrics listener of a pod is one that other pods reach: without the scraper's token file the
+/// process does not start, unless the flags say that the metrics are open.
+#[test]
+fn metrics_that_other_hosts_reach_need_a_token_or_a_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ingress.toml");
+    std::fs::write(&file, filled_config()).unwrap();
+    let config = format!("--config={}", file.display());
+    let token = "--metrics-token-file=/run/agentrun-ingress/secrets/metrics-scraper.token";
+    let shipped = args(&pod()["containers"][0]);
+    assert!(shipped.iter().any(|a| a == token), "{shipped:?}");
+    let exposed = "--metrics-listen=0.0.0.0:2681";
+    assert!(shipped.iter().any(|a| a == exposed), "{shipped:?}");
+    let refused = ingress(&[&config, exposed, "--check"]);
+    assert!(!refused.status.success());
+    let said = String::from_utf8(refused.stderr).unwrap();
+    assert!(said.contains("no token file"), "{said}");
+    for allowed in [&[exposed, "--metrics-open"][..], &[exposed, token], &[]] {
+        let mut args = vec![&*config, "--check"];
+        args.extend(allowed);
+        let output = ingress(&args);
+        assert!(output.status.success(), "{output:?}");
+    }
+    let both = ingress(&[&config, exposed, token, "--metrics-open", "--check"]);
+    assert!(!both.status.success());
+}
+
 #[test]
 fn the_manifest_mounts_every_path_its_configuration_names() {
     let config = parse(&filled_config()).unwrap();

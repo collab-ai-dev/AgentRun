@@ -49,6 +49,13 @@ struct Flags {
     /// Where metrics are served.
     #[arg(long)]
     metrics_listen: Option<SocketAddr>,
+    /// The secret file of the scraper's bearer tokens, one a line. A metrics listener that other
+    /// hosts reach needs it, or --metrics-open.
+    #[arg(long)]
+    metrics_token_file: Option<PathBuf>,
+    /// The metrics are for whoever reaches the listener.
+    #[arg(long, conflicts_with = "metrics_token_file")]
+    metrics_open: bool,
     /// The connections admitted at once (1 to 4,096).
     #[arg(long)]
     max_connections: Option<usize>,
@@ -67,6 +74,8 @@ impl Flags {
             assets_dir: self.assets_dir.clone(),
             owner_ca_file: self.owner_ca_file.clone(),
             metrics_listen: self.metrics_listen,
+            metrics_token_file: self.metrics_token_file.clone(),
+            metrics_open: self.metrics_open.then_some(true),
             max_connections: self.max_connections,
             ..FileSettings::default()
         }
