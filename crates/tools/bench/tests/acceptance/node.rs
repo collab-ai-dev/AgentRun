@@ -607,7 +607,8 @@ network = { memory_mib = 256, cpu_millicores = 0 }
 
 /// The node file `base` with the lines `extra` merged over it: a table of `extra` is merged into
 /// `base`'s table of the same name, key by key and recursively; any other value, arrays
-/// included, replaces `base`'s.
+/// included, replaces `base`'s, and so does a table that names another `kind` than `base`'s (an
+/// S3 origin takes no key of a directory's).
 pub fn merge_node_file(base: &str, extra: &str) -> Result<String, String> {
     let mut merged: toml::Table = base
         .parse()
@@ -648,7 +649,11 @@ pub fn disk_room() -> String {
 fn merge_table(base: &mut toml::Table, extra: toml::Table) {
     for (key, value) in extra {
         match (base.get_mut(&key), value) {
-            (Some(toml::Value::Table(held)), toml::Value::Table(table)) => {
+            (Some(toml::Value::Table(held)), toml::Value::Table(table))
+                if table
+                    .get("kind")
+                    .is_none_or(|kind| held.get("kind") == Some(kind)) =>
+            {
                 merge_table(held, table);
             }
             (_, value) => {

@@ -21,6 +21,7 @@ mod cold;
 mod dirty;
 mod epoch;
 mod fixtures;
+mod forkpeer;
 mod fullmoves;
 mod further;
 mod guest;

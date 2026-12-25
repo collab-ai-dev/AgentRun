@@ -142,10 +142,16 @@ pub async fn fork_children(
     match outcome {
         ForkOutcome::Forked(result) => result.sandboxes.iter().map(id_of).collect(),
         ForkOutcome::Accepted(operation) => {
-            let done = client
+            let waited = client
                 .wait_operation(&operation.operation_id, Duration::from_millis(200), bound)
-                .await
-                .ctx("wait for the fork")?;
+                .await;
+            let done = match waited {
+                Ok(done) => done,
+                Err(error) => {
+                    let last = client.get_operation(&operation.operation_id).await;
+                    return Err(format!("wait for the fork: {error}; it reads {last:?}"));
+                }
+            };
             let value = serde_json::to_value(&done).ctx("the fork's operation")?;
             ensure!(
                 value["state"] == serde_json::json!("succeeded"),

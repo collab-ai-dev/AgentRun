@@ -1,7 +1,8 @@
 //! A fake S3-compatible store on a loopback port, for the tests: path-style buckets, `list-type=2`
 //! listings, ranged reads, puts, deletes and multipart uploads. A request whose signature does not
 //! name the expected access key is refused with 403, so a test proves the credential reached the
-//! signer. A store can be told to refuse every request (an outage).
+//! signer. A store can be told to refuse every request (an outage), and to hold each answer for a
+//! while (a store across a link).
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
@@ -9,7 +10,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 
@@ -25,6 +27,8 @@ pub struct FakeS3 {
     pub objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     uploads: Arc<Mutex<Uploads>>,
     pub down: Arc<AtomicBool>,
+    /// How long each answer waits before its first byte, in milliseconds.
+    pub first_byte_ms: Arc<AtomicU64>,
     pub requests: Arc<AtomicUsize>,
     pub refused: Arc<AtomicUsize>,
 }
@@ -40,6 +44,7 @@ impl FakeS3 {
             objects: Arc::default(),
             uploads: Arc::default(),
             down: Arc::default(),
+            first_byte_ms: Arc::default(),
             requests: Arc::default(),
             refused: Arc::default(),
         };
@@ -115,6 +120,10 @@ impl FakeS3 {
                 return;
             }
             self.requests.fetch_add(1, Ordering::SeqCst);
+            let wait = self.first_byte_ms.load(Ordering::SeqCst);
+            if wait > 0 {
+                std::thread::sleep(Duration::from_millis(wait));
+            }
             let (status, extra, payload) = self.answer(&method, &target, &headers, body);
             let head = format!(
                 "HTTP/1.1 {status} X\r\ncontent-length: {}\r\n{extra}\r\n",
@@ -188,7 +197,9 @@ impl FakeS3 {
                 (200, String::new(), xml.into_bytes())
             }
             "GET" | "HEAD" => {
-                let Some(bytes) = self.get(&key) else {
+                // Read under the lock: a range of a large object copies that range alone.
+                let objects = self.objects.lock();
+                let Some(bytes) = objects.get(&key) else {
                     return (
                         404,
                         String::new(),
@@ -206,7 +217,7 @@ impl FakeS3 {
                             bytes[first..=last].to_vec(),
                         )
                     }
-                    None => (200, String::new(), bytes),
+                    None => (200, String::new(), bytes.clone()),
                 }
             }
             "PUT" => match (query.get("partNumber"), query.get("uploadId")) {

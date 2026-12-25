@@ -252,6 +252,8 @@ pub struct Cell {
     pub store: StoreProcess,
     pub replicas: Vec<Replica>,
     pub nodes: Vec<Node>,
+    /// How many nodes the cell was set up with, those left for later among them.
+    known: usize,
     admin: Option<CancellationToken>,
     pub tenant: Option<agentrun_identity::TenantId>,
     /// Each node's links, where the cell was set up with them.
@@ -305,6 +307,9 @@ pub struct CellSetup {
     pub tenant: String,
     /// Lines appended to each node's configuration.
     pub node: String,
+    /// Of the cell's nodes, the last ones that do not start with it: the replicas know them, and
+    /// [`Cell::join`] starts the next one.
+    pub later: usize,
 }
 
 impl Default for CellSetup {
@@ -321,6 +326,7 @@ impl Default for CellSetup {
             round_residual_ms: 200,
             tenant: String::new(),
             node: String::new(),
+            later: 0,
         }
     }
 }
@@ -639,6 +645,21 @@ async fn serve_replica(
     Ok((server, tasks, stop))
 }
 
+/// Waits until the cell accepted `node`'s registration.
+fn until_registered(node: &Node) -> Outcome {
+    let what = format!("{} registers with the cell", node.setup.name);
+    if crate::real::is_real() {
+        // The daemon says so in its log.
+        return until(&what, Duration::from_secs(60), || {
+            node.control_log_holds("the cell accepted the node's registration")
+        });
+    }
+    let engine = node.control()?.engine().clone();
+    until(&what, Duration::from_secs(30), || {
+        engine.identity().tag_accepted()
+    })
+}
+
 /// The cell runtime's workers: one a host CPU, at least 8 and at most 64.
 fn cell_threads() -> usize {
     std::thread::available_parallelism()
@@ -717,6 +738,7 @@ impl Cell {
             store,
             replicas,
             nodes: Vec::new(),
+            known: setup.nodes,
             admin: None,
             tenant: None,
             links: Vec::new(),
@@ -729,22 +751,11 @@ impl Cell {
             .first()
             .and_then(|replica| replica.server.as_ref())
             .and_then(|server| server.tenants().get(ACME).copied());
-        for at in 0..setup.nodes {
+        for at in 0..setup.nodes.saturating_sub(setup.later) {
             cell.add_node(at, setup.links, &setup.node)?;
         }
         for node in &cell.nodes {
-            let what = format!("{} registers with the cell", node.setup.name);
-            if crate::real::is_real() {
-                // The daemon says so in its log.
-                until(&what, Duration::from_secs(60), || {
-                    node.control_log_holds("the cell accepted the node's registration")
-                })?;
-                continue;
-            }
-            let engine = node.control()?.engine().clone();
-            until(&what, Duration::from_secs(30), || {
-                engine.identity().tag_accepted()
-            })?;
+            until_registered(node)?;
         }
         if setup.admin {
             cell.start_admin(&setup.admin_flags)?;
@@ -1205,6 +1216,37 @@ impl Cell {
     }
 
     /// Adds managed node `at`, registered with replica 0.
+    /// Starts the next of the nodes the cell left for later, with `lines` appended to its
+    /// configuration, and waits until each replica's placement step may place on it; answers its
+    /// index.
+    pub fn join(&mut self, lines: &str) -> Result<usize, String> {
+        let at = self.nodes.len();
+        self.add_node(at, false, lines)?;
+        until_registered(&self.nodes[at])?;
+        let node = agentrun_scheduling::NodeKey::new(
+            agentrun_identity::NodeId::parse(&node_name(at)).ctx("the node's ID")?,
+            agentrun_identity::InstanceId::parse(&instance_of(at)).ctx("the node's incarnation")?,
+        );
+        let servers: Vec<_> = self
+            .replicas
+            .iter()
+            .filter_map(|replica| replica.server.as_ref())
+            .collect();
+        until(
+            &format!("a start may go to {}", node_name(at)),
+            Duration::from_secs(30),
+            || {
+                // A node just heard of is live before it stated its free disk, and is passed over.
+                servers.iter().all(|server| {
+                    server.state().placer.node_facts().iter().any(|facts| {
+                        facts.key == node && facts.placeable && facts.free_disk_mib.is_some()
+                    })
+                })
+            },
+        )?;
+        Ok(at)
+    }
+
     fn add_node(&mut self, at: usize, links: bool, lines: &str) -> Outcome {
         let name = node_name(at);
         let files = self.pki.identity(&self.root.join("pki"), &name)?;
@@ -1291,14 +1333,10 @@ impl Cell {
         arguments.extend(extra.iter().cloned());
         let flags = <agentrun_cp_admin::config::Flags as clap::Parser>::try_parse_from(&arguments)
             .map_err(|e| format!("the admin worker's flags: {e}"))?;
-        let node_tokens: Vec<String> = self
-            .nodes
-            .iter()
-            .map(|node| {
-                format!(
-                    "{}={}-control-token-0123456789",
-                    node.setup.name, node.setup.name
-                )
+        let node_tokens: Vec<String> = (0..self.known)
+            .map(|at| {
+                let name = node_name(at);
+                format!("{name}={name}-control-token-0123456789")
             })
             .collect();
         let node_tokens = node_tokens.join(" ");

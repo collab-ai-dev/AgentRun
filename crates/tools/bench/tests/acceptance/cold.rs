@@ -21,7 +21,7 @@
 //! The pass condition is a burst of 1,000 on the release's host class behind a 30 ms link to the
 //! origin: a smaller width or host is reported, never passed as the release's shape.
 
-mod parse;
+pub(crate) mod parse;
 
 use std::time::{Duration, Instant};
 
@@ -257,7 +257,7 @@ fn remote_peak(node: &Node) -> Option<u64> {
 }
 
 /// Every node's merged scrape.
-fn scrapes(cell: &Cell) -> Vec<Scrape> {
+pub(crate) fn scrapes(cell: &Cell) -> Vec<Scrape> {
     cell.nodes
         .iter()
         .map(|node| {
