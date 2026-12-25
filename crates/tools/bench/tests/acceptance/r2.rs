@@ -493,11 +493,8 @@ fn startup_hot() -> Outcome {
             "the held checkpoint is not reported ready"
         );
         // The cell counts both nodes among the template's hot holders, from the holdings they
-        // report: the one that built the checkpoint holds it whole.
-        let names = [
-            cell.nodes[built].setup.name.clone(),
-            other.setup.name.clone(),
-        ];
+        // report: the one that built the checkpoint holds it whole. A tenant reads how many
+        // nodes hold it, never which.
         let last = std::cell::RefCell::new(serde_json::Value::Null);
         crate::node::until(
             "the cell counts both nodes as holding the template hot",
@@ -514,14 +511,9 @@ fn startup_hot() -> Outcome {
                     return false;
                 };
                 let holds = answer["holders"].as_array().is_some_and(|holders| {
-                    holders.iter().any(|holders| {
-                        holders["level"] == "hot"
-                            && holders["nodes"].as_array().is_some_and(|nodes| {
-                                names
-                                    .iter()
-                                    .all(|name| nodes.iter().any(|node| node == name))
-                            })
-                    })
+                    holders
+                        .iter()
+                        .any(|holders| holders["level"] == "hot" && holders["nodes"] == 2)
                 });
                 *last.borrow_mut() = answer;
                 holds
