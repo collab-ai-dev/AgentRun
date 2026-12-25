@@ -1504,10 +1504,9 @@ fn ring_reads(node: &Node) -> Result<f64, String> {
     Ok(node.remote_metrics()?.value(RING_READS).unwrap_or(0.0))
 }
 
-fn restart_remote_process() -> Outcome {
-    let mut node = node()?;
-    let client = node.client()?;
-    let id = node.block_on(async { id_of(&create_running(&client).await?) })?;
+/// Restarts the remote process of a node with one guest: the guest runs on, and the restarted
+/// process serves its metrics.
+pub(crate) fn restart_remote(node: &mut Node) -> Outcome {
     node.stop_remote();
     node.start_remote()?;
     ensure!(
@@ -1522,34 +1521,44 @@ fn restart_remote_process() -> Outcome {
             node.remote_metrics()
                 .is_ok_and(|metrics| metrics.0.contains("agentrun_remote_"))
         },
-    )?;
-    // The adopted guest's root reads are served by the restarted process, on its ring threads:
-    // reads past the guest's dropped page cache move its ring count. Only a real backend serves
-    // a guest's root through the remote process's devices.
-    let ring_before = if crate::real::is_real() {
-        Some(ring_reads(&node)?)
-    } else {
-        None
-    };
+    )
+}
+
+/// The guest `id` of `node` has its root on a device of the remote process: a re-read of it past
+/// the guest's dropped page cache moves the count of the process's ring threads.
+pub(crate) async fn root_is_read_over_the_ring(
+    node: &Node,
+    client: &Client,
+    id: &agentrun_sdk::SandboxId,
+) -> Outcome {
+    let before = ring_reads(node)?;
+    let (code, out) = exec(client, id, &["/bin/sh", "-c", RE_READ]).await?;
+    ensure!(
+        code == 0,
+        "the guest's re-read of its root answered {code}: {out}"
+    );
+    let after = ring_reads(node)?;
+    ensure!(
+        after > before,
+        "the remote process counted no read of the guest's root on its ring threads \
+         ({RING_READS} {before} before the re-read, {after} after)"
+    );
+    Ok(())
+}
+
+/// The template of the node file is decoded on the node, so no device of the remote process
+/// holds this guest's root: `r2.hydration.running` restarts the process under one that does.
+fn restart_remote_process() -> Outcome {
+    let mut node = node()?;
+    let client = node.client()?;
+    let id = node.block_on(async { id_of(&create_running(&client).await?) })?;
+    restart_remote(&mut node)?;
     node.block_on(async {
         let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
         ensure!(
             code == 0,
             "exec after the remote process restarted answered {code}"
         );
-        if let Some(before) = ring_before {
-            let (code, out) = exec(&client, &id, &["/bin/sh", "-c", RE_READ]).await?;
-            ensure!(
-                code == 0,
-                "the guest's re-read of its root answered {code}: {out}"
-            );
-            let after = ring_reads(&node)?;
-            ensure!(
-                after > before,
-                "the restarted remote process counted no read of the adopted guest's root on its \
-                 ring threads ({RING_READS} {before} before the re-read, {after} after)"
-            );
-        }
         let fresh = id_of(&create_running(&client).await?)?;
         let paused = pause(&client, &fresh, json!({})).await?;
         ensure!(

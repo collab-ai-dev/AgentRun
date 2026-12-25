@@ -31,7 +31,7 @@ pub fn catalog() -> Vec<Scenario> {
         Scenario::run("r2.startup.distributed", "R2", "A template distributed full with a flat memory image and, by default, a flat disk: the node that did not build its startup checkpoint lays it out, fills its memory chain whole, decodes it, fills its disk chain and lays the disk out, reports it ready, and its restore maps the image over the laid-out disk", startup_distributed).within(Duration::from_secs(600)),
         Scenario::run("r2.startup.hot", "R2", "A template distributed hot: the node that did not build its startup checkpoint warms its memory playback plan into the sparse cache, holds it in its ledger of hot entries, and a startup restore runs there", startup_hot).within(Duration::from_secs(600)),
         Scenario::run("r2.discovery.peer", "R2", "Peer discovery with no seed: the node that built a startup checkpoint states it in its provider inventory, the other node's first reads of it post an interest the cell answers with that node, and its later fills read that node", discovery_peer).within(Duration::from_secs(600)),
-        Scenario::run("r2.hydration.running", "R2", "A startup restore on the node that did not build the checkpoint runs over the remote process's devices, and that node fills the running memory and disk chains whole into its hydration store", hydration_running).within(Duration::from_secs(600)),
+        Scenario::run("r2.hydration.running", "R2", "A startup restore on the node that did not build the checkpoint runs over the remote process's devices, and that node fills the running memory and disk chains whole into its hydration store; the guest runs on over the devices when the remote process restarts", hydration_running).within(Duration::from_secs(600)),
         Scenario::run("r2.warm-stock.frozen-takes", "R2", "Takes of frozen stock under a burst", warm_frozen),
         Scenario::run("r2.warm-stock.live-mounts", "R2", "A take with live mounts", crate::livemounts::warm_take)
             .within(Duration::from_secs(300)),
@@ -588,7 +588,7 @@ fn startup_hot() -> Outcome {
 fn hydration_running() -> Outcome {
     // A store budget of one byte: a running guest's chains fill beyond it, and once the guest
     // ends the sweep gives them up.
-    let cell = Cell::new(&CellSetup {
+    let mut cell = Cell::new(&CellSetup {
         nodes: 2,
         node: "\n[hydration]\nmax_bytes = 1\n".to_owned(),
         ..CellSetup::default()
@@ -655,6 +655,13 @@ fn hydration_running() -> Outcome {
         .map_err(|error| format!("{error}; its fills: {:?}", fills()))?;
         eprintln!("the running {what}'s fills: {:?}", of(prefix));
     }
+    // The guest's memory and disk stay on the devices: the next process of the same data takes
+    // them over under the running guest and serves its reads.
+    cell.block_on(crate::r1::root_is_read_over_the_ring(node, &client, &id))?;
+    crate::r1::restart_remote(&mut cell.nodes[restorer])?;
+    let node = &cell.nodes[restorer];
+    cell.block_on(crate::r1::root_is_read_over_the_ring(node, &client, &id))
+        .map_err(|error| format!("after the remote process restarted: {error}"))?;
     // The guest ends: nothing keeps its objects, and a sweep gives them up to the budget.
     cell.block_on(async { client.delete_sandbox(&id).await.ctx("kill") })?;
     let swept = || node.log_lines("control", "the hydration store is swept to its budget");

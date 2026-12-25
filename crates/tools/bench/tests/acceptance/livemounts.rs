@@ -465,8 +465,10 @@ pub fn warm_take() -> Outcome {
     credentials(&creds, tenant.as_str(), &store)?;
     let server = MountServer::of(&cell.nodes[0]);
     let client = cell.client(0)?;
+    // Warm stock is of a registered template.
+    let base = cell.registered_base()?;
     cell.block_on(async {
-        let profile = model(json!({"source": {"kind": "boot", "template": TEMPLATE}, "count": 1}))?;
+        let profile = model(json!({"source": {"kind": "boot", "template": base}, "count": 1}))?;
         client
             .set_warm_profile("mounts-pool", &profile)
             .await
@@ -498,6 +500,7 @@ pub fn warm_take() -> Outcome {
             vec![provider_mount("warm", "/mnt/warm", "exclusive", None)],
             "detach_on_pause",
         );
+        take["source"]["template"] = json!(base);
         take["delivery"] = json!({"warm": "prefer"});
         if let Some(body) = take.as_object_mut() {
             body.remove("network");
