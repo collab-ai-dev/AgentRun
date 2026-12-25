@@ -110,11 +110,13 @@ impl Route {
         }
         match E2bRoute::ALL.get(index - FACADE) {
             Some(E2bRoute::Create) => "e2b_createSandbox",
+            Some(E2bRoute::CreateV2) => "e2b_createSandboxV2",
             Some(E2bRoute::List) => "e2b_listSandboxes",
             Some(E2bRoute::Get) => "e2b_getSandbox",
             Some(E2bRoute::Kill) => "e2b_killSandbox",
             Some(E2bRoute::Pause) => "e2b_pauseSandbox",
             Some(E2bRoute::Connect) => "e2b_connectSandbox",
+            Some(E2bRoute::ConnectV2) => "e2b_connectSandboxV2",
             Some(E2bRoute::SetTimeout) => "e2b_setSandboxTimeout",
             Some(E2bRoute::Metrics) => "e2b_getSandboxMetrics",
             None => "unknown",
@@ -127,12 +129,14 @@ impl Route {
                 .get(row)
                 .map_or(RequestClass::Read, |row| RequestClass::of(row.group)),
             Route::Facade(route) => match route {
-                E2bRoute::Create => RequestClass::Create,
+                E2bRoute::Create | E2bRoute::CreateV2 => RequestClass::Create,
                 E2bRoute::List => RequestClass::List,
                 E2bRoute::Get | E2bRoute::Metrics => RequestClass::Read,
-                E2bRoute::Kill | E2bRoute::Pause | E2bRoute::Connect | E2bRoute::SetTimeout => {
-                    RequestClass::Verb
-                }
+                E2bRoute::Kill
+                | E2bRoute::Pause
+                | E2bRoute::Connect
+                | E2bRoute::ConnectV2
+                | E2bRoute::SetTimeout => RequestClass::Verb,
             },
             Route::Unknown => RequestClass::Read,
         }

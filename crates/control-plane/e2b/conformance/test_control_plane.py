@@ -42,6 +42,11 @@ def ids(query):
     return sorted(s.sandbox_id for page in listed(query) for s in page)
 
 
+def lifecycle(info):
+    """What the run asked of the lifecycle: a later release adds members of its own to the detail's."""
+    return str(info.lifecycle["on_timeout"]), info.lifecycle["auto_resume"]
+
+
 def gone(sandbox_id):
     try:
         Sandbox.get_info(sandbox_id)
@@ -65,7 +70,7 @@ def case_create():
     check(info.template_id, "no template ID")
     check(info.envd_version, "no daemon release")
     check(Version(info.envd_version) >= Version("0.1.0"), f"the daemon release {info.envd_version} is below 0.1.0")
-    equal(info.lifecycle, {"on_timeout": "kill", "auto_resume": False}, "the default lifecycle")
+    equal(lifecycle(info), ("kill", False), "the default lifecycle")
     near(left(info.end_at), 120, "seconds to the deadline")
     lived = (info.end_at - info.started_at).total_seconds()
     check(120 <= lived <= 180, f"the deadline is {lived:.0f} s after the start, not 120 to 180")
@@ -118,7 +123,7 @@ def case_pause_at_the_deadline():
     sbx = target.create(timeout=10, lifecycle={"on_timeout": "pause", "auto_resume": True})
     target.pass_time(11)
     check(eventually(lambda: sbx.get_info().state == PAUSED, 90, 2), "not paused 90 s after a 10 s deadline")
-    equal(sbx.get_info().lifecycle, {"on_timeout": "pause", "auto_resume": True}, "the lifecycle the detail answers")
+    equal(lifecycle(sbx.get_info()), ("pause", True), "the lifecycle the detail answers")
     raises(SandboxNotFoundException, lambda: Sandbox.set_timeout(sbx.sandbox_id, 60))
     Sandbox.connect(sbx.sandbox_id, timeout=60)
     equal(sbx.get_info().state, RUNNING, "the state after a connect")

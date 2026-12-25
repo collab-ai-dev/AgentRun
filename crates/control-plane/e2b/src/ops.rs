@@ -28,8 +28,8 @@ use crate::list::{ListRequest, encode_next_token};
 use crate::state::{self, Shown};
 use crate::time::{NEVER, rfc3339_millis, rfc3339_seconds};
 use crate::wire::models::{
-    ConnectSandbox, ListedSandbox, NewSandbox, PauseSandbox, Sandbox, SandboxDetail,
-    SandboxLifecycle, SandboxMetric, SandboxOnTimeout, SandboxState, SandboxTimeout,
+    ListedSandbox, NewSandbox, PauseSandbox, Sandbox, SandboxDetail, SandboxLifecycle,
+    SandboxMetric, SandboxOnTimeout, SandboxState, SandboxTimeout,
 };
 
 /// The release a list gives for a sandbox whose own is not known, or that runs no SDK daemon.
@@ -196,6 +196,9 @@ impl<B: FacadeBackend> Facade<B> {
                 record.labels,
                 state,
                 envd_version,
+                // No paused sandbox is deleted by its age.
+                None,
+                None,
             ));
         }
         Ok((listed, page.next_cursor.as_deref().map(encode_next_token)))
@@ -232,6 +235,8 @@ impl<B: FacadeBackend> Facade<B> {
             token,
             self.config.sdk_domain.as_str().to_owned(),
             lifecycle,
+            None,
+            None,
         ))
     }
 
@@ -326,7 +331,7 @@ impl<B: FacadeBackend> Facade<B> {
         &self,
         caller: &Caller,
         raw: &str,
-        body: ConnectSandbox,
+        timeout: u64,
     ) -> Result<(Connected, Sandbox)> {
         let id = self.sandbox_id(caller, raw)?;
         let mut wait = Wait::new(&self.config);
@@ -369,7 +374,7 @@ impl<B: FacadeBackend> Facade<B> {
                 }
             }
         };
-        let record = self.extend(caller, id, record, body.timeout).await?;
+        let record = self.extend(caller, id, record, timeout).await?;
         let envd_version = self.envd_version(&record)?;
         let token = self.ticket(caller, id).await?;
         Ok((

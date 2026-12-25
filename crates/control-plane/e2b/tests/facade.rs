@@ -1208,6 +1208,51 @@ async fn connect_resumes_a_paused_sandbox_whatever_its_auto_resume() {
     assert_eq!(ops, ["get", "resume", "issue_ticket"]);
 }
 
+/// A later release of the SDK has a path of its own for a create and for a connect, sends a key with
+/// the create, and means 300 s by a timeout that it leaves out.
+#[tokio::test]
+async fn the_paths_of_a_later_sdk_serve_the_same_create_and_connect() {
+    let h = Harness::new();
+    let mut create = sdk_create("base");
+    let fields = create.as_object_mut().unwrap();
+    fields.remove("timeout");
+    fields.remove("secure");
+    let reply = h.call("POST", "/v2/sandboxes", Some(create)).await;
+    assert_eq!(reply.status, 201, "{reply:?}");
+    let id = reply.body["sandboxID"].as_str().unwrap().to_owned();
+    assert_eq!(reply.body["envdAccessToken"], "ticket-1");
+    let lifecycle = h.backend.sandbox(&id).unwrap().effective_lifecycle;
+    assert_eq!(lifecycle.ttl_secs, Some(300));
+
+    let detail = h.call("GET", &format!("/sandboxes/{id}"), None).await;
+    for member in ["pausedRetentionSeconds", "expiresAt"] {
+        assert!(detail.body[member].is_null(), "{detail:?}");
+        assert!(detail.body.as_object().unwrap().contains_key(member));
+    }
+
+    let connect = format!("/v2/sandboxes/{id}/connect");
+    h.backend
+        .update(&id, |r| r.effective_lifecycle.ttl_secs = Some(60));
+    h.backend.update(&id, |r| r.state = SandboxState::Paused);
+    let reply = h.call("POST", &connect, Some(json!({}))).await;
+    assert_eq!(reply.status, 201, "{reply:?}");
+    let patch = h.backend.patches()[0].lifecycle.clone().unwrap();
+    assert_eq!(patch.ttl_secs, Some(300));
+    let reply = h.call("POST", &connect, Some(json!({"timeout": 60}))).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    // What only a later release has is refused by its name.
+    for (path, body) in [
+        (
+            "/v2/sandboxes",
+            json!({"templateID": "base", "cpuCount": 2}),
+        ),
+        (connect.as_str(), json!({"memory": false})),
+    ] {
+        let reply = h.call("POST", path, Some(body)).await;
+        assert_eq!(reply.status, 400, "{reply:?}");
+    }
+}
+
 /// The lifetime the sandbox was created with ends sooner than the one asked for now.
 #[tokio::test]
 async fn connect_gives_a_resumed_sandbox_the_timeout_it_names() {

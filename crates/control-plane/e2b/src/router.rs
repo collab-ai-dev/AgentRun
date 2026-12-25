@@ -29,6 +29,9 @@ use crate::ops::{Connected, Facade};
 use crate::route::E2bRoute;
 use crate::wire::{self, models};
 
+/// The seconds a sandbox gets where a call of a later release of the SDK names none.
+const DEFAULT_TIMEOUT_SECS_V2: u64 = 300;
+
 /// The header of the next page's token.
 pub const NEXT_TOKEN_HEADER: &str = "x-next-token";
 
@@ -56,7 +59,9 @@ pub fn router<B: FacadeBackend>(backend: Arc<B>, config: FacadeConfig) -> Router
         )
         .route(
             E2bRoute::List.path(),
-            get(list::<B>).route_layer(rate(E2bRoute::List)),
+            get(list::<B>)
+                .route_layer(rate(E2bRoute::List))
+                .merge(post(create_v2::<B>).route_layer(rate(E2bRoute::CreateV2))),
         )
         .route(
             E2bRoute::Get.path(),
@@ -71,6 +76,10 @@ pub fn router<B: FacadeBackend>(backend: Arc<B>, config: FacadeConfig) -> Router
         .route(
             E2bRoute::Connect.path(),
             post(connect::<B>).route_layer(rate(E2bRoute::Connect)),
+        )
+        .route(
+            E2bRoute::ConnectV2.path(),
+            post(connect_v2::<B>).route_layer(rate(E2bRoute::ConnectV2)),
         )
         .route(
             E2bRoute::SetTimeout.path(),
@@ -291,6 +300,22 @@ async fn create<B: FacadeBackend>(
     )
 }
 
+async fn create_v2<B: FacadeBackend>(
+    State(facade): State<Arc<Facade<B>>>,
+    Extension(caller): Extension<Caller>,
+    body: std::result::Result<Bytes, BytesRejection>,
+) -> Response {
+    respond(
+        async {
+            let mut body: models::NewSandbox = required(&facade, body)?;
+            body.timeout.get_or_insert(DEFAULT_TIMEOUT_SECS_V2);
+            let sandbox = facade.create(&caller, body).await?;
+            Ok((StatusCode::CREATED, Json(sandbox)).into_response())
+        }
+        .await,
+    )
+}
+
 async fn list<B: FacadeBackend>(
     State(facade): State<Arc<Facade<B>>>,
     Extension(caller): Extension<Caller>,
@@ -375,15 +400,37 @@ async fn connect<B: FacadeBackend>(
         async {
             let raw = sandbox_path(path)?;
             let body: models::ConnectSandbox = required(&facade, body)?;
-            let (connected, sandbox) = facade.connect(&caller, &raw, body).await?;
-            let status = match connected {
-                Connected::Running => StatusCode::OK,
-                Connected::Resumed => StatusCode::CREATED,
-            };
-            Ok((status, Json(sandbox)).into_response())
+            let connected = facade.connect(&caller, &raw, body.timeout).await?;
+            Ok(connected_answer(connected))
         }
         .await,
     )
+}
+
+async fn connect_v2<B: FacadeBackend>(
+    State(facade): State<Arc<Facade<B>>>,
+    Extension(caller): Extension<Caller>,
+    path: std::result::Result<Path<String>, PathRejection>,
+    body: std::result::Result<Bytes, BytesRejection>,
+) -> Response {
+    respond(
+        async {
+            let raw = sandbox_path(path)?;
+            let body: models::ConnectSandboxV2 = required(&facade, body)?;
+            let timeout = body.timeout.unwrap_or(DEFAULT_TIMEOUT_SECS_V2);
+            let connected = facade.connect(&caller, &raw, timeout).await?;
+            Ok(connected_answer(connected))
+        }
+        .await,
+    )
+}
+
+fn connected_answer((connected, sandbox): (Connected, models::Sandbox)) -> Response {
+    let status = match connected {
+        Connected::Running => StatusCode::OK,
+        Connected::Resumed => StatusCode::CREATED,
+    };
+    (status, Json(sandbox)).into_response()
 }
 
 async fn set_timeout<B: FacadeBackend>(

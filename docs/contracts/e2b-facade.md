@@ -13,7 +13,7 @@ The facade is compatible with the public E2B Python SDK release **`e2b==2.26.0`*
 2026-06-06; wheel `e2b-2.26.0-py3-none-any.whl`, SHA-256
 `55cdb88b30d3026084fff862275815d88ffd37665814f73f09beea9c057de5bc`). It is compatible with the
 public E2B SDK, not with any other product's API. Other SDK releases are candidates until the
-qualification suite below passes against them. The JavaScript SDK is not qualified.
+qualification suite below passes against them in both targets. The JavaScript SDK is not qualified.
 
 Evidence (sandbox-lab): observed code and a recorded live run of the same suite against 2.26.0,
 33 of 33 cases on a dual-stack cell. The current guest daemon release has no recorded live run;
@@ -58,11 +58,13 @@ mutation it makes.
 | Method and path | Request | Response | Native operations | Retry behavior |
 |---|---|---|---|---|
 | `POST /sandboxes` | `NewSandbox` ([fields](#create-fields)) | `201 Sandbox` | Template lookup; `sandboxes.create` (waits for ready); `tickets.issue` for port 49983, TTL 86400 s | A retry creates another sandbox. A refusal names every `sandbox_ids` attempt it may have left. If the ticket issue fails, the facade kills the sandbox and answers the error. |
+| `POST /v2/sandboxes` | `NewSandbox` | As `POST /sandboxes` | The same create, for a release from 2.51.0 on, which sends it here. An absent `timeout` is 300. Its `Idempotency-Key` is not read | As `POST /sandboxes` |
 | `GET /v2/sandboxes` | Query `metadata`, `state` (repeated or comma-separated: `running`, `paused`), `limit` 1 to 100 (default 100), `nextToken`; any other parameter `400` | `200 [ListedSandbox]`, header `X-Next-Token` | `sandboxes.list` with `consistent=false`, label filter, state filter | Read |
 | `GET /sandboxes/{id}` | — | `200 SandboxDetail` | `sandboxes.get`; `tickets.issue` | Read; a fresh ticket on every call |
 | `DELETE /sandboxes/{id}` | — | `204` | `sandboxes.kill` | A second kill answers `404` |
 | `POST /sandboxes/{id}/pause` | Empty, or `{"memory": bool}` | `204` | `sandboxes.pause` with `memory` false mapped to a filesystem-only pause. An archived pause that answers `202` is polled up to 50 s, then `503`. | Each pause is its own. A second pause of a sandbox its node holds paused answers `204` (the native pause answers the record); of an archived sandbox, the native `explicit_resume_required` answers `409`, which the SDK reads as success. |
 | `POST /sandboxes/{id}/connect` | `{"timeout": u32}`, required | `200` if it was running, `201` if it was resumed; `Sandbox` with a fresh ticket | `sandboxes.get`. If pausing or archiving: poll with a backoff from 50 ms to 1 s for up to 50 s, then `503 owner_unavailable`. If paused: `sandboxes.resume`. If restoring: join it with `sandboxes.resume`. A resume that outlasts the same 50 s answers `503 owner_unavailable` and goes on; the next connect joins it. Then [extend](#connect-extend). | Safe to repeat: extend never shortens |
+| `POST /v2/sandboxes/{id}/connect` | `{"timeout": u32}`, default 300 | As `POST /sandboxes/{id}/connect` | The same connect, for a release from 2.51.0 on. Its `memory`, `memoryMB` and `cpuCount` (a resume that boots, or resizes) are refused by name | Safe |
 | `POST /sandboxes/{id}/timeout` | `{"timeout": u32}`, 0 refused | `204` | `sandboxes.get` (a paused sandbox answers `404` "is paused"); `sandboxes.patch` of the lifecycle `ttl_secs` where it differs; `sandboxes.touch` | Moves the deadline to now plus `timeout`, sooner or later |
 | `GET /sandboxes/{id}/metrics` | Query `start`, `end` (must parse as integers; ignored); any other parameter `400` | `200 [SandboxMetric]`, always one element | `sandboxes.usage`, which the owner node reads from the guest daemon's metrics | Read |
 
@@ -109,6 +111,7 @@ a boot.
 | `endAt` | The running deadline; the last change time when paused; "never" is `9999-12-31T23:59:59Z` |
 | `cpuCount`, `memoryMB`, `diskSizeMB` | The size and the writable disk |
 | `metadata` | Every label |
+| `pausedRetentionSeconds`, `expiresAt` | Always null: a paused sandbox is never deleted by its age. A later release does not read an answer without them |
 | `state` | `running` or `paused` ([State mapping](#state-mapping)) |
 | `envdVersion` | From the tools release the sandbox runs, read from the replica's in-memory tools catalog (refreshed every 5 s). For a read and a connect, an unknown release answers `503` with `Retry-After: 1`. A list shows `0.0.0` for a sandbox whose release is not known or that runs no SDK daemon, and leaves none out. |
 | Detail only | `envdAccessToken`, `domain`, `lifecycle{autoResume (absent reads true), onTimeout}` |
@@ -307,3 +310,12 @@ case is reported as skipped with the reason, never as passed, and a need that no
 | Owed in the live target | a directory watch; a daemon replacement; traffic that triggers auto-resume; ticket expiry; the live refusals of `network.rules` and `mcp`; a live `volumeMounts` mount; a list of archived sandboxes; `is_running()` |
 
 A change of the pinned daemon release or of the SDK release runs the live target before it lands.
+
+Who installs the SDK gets its newest release, so candidates run against the simulated cell: `scripts/e2b-candidate.py [release]...`
+runs the suite with each release that is named, else with the newest, and a job does that once a week. A release from 2.51.0 on sends a
+create and a connect to paths of their own, and one before 2.68.1 began to require two members that no answer had.
+
+| Release | Simulated cell |
+|---|---|
+| 2.26.0, qualified | 55 of 55 cases, 2026-12-25 |
+| 2.38.0, 2.46.4, 2.51.0, 2.53.1, 2.60.0, 2.68.1 (the newest of that day) | 55 of 55 cases each, 2026-12-25 |

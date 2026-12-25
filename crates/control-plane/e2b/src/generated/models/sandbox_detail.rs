@@ -39,6 +39,15 @@ pub struct SandboxDetail {
     pub domain: String,
     #[serde(rename = "lifecycle")]
     pub lifecycle: models::SandboxLifecycle,
+    /// Always null, which a later SDK release requires; a paused sandbox is never deleted by its age.
+    #[serde(
+        rename = "pausedRetentionSeconds",
+        deserialize_with = "Option::deserialize"
+    )]
+    pub paused_retention_seconds: Option<u64>,
+    /// Always null: no paused sandbox has a time at which it is deleted.
+    #[serde(rename = "expiresAt", deserialize_with = "Option::deserialize")]
+    pub expires_at: Option<String>,
 }
 
 impl std::fmt::Debug for SandboxDetail {
@@ -58,6 +67,8 @@ impl std::fmt::Debug for SandboxDetail {
             .field("envd_access_token", &"(secret)")
             .field("domain", &self.domain)
             .field("lifecycle", &self.lifecycle)
+            .field("paused_retention_seconds", &self.paused_retention_seconds)
+            .field("expires_at", &self.expires_at)
             .finish()
     }
 }
@@ -78,6 +89,8 @@ impl SandboxDetail {
         envd_access_token: String,
         domain: String,
         lifecycle: models::SandboxLifecycle,
+        paused_retention_seconds: Option<u64>,
+        expires_at: Option<String>,
     ) -> SandboxDetail {
         SandboxDetail {
             template_id,
@@ -94,6 +107,8 @@ impl SandboxDetail {
             envd_access_token,
             domain,
             lifecycle,
+            paused_retention_seconds,
+            expires_at,
         }
     }
 }

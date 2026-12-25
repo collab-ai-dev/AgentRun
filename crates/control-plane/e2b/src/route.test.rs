@@ -14,6 +14,12 @@ fn each_route_has_its_method_path_and_rate_group() {
             Some(RateGroup::Create),
         ),
         (
+            E2bRoute::CreateV2,
+            "POST",
+            "/v2/sandboxes",
+            Some(RateGroup::Create),
+        ),
+        (
             E2bRoute::List,
             "GET",
             "/v2/sandboxes",
@@ -41,6 +47,12 @@ fn each_route_has_its_method_path_and_rate_group() {
             E2bRoute::Connect,
             "POST",
             "/sandboxes/{sandboxID}/connect",
+            Some(RateGroup::Ticket),
+        ),
+        (
+            E2bRoute::ConnectV2,
+            "POST",
+            "/v2/sandboxes/{sandboxID}/connect",
             Some(RateGroup::Ticket),
         ),
         (
