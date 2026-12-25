@@ -449,6 +449,12 @@ fn every_node_table_round_trips() {
                 view.publication_intents_in("cutting")?,
                 vec![intent.clone()]
             );
+            let mut each = Vec::new();
+            view.each_publication_intent("cutting", |row| {
+                each.push(row);
+                true
+            })?;
+            assert_eq!(each, vec![intent.clone()]);
             assert_eq!(view.rootfs_cut(&operation)?, Some(cut.clone()));
             assert_eq!(view.rootfs_cuts_in("exporting")?, vec![cut.clone()]);
             assert_eq!(view.rootfs_cuts_of(&sandbox)?, vec![cut.clone()]);

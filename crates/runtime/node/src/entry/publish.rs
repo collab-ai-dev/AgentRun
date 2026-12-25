@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use agentrun_identity::{ArtifactId, OperationId, SandboxId};
-use agentrun_node_store::{BodyCodec, NodeTxn, PublicationIntentRow, WriterUse};
+use agentrun_node_store::{BodyCodec, NodeTxn, NodeView, PublicationIntentRow, WriterUse};
 use agentrun_publication::retry::{Jitter, RetryPolicy};
 use agentrun_publication::{
     ArtifactRow, CopyRepair, EncodeOrder, EncodedContent, FailureClass, LayoutEntry,
@@ -1799,22 +1799,39 @@ fn landed(job: &Job) -> bool {
         && !job.record.reclaimed
 }
 
+/// Calls `each` with every publication row in `phases`, one in memory at a time, at one state of
+/// the store; ends at the first error. Every ended publication keeps its row for a time, so there
+/// are far more rows than any reader wants.
+fn each_row<D: Driver + 'static>(
+    core: &Core<D>,
+    phases: &[JobPhase],
+    mut each: impl FnMut(&NodeView<'_>, &PublicationIntentRow) -> Result<()>,
+) -> Result<()> {
+    let mut outcome = Ok(());
+    let read = core.store.node().read(|view| {
+        for phase in phases {
+            view.each_publication_intent(phase.as_str(), |row| {
+                outcome = each(view, &row);
+                outcome.is_ok()
+            })?;
+        }
+        Ok(())
+    });
+    outcome.and(read.context(StoreSnafu))
+}
+
 /// The landed publications the node holds, the one that ended first first, with when each ended.
 pub(crate) fn landed_publications<D: Driver + 'static>(
     core: &Core<D>,
 ) -> Result<Vec<(i64, ArtifactId)>> {
-    let rows = core
-        .store
-        .node()
-        .read(|view| view.publication_intents_in(JobPhase::Ready.as_str()))
-        .context(StoreSnafu)?;
     let mut landed_jobs = Vec::new();
-    for row in &rows {
+    each_row(core, &[JobPhase::Ready], |_, row| {
         let job = Job::of(row)?;
         if landed(&job) {
             landed_jobs.push((job.ended_at_ms.unwrap_or(0), job.artifact_id));
         }
-    }
+        Ok(())
+    })?;
     landed_jobs.sort();
     Ok(landed_jobs)
 }
@@ -1864,43 +1881,34 @@ pub(crate) fn end_untold<D: Driver + 'static>(core: &Core<D>, before_ms: i64) ->
 /// history retention drops its row: answers how many were. One refused is tried at the next
 /// sweep.
 pub(crate) fn reclaim_ended<D: Driver + 'static>(core: &Core<D>, before_ms: i64) -> usize {
-    let rows = match core.store.node().read(|view| {
-        let mut rows = Vec::new();
-        for phase in [JobPhase::Ready, JobPhase::Failed, JobPhase::Cancelled] {
-            rows.extend(view.publication_intents_in(phase.as_str())?);
-        }
-        Ok(rows)
-    }) {
-        Ok(rows) => rows,
-        Err(error) => {
-            tracing::warn!(%error, "the ended publications were not read");
-            return 0;
-        }
-    };
     let mut due = Vec::new();
-    for row in &rows {
+    let ended = [JobPhase::Ready, JobPhase::Failed, JobPhase::Cancelled];
+    let read = each_row(core, &ended, |view, row| {
         if row.ended_at_ms.is_none_or(|ended| ended >= before_ms) {
-            continue;
+            return Ok(());
         }
         let job = match Job::of(row) {
             Ok(job) if !job.record.reclaimed => job,
-            Ok(_) => continue,
+            Ok(_) => return Ok(()),
             Err(error) => {
                 tracing::warn!(artifact = %row.artifact_id, %error, "an ended publication does not read");
-                continue;
+                return Ok(());
             }
         };
         let artifact = job.artifact_id;
         // What other nodes were told to read goes with its kept copy.
-        match core.store.node().read(|view| view.kept_copy(&artifact)) {
-            Ok(copy) if copy.as_ref().is_none_or(|copy| copy.ask_at_ms.is_none()) => {}
-            Ok(_) => continue,
+        match view.kept_copy(&artifact) {
+            Ok(copy) if copy.as_ref().is_none_or(|copy| copy.ask_at_ms.is_none()) => due.push(job),
+            Ok(_) => {}
             Err(error) => {
                 tracing::warn!(%artifact, %error, "the kept copy of an ended publication does not read");
-                continue;
             }
         }
-        due.push(job);
+        Ok(())
+    });
+    if let Err(error) = read {
+        tracing::warn!(%error, "the ended publications were not read");
+        return 0;
     }
     let mut reclaimed = 0;
     for batch in due.chunks(RECLAIM_BATCH) {
@@ -2109,28 +2117,16 @@ impl<D: Driver + 'static> Engine<D> {
 /// The artifacts whose export record the node holds with no artifact row: the sweep reclaims
 /// them.
 pub(crate) fn orphan_exports<D: Driver + 'static>(core: &Core<D>) -> Result<Vec<ArtifactId>> {
-    let rows = core
-        .store
-        .node()
-        .read(|view| {
-            let mut rows = Vec::new();
-            for phase in JobPhase::ALL {
-                for row in view.publication_intents_in(phase.as_str())? {
-                    if view.artifact(&row.artifact_id)?.is_none() {
-                        rows.push(row);
-                    }
-                }
-            }
-            Ok(rows)
-        })
-        .context(StoreSnafu)?;
+    let ended = JobPhase::ALL.into_iter();
+    let ended: Vec<JobPhase> = ended.filter(|p| !JobPhase::OWED.contains(p)).collect();
     let mut orphans = Vec::new();
-    for row in &rows {
-        let job = Job::of(row)?;
-        if job.record.held_root.is_some() && !JobPhase::OWED.contains(&job.phase) {
-            orphans.push(job.artifact_id);
+    each_row(core, &ended, |view, row| {
+        let artifact = view.artifact(&row.artifact_id).context(StoreSnafu)?;
+        if artifact.is_none() && Job::of(row)?.record.held_root.is_some() {
+            orphans.push(row.artifact_id);
         }
-    }
+        Ok(())
+    })?;
     Ok(orphans)
 }
 
@@ -2143,35 +2139,34 @@ pub(crate) fn publication_owners<D: Driver + 'static>(
     core: &Core<D>,
     skip: Option<&std::collections::BTreeSet<ArtifactId>>,
 ) -> Result<(std::collections::BTreeSet<String>, bool)> {
-    let rows = core
-        .store
-        .node()
-        .read(|view| {
-            let mut rows = Vec::new();
-            for phase in JobPhase::ALL {
-                rows.extend(view.publication_intents_in(phase.as_str())?);
-            }
-            Ok(rows)
-        })
-        .context(StoreSnafu)?;
-    let published = core.publication_dir();
     let mut names = std::collections::BTreeSet::new();
     let mut owed = false;
-    for row in &rows {
+    // The files are read once the store's state is let go.
+    let mut roots = Vec::new();
+    let mut chains = Vec::new();
+    each_row(core, &JobPhase::ALL, |_, row| {
         let job = Job::of(row)?;
-        owed |= JobPhase::OWED.contains(&job.phase);
+        let owes = JobPhase::OWED.contains(&job.phase);
+        owed |= owes;
         if skip.is_some_and(|skip| skip.contains(&job.artifact_id)) {
-            continue;
+            return Ok(());
         }
-        names.extend(record_paths(&published, &job));
+        names.extend(stated_paths(&job));
+        roots.push(job.artifact_id);
         if let Some(content) = &job.record.encoded
-            && JobPhase::OWED.contains(&job.phase)
+            && owes
         {
             for chain in content.memory_chain.iter().chain(&content.rootfs_chain) {
                 let document = agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes());
-                names.extend(encoded_chain(&published, job.artifact_id, &document)?);
+                chains.push((job.artifact_id, document));
             }
         }
+        Ok(())
+    })?;
+    let published = core.publication_dir();
+    names.extend(roots.iter().filter_map(|id| kept_root(&published, id)));
+    for (artifact, document) in chains {
+        names.extend(encoded_chain(&published, artifact, &document)?);
     }
     Ok((names, owed))
 }
@@ -2179,19 +2174,28 @@ pub(crate) fn publication_owners<D: Driver + 'static>(
 /// What the record of `job` names in the publication store at `published`, whatever it still
 /// owes: its copies, the root it holds and the root the store keeps for it.
 fn record_paths(published: &std::path::Path, job: &Job) -> std::collections::BTreeSet<String> {
+    stated_paths(job)
+        .chain(kept_root(published, &job.artifact_id))
+        .collect()
+}
+
+/// What the record of `job` states itself of those: its copies and the root it holds.
+fn stated_paths(job: &Job) -> impl Iterator<Item = String> + '_ {
     let held = job
         .record
         .held_root
         .as_deref()
         .and_then(|root| agentrun_identity::ObjectDigest::parse(root).ok());
-    let kept = std::fs::read_to_string(published.join(format!("{}.root", job.artifact_id)))
-        .ok()
-        .and_then(|text| agentrun_identity::ObjectDigest::parse(text.trim()).ok());
-    let roots = held.into_iter().chain(kept);
     (job.record.copies.iter())
         .map(|copy| crate::entry::owners::object_path(&copy.name))
-        .chain(roots.map(|root| crate::entry::owners::root_path(&root)))
-        .collect()
+        .chain(held.map(|root| crate::entry::owners::root_path(&root)))
+}
+
+/// The root that the publication store at `published` keeps for `artifact`.
+fn kept_root(published: &std::path::Path, artifact: &ArtifactId) -> Option<String> {
+    let text = std::fs::read_to_string(published.join(format!("{artifact}.root"))).ok()?;
+    let root = agentrun_identity::ObjectDigest::parse(text.trim()).ok()?;
+    Some(crate::entry::owners::root_path(&root))
 }
 
 /// Whether a publication still owes work.
@@ -2230,23 +2234,16 @@ fn encoded_chain(
 /// Learns the manifest of every row published, readied or not, as held; answers how many rows
 /// it read.
 pub(crate) fn learn_published<D: Driver + 'static>(core: &Core<D>) -> usize {
-    let rows = match core.store.node().read(|view| {
-        let mut rows = view.publication_intents_in(JobPhase::Published.as_str())?;
-        rows.extend(view.publication_intents_in(JobPhase::Ready.as_str())?);
-        Ok(rows)
-    }) {
-        Ok(rows) => rows,
-        Err(error) => {
-            tracing::warn!(%error, "the published rows were not read for the held manifests");
-            return 0;
-        }
-    };
     let mut learned = 0;
-    for row in &rows {
+    let read = each_row(core, &[JobPhase::Published, JobPhase::Ready], |_, row| {
         if let Ok(job) = Job::of(row) {
             learn_held(core, &job.record);
             learned += 1;
         }
+        Ok(())
+    });
+    if let Err(error) = read {
+        tracing::warn!(%error, "the published rows were not read for the held manifests");
     }
     learned
 }

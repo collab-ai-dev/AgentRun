@@ -549,6 +549,23 @@ pub(crate) fn intents_in_phase(
     )
 }
 
+/// Calls `each` with the intents in a phase, one row in memory at a time, until it answers that
+/// it wants no more.
+pub(crate) fn each_intent_in_phase(
+    conn: &Connection,
+    phase: &str,
+    mut each: impl FnMut(PublicationIntentRow) -> bool,
+) -> SqlResult<()> {
+    let mut statement =
+        conn.prepare_cached(&format!("{INTENT} WHERE phase = ?1 ORDER BY artifact_id"))?;
+    for row in statement.query_map([phase], intent)? {
+        if !each(row?) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn delete_intent(conn: &Connection, id: &ArtifactId) -> SqlResult<bool> {
     changed(
         conn,

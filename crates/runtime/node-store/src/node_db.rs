@@ -137,6 +137,18 @@ impl NodeView<'_> {
         self.run("read metadata", |c| backend::get_metadata(c, key))
     }
 
+    /// Calls `each` with the publication intents in a phase, one in memory at a time, until it
+    /// answers that it wants no more: a node keeps the ended ones for an hour, which are many.
+    pub fn each_publication_intent(
+        &self,
+        phase: &str,
+        each: impl FnMut(PublicationIntentRow) -> bool,
+    ) -> Result<()> {
+        self.run("each_publication_intent", |c| {
+            node_sql::each_intent_in_phase(c, phase, each)
+        })
+    }
+
     /// The operator drain, while one is held.
     pub fn operator_drain(&self) -> Result<Option<String>> {
         self.metadata(OPERATOR_DRAIN)
