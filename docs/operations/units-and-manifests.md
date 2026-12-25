@@ -77,7 +77,7 @@ system path, no namespace of its own and the system calls of a service.
 | `agentrun-store.service` | `agentrun-store` | Flags, in `/etc/agentrun-store/store.env` (`store.example.env`) | 45 s; `--lame-duck-secs`, and 30 s for open calls |
 | `agentrun-store-maintenance.service` | `agentrun-store` | The database flags of the same file; the last 14 copies are in `/var/lib/agentrun-store-backups` | It ends by itself, within 2 h. A run that fails is tried twice more, and then the unit is `failed`: alert on that |
 | `agentrun-admin.service` | `agentrun-admin` | Flags, in `/etc/agentrun-admin/admin.env` (`admin.example.env`); its worker ID is the host's name | 30 s; the passes that run have 10 s |
-| `agentrun-collector.service` | `agentrun-collector` | `/etc/agentrun-collector/collector.toml` | 30 s; a round is left where it waits |
+| `agentrun-collector.service` | `agentrun-collector` | `/etc/agentrun-collector/collector.toml` | 30 s; a round is left where it waits. An origin on a file system must lie under a path of the unit's `ReadWritePaths` (`/srv/agentrun-origin` as shipped), in files that the account may delete |
 
 ### The ingress's unit
 

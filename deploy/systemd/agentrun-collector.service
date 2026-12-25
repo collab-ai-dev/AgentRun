@@ -24,6 +24,9 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes
 ProtectSystem=strict
+# An origin on a file system, at the root that collector.toml names. Its files must be this
+# account's to delete. An object store needs no path here.
+ReadWritePaths=-/srv/agentrun-origin
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

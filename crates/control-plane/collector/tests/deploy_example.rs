@@ -143,3 +143,15 @@ fn the_unit_passes_flags_that_the_binary_takes() {
         assert!(output.status.success(), "{output:?}");
     }
 }
+
+#[test]
+fn the_unit_may_write_the_origin_that_the_example_names() {
+    let config: toml::Table = EXAMPLE.parse().unwrap();
+    let root = Path::new(config["origin"]["root"].as_str().unwrap());
+    let mut written = UNIT
+        .lines()
+        .filter_map(|l| l.strip_prefix("ReadWritePaths="))
+        .flat_map(str::split_whitespace)
+        .map(|path| path.trim_start_matches('-'));
+    assert!(written.any(|path| root.starts_with(path)), "{root:?}");
+}
