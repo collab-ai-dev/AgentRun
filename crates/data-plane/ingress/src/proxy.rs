@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use agentrun_identity::RequestId;
 use agentrun_relay::{
     CopyEnd, Direction, NOT_HERE_HEADER, NOT_SWITCHED_HEADER, Silence, StallBody, StallBounds,
-    StallTable, StallWatch, Unanswered, await_head, copy_both,
+    StallTable, StallWatch, Unanswered, UnreadBody, await_head, copy_both,
 };
 use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
 use agentrun_ticket::{
@@ -363,7 +363,7 @@ impl<C: ControlPlane> PublicIngress<C> {
     /// Answers one request that came over `client`.
     pub async fn handle(
         &self,
-        request: Request<Incoming>,
+        request: Request<UnreadBody<Incoming>>,
         client: &Arc<ClientConnection>,
     ) -> Response<ProxyBody> {
         let open = client.open();
@@ -437,7 +437,7 @@ impl<C: ControlPlane> PublicIngress<C> {
 
     async fn serve(
         &self,
-        request: Request<Incoming>,
+        request: Request<UnreadBody<Incoming>>,
         connection: &Arc<ClientConnection>,
         open: Open,
         line: &mut RequestLine,

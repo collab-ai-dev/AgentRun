@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::task::{Poll, ready};
 use std::time::Duration;
 
+use agentrun_relay::{LingerIo, Unread};
 use agentrun_tls::{HEAD_BYTES, HEAD_HEADERS};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -115,10 +116,12 @@ async fn connection<C: ControlPlane>(
     );
     let closing = drain.idle().child_token();
     let bounds = ingress.live().connection;
+    let unread = Unread::default();
     let service = service_fn({
-        let (ingress, client) = (Arc::clone(&ingress), Arc::clone(&client));
+        let (ingress, client, unread) = (Arc::clone(&ingress), Arc::clone(&client), unread.clone());
         move |request| {
             let (ingress, client) = (Arc::clone(&ingress), Arc::clone(&client));
+            let request = unread.watch(request);
             async move { Ok::<_, Infallible>(ingress.handle(request, &client).await) }
         }
     });
@@ -130,7 +133,7 @@ async fn connection<C: ControlPlane>(
         .max_buf_size(READ_BUFFER_BYTES)
         .max_headers(MAX_HEADERS)
         .keep_alive(true);
-    let socket = ClientSocket::new(stream, Arc::clone(&client));
+    let socket = LingerIo::new(ClientSocket::new(stream, Arc::clone(&client)), unread);
     let mut conn = pin!(
         builder
             .serve_connection(TokioIo::new(socket), service)

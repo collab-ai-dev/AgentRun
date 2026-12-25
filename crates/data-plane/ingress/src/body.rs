@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use agentrun_relay::BodyProgress;
+use agentrun_relay::{BodyProgress, UnreadBody};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 pub type ClientBody = http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>;
 
 /// Boxes a client's body.
-pub fn client_body(body: Incoming) -> ClientBody {
+pub fn client_body(body: UnreadBody<Incoming>) -> ClientBody {
     body.boxed_unsync()
 }
 

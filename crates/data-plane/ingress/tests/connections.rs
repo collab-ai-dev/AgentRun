@@ -423,3 +423,25 @@ async fn a_probe_needs_no_host() {
     .await;
     assert_eq!(raw.status, 400, "a request for a sandbox names its host");
 }
+
+/// A client that sends its whole body before it reads gets the refusal, and not a reset.
+#[tokio::test]
+async fn a_refusal_before_the_body_was_read_reaches_the_client() {
+    let h = cell(Behavior::Echo, 10_000, 10_000, None).await;
+    let body = vec![7u8; 1 << 20];
+    let target = path_target(8080, "/", &expired_ticket(8080));
+    for _ in 0..20 {
+        let mut client = TcpStream::connect(h.address).await.unwrap();
+        let head = format!(
+            "POST {target} HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&body).await.unwrap();
+        let answer = read_head(&mut client).await;
+        assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+        // Its place is free within moments of the client's own close.
+        client.shutdown().await.unwrap();
+        assert!(closed_after(&mut client).await < millis(1_000));
+    }
+}

@@ -26,6 +26,9 @@ gets no processor would cut the streams of every other sandbox on the connection
 At most `max_node_connections` + 1,024 connections are open; the next one waits in the kernel's backlog until one ends. A connection that does
 not say within `handshake_timeout_ms` whether it speaks HTTP/1.1 or HTTP/2 is closed.
 
+A refusal given before the body of an HTTP/1.1 request was read reaches a peer that is still sending: the connection closes its own side first, and
+takes what still comes for at most 10 s ([control-plane/ingress.md](../../control-plane/ingress.md#connections-of-clients)).
+
 **One stream stops only itself.** The streams of a connection belong to many tenants. Both ends of this hop give each stream a window of
 512 KiB and the connection the largest window there is, 2^31 - 1 bytes, which is above all stream windows together; a sender keeps at most
 128 KiB of a stream that its connection does not take. With the HTTP library's windows, two uploads that nobody read stopped every stream of the

@@ -16,6 +16,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use agentrun_node_config::Transport;
+use agentrun_relay::{LingerIo, Unread};
 use agentrun_tls::{
     CONNECTION_WINDOW, HOP_HEAD_BYTES, HOP_HEADERS, HopIdentity, HopListener, ListenerMode,
     ListenerSettings, MAX_PENDING_RESETS, MAX_STREAMS, PeerCertificates, SEND_BUFFER,
@@ -251,8 +252,11 @@ async fn connection<D, S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let within = ingress.config.handshake_timeout;
+    let unread = Unread::default();
+    let stream = LingerIo::new(Prompt::new(stream, within), unread.clone());
     let service = service_fn(move |request| {
         let ingress = Arc::clone(&ingress);
+        let request = unread.watch(request);
         async move { Ok::<_, Infallible>(ingress.handle(request).await) }
     });
     let mut builder = auto::Builder::new(TokioExecutor::new());
@@ -273,7 +277,6 @@ async fn connection<D, S>(
         .max_send_buf_size(SEND_BUFFER)
         .max_header_list_size(HOP_HEAD_BYTES)
         .keep_alive_interval(PING_INTERVAL);
-    let stream = Prompt::new(stream, within);
     let served = builder
         .serve_connection_with_upgrades(TokioIo::new(stream), service)
         .into_owned();

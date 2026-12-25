@@ -533,3 +533,24 @@ async fn a_connection_past_the_bound_waits_until_one_ends() {
     let late = tokio::time::timeout(Duration::from_secs(5), waiting).await;
     late.expect("served once a place is free");
 }
+
+/// A peer that sends its whole body before it reads: it gets the refusal, and not a reset that
+/// would leave open whether the request ran.
+#[tokio::test]
+async fn a_refusal_before_the_body_was_read_reaches_the_peer() {
+    let (address, _h, _accepting) = start().await;
+    let body = vec![7u8; 1 << 20];
+    for _ in 0..20 {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let head = format!(
+            "POST /internal/v1/ingress/{}/8080/ HTTP/1.1\r\nHost: owner\r\nContent-Length: {}\r\n\r\n",
+            sandbox(9),
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 4"), "{answer:?}");
+    }
+}

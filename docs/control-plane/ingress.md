@@ -140,6 +140,12 @@ A proxy in front that hides its clients' addresses belongs in `trusted_proxy_cid
 in front keeps its idle connections to the proxy for less than 75 s; the proxy keeps its own to a cleartext owner for 30 s, where the owner keeps
 them for 75 s.
 
+**A refusal reaches a client that is still sending.** Most refusals come before the request's body was read. A socket that is closed with bytes
+unread resets the connection, and the client may lose the answer that was on its way. So an HTTP/1.1 connection whose last request has a body that
+did not end closes its own side first, then takes and drops what still comes until the client closes: at most 10 s, and 2 s without a byte. The
+owner's listener does the same, or a `not_here` on a cleartext hop would read as an owner that did not answer (`504 outcome_unknown`). A stream of
+HTTP/2 ends without its connection and needs none of it.
+
 The bound on silence covers a client that stopped reading and a guest that says nothing more: each would hold a permit, two connections and the
 guest's session for ever, and keep the sandbox from pausing. It is above the node's `stream_idle_timeout_secs`, so that the owner ends such a
 stream first. An event stream sends something at least every 10 minutes. `TCP_USER_TIMEOUT` is not set: it would also end a living client that
