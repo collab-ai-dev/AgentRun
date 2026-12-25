@@ -186,11 +186,12 @@ spec:
             periodSeconds: 2
             timeoutSeconds: 1
             failureThreshold: 60
-          # Ready while it can place a create; not ready from the first moment of a stop, in which it
-          # serves on for lame_duck_secs.
+          # Ready while its placement engine turns; not ready from the first moment of a stop, in
+          # which it serves on for lame_duck_secs. A live node is no condition: the nodes register
+          # through the Service, which sends them to ready replicas only.
           readinessProbe:
             httpGet:
-              path: /readyz
+              path: /readyz?exclude=nodes
               port: api
               scheme: HTTPS
             periodSeconds: 2

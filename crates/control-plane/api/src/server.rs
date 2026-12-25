@@ -526,6 +526,9 @@ impl std::fmt::Debug for ApiServer {
     }
 }
 
+/// How long after a refusal a boot with no boot snapshot asks the store again.
+const BOOT_ASKS_AGAIN: Duration = Duration::from_millis(500);
+
 /// How often a replica that stops looks whether its requests left anything.
 const SETTLE_LOOK: Duration = Duration::from_millis(50);
 
@@ -562,23 +565,37 @@ impl ApiServer {
         ));
         let until = tokio::time::Instant::now()
             + Duration::from_millis(config.api_server.boot_store_deadline_ms);
-        let answers = tokio::time::timeout_at(
-            until,
-            Self::ask_store(&config, &store, parts.clock.as_ref()),
-        )
-        .await;
-        let (snapshot, from_store) = match answers {
-            Ok(Ok(snapshot)) => {
-                policies.install(snapshot.policies.clone());
-                (snapshot, true)
-            }
-            outcome => {
-                match outcome {
-                    Ok(Err(error)) => tracing::warn!(error = ?error, "the store refused the boot"),
-                    _ => tracing::warn!("the store did not answer the boot in time"),
+        let mut refused = false;
+        let (snapshot, from_store) = loop {
+            let answers = tokio::time::timeout_at(
+                until,
+                Self::ask_store(&config, &store, parts.clock.as_ref()),
+            )
+            .await;
+            let away = match answers {
+                Ok(Ok(snapshot)) => {
+                    policies.install(snapshot.policies.clone());
+                    break (snapshot, true);
                 }
-                let kept = Self::kept_snapshot(&config, &policies, now_ms(parts.clock.as_ref()))?;
-                (kept, false)
+                Ok(Err(error)) => {
+                    // Asked again and again, it says so once.
+                    if !std::mem::replace(&mut refused, true) {
+                        tracing::warn!(error = ?error, "the store refused the boot");
+                    }
+                    !error.is_final()
+                }
+                Err(_) => {
+                    tracing::warn!("the store did not answer the boot in time");
+                    false
+                }
+            };
+            match Self::kept_snapshot(&config, &policies, now_ms(parts.clock.as_ref())) {
+                Ok(kept) => break (kept, false),
+                // In a cell that starts, the store is up in a moment.
+                Err(_) if away && tokio::time::Instant::now() + BOOT_ASKS_AGAIN < until => {
+                    tokio::time::sleep(BOOT_ASKS_AGAIN).await;
+                }
+                Err(error) => return Err(error),
             }
         };
         let tools = Arc::new(ToolsCatalog::new());

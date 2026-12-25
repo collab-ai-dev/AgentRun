@@ -73,8 +73,9 @@ part by part, each value percent-encoded as one segment or one query value: a va
 the query.
 
 `/readyz` answers ready when the placement engine can run a round, which needs one live admitted node. A replica that stops answers it with
-`503` and serves everything else on for `api.lame_duck_secs`. Give the load balancer of the tenants a probe whose period is shorter than that. The Kubernetes
-Service names no such probe: nodes register through it, and a cell with no live node has no ready replica.
+`503` and serves everything else on for `api.lame_duck_secs`. Give the load balancer of the tenants a probe whose period is shorter than that.
+`/readyz?exclude=nodes` leaves the live node out of the condition; any other `exclude` answers `400`. A balancer that nodes register through asks this one, as
+the Kubernetes manifest does: else the first node of a cell waits for a ready replica, and the replica for a live node.
 
 **A stop** has four steps, and a second signal goes straight to the last:
 
@@ -144,7 +145,8 @@ starts with the file its cell runs writes no policy and moves no revision. A pol
 background.
 
 3. When the store does not answer in time, read the same answers from the boot snapshot file and log its age and revisions; a configured tenant the file does not name
-waits for the store. **With no file, the replica does not start.**
+waits for the store. With no file, a replica whose call was refused asks the store again every 500 ms until that deadline: in a cell that starts, the store is up in a
+moment. **After it, with no file, the replica does not start.**
 
 4. Install each caller's credential table; connect to Redis in the background (degrading by each tenant's policy until it answers); build the placement
 catalog, the fairness policy and the engine; install the admitted nodes; start the tasks; bind the listener.

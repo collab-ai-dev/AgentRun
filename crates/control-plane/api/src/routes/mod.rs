@@ -108,7 +108,7 @@ pub fn router(state: State, served: Served) -> Router {
         .route("/healthz", axum::routing::get(healthz))
         .route(
             "/readyz",
-            axum::routing::get(move |state| readyz(state, with_nodes)),
+            axum::routing::get(move |state, asked| readyz(state, asked, with_nodes)),
         )
         .fallback(fallback)
         .method_not_allowed_fallback(method_not_allowed)
@@ -119,11 +119,12 @@ async fn healthz() -> Response {
     (StatusCode::OK, "ok").into_response()
 }
 
-/// Whether the replica takes requests, and in a word why not.
-fn readiness(state: &Shared) -> (StatusCode, &'static str) {
+/// Whether the replica takes requests, and in a word why not. `without_nodes`, a replica that
+/// reaches no live node takes them too.
+fn readiness(state: &Shared, without_nodes: bool) -> (StatusCode, &'static str) {
     if state.stopping.is_cancelled() {
         (StatusCode::SERVICE_UNAVAILABLE, "the replica stops")
-    } else if state.placer.is_ready() {
+    } else if state.placer.is_ready() || (without_nodes && state.placer.turns()) {
         (StatusCode::OK, "ready")
     } else {
         (
@@ -133,13 +134,34 @@ fn readiness(state: &Shared) -> (StatusCode, &'static str) {
     }
 }
 
+/// Whether a probe asked for `exclude=nodes`: what the nodes register through must not wait for
+/// one of them.
+fn excludes_nodes(asked: Option<&str>) -> Result<bool> {
+    let mut excluded = false;
+    for (name, value) in query::pairs(asked)? {
+        if name == "exclude" {
+            if value != "nodes" {
+                let reason = "exclude names what readiness leaves out: nodes";
+                return Err(ApiError::refused(PublicCode::InvalidRequest, reason));
+            }
+            excluded = true;
+        }
+    }
+    Ok(excluded)
+}
+
 /// The replica's readiness; `with_nodes`, also how many of the admitted nodes stated what they hold
 /// since the replica started. A node that did not is no reason to take the replica out of service.
 async fn readyz(
     axum::extract::State(state): axum::extract::State<State>,
+    axum::extract::RawQuery(asked): axum::extract::RawQuery,
     with_nodes: bool,
 ) -> Response {
-    let (status, state_word) = readiness(&state);
+    let without_nodes = match excludes_nodes(asked.as_deref()) {
+        Ok(excluded) => excluded,
+        Err(error) => return error_response(&error, OperationKind::Other),
+    };
+    let (status, state_word) = readiness(&state, without_nodes);
     if !with_nodes {
         return (status, state_word).into_response();
     }

@@ -52,6 +52,10 @@ impl Placer for AtOnce {
         true
     }
 
+    fn turns(&self) -> bool {
+        true
+    }
+
     fn set_terms(&self, terms: &[(TenantId, TenantTerms)]) -> agentrun_cp_api::Result<()> {
         self.step.set_terms(terms)
     }

@@ -38,12 +38,33 @@ async fn health_and_readiness() {
         cell.call(Method::GET, "/readyz", None, None).await.status,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    // What the nodes register through asks for less: the first node of a cell would wait for a
+    // ready replica, and the replica for a live node.
+    let without = |path| cell.call(Method::GET, path, None, None);
+    let excluded = "/readyz?exclude=nodes";
+    assert_eq!(without(excluded).await.status, StatusCode::OK);
+    assert_eq!(
+        without("/readyz?exclude=store").await.status,
+        StatusCode::BAD_REQUEST
+    );
+    cell.placer
+        .turns
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        without(excluded).await.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an engine that hangs"
+    );
     // A replica that stops says so whatever its placement step does, and serves on.
     let cell = Cell::new().await;
     cell.server.stops();
     let probe = |path| cell.call(Method::GET, path, None, None);
     assert_eq!(
         probe("/readyz").await.status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        probe(excluded).await.status,
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(probe("/healthz").await.status, StatusCode::OK);

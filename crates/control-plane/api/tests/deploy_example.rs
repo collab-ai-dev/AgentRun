@@ -237,8 +237,9 @@ fn a_pod_of_the_manifest_starts_with_the_secret_that_it_asks_for() {
 }
 
 /// What a stop waits for ends before the kubelet, or systemd, ends the process; a balancer that
-/// asks `/readyz` as the manifest does has seen the stop before a connection is refused; and the
-/// boot snapshot is on the volume, or in the directory, that outlives the process.
+/// asks `/readyz` as the manifest does has seen the stop before a connection is refused, and sends
+/// a cell's first node to a replica that waits for one; and the boot snapshot is on the volume, or
+/// in the directory, that outlives the process.
 #[test]
 fn a_stop_and_a_boot_have_the_time_and_the_place_they_need() {
     let shipped = ServerConfig::parse(&filled_config()).unwrap();
@@ -255,6 +256,7 @@ fn a_stop_and_a_boot_have_the_time_and_the_place_they_need() {
 
     let main = &pod["containers"][0];
     let probe = &main["readinessProbe"];
+    assert_eq!(probe["httpGet"]["path"], "/readyz?exclude=nodes");
     let seen = ["periodSeconds", "failureThreshold"].map(|field| probe[field].as_u64().unwrap());
     assert!(seen[0] * seen[1] < shipped.api.lame_duck_secs);
 

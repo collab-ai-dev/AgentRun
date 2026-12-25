@@ -55,6 +55,9 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
     /// Whether the engine can run a round: it turned lately and one admitted node is live.
     fn is_ready(&self) -> bool;
 
+    /// Whether the engine turned lately, with a live node to place on or none.
+    fn turns(&self) -> bool;
+
     /// Why a create of `tenant` that came now would be refused before any node is asked, so that
     /// nothing is charged for it.
     fn admits(&self, tenant: TenantId) -> std::result::Result<(), Reason> {
@@ -198,6 +201,10 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
         self.worker.is_ready()
     }
 
+    fn turns(&self) -> bool {
+        self.worker.turns()
+    }
+
     fn admits(&self, tenant: TenantId) -> std::result::Result<(), Reason> {
         self.worker.admits(tenant)
     }
@@ -299,6 +306,10 @@ impl Placer for NoPlacement {
     }
 
     fn is_ready(&self) -> bool {
+        false
+    }
+
+    fn turns(&self) -> bool {
         false
     }
 

@@ -202,11 +202,9 @@ pub fn decode_internal<T>(what: &'static str, body: Received) -> Result<T>
 where
     T: agentrun_internal_api::validate::Validated + DeserializeOwned,
 {
-    agentrun_internal_api::boundary::from_slice(body.bytes()).map_err(|source| ApiError::Decode {
-        what,
-        source,
-        location: snafu::location!(),
-    })
+    // A part of the cell that another build wrote hears what is wrong with its words.
+    agentrun_internal_api::boundary::from_slice(body.bytes())
+        .map_err(|error| ApiError::refused(PublicCode::InvalidRequest, format!("{what}: {error}")))
 }
 
 /// Converts a generated model into another generated model of the same JSON shape: the public

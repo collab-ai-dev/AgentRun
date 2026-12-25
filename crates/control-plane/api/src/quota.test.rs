@@ -141,6 +141,10 @@ impl Placer for Ends {
         true
     }
 
+    fn turns(&self) -> bool {
+        true
+    }
+
     fn set_terms(&self, _: &[(TenantId, agentrun_scheduling::TenantTerms)]) -> Result<()> {
         Ok(())
     }

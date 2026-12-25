@@ -85,6 +85,38 @@ async fn without_the_store_or_a_snapshot_a_replica_does_not_start() {
     assert!(error.to_string().contains("boot snapshot"), "{error}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_first_boot_waits_its_deadline_for_a_store_that_refuses_it() {
+    let cell = Cell::new().await;
+    let boot = |transport: RouterTransport| {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ServerConfig::parse(&config_text(dir.path(), "")).unwrap();
+        let (secrets, placer) = (cell.secrets.clone(), Arc::clone(&cell.placer));
+        async move {
+            let before = tokio::time::Instant::now();
+            let booted = Cell::boot(config, &transport, &secrets, &placer).await;
+            drop(dir);
+            (booted, before.elapsed())
+        }
+    };
+    let second = std::time::Duration::from_secs(1);
+    let (booted, took) = boot(RouterTransport::new()).await;
+    assert!(booted.is_err());
+    assert!(took > second && took <= second * 2, "{took:?}");
+    // The store listens a second after the replica started.
+    let late = RouterTransport::new();
+    let starts = {
+        let (late, store) = (late.clone(), cell.store.clone());
+        async move {
+            tokio::time::sleep(second).await;
+            late.serve(STORE, store);
+        }
+    };
+    let ((booted, took), ()) = tokio::join!(boot(late), starts);
+    assert_eq!(booted.unwrap().tenants().len(), 2);
+    assert!(took >= second && took < second * 2, "{took:?}");
+}
+
 #[tokio::test]
 async fn a_reload_installs_all_of_it_or_none_of_it() {
     let cell = Cell::new().await;

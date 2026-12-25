@@ -184,7 +184,9 @@ const ROLLED: [&str; 5] = [
 fn probe(pod: &Value, kind: &str, path: &str) -> [u64; 3] {
     let main = &pod["containers"][0];
     let probe = &main[kind];
-    assert_eq!(probe["httpGet"]["path"], path);
+    // What a probe leaves out is its own process's test to check.
+    let asked = probe["httpGet"]["path"].as_str().unwrap();
+    assert_eq!(asked.split('?').next(), Some(path));
     let port = probe["httpGet"]["port"].as_str().unwrap();
     assert!(named(&main["ports"], port).is_some(), "no port {port}");
     ["periodSeconds", "timeoutSeconds", "failureThreshold"]

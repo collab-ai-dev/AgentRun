@@ -588,17 +588,20 @@ impl<D: NodeDialer> PlacementWorker<D> {
         }
     }
 
-    /// Whether the worker is ready: its tasks run, its engine turned lately, and one admitted node
-    /// was live in its last round.
+    /// Whether the worker is ready: it [turns](Self::turns), and one admitted node was live in its
+    /// last round.
     pub fn is_ready(&self) -> bool {
-        let published = &self.shared.published;
-        published.live.load(Ordering::Acquire) > 0
-            && engine_ready(
-                UnixMs(published.last_turn.load(Ordering::Acquire)),
-                self.shared.clock.now(),
-                self.shared.config.settings.round_interval_ms,
-                self.shared.ended.borrow().is_none(),
-            )
+        self.shared.published.live.load(Ordering::Acquire) > 0 && self.turns()
+    }
+
+    /// Whether the worker's tasks run and its engine turned lately, with nodes to place on or none.
+    pub fn turns(&self) -> bool {
+        engine_ready(
+            UnixMs(self.shared.published.last_turn.load(Ordering::Acquire)),
+            self.shared.clock.now(),
+            self.shared.config.settings.round_interval_ms,
+            self.shared.ended.borrow().is_none(),
+        )
     }
 
     /// Reserves one sandbox of `key` for the take of `operation` at the best node that holds one

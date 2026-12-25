@@ -706,6 +706,10 @@ mod restore {
             true
         }
 
+        fn turns(&self) -> bool {
+            true
+        }
+
         fn set_terms(&self, _terms: &[(TenantId, TenantTerms)]) -> crate::error::Result<()> {
             Ok(())
         }

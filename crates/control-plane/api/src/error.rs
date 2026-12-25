@@ -75,15 +75,6 @@ pub enum ApiError {
         location: Location,
     },
 
-    /// A body of an internal route that does not decode as its model.
-    #[snafu(display("the {what} does not decode"))]
-    Decode {
-        what: &'static str,
-        source: agentrun_internal_api::boundary::DecodeError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     /// A configuration that cannot be served.
     #[snafu(display("the configuration is refused: {reason}"))]
     Config {
@@ -503,7 +494,6 @@ impl ErrorExt for ApiError {
                 Peer::Node(_) => StatusCode::Public(PublicCode::OwnerUnavailable.answer()),
                 Peer::Store => StatusCode::Public(PublicAnswer::DEPENDENCY_AWAY),
             },
-            ApiError::Decode { source, .. } => source.status_code(),
             ApiError::Derived { source, .. } => source.status_code(),
             ApiError::Placement { source, .. } => source.status_code(),
             ApiError::Seal { source, .. } => source.status_code(),

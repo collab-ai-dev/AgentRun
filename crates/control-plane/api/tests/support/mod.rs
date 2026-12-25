@@ -955,6 +955,7 @@ impl Strays for Killed {
 /// A scripted placement step.
 pub struct FakePlacer {
     pub ready: AtomicBool,
+    pub turns: AtomicBool,
     pub nodes: Vec<Arc<FakeNode>>,
     script: Mutex<VecDeque<Script>>,
     pub requests: Mutex<Vec<PlaceRequest>>,
@@ -1103,7 +1104,11 @@ impl Placer for FakePlacer {
     }
 
     fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::SeqCst)
+        self.ready.load(Ordering::SeqCst) && self.turns()
+    }
+
+    fn turns(&self) -> bool {
+        self.turns.load(Ordering::SeqCst)
     }
 
     fn set_terms(&self, terms: &[(TenantId, TenantTerms)]) -> agentrun_cp_api::Result<()> {
@@ -1353,6 +1358,7 @@ impl Cell {
         more(&secrets);
         let placer = Arc::new(FakePlacer {
             ready: AtomicBool::new(true),
+            turns: AtomicBool::new(true),
             nodes: nodes.clone(),
             script: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
