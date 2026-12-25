@@ -1333,7 +1333,7 @@ fn memory_layers_over_a_served_chain_are_published_as_one_generation_over_it() {
     let parents = &served.document().generations;
     assert_eq!(generations.len(), parents.len() + 1);
     assert_eq!(generations[..parents.len()], parents[..]);
-    assert!(agentrun_publication::memory::holds_whole(&store, chain, 0).unwrap());
+    assert!(agentrun_publication::memory::holds_whole(&store, chain).unwrap());
     let named = steps
         .iter()
         .find_map(memory_chain)

@@ -139,8 +139,8 @@ all the same. The evacuation sweep asks for `force_complete`, unless the evacuat
 
 6. A round that fails gives every round back, so the stop captures every page.
 
-7. A memory chain with no room for a round folds its newest generations that the node holds whole
-into the first round's.
+7. A memory chain with no room for a round and the stop over it folds its newest 32 generations into
+that round's. The fold runs while the guest does; the target fetches the folded pages with the round.
 
 8. The rounds and the disk's preparation run while the row is `running` with the handoff's pause journaled; the `pausing`
 commit comes after the last round, just before the stop. The source records where its rounds stand after each round. A

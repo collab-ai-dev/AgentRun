@@ -1136,7 +1136,7 @@ fn assert_holds_the_layers(
     let below = served.generations.len();
     assert_eq!(generations.len(), below + 1, "the layers are a generation");
     assert_eq!(generations[..below], served.generations[..]);
-    assert!(agentrun_publication::memory::holds_whole(&store, chain, 2).unwrap());
+    assert!(agentrun_publication::memory::holds_whole(&store, chain).unwrap());
 }
 
 #[test]

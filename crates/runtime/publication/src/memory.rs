@@ -11,6 +11,7 @@
 //! device, and only the data generation through one. Objects are named by their content, so an
 //! encode retried after a crash names the same ones.
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::FileExt;
@@ -33,6 +34,7 @@ use crate::error::{
     ChainSnafu, ExtentsSnafu, FormatSnafu, GoneSnafu, IoSnafu, LayerSnafu, PublicationError,
     Result, TooLargeSnafu, VerifySnafu, refused,
 };
+use crate::fold::{FOLDED, Tail};
 use crate::record::{AnyCompressor, Compression};
 use crate::stop::Stop;
 use crate::store::{PublicationStore, StoredObject};
@@ -169,6 +171,123 @@ enum Pages<'a> {
         reader: &'a ChainReader,
         runs: Vec<std::ops::Range<u64>>,
     },
+    /// The pages of `top` over the newest generations of the chain they extend, which the
+    /// generation made of them takes in: each page `owned` names is read from `top`, every
+    /// other page of `runs` from `tail`.
+    Over {
+        top: &'a Pages<'a>,
+        owned: Vec<u64>,
+        tail: RefCell<Tail>,
+        runs: Vec<std::ops::Range<u64>>,
+    },
+}
+
+/// The runs of an image that an encode reads, in bytes, ascending.
+type Runs<'a> = Box<dyn Iterator<Item = Result<std::ops::Range<u64>>> + 'a>;
+
+impl Pages<'_> {
+    /// The runs worth reading of an image of `size` bytes; `path` names the source in an error.
+    fn runs<'b>(&'b self, size: u64, path: &'b Path) -> Runs<'b> {
+        match self {
+            Pages::Image(image) | Pages::File(image) => Box::new(
+                DataExtents::new(image, 0..size).map(move |run| run.context(ExtentsSnafu { path })),
+            ),
+            Pages::Named { runs, .. } => Box::new(runs.iter().cloned().map(Ok)),
+            Pages::Chain { runs, .. } | Pages::Over { runs, .. } => {
+                Box::new(runs.iter().cloned().map(Ok))
+            }
+        }
+    }
+
+    /// Reads whole pages from page `first` on into `piece`.
+    fn read(&self, first: u64, piece: &mut [u8], path: &Path) -> Result<()> {
+        let at = first * PAGE_SIZE;
+        match self {
+            Pages::Image(image) => image
+                .read_exact_at(piece, at)
+                .context(IoSnafu { op: "read", path }),
+            Pages::File(file) | Pages::Named { file, .. } => {
+                read_full(file, piece, at).context(IoSnafu { op: "read", path })
+            }
+            Pages::Chain { reader, .. } => reader.read(at, piece).context(ChainSnafu),
+            Pages::Over {
+                top, owned, tail, ..
+            } => {
+                let mut tail = tail.borrow_mut();
+                for (page, bytes) in (first..).zip(piece.chunks_exact_mut(PAGE_SIZE as usize)) {
+                    match is_set(owned, page) {
+                        true => top.read(page, bytes, path)?,
+                        false => tail.read(page, bytes)?,
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// How many of a chain's `depth` generations stay beneath one more that leaves room for
+/// `reserve`: all, or, of a chain with no such room, all but the newest, which the one added
+/// takes in.
+fn kept_beneath(depth: usize, reserve: usize) -> Result<usize> {
+    let most = usize::from(MAX_GENERATION_DEPTH);
+    if depth + 1 + reserve <= most {
+        return Ok(depth);
+    }
+    match depth.checked_sub(FOLDED) {
+        Some(kept) if kept + 1 + reserve <= most => Ok(kept),
+        _ => TooLargeSnafu {
+            reason: "a memory chain at its deepest",
+        }
+        .fail(),
+    }
+}
+
+/// The pages of `top` over the generations of `parent` from its `kept`th on.
+fn over_the_newest<'a>(
+    store: &PublicationStore,
+    parent: &MemoryChainDocument,
+    kept: usize,
+    top: &'a Pages<'a>,
+    path: &Path,
+    stop: &Stop,
+) -> Result<Pages<'a>> {
+    let pages = parent.total_pages();
+    let mut owned = vec![0u64; pages.div_ceil(64) as usize];
+    for run in top.runs(pages * PAGE_SIZE, path) {
+        let run = run?;
+        (run.start / PAGE_SIZE..run.end.div_ceil(PAGE_SIZE).min(pages))
+            .for_each(|page| set(&mut owned, page));
+    }
+    let tail = Tail::open(store, parent, kept, stop)?;
+    let mut every = owned.clone();
+    tail.owned(|page| set(&mut every, page));
+    tracing::info!(
+        subject = %parent.subject,
+        generations = parent.generations.len(),
+        kept,
+        "a memory chain at its deepest: its newest generations are folded into the one added"
+    );
+    Ok(Pages::Over {
+        top,
+        owned,
+        tail: RefCell::new(tail),
+        runs: page_runs(&every, pages),
+    })
+}
+
+/// Sets the bit of `page` in `words`; one past their end is ignored.
+fn set(words: &mut [u64], page: u64) {
+    if let Some(word) = words.get_mut((page / 64) as usize) {
+        *word |= 1 << (page % 64);
+    }
+}
+
+/// Whether the bit of `page` in `words` is set.
+fn is_set(words: &[u64], page: u64) -> bool {
+    words
+        .get((page / 64) as usize)
+        .is_some_and(|word| word & (1 << (page % 64)) != 0)
 }
 
 /// The data of a generation in the making.
@@ -278,11 +397,7 @@ pub fn encode_lineage(
     })?;
     // The pages worth reading: the base's data and every page a layer owns.
     let mut read = vec![0u64; pages.div_ceil(64) as usize];
-    let mut mark = |page: u64| {
-        if let Some(word) = read.get_mut((page / 64) as usize) {
-            *word |= 1 << (page % 64);
-        }
-    };
+    let mut mark = |page: u64| set(&mut read, page);
     for run in DataExtents::new(&base, 0..pages * PAGE_SIZE) {
         let run = run.context(ExtentsSnafu { path: seed.image })?;
         (run.start / PAGE_SIZE..run.end.div_ceil(PAGE_SIZE).min(pages)).for_each(&mut mark);
@@ -404,12 +519,7 @@ pub fn encode_over(
         ));
     }
     let depth = parent.as_ref().map_or(0, |parent| parent.generations.len());
-    if depth + 1 + input.reserve > usize::from(MAX_GENERATION_DEPTH) {
-        return TooLargeSnafu {
-            reason: "a memory chain at its deepest",
-        }
-        .fail();
-    }
+    let kept = kept_beneath(depth, input.reserve)?;
     if input.compression != Compression::None
         && (pages * PAGE_SIZE).div_ceil(FRAME_BYTES) > MAX_FRAMES
     {
@@ -438,19 +548,28 @@ pub fn encode_over(
         }
         None => Pages::File(&file),
     };
-    let generation = encode_generation(
-        store,
-        &GenerationInput {
-            source: &source,
-            path: input.file,
-            pages,
-            compression: input.compression,
-            owned_only: parent.is_some(),
-        },
-        &staged,
-        out,
-        stop,
-    );
+    let encode = |source: &Pages<'_>, out: File| {
+        encode_generation(
+            store,
+            &GenerationInput {
+                source,
+                path: input.file,
+                pages,
+                compression: input.compression,
+                owned_only: parent.is_some(),
+            },
+            &staged,
+            out,
+            stop,
+        )
+    };
+    let generation = match &parent {
+        Some(parent) if kept < depth => {
+            over_the_newest(store, parent, kept, &source, input.file, stop)
+                .and_then(|folded| encode(&folded, out))
+        }
+        _ => encode(&source, out),
+    };
     let _ = std::fs::remove_file(&staged);
     let generation = generation?;
     let state = match (input.state, &parent) {
@@ -472,6 +591,7 @@ pub fn encode_over(
         .as_ref()
         .map(|parent| parent.generations.clone())
         .unwrap_or_default();
+    generations.truncate(kept);
     generations.push(generation);
     // A round carries the recorded order of the chain it extends: its restore reads first what
     // the parent's did.
@@ -554,12 +674,7 @@ pub fn encode_layers_over(
             parent.total_pages()
         ));
     }
-    if parent.generations.len() + 1 > usize::from(MAX_GENERATION_DEPTH) {
-        return TooLargeSnafu {
-            reason: "a memory chain at its deepest",
-        }
-        .fail();
-    }
+    let kept = kept_beneath(parent.generations.len(), 0)?;
     if input.compression != Compression::None
         && (pages * PAGE_SIZE).div_ceil(FRAME_BYTES) > MAX_FRAMES
     {
@@ -595,21 +710,24 @@ pub fn encode_layers_over(
     while let Some(map) = reader.map(position).filter(|_| position < above) {
         stop.check()?;
         for (block, _) in map.owned() {
-            if let Some(word) = owned.get_mut((block / 64) as usize) {
-                *word |= 1 << (block % 64);
-            }
+            set(&mut owned, block);
         }
         position += 1;
     }
-    let runs = page_runs(&owned, pages);
+    let mut source = Pages::Chain {
+        reader: &reader,
+        runs: page_runs(&owned, pages),
+    };
+    let layers;
+    if kept < parent.generations.len() {
+        layers = source;
+        source = over_the_newest(store, &parent, kept, &layers, input.dir, stop)?;
+    }
     let (staged, out) = store.create_staged("generation")?;
     let generation = encode_generation(
         store,
         &GenerationInput {
-            source: &Pages::Chain {
-                reader: &reader,
-                runs,
-            },
+            source: &source,
             path: input.dir,
             pages,
             compression: input.compression,
@@ -622,6 +740,7 @@ pub fn encode_layers_over(
     let _ = std::fs::remove_file(&staged);
     let generation = generation?;
     let mut generations = parent.generations.clone();
+    generations.truncate(kept);
     generations.push(generation);
     let document = MemoryChainDocument {
         minimum_reader_major: CHAIN_MAJOR,
@@ -643,17 +762,14 @@ pub fn encode_layers_over(
     finish(store, document)
 }
 
-/// Whether the store holds `chain` whole (its document and every object it names, each at its
-/// size) with room for `more` generations over it.
-pub fn holds_whole(store: &PublicationStore, chain: ChainIdentity, more: usize) -> Result<bool> {
+/// Whether the store holds `chain` whole: its document and every object it names, each at its
+/// size. Any chain it holds whole takes a generation more: one at its deepest folds.
+pub fn holds_whole(store: &PublicationStore, chain: ChainIdentity) -> Result<bool> {
     let document = match stored_document(store, chain) {
         Ok(document) => document,
         Err(PublicationError::Gone { .. }) => return Ok(false),
         Err(error) => return Err(error),
     };
-    if document.generations.len().saturating_add(more) > usize::from(MAX_GENERATION_DEPTH) {
-        return Ok(false);
-    }
     Ok(document_objects(&document)
         .iter()
         .all(|object| store.holds(&object.name, object.size)))
@@ -685,10 +801,7 @@ pub fn shows_holes(dir: &Path) -> Result<bool> {
 fn page_runs(words: &[u64], pages: u64) -> Vec<std::ops::Range<u64>> {
     let mut runs: Vec<std::ops::Range<u64>> = Vec::new();
     for page in 0..pages {
-        let set = words
-            .get((page / 64) as usize)
-            .is_some_and(|word| word & (1 << (page % 64)) != 0);
-        if !set {
+        if !is_set(words, page) {
             continue;
         }
         let at = page * PAGE_SIZE;
@@ -720,15 +833,7 @@ fn empty_generation(store: &PublicationStore, pages: u64) -> Result<Generation> 
 
 /// Whether `source` names any run of pages: an image with no data extent is the empty base.
 fn holds_runs(source: &Pages<'_>, size: u64, path: &Path) -> Result<bool> {
-    match source {
-        Pages::Image(file) | Pages::File(file) => DataExtents::new(file, 0..size)
-            .next()
-            .transpose()
-            .map(|run| run.is_some())
-            .context(ExtentsSnafu { path }),
-        Pages::Named { runs, .. } => Ok(!runs.is_empty()),
-        Pages::Chain { runs, .. } => Ok(!runs.is_empty()),
-    }
+    Ok(source.runs(size, path).next().transpose()?.is_some())
 }
 
 fn encode_pages(
@@ -816,11 +921,6 @@ fn encode_generation(
     let source = input.source;
     let mut zero_words = vec![0u64; pages.div_ceil(64) as usize];
     let mut owned_words = vec![0u64; pages.div_ceil(64) as usize];
-    let set = |words: &mut Vec<u64>, page: u64| {
-        if let Some(word) = words.get_mut((page / 64) as usize) {
-            *word |= 1 << (page % 64);
-        }
-    };
     let codec = match input.compression {
         Compression::Zstd(_) => FrameCodec::Zstd,
         Compression::Lz4 | Compression::None => FrameCodec::Lz4,
@@ -844,16 +944,7 @@ fn encode_generation(
     let mut owned_pages = 0u64;
     let mut buf = vec![0u8; (PIECE_PAGES * PAGE_SIZE) as usize];
     let mut next = 0u64;
-    let size = pages * PAGE_SIZE;
-    let runs: Box<dyn Iterator<Item = Result<std::ops::Range<u64>>> + '_> = match source {
-        Pages::Image(image) | Pages::File(image) => Box::new(
-            DataExtents::new(image, 0..size)
-                .map(|run| run.context(ExtentsSnafu { path: input.path })),
-        ),
-        Pages::Chain { runs, .. } => Box::new(runs.iter().cloned().map(Ok)),
-        Pages::Named { runs, .. } => Box::new(runs.iter().cloned().map(Ok)),
-    };
-    for run in runs {
+    for run in source.runs(pages * PAGE_SIZE, input.path) {
         let run = run?;
         let first = (run.start / PAGE_SIZE).max(next);
         let end = run.end.div_ceil(PAGE_SIZE).min(pages);
@@ -867,25 +958,7 @@ fn encode_generation(
             stop.check()?;
             let count = (end - page).min(PIECE_PAGES);
             let piece = &mut buf[..(count * PAGE_SIZE) as usize];
-            match source {
-                Pages::Image(image) => {
-                    image
-                        .read_exact_at(piece, page * PAGE_SIZE)
-                        .context(IoSnafu {
-                            op: "read",
-                            path: input.path,
-                        })?
-                }
-                Pages::File(file) | Pages::Named { file, .. } => {
-                    read_full(file, piece, page * PAGE_SIZE).context(IoSnafu {
-                        op: "read",
-                        path: input.path,
-                    })?
-                }
-                Pages::Chain { reader, .. } => {
-                    reader.read(page * PAGE_SIZE, piece).context(ChainSnafu)?
-                }
-            }
+            source.read(page, piece, input.path)?;
             for (i, bytes) in piece.chunks_exact(PAGE_SIZE as usize).enumerate() {
                 let at = page + i as u64;
                 set(&mut owned_words, at);

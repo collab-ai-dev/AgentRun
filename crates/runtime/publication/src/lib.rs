@@ -9,6 +9,7 @@ pub mod canonical;
 pub mod disk;
 pub mod encode;
 mod error;
+mod fold;
 pub mod journal;
 pub mod memory;
 mod metrics;

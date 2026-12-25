@@ -131,8 +131,8 @@ captures every page:
   their order, are in [node/memory/capture.md](../node/memory/capture.md#what-the-first-round-lies-over). A checkpoint
   that lies over a served closure carries that closure's record; the chain in it holds none of the checkpoint's own layers;
 - the node's publication store holds the chain's document and every object it names, so the target can fetch them from
-  this node as its peer, with room for one round and the stop (`max_generation_depth`). A chain with no such room is not
-  folded into the first round ([lifecycle/migration.md](../lifecycle/migration.md), step 7): its guest takes no round.
+  this node as its peer. A chain with no room for one round and the stop (`max_generation_depth`) folds into the round
+  ([lifecycle/migration.md](../lifecycle/migration.md), step 7).
 
 The round's document keeps the chain's regions, VMM and state, and the stop's generation names its own. A generation over a
 chain of another checkpoint is encoded only with the encode told so (`lineage`), and only where that checkpoint is the

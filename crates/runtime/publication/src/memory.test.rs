@@ -427,7 +427,7 @@ fn layers_over_a_served_chain_are_one_generation_over_it() {
     expected[at..at + PAGE as usize].fill(0);
     assert_eq!(read_memory(document, &from_store(&store)), expected);
     assert!(memory.objects.iter().all(|o| store.holds(&o.name, o.size)));
-    assert!(holds_whole(&store, memory.identity(), 0).unwrap());
+    assert!(holds_whole(&store, memory.identity()).unwrap());
 }
 
 /// A layer over a remote part of `part`'s generation 0 in `hold`: the part's descriptor
@@ -670,6 +670,7 @@ fn a_generation_past_the_deepest_or_of_another_checkpoint_is_refused() {
         &Stop::new(),
     )
     .unwrap();
+    // A chain of one generation has none to fold.
     let deep = GenerationOver {
         reserve: usize::from(MAX_GENERATION_DEPTH) - 1,
         ..over(&file, Some(one.identity()), checkpoint.artifact)
@@ -763,19 +764,15 @@ fn a_first_round_lies_over_the_chain_of_another_checkpoint_of_its_tenant() {
 }
 
 #[test]
-fn a_chain_is_held_whole_only_with_every_object_and_room_over_it() {
+fn a_chain_is_held_whole_only_with_every_object() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());
     let store = PublicationStore::open(&root.path().join("published")).unwrap();
     let encoded = seed(&checkpoint, &store, Compression::Lz4).unwrap();
     let chain = encoded.identity();
-    assert!(holds_whole(&store, chain, 2).unwrap());
-    assert!(
-        !holds_whole(&store, chain, usize::from(MAX_GENERATION_DEPTH)).unwrap(),
-        "no room for the generations over it"
-    );
+    assert!(holds_whole(&store, chain).unwrap());
     let unknown = ChainIdentity::from_bytes([7; 32]);
-    assert!(!holds_whole(&store, unknown, 2).unwrap());
+    assert!(!holds_whole(&store, unknown).unwrap());
     let document = ObjectName::Content(ObjectDigest::from_bytes(*chain.as_bytes()));
     let object = encoded
         .objects
@@ -783,7 +780,7 @@ fn a_chain_is_held_whole_only_with_every_object_and_room_over_it() {
         .find(|o| o.size > 0 && o.name != document)
         .unwrap();
     fs::remove_file(store.object_path(&object.name)).unwrap();
-    assert!(!holds_whole(&store, chain, 2).unwrap());
+    assert!(!holds_whole(&store, chain).unwrap());
 }
 
 #[test]
@@ -874,4 +871,172 @@ fn layers_over_carry_the_recorded_order_of_the_chain_they_extend() {
     let parent = with_prefetch(&store, parent.identity(), order.clone()).unwrap();
     let memory = layers_over(root.path(), &store, parent.identity(), disk, artifact()).unwrap();
     assert_eq!(memory.document.document().prefetch, order);
+}
+
+/// A chain that gets a generation again and again, as a guest's does that is archived and resumed
+/// for months: each takes the pages `write` says, a page of zeros where the byte is 0. Answers
+/// the newest chain and what its guest reads.
+fn grown(
+    root: &std::path::Path,
+    store: &PublicationStore,
+    subject: ArtifactId,
+    compression: Compression,
+    generations: u64,
+) -> (EncodedMemory, Vec<u8>, usize) {
+    let file = root.join("round.memory");
+    let mut expected = vec![0u8; (PAGES * PAGE) as usize];
+    let mut chain: Option<EncodedMemory> = None;
+    let mut deepest = 0;
+    for number in 0..generations {
+        // Two pages of sixteen, so that some generation of every depth stays in view, and every
+        // seventh write gives its page back as zeros.
+        let byte = if number % 7 == 6 {
+            0
+        } else {
+            (number % 250) as u8 + 1
+        };
+        let written = [(number % PAGES, byte), ((number * 5 + 3) % PAGES, byte)];
+        round_file(&file, PAGES, &written);
+        let named: Vec<std::ops::Range<u64>> = {
+            let mut pages = written.map(|(page, _)| page);
+            pages.sort_unstable();
+            pages
+                .iter()
+                .map(|page| page * PAGE..(page + 1) * PAGE)
+                .collect()
+        };
+        let encoded = encode_over(
+            store,
+            &GenerationOver {
+                compression,
+                owned: Some(&named[..]),
+                ..over(&file, chain.as_ref().map(EncodedMemory::identity), subject)
+            },
+            &Stop::new(),
+        )
+        .unwrap();
+        for (page, byte) in written {
+            expected[(page * PAGE) as usize..((page + 1) * PAGE) as usize].fill(byte);
+        }
+        let document = encoded.document.document();
+        assert_eq!(
+            read_memory(document, &from_store(store)),
+            expected,
+            "generation {number} of {compression:?}"
+        );
+        deepest = deepest.max(document.generations.len());
+        chain = Some(encoded);
+    }
+    (chain.unwrap(), expected, deepest)
+}
+
+#[test]
+fn a_chain_at_its_deepest_folds_its_newest_generations_into_the_one_added() {
+    for compression in [
+        Compression::None,
+        Compression::Lz4,
+        Compression::MEMORY_DEFAULT,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let store = PublicationStore::open(&root.path().join("published")).unwrap();
+        let subject = crate::testkit::artifact();
+        let (chain, _, deepest) = grown(root.path(), &store, subject, compression, 150);
+        // A round leaves a generation for the stop.
+        assert_eq!(deepest, usize::from(MAX_GENERATION_DEPTH) - 1);
+        assert!(chain.document.document().generations.len() < deepest);
+        assert!(holds_whole(&store, chain.identity()).unwrap());
+    }
+}
+
+/// Without the fold no checkpoint of such a guest could be published again, nor archived.
+#[test]
+fn layers_over_a_served_chain_at_its_deepest_fold_its_newest_generations() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let disk = crate::testkit::DISK;
+    let pages = disk / PAGE;
+    let mut parent = lineage(&checkpoint, &store, disk, Compression::Lz4).unwrap();
+    let file = root.path().join("round.memory");
+    while parent.document.document().generations.len() < usize::from(MAX_GENERATION_DEPTH) {
+        let number = parent.document.document().generations.len() as u64;
+        round_file(&file, pages, &[(number, number as u8)]);
+        let named: Vec<std::ops::Range<u64>> =
+            std::iter::once(number * PAGE..(number + 1) * PAGE).collect();
+        parent = encode_over(
+            &store,
+            &GenerationOver {
+                reserve: 0,
+                owned: Some(&named[..]),
+                ..over(
+                    &file,
+                    Some(parent.identity()),
+                    parent.document.document().subject,
+                )
+            },
+            &Stop::new(),
+        )
+        .unwrap();
+    }
+    let mut expected = read_memory(parent.document.document(), &from_store(&store));
+    let memory = layers_over(root.path(), &store, parent.identity(), disk, artifact()).unwrap();
+    let document = memory.document.document();
+    assert_eq!(
+        document.generations.len(),
+        usize::from(MAX_GENERATION_DEPTH) - FOLDED + 1
+    );
+    assert_eq!(
+        document.generations[..2],
+        parent.document.document().generations[..2],
+        "a template's pages stay where other chains name them"
+    );
+    for (page, byte) in [(3u64, 0xC3u8), (7, 0xD7), (100, 0xE4), (9, 0)] {
+        let at = (page * PAGE) as usize;
+        expected[at..at + PAGE as usize].fill(byte);
+    }
+    assert_eq!(read_memory(document, &from_store(&store)), expected);
+}
+
+#[test]
+fn a_damaged_or_missing_generation_is_not_folded() {
+    let root = tempfile::tempdir().unwrap();
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let subject = crate::testkit::artifact();
+    let deepest = u64::from(MAX_GENERATION_DEPTH) - 1;
+    let (chain, ..) = grown(root.path(), &store, subject, Compression::None, deepest);
+    let file = root.path().join("next.memory");
+    round_file(&file, PAGES, &[(1, 0x11)]);
+    let named: Vec<std::ops::Range<u64>> = std::iter::once(PAGE..2 * PAGE).collect();
+    let next = GenerationOver {
+        owned: Some(&named[..]),
+        ..over(&file, Some(chain.identity()), subject)
+    };
+    let object = chain
+        .document
+        .document()
+        .generations
+        .iter()
+        .rev()
+        .find_map(|generation| match &generation.data {
+            GenerationData::Raw { object } => Some(object),
+            _ => None,
+        })
+        .unwrap();
+    let path = store.object_path(&object.name);
+    let bytes = fs::read(&path).unwrap();
+    let mut damaged = bytes.clone();
+    damaged[100] ^= 1;
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, &damaged).unwrap();
+    assert!(matches!(
+        encode_over(&store, &next, &Stop::new()),
+        Err(crate::PublicationError::Verify { .. })
+    ));
+    fs::remove_file(&path).unwrap();
+    assert!(matches!(
+        encode_over(&store, &next, &Stop::new()),
+        Err(crate::PublicationError::Gone { .. })
+    ));
+    fs::write(&path, &bytes).unwrap();
+    encode_over(&store, &next, &Stop::new()).unwrap();
 }
