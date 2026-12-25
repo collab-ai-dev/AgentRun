@@ -225,13 +225,14 @@ impl Sizes {
     }
 }
 
-/// What a gauge of a process may do. Of a log that a database begins again from its start only the
+/// What a gauge of a process may do. Bytes and parts of a whole are judged by their share: a disk
+/// holds more than the node's files. Of a log that a database begins again from its start only the
 /// bound counts, which is the database's; a peak never falls again.
 pub fn rule_of(series: &str) -> Rule {
     let family = family(series);
     if family.ends_with("_wal_bytes") || family.ends_with("_peak") {
         Rule::History
-    } else if family.ends_with("_bytes") {
+    } else if family.ends_with("_bytes") || family.ends_with("_ppm") {
         Rule::Share(0.02)
     } else {
         Rule::Count(4.0)

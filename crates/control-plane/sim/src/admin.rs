@@ -156,9 +156,19 @@ pub struct StreamFrame {
     pub beat_ms: i64,
 }
 
+/// The stream of one watched incarnation.
+#[derive(Debug)]
+struct Followed {
+    /// Where it is dialled.
+    address: String,
+    /// The beat that the node's row states, in milliseconds.
+    beat_ms: i64,
+    view: NodeView,
+}
+
 #[derive(Debug, Default)]
 struct FactsInner {
-    watched: BTreeMap<NodeIdentity, NodeView>,
+    watched: BTreeMap<NodeIdentity, Followed>,
 }
 
 /// An admin process's fact streams: one per watched incarnation, fed by the simulation.
@@ -185,7 +195,7 @@ impl SimFacts {
     /// A frame of `node`'s stream arrived; dropped when the stream is not held.
     pub fn deliver(&self, node: &NodeIdentity, frame: StreamFrame) {
         let mut inner = self.inner.lock();
-        if let Some(view) = inner.watched.get_mut(node) {
+        if let Some(Followed { view, .. }) = inner.watched.get_mut(node) {
             view.verified = true;
             view.open = true;
             view.last_frame_ms = Some(frame.at_ms);
@@ -197,39 +207,68 @@ impl SimFacts {
         }
     }
 
-    /// A node's stream ended (its host went down): the view stays, with no newer frame.
+    /// A node's stream ended (its host went down): all it said is dropped, but for when it was
+    /// heard last.
     pub fn ended(&self, node: &NodeIdentity) {
-        if let Some(view) = self.inner.lock().watched.get_mut(node) {
-            view.open = false;
+        if let Some(held) = self.inner.lock().watched.get_mut(node) {
+            held.view = NodeView {
+                last_frame_ms: held.view.last_frame_ms,
+                report_ms: held.view.report_ms,
+                ..unheard(node, held.beat_ms)
+            };
         }
+    }
+}
+
+/// The view of a stream on which its node has said nothing.
+fn unheard(node: &NodeIdentity, beat_ms: i64) -> NodeView {
+    NodeView {
+        node: node.clone(),
+        verified: false,
+        open: false,
+        last_frame_ms: None,
+        report_ms: None,
+        beat_ms,
+        drain: Drain::Open,
+        roster: None,
+        warm: Arc::default(),
     }
 }
 
 impl FactView for SimFacts {
     fn watch(&self, nodes: &[NodeRecord]) {
-        let wanted: BTreeSet<NodeIdentity> = nodes.iter().map(NodeIdentity::of).collect();
+        let admitted = nodes.iter().filter(|record| record.admitted);
+        let wanted: BTreeMap<NodeIdentity, (&str, i64)> = admitted
+            .filter_map(|record| {
+                let beat_secs = i64::try_from(record.beat_interval_secs.max(1)).unwrap_or(i64::MAX);
+                let address = record.fact_address.as_deref()?;
+                let stream = (address, beat_secs.saturating_mul(1_000));
+                Some((NodeIdentity::of(record), stream))
+            })
+            .collect();
         let mut inner = self.inner.lock();
-        inner.watched.retain(|node, _| wanted.contains(node));
-        for record in nodes {
-            let node = NodeIdentity::of(record);
-            let beat_ms =
-                i64::try_from(record.beat_interval_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
-            inner.watched.entry(node.clone()).or_insert(NodeView {
-                node,
-                verified: false,
-                open: false,
-                last_frame_ms: None,
-                report_ms: None,
+        // A node at another address is dialled again.
+        inner.watched.retain(|node, held| {
+            let address = wanted.get(node).map(|(address, _)| *address);
+            address == Some(held.address.as_str())
+        });
+        for (node, (address, beat_ms)) in wanted {
+            let view = unheard(&node, beat_ms);
+            inner.watched.entry(node).or_insert(Followed {
+                address: address.to_owned(),
                 beat_ms,
-                drain: Drain::Open,
-                roster: None,
-                warm: Arc::default(),
+                view,
             });
         }
     }
 
     fn views(&self) -> Vec<NodeView> {
-        self.inner.lock().watched.values().cloned().collect()
+        let inner = self.inner.lock();
+        inner
+            .watched
+            .values()
+            .map(|held| held.view.clone())
+            .collect()
     }
 
     async fn probe(&self, node: &NodeIdentity, timeout: Duration) -> Probe {
@@ -238,7 +277,7 @@ impl FactView for SimFacts {
             .lock()
             .watched
             .get(node)
-            .is_some_and(|view| view.verified && view.open);
+            .is_some_and(|held| held.view.verified && held.view.open);
         if !held {
             return Probe::NoStream;
         }
@@ -262,7 +301,7 @@ impl FactView for SimFacts {
     }
 
     fn heard_at(&self, node: &NodeIdentity) -> Option<i64> {
-        self.inner.lock().watched.get(node)?.last_frame_ms
+        self.inner.lock().watched.get(node)?.view.last_frame_ms
     }
 
     fn release(&self) {

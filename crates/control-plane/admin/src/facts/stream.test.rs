@@ -5,9 +5,9 @@
 use agentrun_fact_wire::node::v1 as wire;
 use agentrun_fact_wire::node::v1::node_fact::Payload;
 use agentrun_fact_wire::test_support::{
-    Roster, ScriptedNode, full_report, host, inventory, key, tenant, warm_digest,
+    Roster, Row, ScriptedNode, full_report, host, inventory, key, tenant, warm_digest,
 };
-use agentrun_identity::NodeTag;
+use agentrun_identity::{NodeTag, SandboxId};
 use agentrun_tls::{HopListener, ListenerMode, ListenerSettings, PeerCertificates};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
@@ -20,6 +20,7 @@ use tokio::sync::watch;
 
 use super::*;
 use crate::clock::SystemClock;
+use crate::facts::script::{self, OWN_BEAT_SECS, Stage, TENANT, WARM_KEY, Word};
 
 const SOON: Duration = Duration::from_secs(20);
 
@@ -498,4 +499,139 @@ async fn a_view_keeps_what_a_report_does_not_change_and_nothing_of_a_stream_that
     f.node.cut();
     until("the end of the stream", || !f.view().verified).await;
     assert!(f.view().warm.is_empty());
+}
+
+/// A scripted node at two addresses, each behind a relay of its own.
+struct Theatre {
+    node: ScriptedNode,
+    facts: StreamFacts,
+    roster: Roster,
+    /// The first address, whose relay stops and breaks, and the other one.
+    addresses: [(String, watch::Sender<Wire>); 2],
+    row: Row,
+    /// The streams on which the node has said who it is.
+    spoken_on: usize,
+    reports: u64,
+}
+
+impl Stage for Theatre {
+    type Facts = StreamFacts;
+
+    fn facts(&self) -> &StreamFacts {
+        &self.facts
+    }
+
+    fn record(&self) -> NodeRecord {
+        record(&self.addresses[0].0)
+    }
+
+    fn other_address(&self) -> String {
+        self.addresses[1].0.clone()
+    }
+
+    fn sandbox(&self) -> String {
+        self.row.sandbox.to_string()
+    }
+
+    async fn says(&mut self, instance: agentrun_identity::Uuid, word: Word, is_first: bool) {
+        self.addresses[0].1.send(Wire::On).unwrap();
+        if is_first {
+            let spoken_on = self.spoken_on;
+            until("another stream", || self.node.streams() > spoken_on).await;
+            self.spoken_on = self.node.streams();
+            self.reports = 0;
+            let mut says = inventory("node-a", instance.as_bytes()[15]);
+            assert_eq!(says.instance_uid, instance.to_string());
+            assert_eq!(u64::from(says.beat_interval_secs), OWN_BEAT_SECS);
+            says.inventory_revision = 1;
+            assert!(self.node.put(Payload::Inventory(says)).await);
+        }
+        let held = (word.stock > 0).then_some((TENANT, WARM_KEY, word.stock, 0, None));
+        self.reports += 1;
+        let report = wire::StateReport {
+            warm: Some(wire::WarmSection {
+                upserts: (held.iter())
+                    .map(|_| wire::WarmStockEntry {
+                        tenant_ordinal: 0,
+                        key_ordinal: 0,
+                        ready: word.stock,
+                        creating: 0,
+                        oldest_ready_age_secs: None,
+                    })
+                    .collect(),
+                removed: Vec::new(),
+                digest: warm_digest(held.as_slice()),
+            }),
+            host: Some(match word.drain {
+                Drain::Open => host(false),
+                Drain::Draining => host(true),
+                Drain::Empty => wire::HostState {
+                    drain_progress: wire::DrainProgress::Empty as i32,
+                    ..host(true)
+                },
+            }),
+            tenant_dict: vec![wire::TenantDictEntry {
+                ordinal: 0,
+                tenant_id: TENANT.to_owned(),
+            }],
+            warm_keys: vec![wire::WarmKeyDictEntry {
+                ordinal: 0,
+                key: WARM_KEY.to_owned(),
+            }],
+            ..full_report(self.reports, 1, &[], &[])
+        };
+        assert!(self.node.put(Payload::State(report)).await);
+        let gone = [self.row.sandbox];
+        let _ = match word.is_running {
+            true => self.roster.change(&[self.row], &[]),
+            false => self.roster.change(&[], &gone),
+        };
+        assert!(self.node.put(self.roster.reset()).await);
+    }
+
+    async fn falls_silent(&mut self) {
+        self.addresses[0].1.send(Wire::Off).unwrap();
+    }
+
+    async fn breaks(&mut self) {
+        self.addresses[0].1.send(Wire::Cut).unwrap();
+        self.node
+            .put(Payload::State(full_report(self.reports + 1, 1, &[], &[])))
+            .await;
+    }
+
+    async fn probe(&self, node: &NodeIdentity, within: Duration) -> Probe {
+        let answer = async {
+            // Whatever the node says next is its answer, on a stream that it opened.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let is_open = self.spoken_on > 0 && self.spoken_on == self.node.streams();
+            if is_open && *self.addresses[0].1.borrow() == Wire::On {
+                self.node.put(self.roster.clone().reset()).await;
+            }
+        };
+        tokio::join!(self.facts.probe(node, within), answer).0
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_streams_say_of_a_node_what_the_script_says() {
+    let pki = Pki::new();
+    let node = ScriptedNode::default();
+    let served = serve(&node, pki.identity("node-a")).await;
+    let tag = NodeTag::parse(&record("").node_tag).unwrap();
+    let mut theatre = Theatre {
+        facts: facts_of(Some(pki.identity("admin")), SOON),
+        roster: Roster::new(tag),
+        addresses: [relay(served.clone()).await, relay(served).await],
+        row: Row {
+            sandbox: SandboxId::parse("ar1-aaaaaaaa-0000000000000000000000001-node0001").unwrap(),
+            state: 3,
+            tenancy: 1,
+            seq: 1,
+        },
+        node,
+        spoken_on: 0,
+        reports: 0,
+    };
+    script::play(&mut theatre).await;
 }

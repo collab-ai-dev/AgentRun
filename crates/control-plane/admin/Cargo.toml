@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "agentrun-admin"
 path = "src/main.rs"
 
+[features]
+# The script of a node's life that every carrier of the reap master's facts is held to.
+test-support = []
+
 [dependencies]
 agentrun-allocator.workspace = true
 agentrun-artifact-format.workspace = true

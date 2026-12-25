@@ -10,6 +10,8 @@ use std::time::Duration;
 use agentrun_internal_api::models::{NodeInstanceKey, NodeRecord};
 
 pub mod dial;
+#[cfg(any(test, feature = "test-support"))]
+pub mod script;
 pub mod stream;
 
 pub use dial::Dialled;

@@ -142,6 +142,11 @@ fn half_a_minute_says_nothing_of_memory_and_all_of_a_count() {
         Verdict::TooShort
     );
     assert_eq!(verdict(rule_of("agentrun_open_streams")), Verdict::Grows);
+    // A disk's use first reads 0, until the node has measured it: no count of anything.
+    assert_eq!(
+        verdict(rule_of("agentrun_disk_used_ppm")),
+        Verdict::TooShort
+    );
     let log = rule_of("agentrun_store_wal_bytes{shard=\"1\"}");
     assert_eq!(verdict(log), Verdict::NotJudged);
     let peak = rule_of("agentrun_restores_held_peak");

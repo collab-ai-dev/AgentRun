@@ -184,6 +184,7 @@ fn node(n: usize) -> NodeRecord {
         },
         node_tag: tag(n).to_string(),
         control_address: format!("https://node-{n}.internal:2670"),
+        fact_address: Some(format!("https://node-{n}.internal:2671")),
         admitted: true,
         beat_interval_secs: 5,
         ..NodeRecord::default()

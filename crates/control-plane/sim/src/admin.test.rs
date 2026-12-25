@@ -1,7 +1,11 @@
 use agentrun_cp_admin::facts::RosterState;
 
+use agentrun_cp_admin::facts::script::{self, OWN_BEAT_SECS, Stage, TENANT, WARM_KEY, Word};
+
 use super::*;
 use crate::exec::poll_once;
+
+const SANDBOX: &str = "ar1-aaaaaaaa-0000000000000000000000001-00000001";
 
 fn record(node: &str, uid: u8) -> NodeRecord {
     let value = serde_json::json!({
@@ -33,7 +37,7 @@ fn frame(at_ms: i64) -> StreamFrame {
     StreamFrame {
         at_ms,
         roster: vec![RosterSandbox {
-            sandbox_id: "ar1-aaaaaaaa-0000000000000000000000001-00000001".to_owned(),
+            sandbox_id: SANDBOX.to_owned(),
             tenant_id: "aaaaaaaa".to_owned(),
             tenancy: 0,
             execution: None,
@@ -123,4 +127,96 @@ fn each_loop_has_its_period() {
     assert_eq!(AdminLoop::Tenure.period(&settings), settings.lease_ttl / 3);
     assert_eq!(AdminLoop::Master.period(&settings), settings.interval);
     assert_eq!(AdminLoop::Warm.period(&settings), settings.warm.interval);
+}
+
+/// A simulated node that plays the script of a node's life.
+struct Theatre {
+    io: AdminIo,
+    facts: SimFacts,
+    now_ms: i64,
+    speaks: bool,
+    said: Option<NodeIdentity>,
+}
+
+impl Stage for Theatre {
+    type Facts = SimFacts;
+
+    fn facts(&self) -> &SimFacts {
+        &self.facts
+    }
+
+    fn record(&self) -> NodeRecord {
+        record("node-a", 1)
+    }
+
+    fn other_address(&self) -> String {
+        "https://elsewhere:3".to_owned()
+    }
+
+    fn sandbox(&self) -> String {
+        SANDBOX.to_owned()
+    }
+
+    async fn says(&mut self, instance_uid: agentrun_identity::Uuid, word: Word, _: bool) {
+        self.speaks = true;
+        self.now_ms += 1;
+        let mut said = StreamFrame {
+            drain: word.drain,
+            beat_ms: i64::try_from(OWN_BEAT_SECS).unwrap() * 1_000,
+            ..frame(self.now_ms)
+        };
+        said.roster.retain(|_| word.is_running);
+        said.warm = (word.stock > 0)
+            .then(|| WarmHolding {
+                tenant_id: TENANT.to_owned(),
+                key: WARM_KEY.to_owned(),
+                ready: word.stock,
+                creating: 0,
+                oldest_ready_age_secs: None,
+            })
+            .into_iter()
+            .collect();
+        let node = NodeIdentity {
+            node_id: "node-a".to_owned(),
+            instance_uid,
+        };
+        self.facts.deliver(&node, said);
+        self.said = Some(node);
+    }
+
+    async fn falls_silent(&mut self) {
+        self.speaks = false;
+    }
+
+    async fn breaks(&mut self) {
+        self.facts.ended(self.said.as_ref().unwrap());
+    }
+
+    async fn probe(&self, node: &NodeIdentity, within: Duration) -> Probe {
+        let answer = async {
+            for request in self.io.take() {
+                let AdminRequest::Probe { slot, .. } = request else {
+                    panic!("{request:?}");
+                };
+                slot.fill(match self.speaks {
+                    true => Probe::Answered { at_ms: self.now_ms },
+                    false => Probe::Unreachable,
+                });
+            }
+        };
+        tokio::join!(self.facts.probe(node, within), answer).0
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulated_streams_say_of_a_node_what_the_script_says() {
+    let io = AdminIo::default();
+    let mut theatre = Theatre {
+        facts: SimFacts::new(io.clone()),
+        io,
+        now_ms: 5_000,
+        speaks: true,
+        said: None,
+    };
+    script::play(&mut theatre).await;
 }
