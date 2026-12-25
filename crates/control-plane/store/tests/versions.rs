@@ -93,19 +93,22 @@ impl Owner {
         set.expect(200)["templates"].as_array().unwrap().clone()
     }
 
-    /// Registers the names `n0001` to `n<count>` in one write, and does `then` to each.
+    /// Registers the names `n0001` to `n<count>`, and does `then` to each. A write takes a few of
+    /// them: the store ends a transaction at its bound, which all of them reach on a busy host.
     fn names(&self, count: u128, then: impl Fn(&mut dyn Tx, &str) -> Result<()> + Sync) {
-        self.cell
-            .write(|tx| {
-                for n in 1..=count {
-                    let name = format!("n{n:04}");
-                    let body = boundary::from_value(self.content(&name, n)).unwrap();
-                    templates::register(tx, &body)?;
-                    then(tx, &name)?;
-                }
-                Ok(())
-            })
-            .unwrap();
+        for first in (1..=count).step_by(64) {
+            self.cell
+                .write(|tx| {
+                    for n in first..=count.min(first + 63) {
+                        let name = format!("n{n:04}");
+                        let body = boundary::from_value(self.content(&name, n)).unwrap();
+                        templates::register(tx, &body)?;
+                        then(tx, &name)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
     }
 }
 
