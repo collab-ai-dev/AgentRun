@@ -326,8 +326,11 @@ machine="${T}/live"
 base64() { if [[ "$1" == -w0 ]]; then python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode(), end="")'; else command base64 "$@"; fi; }
 export -f base64
 guest() {
-  local c="${2//\/root\//${machine}/root/}"
-  c="${c//\/dev\/shm\//${machine}/shm/}"
+  # Both paths are taken out before either is put in: ${machine} may lie under /dev/shm or /root.
+  local c="${2//\/root\//@root@}"
+  c="${c//\/dev\/shm\//@shm@}"
+  c="${c//@root@/${machine}/root/}"
+  c="${c//@shm@/${machine}/shm/}"
   bash -c "${c}" 2>> "${T}/guest.log" | sed 's/"cold": false/"cold": true/'
   return "${PIPESTATUS[0]}"
 }
@@ -347,7 +350,8 @@ round_of() {
     ROUNDS_BODY = r"""
 start_writer "${id}"
 mc_until 1 true
-until sample "${id}" first; do command sleep 0.05; done
+for _ in $(seq 200); do sample "${id}" first && break; command sleep 0.05; done
+[[ -n "${sampled}" ]] || { acc_fail "the writer wrote no block"; exit 0; }
 first_copy="${sampled}"
 kill -STOP "$(cat "${T}/live/shm/replica-writer.pid")"; cp -R "${T}/live/root" "${T}/live/shm" "${T}/back/"
 kill -CONT "$(cat "${T}/live/shm/replica-writer.pid")"
