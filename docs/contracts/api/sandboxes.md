@@ -12,7 +12,7 @@
 | Field | Meaning |
 |---|---|
 | `sandbox_id` | The sandbox's ID ([contracts/identity.md](../identity.md#sandbox-id)) |
-| `tenant_id`, `template`, `tools_image` | The owner, the template version (`owner/name@N` or a bare name), the tools image digest |
+| `tenant_id`, `template`, `tools_image` | The owner, the template version (`owner/name@N` or a bare name), the digest of the tools image its guest runs (a restored one that of the guest it was saved from) |
 | `state` | One public state ([State](#state)) |
 | `archived` | `true` when the paused sandbox's checkpoint is archived (it then has no owner node) |
 | `execution_id` | The current run, for correlation only; `null` while paused |

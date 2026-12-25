@@ -112,7 +112,7 @@ pub use publish_template::{
 };
 pub use pull::{TemplateDisk, TemplatePull, hold_registered_files};
 pub use reads::{
-    BindingPhase, BindingView, ExportEntry, ExportsView, GuestMetrics, GuestSentry,
+    BindingPhase, BindingView, DaemonFigures, ExportEntry, ExportsView, GuestMetrics, GuestSentry,
     GuestSentryLauncher, SnapshotView, UsageView,
 };
 pub use register::{
@@ -375,6 +375,9 @@ pub struct StartOptions {
     /// boot launches its application and hands its hooks over. None takes the start of the
     /// template the node's configuration registered.
     pub start: Option<serde_json::Value>,
+    /// The SDK daemon that a restored sandbox ran where it was saved: the restored one runs it
+    /// too, whether or not this node holds the start of its template.
+    pub envd: Option<crate::envd::EnvdDefaults>,
     /// The mount slots a registered template's version declares: a boot holds a placeholder at
     /// each fixed path. The create's mounts arrive bound to them. A template the node's
     /// configuration registered has its own.

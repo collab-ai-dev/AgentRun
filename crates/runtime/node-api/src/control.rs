@@ -1348,6 +1348,10 @@ async fn restore<D: Driver + 'static>(
         restart_application,
         diagnostics,
         roots: crate::start::root_set(&request.rootfs),
+        envd: spec.envd.clone().map(|daemon| agentrun_node::EnvdDefaults {
+            user: daemon.user,
+            workdir: daemon.cwd,
+        }),
         ..StartOptions::default()
     };
     let resolver = shared.settings.resolver.clone();

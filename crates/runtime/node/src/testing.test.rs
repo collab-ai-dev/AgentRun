@@ -1645,6 +1645,10 @@ pub struct Script {
     pub envd_inits: Vec<(SandboxId, String)>,
     /// Guests whose SDK daemon refuses its initialization (401).
     pub envd_refuses: Vec<SandboxId>,
+    /// What each SDK daemon answers a reading, its status and its body; one of none is silent.
+    pub envd_readings: std::collections::HashMap<SandboxId, (u16, String)>,
+    /// Every reading asked of an SDK daemon: the sandbox, the port and the credential.
+    pub envd_asked: Vec<(SandboxId, u16, String)>,
     /// Every watch of an SDK daemon: the sandbox and its execution.
     pub envd_watches: Vec<(SandboxId, u64)>,
 }
@@ -2433,6 +2437,27 @@ impl GuestAgent for FakeGuest {
             status,
             excerpt: String::new(),
         })
+    }
+
+    fn envd_metrics(
+        &self,
+        target: &GuestTarget,
+        port: u16,
+        credential: &str,
+        _bound: Duration,
+    ) -> Result<crate::subsystems::HttpAnswer, GuestError> {
+        let mut script = self.script.lock();
+        script
+            .envd_asked
+            .push((target.sandbox_id, port, credential.to_owned()));
+        let (status, excerpt) = script
+            .envd_readings
+            .get(&target.sandbox_id)
+            .cloned()
+            .ok_or_else(|| GuestError::Unanswered {
+                reason: "the daemon is silent".into(),
+            })?;
+        Ok(crate::subsystems::HttpAnswer { status, excerpt })
     }
 
     fn watch_envd(

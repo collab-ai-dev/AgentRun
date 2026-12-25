@@ -96,6 +96,10 @@ The start is a restore where a startup checkpoint of the version is ready under 
 creates restores it, else a boot; `agentrun_e2b_starts_total{from}` counts each and why it was a boot. A failed restore never falls back to
 a boot.
 
+The SDK's commands and its files run in the template's image, not in the tools. For the SDK's commands the image holds `/bin/bash`,
+`/usr/bin/nice` and `/usr/bin/ionice`, and the account that they run as: the one that the call names, else the start's `user`, else the
+daemon's default. A sandbox of an image without them starts, and its commands end with exit code 127 or name an unknown user.
+
 `Sandbox` answer: `templateID` (the template version's artifact ID), `sandboxID`, `alias` (the
 `templateID` as sent), `clientID` `""`, `envdVersion` (the daemon release the version pins),
 `envdAccessToken` (a data-plane ticket for port 49983), `domain` (`sdk_domain`).
@@ -147,7 +151,7 @@ first restarts the TTL the sandbox holds.
 
 ### Metrics sample
 
-One sample taken at the call, by the owner node's `GET /metrics` on the guest daemon (with its access token, only once the daemon is ready), timed by
+One sample taken at the call, by the owner node's `GET /metrics` on the guest daemon (with its access token, only once the daemon is ready, within 2 s), timed by
 the node's clock: `timestamp` (RFC 3339 in UTC with `Z`, whole seconds), `timestampUnix` (the same second), `cpuCount`, `cpuUsedPct`, `memUsed`,
 `memTotal`; `memCache`, `diskUsed` and `diskTotal` are 0 where the daemon did not report them. Missing any of `cpuCount`, `cpuUsedPct`, `memTotal`
 and `memUsed` is no daemon figures, which answer `503` with `Retry-After: 1` (the native `sandbox_not_ready` as retryable; the source answered

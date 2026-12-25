@@ -74,23 +74,28 @@ fn a_restores_hello_carries_its_seed_and_the_age_it_was_given() {
 fn a_daemon_s_answer_is_read_to_its_status_and_the_start_of_its_body() {
     use super::{answer_complete, http_answer};
     let done = b"HTTP/1.1 204 No Content\r\nDate: today\r\n\r\n";
-    assert!(answer_complete(done));
-    assert_eq!(http_answer(done).unwrap().status, 204);
+    assert!(answer_complete(done, 256));
+    assert_eq!(http_answer(done, 256).unwrap().status, 204);
     let refused =
         b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 22\r\n\r\n{\"message\":\"no token\"}";
-    assert!(answer_complete(refused));
-    let answer = http_answer(refused).unwrap();
+    assert!(answer_complete(refused, 256));
+    let answer = http_answer(refused, 256).unwrap();
     assert_eq!(answer.status, 401);
     assert_eq!(answer.excerpt, "{\"message\":\"no token\"}");
     // A head not yet whole, or a body shorter than its length, is read on.
     assert!(!answer_complete(
-        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 22\r\n"
+        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 22\r\n",
+        256
     ));
     assert!(!answer_complete(
-        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 22\r\n\r\n{\"m"
+        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 22\r\n\r\n{\"m",
+        256
     ));
-    assert!(http_answer(b"SSH-2.0-OpenSSH\r\n\r\n").is_none());
-    assert_eq!(http_answer(b"HTTP/1.0 204\r\n\r\n").unwrap().status, 204);
+    assert!(http_answer(b"SSH-2.0-OpenSSH\r\n\r\n", 256).is_none());
+    assert_eq!(
+        http_answer(b"HTTP/1.0 204\r\n\r\n", 256).unwrap().status,
+        204
+    );
 }
 
 /// A fake guest agent behind a hybrid vsock socket: it speaks `wire`, records each request's

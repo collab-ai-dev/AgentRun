@@ -310,6 +310,13 @@ pub(crate) fn node_record(
         tenant_id: record.tenant_id.to_string(),
         template_ref: record.start.template_version.clone().unwrap_or_default(),
         tools_image: record.tools_image.clone(),
+        envd: agentrun_node::EnvdRun::of(record).map(|run| {
+            let defaults = run.defaults();
+            internal::SandboxSdkDaemon {
+                user: defaults.user,
+                cwd: defaults.workdir,
+            }
+        }),
         backend: owner.backend,
         cpu_template: if record.cpu_template.is_empty() {
             "default".to_owned()

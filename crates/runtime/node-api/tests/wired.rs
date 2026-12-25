@@ -927,6 +927,8 @@ async fn a_recording_a_create_asked_for_outlives_an_archived_resume() {
     let sandbox = SandboxId::standalone_create(tenant(), node.tag());
     let mut restore = restore_body(&node, &artifact, 2, now_ms() + 300_000);
     restore["restore_spec"]["diagnostics"] = created.body["sandbox"]["diagnostics"].clone();
+    let daemon = json!({"user": "user", "cwd": "/home/user"});
+    restore["restore_spec"]["envd"] = daemon.clone();
     valid::<internal::NodeRestoreRequest>(&restore);
     let restored = call(
         &router,
@@ -938,6 +940,9 @@ async fn a_recording_a_create_asked_for_outlives_an_archived_resume() {
     )
     .await;
     assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
+    // Its SDK daemon is one the restored run says it has, as the next archive will.
+    assert_eq!(restored.body["sandbox"]["envd"], daemon);
+    assert!(created.body["sandbox"].get("envd").is_none());
     // The restored run is one the node records, and its own archive carries the recording on.
     let row = node.engine().get(sandbox).unwrap();
     assert_eq!(

@@ -714,6 +714,20 @@ pub trait GuestAgent: Send + Sync {
         })
     }
 
+    /// Asks the daemon on the guest's `port` for `/metrics` with its `credential`, bounded by
+    /// `bound`; answers the status and the body.
+    fn envd_metrics(
+        &self,
+        _target: &GuestTarget,
+        _port: u16,
+        _credential: &str,
+        _bound: Duration,
+    ) -> Result<HttpAnswer, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link asks no SDK daemon".to_owned(),
+        })
+    }
+
     /// Holds a connection attached to the daemon's `execution` without a thread of its own,
     /// and calls `ended` once with how the hold ended: the daemon's exit, or the connection's
     /// loss. An attach that fails calls nothing and answers the error.
@@ -752,7 +766,8 @@ pub enum EnvdWatchEnd {
 pub struct HttpAnswer {
     /// The status code.
     pub status: u16,
-    /// The body's first bytes, as text, at most a few hundred.
+    /// The body's first bytes, as text: a few hundred of an initialization's, a few thousand of
+    /// a reading's.
     pub excerpt: String,
 }
 

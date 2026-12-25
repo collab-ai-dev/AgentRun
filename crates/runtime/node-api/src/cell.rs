@@ -42,9 +42,10 @@ fn committed_expiry(handoff: Option<&agentrun_node::HandoffRecord>, row: i64) ->
 }
 
 /// The keys of a node record a restore specification carries.
-const SPEC_KEYS: [&str; 19] = [
+const SPEC_KEYS: [&str; 20] = [
     "template_ref",
     "tools_image",
+    "envd",
     "backend",
     "cpu_template",
     "resources",

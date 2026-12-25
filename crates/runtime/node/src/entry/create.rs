@@ -756,8 +756,9 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(live)
     }
 
-    /// Records in `record` the SDK daemon's run a start asks for: its own start where it
-    /// carries one, else the start of the node-configured template it names.
+    /// Records in `record` the SDK daemon's run a start asks for: the one that the sandbox ran
+    /// where it was saved, else by its own start where it carries one, else by the start of the
+    /// node-configured template it names.
     fn envd_of(
         &self,
         sandbox: agentrun_identity::SandboxId,
@@ -765,11 +766,16 @@ impl<D: Driver + 'static> Engine<D> {
         template: Option<&str>,
         record: &mut SandboxRecord,
     ) -> Result<()> {
-        let start = options
-            .start
-            .clone()
-            .or_else(|| template.and_then(|reference| self.template_start(reference)));
-        if let Some(run) = crate::envd::EnvdRun::for_start(sandbox, start.as_ref())? {
+        let run = if let Some(saved) = &options.envd {
+            Some(crate::envd::EnvdRun::fresh(sandbox, saved.clone())?)
+        } else {
+            let start = options
+                .start
+                .clone()
+                .or_else(|| template.and_then(|reference| self.template_start(reference)));
+            crate::envd::EnvdRun::for_start(sandbox, start.as_ref())?
+        };
+        if let Some(run) = run {
             run.write(record)?;
         }
         Ok(())
@@ -1353,7 +1359,7 @@ impl<D: Driver + 'static> Engine<D> {
             before_checkpoint: checkpoint.before_checkpoint,
             after_restore: checkpoint.after_restore,
             agent_wire: checkpoint.agent_wire,
-            tools_image: None,
+            tools_image: Some(saved.spec().tools.image.digest.to_string()),
         };
         let mut record = new_record(
             core,
@@ -2161,7 +2167,8 @@ struct TemplateFacts {
     before_checkpoint: bool,
     after_restore: bool,
     agent_wire: u32,
-    /// The tools image a boot runs, by digest: a sandbox runs one for its life.
+    /// The tools image the guest runs, by digest: a guest runs one for its life, and a restored
+    /// one runs that of the guest it was saved from.
     tools_image: Option<String>,
 }
 

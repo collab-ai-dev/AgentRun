@@ -811,6 +811,8 @@ pub mod sandbox_progress;
 pub use self::sandbox_progress::SandboxProgress;
 pub mod sandbox_restore_spec;
 pub use self::sandbox_restore_spec::SandboxRestoreSpec;
+pub mod sandbox_sdk_daemon;
+pub use self::sandbox_sdk_daemon::SandboxSdkDaemon;
 pub mod sandbox_sentry_dump;
 pub use self::sandbox_sentry_dump::SandboxSentryDump;
 pub mod sandbox_sentry_dumps;

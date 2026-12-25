@@ -10,6 +10,8 @@ pub struct SandboxRestoreSpec {
     pub template_ref: String,
     #[serde(rename = "tools_image", skip_serializing_if = "Option::is_none")]
     pub tools_image: Option<String>,
+    #[serde(rename = "envd", skip_serializing_if = "Option::is_none")]
+    pub envd: Option<models::SandboxSdkDaemon>,
     #[serde(rename = "backend")]
     pub backend: models::NodeBackend,
     #[serde(rename = "cpu_template")]
@@ -65,6 +67,7 @@ impl std::fmt::Debug for SandboxRestoreSpec {
         f.debug_struct("SandboxRestoreSpec")
             .field("template_ref", &self.template_ref)
             .field("tools_image", &self.tools_image)
+            .field("envd", &self.envd)
             .field("backend", &self.backend)
             .field("cpu_template", &self.cpu_template)
             .field("resources", &self.resources)
@@ -106,6 +109,7 @@ impl SandboxRestoreSpec {
         SandboxRestoreSpec {
             template_ref,
             tools_image: None,
+            envd: None,
             backend,
             cpu_template,
             resources,

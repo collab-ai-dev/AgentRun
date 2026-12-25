@@ -83,6 +83,7 @@ pub(crate) fn record(
         tenant_id: TENANT.to_owned(),
         template_ref: "base".to_owned(),
         tools_image: None,
+        envd: None,
         backend: internal::NodeBackend::Simulated,
         cpu_template: "t2".to_owned(),
         state: internal::NodeSandboxLifecycle::Running,

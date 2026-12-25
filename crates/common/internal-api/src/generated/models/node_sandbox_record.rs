@@ -16,6 +16,8 @@ pub struct NodeSandboxRecord {
     pub template_ref: String,
     #[serde(rename = "tools_image", skip_serializing_if = "Option::is_none")]
     pub tools_image: Option<String>,
+    #[serde(rename = "envd", skip_serializing_if = "Option::is_none")]
+    pub envd: Option<models::SandboxSdkDaemon>,
     #[serde(rename = "backend")]
     pub backend: models::NodeBackend,
     #[serde(rename = "cpu_template")]
@@ -127,6 +129,7 @@ impl NodeSandboxRecord {
             tenant_id,
             template_ref,
             tools_image: None,
+            envd: None,
             backend,
             cpu_template,
             state,

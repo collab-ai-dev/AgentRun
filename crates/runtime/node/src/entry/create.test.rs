@@ -569,6 +569,19 @@ fn a_restore_and_its_resume_run_at_the_sandbox_s_class_and_limits_not_the_checkp
     let restored = node.engine().create(request).unwrap();
     let spec = |backend| node.host.description(backend).unwrap().spec().clone();
     let first = spec(restored.sandbox.backend_id().unwrap());
+    // Its row names the tools image it runs, as a boot's does: what the pool keeps for it.
+    let tools_of = |id| {
+        node.engine()
+            .get(id)
+            .unwrap()
+            .entry()
+            .record
+            .tools_image
+            .clone()
+    };
+    let tools = first.tools.image.digest.to_string();
+    assert_eq!(tools_of(id), Some(tools));
+    assert_eq!(tools_of(id), tools_of(source));
     assert_eq!(first.priority, agentrun_domain::SandboxClass::BestEffort);
     assert_eq!(first.limits, asked);
     node.engine()
@@ -892,6 +905,35 @@ fn a_full_node_that_holds_the_room_takes_the_guest() {
     assert_eq!(engine.inbound_holds(), others);
     // Its room came once: nobody else fits, now as before.
     assert!(hold(200_000).is_err());
+}
+
+/// The SDK daemon of a sandbox that comes back from its archive is one its checkpoint does not
+/// name: the restore says what it ran, and the daemon takes a credential of the new run.
+#[test]
+fn an_archived_restore_runs_the_daemon_that_its_sandbox_ran() {
+    let ran = crate::EnvdDefaults {
+        user: Some("user".to_owned()),
+        workdir: Some("/home/user".to_owned()),
+    };
+    let envd_of = |node: &FakeNode, envd| {
+        let (id, artifact) = archived(node);
+        let options = crate::StartOptions {
+            envd,
+            ..crate::StartOptions::default()
+        };
+        let restored = restore_archived_with(node, id, artifact, 1, options).unwrap();
+        crate::EnvdRun::of(&restored.sandbox.entry().record)
+    };
+    let node = FakeNode::new();
+    let run = envd_of(&node, Some(ran.clone())).unwrap();
+    assert!(run.is_ready());
+    assert_eq!(run.defaults(), ran);
+    let (_, body) = node.guest.script.lock().envd_inits.last().unwrap().clone();
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["accessToken"], run.credential.text());
+    assert_eq!(body["defaultWorkdir"], "/home/user");
+    // A sandbox that ran none gets none.
+    assert_eq!(envd_of(&node, None), None);
 }
 
 /// Whoever asks again for a child hears what became of it, and waits for none that is over.

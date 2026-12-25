@@ -89,7 +89,20 @@ pub(crate) fn usage_status(view: &UsageView) -> internal::SandboxUsage {
             since_ms: u64::try_from(traffic.since_ms).unwrap_or(0),
         }),
         guest: view.guest.as_ref().and_then(guest_usage),
-        envd: None,
+        envd: view.daemon.map(|figures| internal::SandboxEnvdUsage {
+            cpu_count: figures.cpu_count,
+            // Of a guest's word only a number that JSON has goes on.
+            cpu_used_pct: if figures.cpu_used_pct.is_finite() {
+                figures.cpu_used_pct.max(0.0)
+            } else {
+                0.0
+            },
+            mem_total: figures.mem_total,
+            mem_used: figures.mem_used,
+            mem_cache: figures.mem_cache,
+            disk_used: figures.disk_used,
+            disk_total: figures.disk_total,
+        }),
         agent_unresponsive_since_ms: view
             .agent_unresponsive_since_ms
             .and_then(|ms| u64::try_from(ms).ok()),

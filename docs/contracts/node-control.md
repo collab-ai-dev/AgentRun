@@ -103,7 +103,7 @@ names the node and the incarnation; required on the HTTP route), `operation_id`,
 `diagnostics`, `memory_guard`, `mounts` (at most 16), `live_fs`, `toolkit_mounts` (at most 8), `export_path`. Answer: `outcome` (`taken`, `no_warm`,
 `rejected`), `sandbox` (a NodeRecord, or null), `error` (or null).
 
-**NodeRecord** (at most 128 KiB): `sandbox_id`, `execution_id` (or null), `tenant_id`, `template_ref`, `tools_image?`, `backend`, `cpu_template`, `state`,
+**NodeRecord** (at most 128 KiB): `sandbox_id`, `execution_id` (or null), `tenant_id`, `template_ref`, `tools_image?`, `envd?`, `backend`, `cpu_template`, `state`,
 `tenancy`, `owner` (node and incarnation), `seq`, `resources`, `vcpus_max?`, `mem_resize?`, `class`, `limits`, `diagnostics?`, `memory_guard?`, `labels`,
 `effective_lifecycle`, `effective_network`, `pause_kind` (or null), `resume_mode` (or null), `checkpoint_artifact_id` (or null), `memory_base?`,
 `application_start?`, `warm_key?`, `end_reason?`, `ended_here?`, `archive_in_flight?`, `mounts?`, `live_fs?`, `toolkit_mounts?`, `export_path?`,
@@ -124,7 +124,7 @@ goes first to a node that has that memory decoded.
 
 | Call | Request | Answer |
 |---|---|---|
-| `:restore` | `request_id`, `operation_id`, `operation_digest`, `tenant_id`, `tenancy`, `instance_uid`, `execution_id`, `resume_mode`, `source` (an authorized artifact descriptor), `restore_spec`, `virt` (the kind of node the tenant requires), `remote_memory`, `rootfs`, `lease_expires_at`, `expires_at`, `network_authority`, `archive_target`; optional `restart_application`, `archive_after_secs`, `replica_period_secs`, `diagnostics`, `expiry` (`inherited` or a new one), `activation` (`run` or `pause`), `inbound_hold` (the migration whose hold keeps the room: the restore takes it over in the step that admits it) | `sandbox` (a NodeRecord, as the node runs it now), `resume_mode` (how it was brought back), `data_plane` |
+| `:restore` | `request_id`, `operation_id`, `operation_digest`, `tenant_id`, `tenancy`, `instance_uid`, `execution_id`, `resume_mode`, `source` (an authorized artifact descriptor), `restore_spec` (`envd` in it says that the sandbox ran the SDK daemon, and with which user and directory: the restored one runs it again, under a credential of its own), `virt` (the kind of node the tenant requires), `remote_memory`, `rootfs`, `lease_expires_at`, `expires_at`, `network_authority`, `archive_target`; optional `restart_application`, `archive_after_secs`, `replica_period_secs`, `diagnostics`, `expiry` (`inherited` or a new one), `activation` (`run` or `pause`), `inbound_hold` (the migration whose hold keeps the room: the restore takes it over in the step that admits it) | `sandbox` (a NodeRecord, as the node runs it now), `resume_mode` (how it was brought back), `data_plane` |
 | `sandboxes:materialize` | `request_id`, `expected_instance`, `operation_id`, `operation_digest`, `slot`, `sandbox_id`, `tenant_id`, `source`, `virt`, `resources`, `class`, `limits`, `effective_lifecycle`, `network`, `labels`, `remote_memory`, `rootfs`, `archive_target`, `replica_period_secs?` | `outcome` (`ready`, `rejected`, `indeterminate`), `slot`, `sandbox` (or null), `error` (or null) |
 | `artifacts/{id}:prefetch` | `migration_id`, `sandbox_id`, `memory_chain`, `holders` (1 to 16 peers), `deadline_at`, `rootfs_chain?`, `rootfs_base?` | `objects`, `bytes`, `fetched_bytes` |
 | `artifacts/{id}:hold` | `migration_id`, `sandbox_id`, `tenancy`, `held` (the artifact descriptor), `deadline_at` | `artifact_id`, `already_held`, `objects`, `bytes` |

@@ -8,7 +8,9 @@
 //!   (zeros where the backend has no reading of a VM the node holds), and the guest's (uptime, memory, processes, its kernel's OOM kills, supervised commands, hooks)
 //!   where its agent answers within the bound. A guest that does not answer leaves its part out.
 //!   What crossed the guest's network interface is there where the run's admission is open and
-//!   its egress worker answers within the bound.
+//!   its egress worker answers within the bound. A sandbox whose SDK daemon is ready has the
+//!   daemon's own figures too, asked of it for the reading; they are left out where it reports
+//!   none.
 //! - **Exports** are the row's export path and exports as the row keeps them.
 //! - **Snapshots** are the node's checkpoints of kind `snapshot` whose artifact is the tenant's.
 
@@ -27,6 +29,7 @@ use snafu::ResultExt;
 
 use crate::engine::{CheckpointRecord, Core, Engine, SNAPSHOT_KIND, decode};
 use crate::entry::live_row;
+use crate::envd::EnvdRun;
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::subsystems::NetworkTraffic;
 
@@ -34,6 +37,8 @@ use crate::subsystems::NetworkTraffic;
 const USAGE_NETWORK_BOUND: Duration = Duration::from_secs(1);
 /// The bound of the guest's part of a usage reading.
 const USAGE_GUEST_BOUND: Duration = Duration::from_secs(5);
+/// The bound of the SDK daemon's part of a usage reading.
+const USAGE_DAEMON_BOUND: Duration = Duration::from_secs(2);
 /// The bound of a read of the guest's sentry dumps.
 const SENTRY_DUMP_BOUND: Duration = Duration::from_secs(30);
 
@@ -80,6 +85,26 @@ pub struct BindingView {
     pub failure: Option<String>,
 }
 
+/// What the SDK daemon says its sandbox uses, by the names it answers. One that leaves out any of
+/// the first four reports no figures.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct DaemonFigures {
+    /// The guest's CPUs.
+    pub cpu_count: u32,
+    /// How much of them is used, in percent.
+    pub cpu_used_pct: f32,
+    /// The guest's memory, in bytes.
+    pub mem_total: u64,
+    /// The memory in use, in bytes.
+    pub mem_used: u64,
+    /// The page cache, in bytes.
+    pub mem_cache: Option<u64>,
+    /// The root's bytes in use.
+    pub disk_used: Option<u64>,
+    /// The root's size, in bytes.
+    pub disk_total: Option<u64>,
+}
+
 /// One usage reading of a running sandbox.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UsageView {
@@ -101,6 +126,8 @@ pub struct UsageView {
     pub network: Option<NetworkTraffic>,
     /// The guest's counters, where its agent answered.
     pub guest: Option<GuestMetrics>,
+    /// The SDK daemon's figures, where one is ready and reported them.
+    pub daemon: Option<DaemonFigures>,
     /// Since when the node's periodic check finds the agent not answering, Unix ms; none while
     /// it answers.
     pub agent_unresponsive_since_ms: Option<i64>,
@@ -203,6 +230,8 @@ impl<D: Driver + 'static> Engine<D> {
             .unwrap_or_default();
         let network = network_traffic(core, sandbox);
         let guest = guest_metrics(core, &entry);
+        // The daemon is reached through the agent: one that did not answer reaches none.
+        let daemon = guest.as_ref().and_then(|_| daemon_figures(core, &entry));
         let agent_unresponsive_since_ms = core
             .probes
             .lock()
@@ -218,6 +247,7 @@ impl<D: Driver + 'static> Engine<D> {
             io: host.io,
             network,
             guest,
+            daemon,
             agent_unresponsive_since_ms,
         })
     }
@@ -349,6 +379,30 @@ fn guest_metrics<D: Driver + 'static>(
             None
         }
     }
+}
+
+/// The figures of the SDK daemon of `entry`'s guest; none without a ready daemon, and none from
+/// one that does not report them.
+fn daemon_figures<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &SandboxEntry,
+) -> Option<DaemonFigures> {
+    let run = EnvdRun::of(&entry.record).filter(EnvdRun::is_ready)?;
+    let (backend, generation) = core.live.filed(&entry.sandbox_id)?;
+    let target = core.target(entry, backend, generation)?;
+    let answer =
+        core.guest
+            .envd_metrics(&target, run.port, run.credential.text(), USAGE_DAEMON_BOUND);
+    let refused = match answer {
+        Ok(answer) if answer.status == 200 => match serde_json::from_str(&answer.excerpt) {
+            Ok(figures) => return Some(figures),
+            Err(error) => format!("its answer does not read: {error}"),
+        },
+        Ok(answer) => format!("it answered {}", answer.status),
+        Err(error) => error.to_string(),
+    };
+    tracing::debug!(sandbox = %entry.sandbox_id, reason = %refused, "the SDK daemon's figures are left out");
+    None
 }
 
 #[cfg(test)]

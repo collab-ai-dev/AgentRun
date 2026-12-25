@@ -6800,6 +6800,7 @@ components:
         tenant_id: {$ref: "#/components/schemas/TenantId"}
         template_ref: {type: string}
         tools_image: {$ref: "#/components/schemas/NodeImageDigest"}
+        envd: {$ref: "#/components/schemas/SandboxSdkDaemon"}
         backend: {$ref: "#/components/schemas/NodeBackend"}
         cpu_template: {type: string, minLength: 1}
         state: {$ref: "#/components/schemas/NodeSandboxLifecycle"}
@@ -8018,6 +8019,7 @@ components:
       properties:
         template_ref: {type: string, minLength: 1, maxLength: 256}
         tools_image: {$ref: "#/components/schemas/NodeImageDigest"}
+        envd: {$ref: "#/components/schemas/SandboxSdkDaemon"}
         backend: {$ref: "#/components/schemas/NodeBackend"}
         cpu_template: {type: string, minLength: 1}
         resources: {$ref: "#/components/schemas/ResourceRequest"}
@@ -8054,6 +8056,13 @@ components:
           maxItems: 16
           items: {$ref: "#/components/schemas/NodeExport"}
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
+    SandboxSdkDaemon:
+      type: object
+      additionalProperties: false
+      description: "The sandbox runs the SDK daemon (its template's start says `envd: true`), whose defaults are the user and the directory that the start names. A node that restores the sandbox runs the daemon by it."
+      properties:
+        user: {type: string, minLength: 1, maxLength: 256}
+        cwd: {type: string, minLength: 1, maxLength: 4096}
     SandboxSentryDump:
       type: object
       additionalProperties: false

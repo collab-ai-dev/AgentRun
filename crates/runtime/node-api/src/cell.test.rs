@@ -178,12 +178,18 @@ fn a_restore_specification_keeps_the_record_s_start_and_nothing_of_its_run() {
         created_at: 5,
         expires_at: 9,
         diagnostics: Some(internal::SandboxDiagnosticsRequest::new(true)),
+        envd: Some(internal::SandboxSdkDaemon {
+            user: Some("user".into()),
+            cwd: None,
+        }),
         ..internal::NodeSandboxRecord::default()
     };
     let spec = restore_spec(&record).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(spec.template_ref, "t0a1b2c3/base:1");
     assert_eq!(spec.cpu_template, "t2");
     assert_eq!(spec.created_at, 5);
+    // The resumed guest runs the SDK daemon that it ran.
+    assert_eq!(spec.envd, record.envd);
     // The resumed run is recorded as its create asked.
     assert_eq!(
         spec.diagnostics,
