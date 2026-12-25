@@ -541,7 +541,7 @@ impl<S: ByteSource> ErofsImage<S> {
                 let Some(blkaddr) = *blkaddr else {
                     return bad_erofs("data with no block");
                 };
-                self.read(u64::from(blkaddr) * block + offset, buf)
+                self.read(past(u64::from(blkaddr) * block, offset), buf)
             }
             InodeData::Inline {
                 blkaddr,
@@ -555,7 +555,7 @@ impl<S: ByteSource> ErofsImage<S> {
                     let Some(blkaddr) = *blkaddr else {
                         return bad_erofs("data with no block");
                     };
-                    self.read(u64::from(blkaddr) * block + offset, &mut buf[..n])?;
+                    self.read(past(u64::from(blkaddr) * block, offset), &mut buf[..n])?;
                     done = n;
                 }
                 if done < buf.len() {
@@ -698,10 +698,8 @@ impl<S: ByteSource> ErofsImage<S> {
                     if (inode.is_dir() || inode.is_symlink())
                         && let Some(address) = blkaddr
                     {
-                        extents.push((
-                            u64::from(address) * block,
-                            inode.size.next_multiple_of(block),
-                        ));
+                        let blocks = inode.size.div_ceil(block);
+                        extents.push((u64::from(address) * block, blocks.saturating_mul(block)));
                     }
                 }
             }
@@ -730,6 +728,12 @@ impl<S: ByteSource> ErofsImage<S> {
         }
         Ok(merged)
     }
+}
+
+/// The byte `offset` past `start`: a file's length is what its inode says, so the sum may pass a
+/// `u64`, and what saturates is past every source.
+fn past(start: u64, offset: u64) -> u64 {
+    start.saturating_add(offset)
 }
 
 fn read_source<S: ByteSource>(source: &S, offset: u64, buf: &mut [u8]) -> Result<()> {

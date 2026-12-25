@@ -379,8 +379,9 @@ impl ZFile {
             );
         }
         let table_end = record.index_offset.checked_add(record.index_entries * 4);
+        let trailer_at = len.checked_sub(ZFILE_RECORD_BYTES);
         if record.index_offset < ZFILE_RECORD_BYTES
-            || table_end.is_none_or(|end| end > len - ZFILE_RECORD_BYTES)
+            || table_end.is_none_or(|end| trailer_at.is_none_or(|at| end > at))
         {
             return refuse("a ZFile", Refusal::Layout, "a jump table outside the file");
         }

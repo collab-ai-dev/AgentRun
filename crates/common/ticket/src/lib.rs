@@ -30,6 +30,10 @@ mod text;
 mod ticket;
 mod verifier;
 
+#[cfg(test)]
+#[path = "fuzz.test.rs"]
+mod fuzz;
+
 pub use clock::now_secs;
 pub use error::{IssueError, KeyError, Malformation, ScopeMismatch, TicketError};
 pub use forwarded::{

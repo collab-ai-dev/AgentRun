@@ -13,6 +13,7 @@
 |---|---|---|
 | Unit | Linux and macOS, every change | Functions and state machines in isolation |
 | Vectors | Every change | Every format and contract encodes and decodes as its vector says, from the `fixtures/vectors/` copy checked against its manifest ([vectors/README.md](../vectors/README.md#the-copy-in-the-implementation)) |
+| Hostile bytes | Every change (256 inputs of each kind), nightly (5,120) | Every decoder of bytes a guest, a client or a tenant's image sends ([Hostile bytes](#hostile-bytes)) |
 | Contract | Every change | Every route answers what its description says; every enum value has a producer and a consumer |
 | Model | Every change | State machines against a reference model ([Models](#models)) |
 | Simulator | Every change (short), nightly (long) | Deterministic interleavings of the control plane and nodes under faults and scale |
@@ -85,6 +86,24 @@ retried to pass: a range broker test that failed 5 runs of 15 on one host was a 
 9. **A check states a value and its opposite**: before and after, with and without. A check that is only the absence of a log line, or that reads
 back what the same guest just wrote, passes on a broken product. The change that adds a drill step says which break of the product it was seen to
 fail on.
+
+## Hostile bytes
+
+A decoder that takes bytes from outside the process's own trust has property tests over arbitrary bytes and over valid messages with bytes or
+whole fields overwritten. They run with the unit tests, so every change runs them.
+
+| Bytes from | Decoders |
+|---|---|
+| A guest's agent and its forwarded connections | The frames, control messages, forward and connect lines and boot arguments of the guest wire |
+| A guest's network | The egress worker's DNS messages, ClientHello, protocol recognition, RPC records and NFS calls; the mount server's RPC records and NFS calls |
+| A guest's disk | The host's ext4 reader, the overlay's records and the copy-on-write log |
+| A tenant's image | Tar extended records, the EROFS readers |
+| A published object | Layer files: LSMT records and index, ZFile records, jump table and frames, apart from it the frame index of a memory generation |
+| A client of the public ingress | Tickets and forwarded metadata |
+
+Each test holds: no input panics, in a build that checks arithmetic; nothing is read or taken outside the input; an allocation is bounded by the
+input's length or by the format's own bound; a message read in pieces reads as the whole does; and what decodes encodes back to what decodes the
+same, where the encoder exists.
 
 ## Models
 
