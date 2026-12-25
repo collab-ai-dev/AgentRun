@@ -3,8 +3,8 @@
 //! that changes nothing.
 
 use std::os::fd::{IntoRawFd, OwnedFd};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use agentrun_sentry_control::{
@@ -14,12 +14,13 @@ use agentrun_sentry_kernel::fs::holders::holders;
 use agentrun_sentry_kernel::fs::view::{GuestFlags, Mount, MountLive, Source, new_mount_id};
 use agentrun_sentry_kernel::fs::{Attached, AttachedKind};
 use agentrun_sentry_kernel::log::{Level, Limit, LogSink, Value};
-use agentrun_sentry_kernel::platform::{Errno, HostFd};
+use agentrun_sentry_kernel::platform::{Errno, HostFd, Space};
 use agentrun_sentry_kernel::proc::end_in_place;
 use agentrun_sentry_kernel::signals::{SI_USER, SIGKILL, SIGWINCH, SigInfo, send_process};
 use agentrun_sentry_kernel::task::{CapSets, Process};
 use agentrun_sentry_kernel::{Kernel, SpawnRequest};
 use agentrun_sentry_memory::Cause;
+use parking_lot::Mutex;
 
 use crate::control::{Backend, Broadcast, Serving};
 use crate::endwait::Events;
@@ -57,6 +58,9 @@ pub struct KernelBackend {
     pub platform: Arc<dyn Platform>,
     /// "Early kills off".
     pub early_off: Arc<AtomicBool>,
+    /// The address space of the process that the memory watch ended last: it lives as long as a
+    /// thread of the process, or of one that shares the map, does.
+    pub ended_space: Mutex<Option<Weak<dyn Space>>>,
 }
 
 impl std::fmt::Debug for KernelBackend {
@@ -580,8 +584,15 @@ impl Ender for KernelBackend {
                 resident_pages: v.pages,
             });
         if let Some(p) = self.process(v.pid) {
+            let space = p.threads().first().and_then(|t| t.space());
+            *self.ended_space.lock() = space.as_ref().map(Arc::downgrade);
             self.kill(&p);
         }
+    }
+
+    fn last_holds_memory(&self) -> bool {
+        let space = self.ended_space.lock();
+        space.as_ref().is_some_and(|space| space.strong_count() > 0)
     }
 }
 

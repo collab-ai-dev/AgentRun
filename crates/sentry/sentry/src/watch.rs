@@ -40,6 +40,9 @@ pub const CHURN_WAIT: Duration = Duration::from_secs(1);
 /// The wait for the memory to come back after an end, and its read period.
 pub const RECOVER: Duration = Duration::from_secs(2);
 pub const RECOVER_PERIOD: Duration = Duration::from_millis(20);
+/// The longest the watch waits for the process it ended last to let go of its memory before it
+/// ends another: one of some hundred MiB takes more than a second on a busy host.
+pub const EXIT_WAIT: Duration = Duration::from_secs(10);
 /// The watch thread's stack.
 pub const STACK: usize = 128 * 1024;
 
@@ -72,6 +75,8 @@ pub trait Ender {
     /// Logs `memory end`, sends `EndedForMemory`, then `SIGKILL` to the victim and to every
     /// process that shares its address map.
     fn end(&self, victim: &Victim, cause: Cause);
+    /// Whether the process ended last still holds its address space.
+    fn last_holds_memory(&self) -> bool;
 }
 
 /// The watch.
@@ -82,6 +87,8 @@ pub struct MemoryWatch {
     off: Arc<AtomicBool>,
     text: Vec<u8>,
     list: Vec<Victim>,
+    /// When the watch last ended a process.
+    ended_at: Option<Duration>,
 }
 
 /// What a look did.
@@ -100,6 +107,7 @@ impl MemoryWatch {
             off,
             text: vec![0u8; TEXT],
             list: Vec::with_capacity(LIST),
+            ended_at: None,
         }
     }
 
@@ -130,7 +138,7 @@ impl MemoryWatch {
         cg.wait(timeout);
     }
 
-    /// Steps 2 to 7 of one look.
+    /// Steps 2 to 8 of one look.
     pub fn look(&mut self, cg: &dyn Cgroup, ender: &dyn Ender) -> Look {
         // 2. The reading: memory.events always first, which clears POLLPRI.
         let reading = self.reading(cg);
@@ -147,7 +155,16 @@ impl MemoryWatch {
         if self.off.load(Ordering::Acquire) {
             return Look::Nothing;
         }
-        // 6. The choice, against memory.max, or memory.high where max is "max" or unread.
+        // 6. The memory of the process ended last is on its way back: to end another frees nothing
+        // sooner.
+        let recent = self
+            .ended_at
+            .is_some_and(|at| cg.now().saturating_sub(at) < EXIT_WAIT);
+        if recent && ender.last_holds_memory() {
+            self.recover(cg, high, reading.max_events);
+            return Look::Nothing;
+        }
+        // 7. The choice, against memory.max, or memory.high where max is "max" or unread.
         let limit = self.limit(cg, File::Max).unwrap_or(high);
         ender.candidates(&mut self.list);
         let mut choice = Choice::new(ChoiceRule::Kernel, limit / PAGE_BYTES);
@@ -165,7 +182,8 @@ impl MemoryWatch {
             return Look::Nothing;
         };
         ender.end(&victim, cause);
-        // 7. Wait for the memory to come back.
+        self.ended_at = Some(cg.now());
+        // 8. Wait for the memory to come back.
         self.recover(cg, high, reading.max_events);
         Look::Ended(cause)
     }

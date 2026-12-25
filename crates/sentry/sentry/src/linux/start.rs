@@ -531,6 +531,7 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
         watchdog: Arc::clone(&watchdog),
         platform,
         early_off: Arc::clone(&early_off),
+        ended_space: parking_lot::Mutex::new(None),
     });
     let server = Server::new(
         backend.clone(),

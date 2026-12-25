@@ -45,6 +45,8 @@ impl Cgroup for Fake {
 struct Table {
     procs: Vec<Victim>,
     ended: RefCell<Vec<(i32, Cause)>>,
+    /// The process ended last has not exited yet.
+    holds: Cell<bool>,
 }
 
 impl Ender for Table {
@@ -54,6 +56,9 @@ impl Ender for Table {
     }
     fn end(&self, v: &Victim, cause: Cause) {
         self.ended.borrow_mut().push((v.pid, cause));
+    }
+    fn last_holds_memory(&self) -> bool {
+        self.holds.get()
     }
 }
 
@@ -165,4 +170,38 @@ fn without_the_lift_the_wait_reads_every_20_ms_for_2_s() {
     let before = f.clock.get();
     assert_eq!(w.look(&f, &t), Look::Ended(Cause::Wall));
     assert_eq!(f.clock.get() - before, 2000);
+}
+
+/// On a busy host a large process takes longer to exit than the gap between two ends: a second
+/// process of the tenant must not go for memory that is already on its way back.
+#[test]
+fn no_second_process_ends_while_the_first_still_holds_its_memory() {
+    let f = fake(10 * MIB, 0);
+    let t = table();
+    let mut w = MemoryWatch::new(Arc::new(AtomicBool::new(false)));
+    w.first_look(&f);
+    set(&f, 99 * MIB, 1);
+    assert_eq!(w.look(&f, &t), Look::Ended(Cause::Wall));
+    let ended = f.clock.get();
+    t.holds.set(true);
+    let mut events = 1;
+    loop {
+        events += 1;
+        set(&f, 99 * MIB, events);
+        if w.look(&f, &t) != Look::Nothing {
+            break;
+        }
+        assert_eq!(t.ended.borrow().len(), 1);
+        f.pause(PAUSE);
+    }
+    // One that does not exit at all is not waited for without end.
+    let waited = f.clock.get() - RECOVER.as_millis() as u64 - ended;
+    assert!((8_000..12_000).contains(&waited), "{waited} ms");
+
+    // One that has let go is not waited for past the gap.
+    t.holds.set(false);
+    events += 1;
+    set(&f, 99 * MIB, events);
+    assert_eq!(w.look(&f, &t), Look::Ended(Cause::Wall));
+    assert_eq!(t.ended.borrow().len(), 3);
 }

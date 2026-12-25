@@ -255,20 +255,25 @@ read. With no churn count in progress the wait has no timeout; with one, it ends
 2. Take a reading. **The read of `memory.events` always comes first**, whatever the look finds: it clears `POLLPRI`, or the wait would
 wake at once for ever.
 
-3. Read `memory.high`. With no soft limit, a failed read, or a failed reading of step 2, go to step 8.
+3. Read `memory.high`. With no soft limit, a failed read, or a failed reading of step 2, go to step 9.
 
-4. Ask the judge (below). Unless it answers "end a process" with a cause, go to step 8.
+4. Ask the judge (below). Unless it answers "end a process" with a cause, go to step 9.
 
-5. If early kills are off, go to step 8.
+5. If early kills are off, go to step 9.
 
-6. Read `memory.max`; the choice weighs against its pages, or against `memory.high` where the hard limit is `max` or its read fails.
-End the chosen process (below). If no process is worth ending, go to step 8.
+6. If the process that the watch ended last, less than 10 s ago, still holds its address space, wait as step 8 does and go to step 9:
+its memory is on its way back, and a second end frees nothing sooner.
 
-The judge's answer of step 4 already counts as an end: where step 5 or step 6 ends nothing, the gap of 2 s still starts.
-7. Wait for the memory to come back, at most 2 s, reading every 20 ms. When held memory plus the margin is below `memory.high`, or
+7. Read `memory.max`; the choice weighs against its pages, or against `memory.high` where the hard limit is `max` or its read fails.
+End the chosen process (below). If no process is worth ending, go to step 9.
+
+The judge's answer of step 4 already counts as an end: where step 5, 6 or 7 ends nothing, the gap of 2 s still starts.
+
+8. Wait for the memory to come back, at most 2 s, reading every 20 ms. When held memory plus the margin is below `memory.high`, or
 `max_events` rose past its value at the look, **lift the gap**: the next look may end another process at once. Go to step 1 with no
 pause.
-8. Pause 50 ms, then go to step 1. Past the soft limit the events change at each charge, and the guest kernel's OOM killer acts
+
+9. Pause 50 ms, then go to step 1. Past the soft limit the events change at each charge, and the guest kernel's OOM killer acts
 within a second of the hard limit.
 
 ### The judge
@@ -338,8 +343,9 @@ nothing.
 | Churn looks before an end | 3 | Design goal, not measured: a burst passes within fewer |
 | Churn floor | 1,024 pages a second, and a quarter of the cgroup's file pages | Design goal, not measured: a one-pass read of new files counts nothing |
 | A look says nothing of a rate after | 3 s | Design goal, not measured |
-| Least time between two ends (the gap) | 2 s, lifted as step 7 of the loop says | The drill below: without the lift, four allocators outran the watch |
+| Least time between two ends (the gap) | 2 s, lifted as step 8 of the loop says | The drill below: without the lift, four allocators outran the watch |
 | Read period while an end frees its memory | 20 ms | Design goal, not measured |
+| Longest wait for an ended process that still holds its memory | 10 s | Design goal, not measured; the guest agent's guard waits as long |
 | Margin | A sixty-fourth of the limit, at most 16 MiB | Design goal, not measured |
 | Thread stack, text buffer, list room | 128 KiB, 8 KiB, 256 (plus 64 at the copy) | Design |
 | Early kills | On, until a `MemoryGuard` request turns them off | The node's create option that turns early kills off |
