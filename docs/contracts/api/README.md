@@ -107,7 +107,7 @@ request began.
 
 - The answer is kept by whoever owns the operation: the owner node's journal for a node mutation, for
 `lifecycle.terminal_retention_secs` (86,400) after it ends; the control store for a cluster operation, for
-`operations.retention_secs` (604,800; design goal, not measured). A key presented after its retention is a new operation.
+7 days (a constant; design goal, not measured). A key presented after its retention is a new operation.
 
 - Template and policy versions are also **content-idempotent**: a `PUT` of the same content answers `200` with the version that holds it. A template version published with the memory of its source is not such an answer: it is another version than its disk alone.
 
@@ -137,7 +137,7 @@ second, up to 512 in one read of the store, whatever the number of streams. A st
 A client that has seen no end state opens the stream again with `Last-Event-ID` (a u64, 0 when absent). A revision above the current one
 answers `409 revision_gap`: the client refetches the snapshot. The revision of an end state answers `204`: nothing follows. A replica holds at
 most `api_server.event_streams_per_tenant` (64) streams of one tenant and `api_server.event_streams_max` (4,096) in all; past either, an open
-answers `429 rate_limited` with `Retry-After`. A cluster operation is kept `operations.retention_secs` after it ends.
+answers `429 rate_limited` with `Retry-After`. A cluster operation is kept 7 days after it ends.
 
 ## Rate limits
 

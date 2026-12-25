@@ -278,7 +278,7 @@ by its own clock, and leaves a row that another transaction holds to the next pa
 | Rows | Dropped |
 |---|---|
 | A sandbox's tombstone | `tombstone_retention_secs` after its write, at least a day |
-| An operation | 7 days after it ended (`operations.retention_secs`). One that has not ended is never dropped; a key presented after the drop is a new operation ([D-63](../decisions/register.md#deviations-from-sandbox-lab)) |
+| An operation | 7 days after it ended (a constant). One that has not ended is never dropped; a key presented after the drop is a new operation ([D-63](../decisions/register.md#deviations-from-sandbox-lab)) |
 | A node incarnation that another one replaced | 7 days after its withdrawal, once no anchor and no evacuation names it; a retired one stays |
 | A purged artifact record with its manifest and grants | 7 days after its purge, once no record names it as its parent. What it reached is dropped at the purge |
 | A purged condemnation | 7 days after its purge, at most 100 of an origin a pass. The latest one of an origin stays: the next is numbered after it |

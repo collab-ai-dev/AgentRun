@@ -139,9 +139,9 @@ changes the protocol.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `origin.s3.part_bytes` | 16 MiB (at least 5 MiB) | Multipart part size |
-| `origin.s3.max_concurrent_parts` | 4 | Parts in flight per object |
-| `origin.s3.request_timeout_secs` | 60 | One request |
+| `artifact_storage.origin.part_bytes` | 0 = 16 MiB (at least 5 MiB) | Multipart part size |
+| `artifact_storage.origin.max_concurrent_parts` | 0 = 4 | Parts in flight per object |
+| `artifact_storage.origin.request_timeout_secs` | 0 = 60 | One request |
 | Attempts of a transient failure | 4 | Per request |
 | Objects in flight | 4 | Per publication |
 

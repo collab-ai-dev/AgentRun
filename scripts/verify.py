@@ -736,6 +736,155 @@ def gate_documented_settings():
         )
 
 
+# The programs whose files the judge reads, and the sections a page may name a setting under.
+DEFAULT_PROGRAMS = ("node", "api-server", "collector")
+SETTING_ALIASES = {"api": ("api_server", "placement")}
+SIZES = {"KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40}
+TIMES = {"ms": 1, "s": 1_000, "min": 60_000, "h": 3_600_000}
+
+
+def cell_parts(cell):
+    """A cell's parts between commas, but for the commas of a number, of a list and of code."""
+    parts, depth, code, part = [], 0, False, ""
+    for i, c in enumerate(cell):
+        code ^= c == "`"
+        depth += (c in "[({") - (c in "])}") if not code else 0
+        if c in ",;" and depth == 0 and not code and not re.match(r"\d{3}(?!\d)", cell[i + 1 :]):
+            parts.append(part.strip())
+            part = ""
+        else:
+            part += c
+    return parts + [part.strip()]
+
+
+def cell_settings(cell):
+    """The settings a cell names in full: one without a dot lies beside the one before it."""
+    names, section = [], ""
+    for code in re.findall(r"`([^`]+)`", re.sub(r"\([^)]*\)", "", cell)):
+        some = re.fullmatch(r"(.*)\{([^}]*)\}", code)
+        for name in [some.group(1) + n.strip() for n in some.group(2).split(",")] if some else [code]:
+            name = name.lstrip(".")
+            if "." in name:
+                section = name.rsplit(".", 1)[0] + "."
+            names.append(name if "." in name else section + name)
+    return names
+
+
+def toml_default(setting, text):
+    """The default a page states, as the file spells it; None for one that is a sentence."""
+    text = text.strip()
+    code = re.fullmatch(r"`([^`]*)`", text)
+    if code:
+        value = code.group(1)
+        if "<" in value or not value:
+            return None
+        literal = re.fullmatch(r'true|false|\[[\["\d].*\]|\[\]|".*"|-?\d+(?:\.\d+)?', value)
+        return value if literal else json.dumps(value)
+    # `0 = built-in`: what the file holds, and what it stands for.
+    text = re.sub(r"^(\d+) = .*", r"\1", text)
+    if text in ("true", "false"):
+        return text
+    if text in ("on", "off"):
+        return json.dumps(text)
+    number = re.fullmatch(r"(\d[\d,]*(?:\.\d+)?)(?: (KiB|MiB|GiB|TiB|ms|s|min|h))?", text)
+    if not number:
+        return None
+    value, unit = number.group(1).replace(",", ""), number.group(2)
+    if unit is None:
+        return value
+    if unit in SIZES:
+        per = next((SIZES[k] for k in SIZES if setting.endswith(f"_{k.lower()}")), 1)
+        exact = float(value) * SIZES[unit] / per
+    else:
+        ends = {"_ms": 1, "_secs": 1_000, "_hours": 3_600_000}
+        per = next((ends[k] for k in ends if setting.endswith(k)), None)
+        if per is None:
+            return None
+        exact = float(value) * TIMES[unit] / per
+    return str(int(exact)) if exact == int(exact) else str(exact)
+
+
+def stated_defaults(pages):
+    """Every setting that a table of a page states a default for: (where, setting, TOML value)."""
+    stated = []
+    for path, text in pages:
+        columns = None
+        for number, line in enumerate(text.split("\n"), 1):
+            if not line.startswith("|"):
+                columns = None
+                continue
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if columns is None:
+                columns = cells
+                continue
+            if columns[0] not in ("Key", "Setting") or "Default" not in columns or set(line) <= set("|-: "):
+                continue
+            names = cell_settings(cells[0])
+            if "(start value" in cells[columns.index("Default")]:
+                continue  # Where a team starts: the program has none.
+            # What follows a colon, or stands in brackets, says more of the default.
+            said = re.sub(r"\s*\([^()]*(?:\([^()]*\)[^()]*)*\)", "", cells[columns.index("Default")])
+            said = cell_parts(said.split(": ")[0])
+            if len(said) != len(names):
+                continue
+            for name, one in zip(names, said):
+                value = toml_default(name, one)
+                if value is not None and re.fullmatch(r"[a-z0-9_]+(?:\.[a-z0-9_]+)+", name):
+                    stated.append((f"{path}:{number}", name, value))
+    return stated
+
+
+def spellings(setting):
+    """How a program's file may name a setting of a page, which may put the program before it."""
+    section, rest = setting.split(".", 1)
+    names = [setting] + ([rest] if "." in rest else [])
+    return names + [f"{other}.{rest}" for other in SETTING_ALIASES.get(section, ())]
+
+
+def default_violations(stated, judge):
+    """The settings that a program takes and that no program has the stated default of, and those that
+    the operator's pages state and no program takes: a file that sets one does not start."""
+    asked = [(program, name, value) for _, setting, value in stated for name in spellings(setting) for program in DEFAULT_PROGRAMS]
+    answers = dict(zip(asked, judge([f"{program}\t{name} = {value}" for program, name, value in asked])))
+    bad, held = [], 0
+    for where, setting, value in stated:
+        said = {answers[(program, name, value)].split(" ")[0] for name in spellings(setting) for program in DEFAULT_PROGRAMS}
+        held += "default" in said
+        if "default" not in said and "other" in said:
+            bad.append(f"{where} says {value} for `{setting}`")
+        elif where.startswith("docs/operations/") and said == {"unknown"}:
+            bad.append(f"{where} names `{setting}`, which no program's file takes")
+    return bad, held
+
+
+def gate_documented_defaults():
+    def judge(lines):
+        command = ["cargo", "run", "--locked", "--quiet", "-p", "agentrun-bench", "--example", "documented-defaults"]
+        done = subprocess.run(command, cwd=ROOT, input="".join(f"{x}\n" for x in lines), stdout=subprocess.PIPE, text=True)
+        answers = done.stdout.splitlines()
+        if done.returncode != 0 or len(answers) != len(lines):
+            raise GateFailure(f"the judge of the defaults answers {len(answers)} of {len(lines)} lines")
+        return answers
+
+    # One setting of each program at least: a file that lacks what its program needs answers nothing.
+    page = (
+        "| Key | Default |\n|---|---|\n| `placement.ticket_fanout`, `large_ticket_fanout` | 3, {} (at most 64) |\n"
+        "| `artifact_storage.origin.part_bytes` | 0 = 16 MiB |\n| `collector.interval_secs` | 600: a pass |\n"
+    )
+    good, held = default_violations(stated_defaults([("x.md", page.format("8"))]), judge)
+    wrong, _ = default_violations(stated_defaults([("x.md", page.format("9"))]), judge)
+    nobody = "| Key | Default |\n|---|---|\n| `operations.made_up_secs` | 5 |\n"
+    unknown, _ = default_violations(stated_defaults([("docs/operations/x.md", nobody)]), judge)
+    if good or held != 4 or wrong != ["x.md:3 says 9 for `placement.large_ticket_fanout`"] or len(unknown) != 1:
+        raise GateFailure(f"the check of the defaults reads its planted pages as {good}, {held}, {wrong} and {unknown}")
+    docs = text_files(["docs"])
+    stated = stated_defaults([(os.path.relpath(p, ROOT), read(p)) for p in docs if p.endswith(".md")])
+    bad, held = default_violations(stated, judge)
+    print(f"  {held} of {len(stated)} stated defaults are the default of a program's file")
+    if bad:
+        raise GateFailure("a page and the programs' files differ: " + "; ".join(bad))
+
+
 # Which crate serves an operation of a contract: by the document, and by the credential it names in the
 # internal one.
 CONTRACT_SERVERS = {
@@ -2268,6 +2417,7 @@ GATES = [
     ("metrics-text", gate_metrics_text),
     ("drill-metrics", gate_drill_metrics),
     ("documented-settings", gate_documented_settings),
+    ("documented-defaults", gate_documented_defaults),
     ("contract-routes", gate_contract_routes),
     ("peer-paths", gate_peer_paths),
     ("launch-and-time-hints", gate_launch_and_time_hints),

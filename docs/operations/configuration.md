@@ -89,7 +89,7 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `remote_block.playback_budget_mib` | 0 = built-in | Disk playback budget per restore | [node/disks/README.md](../node/disks/README.md) |
 | `remote_block.realizations` | `["served","assembled"]` | Standalone default realization set; served where both are allowed and the node serves; never empty | [node/disks/roots.md](../node/disks/roots.md) |
 | `remote_block.serve_overlay_startup_builds` | false | Off: a startup build over a DAX-mapped lower boots a flat copy of its writable disk; on: serve it so its reads are recorded | [node/disks/roots.md](../node/disks/roots.md) |
-| `remote.startup_floor`, `fill_floor`, `publish_floor` | 0 = 8, 1, 1 | The scheduler's class floors | [artifacts/remote-reads.md](../artifacts/remote-reads.md) |
+| `remote.startup_floor`, `fill_floor`, `publish_floor` | 0 = 8, 0 = 1, 0 = 1 | The scheduler's class floors | [artifacts/remote-reads.md](../artifacts/remote-reads.md) |
 | `remote.startup_floor_follows`, `floor_window_ms`, `floor_hold_ms`, `floor_raise_percent`, `floor_queue_percent`, `floor_cut_percent` | true, 5,000, 2,000, 125, 300, 50 | The floors' adaptation (raise, hold and cut) | same |
 | `hydration.dirs` | `hydrated/` in each data directory | Store directories, one per filesystem | [node/remote-process.md](../node/remote-process.md) |
 | `hydration.max_bytes` | 0 = min(fs/4, 1 TiB) | Bytes the hydration store may hold, beyond objects a running guest reads | same |
@@ -112,7 +112,7 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `capacity.disk.node_reserve_mib` | 0 (a twentieth, at most 16 GiB) | The same |
 | `--call-threads`, `--call-queue` (the control store's flags, not the node's); built in: a call's deadline, a transaction's reruns and the first pause | 16, 4,096; 10 s, 4, 5 ms | [control-plane/store.md](../control-plane/store.md) |
 | `remote_block.max_pending_cuts`, `remote_block.max_pending_cut_bytes` | 4, 8 GiB | [node/disks/chains.md](../node/disks/chains.md#the-persistent-root-disk-checkpoint) |
-| `origin.s3.part_bytes`, `max_concurrent_parts`, `request_timeout_secs` | 16 MiB, 4, 60 | [artifacts/publication.md](../artifacts/publication.md#uploads) |
+| `artifact_storage.origin.part_bytes`, `max_concurrent_parts`, `request_timeout_secs` (an `s3` origin) | 0 = 16 MiB, 0 = 4, 0 = 60 | [artifacts/publication.md](../artifacts/publication.md#uploads) |
 
 ### Network
 
@@ -135,10 +135,11 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `lifecycle.terminal_retention_secs` | Node | 86,400: an ended row, a finished node operation and its key | [node/store.md](../node/store.md) |
 | `lifecycle.max_create_budget_secs` | Node | 3,600: the longest budget a create may ask for | [lifecycle/create.md](../lifecycle/create.md) |
 | `lifecycle.create_operation_lifetime_secs` | Node | 3,600: bounds a create's `not_after` and how long a cancel record is kept | [lifecycle/create.md](../lifecycle/create.md) |
-| `operations.retention_secs` | API server | 604,800: a finished cluster operation and its key (design goal, not measured) | [control-plane/store.md](../control-plane/store.md#retention) |
 | `placement.create_wait_timeout_secs` | API server | 60, 1 to 1,800: how long a create may wait for a node and a guest. What its start is known to need comes on top, and both are the default and ceiling of `timeout_secs` | [contracts/api/sandboxes.md](../contracts/api/sandboxes.md) |
 | `api_server.default_network` | API server | Absent: `native` egress, adapter profile 1, inspection `http_tls_sni`, an empty policy. A table with a create's `network` fields, checked at start; it names no policy version, since one belongs to one tenant. **Every API server of a cell must hold the same value**: the log states it at the start, and `agentrun_create_defaults_fingerprint` differs between replicas that do not. Its egress mode and adapter profile are part of every warm key: a change makes the stock of each profile stale, and the warm controller replaces it | [contracts/api/sandboxes.md](../contracts/api/sandboxes.md#create) |
 | `placement.create_return_margin_ms`, `placement.create_return_margin_from_ms` | API server | 1,000, 3,000 | [lifecycle/create.md](../lifecycle/create.md) |
+
+A finished cluster operation and its key are kept for 7 days, which is no setting ([control-plane/store.md](../control-plane/store.md#retention)).
 
 ### Migration
 
