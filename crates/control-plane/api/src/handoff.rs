@@ -124,9 +124,11 @@ impl ApiService {
         };
         let held = held_by(&request, sandbox, &self.nodes().view());
         let closure = self.hold_closure(&target, &held, sandbox, &request).await;
-        tracing::debug!(%migration, target = %target.node_id, ?closure, "a handoff's target was told to hold its closure");
         match closure {
-            Closure::Held => add_holder(&mut request.peers, &request.handoff.target),
+            Closure::Held => {
+                tracing::info!(%migration, target = %target.node_id, "a handoff's target holds its closure");
+                add_holder(&mut request.peers, &request.handoff.target);
+            }
             Closure::AtOrigin => {}
             Closure::Refused => return self.refuse_commit(migration).await,
         }
@@ -705,6 +707,10 @@ impl Drive {
             match settle(evidence, attempt, fence_after) {
                 SettleAction::Confirm => {
                     self.confirm(active, word).await?;
+                    tracing::info!(
+                        migration = %self.recovery.migration_id, sandbox = %self.sandbox,
+                        node = %active.owner.node_id, "a handoff settled on its target"
+                    );
                     return Ok(Followed::Ended);
                 }
                 SettleAction::Revert => return self.revert(active, n).await,

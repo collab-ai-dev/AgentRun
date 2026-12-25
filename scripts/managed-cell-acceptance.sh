@@ -4252,14 +4252,27 @@ section_migration() {
   acc_expect "a repeat under the same key answers the same migration" "${mid}" "$(field migration_id)"
   section_public_path_moved "${id}" "${moving_url}" "${staying_url}"
   # The guest that came here runs over memory layers, which a booted one does not.
-  sealed_before="$(node_lines "${t}" "a handoff's memory is sealed" | wc -l)"
+  local at_stop="a held capture's diff is encoded over its rounds"
+  # With no rounds before the stop, the stop seals all that the guest wrote.
+  [[ "${ACC_MIGRATION_ROUNDS:-}" == 0 ]] && at_stop="a handoff's memory is sealed"
+  sealed_before="$(node_lines "${t}" "${at_stop}" | wc -l)"
   read -r status outcome <<< "$(move "${id}" "${k}")"
   acc_expect "the move back completes" completed "${status}"
-  if (( $(node_lines "${t}" "a handoff's memory is sealed" | wc -l) > sealed_before )); then
-    acc_expect "and sealed the guest's memory at the stop with no join (pages joined)" 0 \
-      "$(node_lines "${t}" "a handoff's memory is sealed" | tail -1 | line_field join_pages)"
+  if (( $(node_lines "${t}" "${at_stop}" | wc -l) <= sealed_before )); then
+    acc_fail "the source did not log: ${at_stop}"
+  elif [[ "${ACC_MIGRATION_ROUNDS:-}" == 0 ]]; then
+    local sealed joined unmerged
+    sealed="$(node_lines "${t}" "${at_stop}" | tail -1)"
+    joined="$(line_field join_pages <<< "${sealed}")"
+    unmerged="$(line_field runs_unmerged <<< "${sealed}")"
+    # A stop joins no runs but those above the cap: 1,024 up to 4 GiB of guest memory.
+    if [[ "${joined}" == 0 ]] || (( ${unmerged:-0} > 1024 )); then
+      acc_pass "and sealed the guest's memory at the stop with no join below the run cap (${joined} pages, ${unmerged:-no} runs before)"
+    else
+      acc_fail "the stop joined ${joined:-an unread number of} pages of ${unmerged:-an unread number of} runs, which the cap does not ask"
+    fi
   else
-    acc_fail "the source logged no a handoff's memory is sealed"
+    acc_pass "and the stop had only what the rounds left"
   fi
   # No request came in between, so the ingress still names the node it left.
   local once
@@ -4292,7 +4305,7 @@ section_migration() {
 }
 
 handoff_settled() { # <migration id>: how many times the API server saw this handoff settle
-  acc_log_plain "$(api_log)" 2>/dev/null | grep -F "a handoff advanced" | grep -F "id=$1" | grep -c 'step=Ok(Settled)'
+  acc_log_plain "$(api_log)" 2>/dev/null | grep -F "a handoff settled on its target" | grep -cF "migration=$1"
 }
 
 section_source_lost() { # <id>: the source is lost after the handoff committed

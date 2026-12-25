@@ -2850,6 +2850,8 @@ impl LocalAssembly {
                 sealed_bytes,
                 join_pages = planned.as_ref().map_or(0, runs::RunPlan::joined_pages),
                 runs = planned.as_ref().map(|plan| plan.runs),
+                // Above the cap the seal copies pages to come down to it, whatever the join.
+                runs_unmerged = planned.as_ref().map(|plan| plan.merged_from),
                 generations,
                 folds,
                 "a handoff's memory is sealed"
