@@ -663,6 +663,11 @@ impl<S: ByteSource> ErofsImage<S> {
     /// merged.
     pub fn metadata_extents(&self) -> Result<Vec<(u64, u64)>> {
         let block = self.block_size();
+        // An inode says how long its body is, and its file may be damaged.
+        let within = |offset: u64, length: u64| match offset.checked_add(length) {
+            Some(end) if end <= self.source.len() => Ok((offset, length)),
+            _ => bad_erofs("metadata past the end of the image"),
+        };
         let mut extents = vec![(0, block)];
         let mut seen = HashSet::new();
         let mut pending = vec![self.root()?];
@@ -691,7 +696,7 @@ impl<S: ByteSource> ErofsImage<S> {
                         && let Some(address) = blkaddr
                     {
                         let full = inode.size - tail;
-                        extents.push((u64::from(address) * block, full));
+                        extents.push(within(u64::from(address) * block, full)?);
                     }
                 }
                 InodeData::Plain { blkaddr } => {
@@ -699,11 +704,12 @@ impl<S: ByteSource> ErofsImage<S> {
                         && let Some(address) = blkaddr
                     {
                         let blocks = inode.size.div_ceil(block);
-                        extents.push((u64::from(address) * block, blocks.saturating_mul(block)));
+                        let length = blocks.saturating_mul(block);
+                        extents.push(within(u64::from(address) * block, length)?);
                     }
                 }
             }
-            extents.push((inode.offset, end - inode.offset));
+            extents.push(within(inode.offset, end - inode.offset)?);
             if inode.is_dir() {
                 for entry in self.read_dir(&inode)? {
                     if entry.name == b"." || entry.name == b".." {

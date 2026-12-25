@@ -133,6 +133,32 @@ fn damage() -> impl Strategy<Value = Vec<(Place, Vec<u8>)>> {
     prop::collection::vec((place, written), 1..12)
 }
 
+#[test]
+fn metadata_that_ends_past_the_image_is_refused() {
+    let (bytes, nodes) = an_image_of_every_kind();
+    let whole = ErofsImage::open(bytes.clone()).unwrap();
+    whole.metadata_extents().unwrap();
+    // The size of an inode, at its byte 8.
+    let mut refused = 0;
+    for node in nodes {
+        for size in [i64::MAX as u64 - 4_096, bytes.len() as u64 * 2] {
+            let mut bytes = bytes.clone();
+            let at = node.offset as usize + 8;
+            bytes[at..at + 8].copy_from_slice(&size.to_le_bytes());
+            let length = bytes.len() as u64;
+            match ErofsImage::open(bytes).unwrap().metadata_extents() {
+                Ok(extents) => {
+                    for (offset, bytes) in extents {
+                        assert!(offset.checked_add(bytes).unwrap() <= length);
+                    }
+                }
+                Err(_) => refused += 1,
+            }
+        }
+    }
+    assert!(refused > 0);
+}
+
 proptest! {
     #[test]
     fn a_damaged_image_is_read_or_refused_and_never_more(
@@ -142,6 +168,7 @@ proptest! {
     ) {
         let (bytes, nodes) = an_image_of_every_kind();
         let mut bytes = bytes.clone();
+        let length = bytes.len() as u64;
         for (place, written) in damage {
             let at = match place {
                 Place::Super(at) => SUPER_OFFSET as usize + at,
@@ -161,6 +188,7 @@ proptest! {
             for (offset, bytes) in extents {
                 prop_assert!(offset >= end && bytes > 0);
                 end = offset.checked_add(bytes).unwrap();
+                prop_assert!(end <= length);
             }
         }
         let mut buffer = vec![0; 9_000];
