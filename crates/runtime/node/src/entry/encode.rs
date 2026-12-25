@@ -440,19 +440,39 @@ pub(crate) fn owe_encode_over<D: Driver + 'static>(
         parent: Some(parent.to_string()),
         ..EncodeRecord::pending()
     };
-    let body = BodyCodec::json(TABLE, &record).context(StoreSnafu)?;
+    owe(core, artifact, sandbox, RowOwner::Pause, &record)
+}
+
+/// Writes the row of the encode of `artifact` as `record`, once: a row already there is left as
+/// it is.
+fn owe<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: ArtifactId,
+    sandbox: SandboxId,
+    owner: RowOwner,
+    record: &EncodeRecord,
+) -> Result<()> {
+    let body = BodyCodec::json(TABLE, record).context(StoreSnafu)?;
     core.store
         .node()
         .write(WriterUse::StepRecords, |txn| {
-            if txn.memory_encode(&artifact)?.is_none() {
-                txn.put_memory_encode(&MemoryEncodeRow {
-                    artifact_id: artifact,
-                    sandbox_id: sandbox,
-                    owner: agentrun_node_store::EncodeOwner::Pause,
-                    body: body.clone(),
-                })?;
+            if txn.memory_encode(&artifact)?.is_some() {
+                return Ok(());
             }
-            Ok(())
+            // A sandbox has one pause at a time. The row of the one before stays where the sandbox
+            // resumed, or left and came back, until the reconcile; that pause has ended, and a
+            // refusal here would end the run whose guest this capture holds.
+            if owner == RowOwner::Pause
+                && let Some(before) = txn.pausing_encode(&sandbox)?
+            {
+                txn.delete_memory_encode(&before.artifact_id)?;
+            }
+            txn.put_memory_encode(&MemoryEncodeRow {
+                artifact_id: artifact,
+                sandbox_id: sandbox,
+                owner,
+                body: body.clone(),
+            })
         })
         .context(StoreSnafu)
 }
@@ -480,21 +500,7 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<()> {
         let core = &self.core;
         core.check_alive()?;
-        let body = BodyCodec::json(TABLE, &EncodeRecord::pending()).context(StoreSnafu)?;
-        core.store
-            .node()
-            .write(WriterUse::StepRecords, |txn| {
-                if txn.memory_encode(&artifact)?.is_none() {
-                    txn.put_memory_encode(&MemoryEncodeRow {
-                        artifact_id: artifact,
-                        sandbox_id: sandbox,
-                        owner,
-                        body: body.clone(),
-                    })?;
-                }
-                Ok(())
-            })
-            .context(StoreSnafu)
+        owe(core, artifact, sandbox, owner, &EncodeRecord::pending())
     }
 
     /// The chain the pending encode of `artifact` is one more generation of, where a row owes

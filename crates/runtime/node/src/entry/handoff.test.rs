@@ -718,6 +718,38 @@ fn converged_rounds_stand_and_the_held_capture_is_the_rest_of_them() {
     assert_eq!(state(&node, id), NodeState::Ended);
 }
 
+/// The first stop's encode still stands in its row, which only a pass of the reconcile takes away:
+/// the second stop must not meet it as a refusal, which would end the run.
+#[test]
+fn a_guest_moves_again_before_the_record_of_its_last_stop_is_gone() {
+    let node = rounds_node(&[50_000, 20, 50_000, 20]);
+    let id = node.create();
+    let engine = node.engine();
+    let pause = || engine.handoff_pause(id, mutation(), rounds_record(8, "abort"));
+    let first = pause().unwrap().checkpoint().unwrap();
+    node.archives
+        .answers
+        .lock()
+        .extend([Some(ArchiveAnswer::Refused), Some(ArchiveAnswer::Abandoned)]);
+    for _ in 0..8 {
+        engine.run_archives();
+        for status in engine.owed_publications().unwrap() {
+            engine.turn_publication(status.artifact_id).unwrap();
+        }
+        node.clock.advance(1_100);
+        if state(&node, id) == NodeState::Running {
+            break;
+        }
+    }
+    assert_eq!(state(&node, id), NodeState::Running, "the move was undone");
+    let owed = |artifact| engine.pending_parent(artifact).unwrap().is_some();
+    assert!(owed(first), "the row of the first stop is still there");
+    let second = pause().unwrap();
+    assert_eq!(second.state(), NodeState::Paused);
+    assert!(owed(second.checkpoint().unwrap()));
+    assert!(!owed(first), "a sandbox has one pause at a time");
+}
+
 #[test]
 fn rounds_that_do_not_converge_abort_the_move_and_the_guest_runs_on() {
     let node = rounds_node(&[50_000, 50_000]);
