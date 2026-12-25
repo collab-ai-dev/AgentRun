@@ -240,9 +240,13 @@ origin.
 
 **Reclaiming the publication store.** Every disk object is recorded in `rootfs_objects` with a time *before* it is published,
 so an object a crash left unnamed is still a candidate. A lock file at the store's root, `.disk-activity.lock`, orders the
-two sides with `flock`: every disk encoder (a cut's export, a publication's disk encode, a compaction) holds it shared and
-non-blocking across its encode and its metadata commit; reclamation takes it exclusive and non-blocking, and skips the pass on
-contention. Reclamation also runs only while the maintenance ledger is idle and no other collection runs. The lifecycle sweep
+two sides with `flock`: every disk encoder (a cut's export, a publication's disk encode, a compaction) holds it shared across its
+encode and its metadata commit; reclamation takes it exclusive and non-blocking, and skips the pass on contention. A
+publication's encode and a round's wait up to 10 s for a reclamation to end, since a step that fails is tried again only after
+7.5 to 22.5 s, and the guest of a handoff is stopped meanwhile; a cut's export and a compaction are put off to the next pass.
+Reclamation looks before it takes the lock, and leaves it alone while nothing is due, a publication owes work or the maintenance
+ledger is busy: gathering the owners reads every record of the node. The files of ended publications go 32 at a time under one
+hold and one gathering. Reclamation runs only while no other collection runs. The lifecycle sweep
 records the objects of the encode caches (`.delta-layers`, `.disk-folds`) as candidates, takes the candidates recorded more than
 an hour ago, deletes each one no owner names, and prunes cache entries older than that hour. An unfinished cut does not block
 the pass. The owners are the holders of the table [above](#on-the-node) that keep a record, and a record that does not read stops

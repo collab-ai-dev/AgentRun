@@ -20,6 +20,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{ChainObject, ObjectName, SizedObject, root_name};
 use agentrun_block_sys::ExtentCopy;
@@ -35,6 +36,7 @@ use crate::error::{
 };
 use crate::metrics::METRICS;
 use crate::record::LayoutEntry;
+use crate::stop::Stop;
 
 /// The directory of a store's objects.
 pub const OBJECTS_DIR: &str = "objects";
@@ -188,6 +190,22 @@ impl PublicationStore {
     /// what it encoded: none while reclamation holds it.
     pub fn encoding(&self) -> Result<Option<Activity>> {
         self.activity(true)
+    }
+
+    /// As [`encoding`](Self::encoding), waiting up to `wait` for a reclamation to end; an error
+    /// once `stop` is raised.
+    pub fn encoding_within(&self, wait: Duration, stop: &Stop) -> Result<Option<Activity>> {
+        let until = Instant::now() + wait;
+        loop {
+            if let Some(activity) = self.encoding()? {
+                return Ok(Some(activity));
+            }
+            stop.check()?;
+            if Instant::now() >= until {
+                return Ok(None);
+            }
+            std::thread::sleep(RECLAIM_LOOK);
+        }
     }
 
     /// Holds the activity lock exclusive, as reclamation does: none while an encoder holds it.
@@ -549,8 +567,15 @@ impl PublicationStore {
 }
 
 /// The lock file at the store's root that orders the disk encoders and reclamation: an encoder
-/// holds it shared, reclamation exclusive, neither waiting for it.
+/// holds it shared and may wait a moment for it, reclamation exclusive and never waiting.
 pub const ACTIVITY_LOCK: &str = ".disk-activity.lock";
+
+/// How long the encode of a publication waits for a reclamation of the store to end. A step that
+/// fails is tried again many seconds later, and the guest of a handoff is stopped meanwhile.
+pub const RECLAIM_WAIT: Duration = Duration::from_secs(10);
+
+/// How often a waiting encoder looks at the lock.
+const RECLAIM_LOOK: Duration = Duration::from_millis(5);
 
 /// A hold of the store's activity lock; dropped, it lets the lock go.
 #[derive(Debug)]

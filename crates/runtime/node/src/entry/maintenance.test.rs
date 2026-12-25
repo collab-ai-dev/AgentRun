@@ -481,6 +481,32 @@ fn an_aged_entry_of_the_encode_cache_leaves_its_object_to_retirement() {
 }
 
 #[test]
+fn a_retirement_with_nothing_to_take_does_not_hold_the_store() {
+    let node = guarded_node();
+    let engine = node.engine();
+    let store = engine.publication_store().unwrap();
+    let cutoff = || engine.core.now_ms() - 1_000;
+    assert!(!engine.retirement_is_due(&store, cutoff()).unwrap());
+    let loose = ObjectName::Content(ObjectDigest::from_bytes([1; 32]));
+    store.write_object(&loose, b"bytes").unwrap();
+    super::record_candidates(
+        &engine.core,
+        sandbox(),
+        mutation().operation_id,
+        std::iter::once(loose.to_string()),
+    )
+    .unwrap();
+    assert!(
+        !engine.retirement_is_due(&store, cutoff()).unwrap(),
+        "the guard keeps a young candidate"
+    );
+    node.clock.advance(5_000);
+    assert!(engine.retirement_is_due(&store, cutoff()).unwrap());
+    assert_eq!(engine.maintain(None).retired, 1);
+    assert!(!engine.retirement_is_due(&store, cutoff()).unwrap());
+}
+
+#[test]
 fn retirement_and_the_encoders_put_each_other_off() {
     let node = guarded_node();
     let engine = node.engine();

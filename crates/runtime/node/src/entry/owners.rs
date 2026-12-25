@@ -32,7 +32,7 @@
 //! same records. A path no holder names is taken; an object taken that no other served store (the
 //! other of the two, a hydration directory) holds goes for good and is forgotten by the held index.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use agentrun_artifact_format::{DiskChainDocument, MemoryChainDocument, ObjectName};
@@ -51,8 +51,8 @@ use crate::subsystems::{ServedClosure, chain_documents};
 pub(crate) enum Except<'a> {
     /// Nothing.
     Nothing,
-    /// One publication's record.
-    Publication(ArtifactId),
+    /// The records of these publications.
+    Publications(&'a BTreeSet<ArtifactId>),
     /// One import in custody, by attempt, and the kept entry of its manifest.
     Import {
         attempt: &'a str,
@@ -79,12 +79,34 @@ pub(crate) struct Holders {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Owners {
     names: BTreeSet<String>,
+    /// How many of the records whose turn is still to come name a path beside the owners.
+    coming: BTreeMap<String, usize>,
 }
 
 impl Owners {
     /// Whether an owner names `path`.
     pub(crate) fn names(&self, path: &str) -> bool {
-        self.names.contains(path)
+        self.names.contains(path) || self.coming.contains_key(path)
+    }
+
+    /// Counts a record whose own files are taken later under the same gathering: until
+    /// [`its turn`](Self::turn_of), what it names is kept.
+    pub(crate) fn await_turn(&mut self, paths: &BTreeSet<String>) {
+        for path in paths {
+            *self.coming.entry(path.clone()).or_default() += 1;
+        }
+    }
+
+    /// The turn of a record counted by [`await_turn`](Self::await_turn): it holds nothing more.
+    pub(crate) fn turn_of(&mut self, paths: &BTreeSet<String>) {
+        for path in paths {
+            if let Some(count) = self.coming.get_mut(path) {
+                *count -= 1;
+                if *count == 0 {
+                    self.coming.remove(path);
+                }
+            }
+        }
     }
 
     pub(crate) fn extend(&mut self, paths: impl IntoIterator<Item = String>) {
@@ -277,7 +299,7 @@ impl<D: Driver + 'static> Core<D> {
         hold(Holder::Checkpoint, served);
         hold(Holder::Image, self.image_paths()?);
         let skip = match except {
-            Except::Publication(artifact) => Some(artifact),
+            Except::Publications(artifacts) => Some(artifacts),
             _ => None,
         };
         let (published, owed) = crate::entry::publish::publication_owners(self, skip)?;

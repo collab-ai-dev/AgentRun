@@ -1716,6 +1716,69 @@ fn an_ended_publications_files_are_reclaimed_before_retention_drops_its_row() {
 }
 
 #[test]
+fn ended_publications_go_in_one_sweep_and_an_object_that_a_later_one_names_stays() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let half = i64::try_from(engine.store().config().terminal_retention.as_millis()).unwrap() / 2;
+    let artifacts: Vec<_> = (0..super::RECLAIM_BATCH + 1)
+        .map(|_| snapshot(&node))
+        .collect();
+    let (last, first) = artifacts.split_last().unwrap();
+    // Each names an object of its own and one that all of them name; the first two share a third.
+    for (at, artifact) in first.iter().enumerate() {
+        let own = 10 + u8::try_from(at).unwrap();
+        let shared: &[u8] = if at < 2 { &[1, 2] } else { &[1] };
+        let mut objects = vec![digest(own)];
+        objects.extend(shared.iter().map(|byte| digest(*byte)));
+        landed(&node, *artifact, digest(100 + own), &objects);
+    }
+    node.clock.advance(half);
+    landed(&node, *last, digest(250), &[digest(1)]);
+    node.clock.advance(1);
+
+    assert_eq!(engine.sweep().ended_reclaimed, first.len());
+    let left = |byte| content_file(&node, byte).exists();
+    assert!((10..10 + first.len()).all(|own| !left(u8::try_from(own).unwrap())));
+    assert!(!left(2), "nobody names it any more");
+    assert!(left(1), "the one that is not due yet names it");
+
+    node.clock.advance(half);
+    assert_eq!(engine.sweep().ended_reclaimed, 1);
+    assert!(!left(1));
+}
+
+#[test]
+fn no_ended_publication_goes_while_another_owes_work_or_an_encoder_writes() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    landed(&node, artifact, digest(7), &[digest(1)]);
+    let half = i64::try_from(engine.store().config().terminal_retention.as_millis()).unwrap() / 2;
+    node.clock.advance(half + 1);
+
+    let published = engine.core.publication_dir();
+    let store = agentrun_publication::store::PublicationStore::open(&published).unwrap();
+    let encoding = store.encoding().unwrap().unwrap();
+    assert_eq!(engine.sweep().ended_reclaimed, 0);
+    drop(encoding);
+
+    // One that owes its encode: the store is not even held, so that encode waits for nothing.
+    let owing = snapshot(&node);
+    engine
+        .ensure_publication(order(owing, OperationId::new_create()))
+        .unwrap();
+    assert!(super::owes_work(&engine.core).unwrap());
+    let held = store.reclaiming().unwrap().unwrap();
+    let error = super::StoreAlone::take(&engine.core, &Default::default())
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("owes work"), "{error}");
+    drop(held);
+    assert_eq!(engine.sweep().ended_reclaimed, 0);
+    assert!(content_file(&node, 1).exists());
+}
+
+#[test]
 fn an_ended_job_stays_as_long_as_the_settings_say() {
     let node = FakeNode::with(crate::subsystems::TemplateHooks::default(), |settings| {
         settings.terminal_retention = std::time::Duration::from_secs(60);

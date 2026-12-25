@@ -1273,7 +1273,8 @@ the node holds. **Readings taken**:
   - The activity lock is taken by every disk encoder across its encode and its commit: a publication's encode, a round's
     root encode, a cut's export and a compaction. Each reclaim of the store holds it exclusive: the retirement, a handoff
     export's reclaim, a landed publication's eviction and an ended publication's reclaim. An encoder that finds it held
-    waits for its next pass (a publication's step fails retryably); a reclaim that finds it held waits likewise.
+    waits for its next pass; a publication's encode and a round's wait up to 10 s for it first (then the step fails
+    retryably). A reclaim that finds it held waits for its next pass, and takes it only where something is due.
   - The retirement runs in the maintenance pass and in each lifecycle sweep. An entry of the encode cache is kept for a
     reuse for an hour; past it, the object it names is recorded as a candidate (where it is not one) and the entry goes.
     A candidate older than `lifecycle.orphan_age_guard_secs` that no owner names leaves the store, whatever its name.
