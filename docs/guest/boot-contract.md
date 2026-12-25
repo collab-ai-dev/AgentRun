@@ -30,6 +30,7 @@ The changes, and no others:
 | Change | Reason |
 |---|---|
 | EROFS and overlay built in: `EROFS_FS`, `EROFS_FS_XATTR`, `EROFS_FS_POSIX_ACL`, `EROFS_FS_SECURITY`, `EROFS_FS_ZIP`, `EROFS_FS_ZIP_LZMA`, `EROFS_FS_ZIP_DEFLATE`, `OVERLAY_FS`, `EXPORTFS` | The overlay root stands on EROFS layers |
+| Every 6.18 recipe: a patch of overlayfs, whose ACL calls ask the upper filesystem and not the lower one | EROFS cannot change an ACL, so `setfacl` failed on each file of the image that nothing had written yet |
 | NFSv3 client and virtio-fs: `NFS_FS`, `NFS_V3`, `FUSE_FS`, `VIRTIO_FS` | Live mounts, toolkits and exports; live filesystems. NFSv3's client keeps no state with its server, so a mount survives a restore against another server |
 | Cloud Hypervisor recipe: EFI, ACPI, PCI and ACPI PCI hotplug built in | The guest acknowledges a filesystem device's removal before a capture and finds the replacement at restore |
 | Android recipe (6.18 only): the ashmem-compatible memfd patch, binder and binderfs, DMA-BUF heaps, sw_sync, writes to mounted block devices, PSI on, the BPF classifier, the netd netfilter and sock_diag options, an RTC, uinput, quota | An Android userspace needs each ([guest/linux-agent.md](linux-agent.md#android-mode)) |

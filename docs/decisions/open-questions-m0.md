@@ -509,11 +509,12 @@ agent's bytes. **Meanwhile**: unchanged; a disk build copies the attestation to 
 
 ### The kernel patches' file names
 
-[inventories/patches.md](../inventories/patches.md#linux) names `linux/0001-mm-answer-android-ashmem-ioctls-on-memfd-files.patch`
+[inventories/patches.md](../inventories/patches.md#linux) names `linux/0002-mm-answer-android-ashmem-ioctls-on-memfd-files.patch`
 and `linux/aspace-switcher/0001-add-the-address-space-switcher.patch`, while the upstream series rule takes one flat list numbered
 from 0001, contiguous, and applies every patch in order. **Meanwhile**: `upstream/patches/linux/` holds
-`0001-mm-answer-android-ashmem-ioctls-on-memfd-files.patch` (recipe `android`) and `0002-add-the-address-space-switcher.patch`
-(recipe `switcher`). The two touch no common file, so each applies alone and both apply together to the pinned commit.
+`0001-ovl-an-ACL-of-a-file-on-a-read-only-lower-can-be-cha.patch` (every recipe on the pinned source),
+`0002-mm-answer-android-ashmem-ioctls-on-memfd-files.patch` (recipe `android`) and `0003-add-the-address-space-switcher.patch` (recipe
+`switcher`). No two touch a common file, so each applies alone and all apply together to the pinned commit.
 
 ### The switcher's hook lines
 
