@@ -1,11 +1,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_metrics::{Registry, TextEncoder};
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use super::*;
-use crate::metrics::{FirstByteQuantile, FloorClass};
+use crate::metrics::FloorClass;
 
 fn small(budget: usize, ceiling: usize, floors: [usize; 3]) -> RequestScheduler {
     RequestScheduler::new(SchedulerSettings {
@@ -530,17 +531,15 @@ async fn following_the_origin_moves_counts_and_reports_the_floor() {
     assert_eq!(read.lowest, read.p10);
     assert!(read.lowest.is_some());
     // Each tick publishes the times it read; every sample is alike, so every quantile is one.
-    let nanos = |time: Option<Duration>| i64::try_from(time.unwrap().as_nanos()).unwrap();
-    for quantile in [
-        FirstByteQuantile::P10,
-        FirstByteQuantile::P50,
-        FirstByteQuantile::P95,
-    ] {
-        assert_eq!(
-            OWN.origin_first_byte_seconds.get(quantile),
-            nanos(read.p10),
-            "{quantile:?}"
+    assert_eq!(read.p10, Some(Duration::from_nanos(2_048_000)));
+    static REGISTRY: Registry = Registry::new();
+    REGISTRY.register_collection(&OWN);
+    let text = TextEncoder::encode_to_string(&REGISTRY);
+    for quantile in ["0.1", "0.5", "0.95"] {
+        let sample = format!(
+            "agentrun_remote_origin_first_byte_seconds{{quantile=\"{quantile}\"}} 0.002048\n"
         );
+        assert!(text.contains(&sample), "{sample}: {text}");
     }
     // A stall of a second: one late tick, not five at once.
     tokio::time::advance(Duration::from_secs(1)).await;
