@@ -157,7 +157,11 @@ impl Fetches {
                     };
                     tokio::task::spawn_blocking(move || {
                         let pulled = pull().map_err(Arc::new);
-                        flight.tell.send_replace(Some(pulled));
+                        // The flight ends before its starts hear of it: one that comes after a
+                        // failure pulls again.
+                        let tell = flight.tell.clone();
+                        drop(flight);
+                        tell.send_replace(Some(pulled));
                     });
                     landed
                 }
