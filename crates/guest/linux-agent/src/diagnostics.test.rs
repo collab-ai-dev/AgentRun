@@ -255,7 +255,8 @@ fn a_new_kill_samples_below_the_watermark() {
     let mut sampler = Sampler::default();
     // The first look takes the kills it finds as seen.
     recorder.look_now(&mut sampler);
-    oom.record(kill());
+    let another = OomKill { pid: 71, ..kill() };
+    assert!(oom.record(another));
     recorder.look_now(&mut sampler);
     let answer = recorder.request(&request(100), ANSWER_MOST);
     assert_eq!(answer.samples.len(), 1);

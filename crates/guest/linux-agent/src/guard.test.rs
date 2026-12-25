@@ -234,3 +234,36 @@ fn a_look_reads_events_then_stat_and_a_limit_is_written_whole() {
     // A cgroup without its files cannot be guarded.
     assert!(files::GuardFiles::open(cgroup.path().join("absent").to_str().unwrap()).is_err());
 }
+
+#[test]
+fn a_killed_process_holds_its_memory_until_its_last_thread_ended() {
+    let proc = tempfile::tempdir().unwrap();
+    let stat = |pid: u32, state: &str, threads: u32| {
+        let dir = proc.path().join(pid.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let text = format!(
+            "{pid} (a ) name) {state} 1 {pid} {pid} 0 -1 4194304 100 0 0 0 5 5 0 0 20 0 {threads} 0 500 9000 2500\n"
+        );
+        std::fs::write(dir.join("stat"), text).unwrap();
+    };
+    stat(200, "R", 1);
+    stat(201, "D", 4);
+    // The leader ended first: another thread still runs, and with it the memory stays.
+    stat(202, "Z", 2);
+    stat(203, "Z", 1);
+    stat(204, "X", 1);
+    std::fs::create_dir(proc.path().join("205")).unwrap();
+    std::fs::write(proc.path().join("205/stat"), "205\n").unwrap();
+    let dir = open_dir(proc.path());
+    for (pid, holds) in [
+        (200, true),
+        (201, true),
+        (202, true),
+        (203, false),
+        (204, false),
+        (205, false),
+        (999, false),
+    ] {
+        assert_eq!(files::holds_memory(&dir, pid), holds, "{pid}");
+    }
+}

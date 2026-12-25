@@ -260,6 +260,7 @@ the limit; it then looks at most once per look interval.
 | The kernel ended a process | Waits for its memory to come back |
 | Memory the kernel cannot reclaim, within a margin of the limit | Ends a process |
 | File pages that fault back in fast enough, for several looks in a row | Ends a process |
+| A killed process that still exits, the kernel's or its own | Waits, at most 10 s from the kill: another end would take a second process. A kill of the kernel's during the guard's walk is one too: the guard reads the count again before it ends a process |
 | No process worth ending | Raises the limit by half the reserve, up to a rescue cap, never into the kernel's floor |
 | The workload let go during a rescue | Lowers the limit again |
 
@@ -283,6 +284,7 @@ leader `oom_killed` and counts as an OOM kill of the cgroup's scope with its res
 | Look interval | 1 s |
 | Looks of churn in a row before a kill | 3 |
 | Gap after a kill | 2 s |
+| Longest wait for a killed process to exit before another is ended | 10 s |
 | Margin of the limit | A 64th of the limit, at most 16 MiB |
 | Churn | At least 1,024 file pages a second and at least a quarter of the file pages |
 | Processes walked a look | 4,096 |

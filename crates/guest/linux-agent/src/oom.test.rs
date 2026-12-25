@@ -60,3 +60,43 @@ fn the_record_counts_every_kill_and_keeps_the_latest_32() {
         serde_json::json!("early")
     );
 }
+
+#[test]
+fn the_last_kill_is_named_for_a_time() {
+    let record = OomRecord::default();
+    let long = std::time::Duration::from_secs(60);
+    assert_eq!(record.killed_within(long), None);
+    for pid in [41, 42] {
+        record.record(OomKill {
+            pid,
+            process: "tail".to_owned(),
+            at_unix_ms: 1,
+            scope: OomScope::Cgroup,
+            rss_bytes: None,
+        });
+    }
+    assert_eq!(record.killed_within(long), Some(42));
+    assert_eq!(record.killed_within(std::time::Duration::ZERO), None);
+}
+
+/// The kernel and the guard may end one process at the same moment, in either order.
+#[test]
+fn one_process_ended_twice_is_one_kill() {
+    let kill = |pid, scope| OomKill {
+        pid,
+        process: "tail".to_owned(),
+        at_unix_ms: 1,
+        scope,
+        rss_bytes: None,
+    };
+    let record = OomRecord::default();
+    assert!(record.record(kill(41, OomScope::Cgroup)));
+    assert!(!record.record(kill(41, OomScope::Early)));
+    assert!(record.record(kill(42, OomScope::Early)));
+    assert!(!record.record(kill(42, OomScope::Cgroup)));
+    assert!(!record.record(kill(41, OomScope::Cgroup)));
+    let (count, kept) = record.snapshot();
+    assert_eq!(count, 2);
+    let scopes: Vec<OomScope> = kept.iter().map(|kill| kill.scope).collect();
+    assert_eq!(scopes, [OomScope::Cgroup, OomScope::Early]);
+}

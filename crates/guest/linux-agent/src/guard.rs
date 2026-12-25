@@ -8,6 +8,7 @@
 //! | The kernel ended a process | Waits for its memory to come back |
 //! | Memory the kernel cannot reclaim, within a margin of the limit | Ends a process |
 //! | File pages that fault back in fast enough, for several looks in a row | Ends a process |
+//! | A killed process that still exits | Waits: its memory is on its way back |
 //! | No process worth ending | Raises the limit by half the reserve, up to a rescue cap |
 //! | The workload let go during a rescue | Lowers the limit again |
 //!
@@ -28,6 +29,9 @@ pub const RESCUE_STEP_MAX: u64 = 64 << 20;
 pub const RESERVE_MAX: u64 = 128 << 20;
 /// The time between two looks.
 pub const LOOK_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the guard waits for a killed process to give its memory back before it ends another.
+/// A process of some hundred MiB takes more than a second on a busy host.
+pub const EXIT_WAIT: Duration = Duration::from_secs(10);
 /// Processes walked in a look.
 pub const WALK_MAX: usize = 4096;
 /// The time a walk may take.
@@ -314,6 +318,31 @@ mod files {
         })
     }
 
+    /// Whether process `pid` has not let go of its memory yet: it is there, and is no zombie whose
+    /// threads have all ended.
+    pub(super) fn holds_memory(proc_dir: &OwnedFd, pid: u32) -> bool {
+        let mut stat = [0u8; 512];
+        let Some(length) = read_small(proc_dir, pid, b"stat", &mut stat) else {
+            return false;
+        };
+        // The command name, in parentheses, may hold anything: the fields count from the last one.
+        let Some(name_end) = stat[..length].iter().rposition(|byte| *byte == b')') else {
+            return false;
+        };
+        let mut fields = stat[name_end + 1..length]
+            .split(|byte| *byte == b' ')
+            .filter(|field| !field.is_empty());
+        let ended = matches!(fields.next(), Some(b"Z" | b"X"));
+        // The 20th field, counted from the PID: the threads that have not ended, a zombie leader
+        // among them.
+        let threads = fields.nth(16).and_then(|field| {
+            std::str::from_utf8(field)
+                .ok()
+                .and_then(|text| text.parse::<u64>().ok())
+        });
+        !ended || threads.is_some_and(|threads| threads > 1)
+    }
+
     /// Process `pid`'s command name.
     pub(super) fn command(proc_dir: &OwnedFd, pid: u32) -> String {
         let mut comm = [0u8; 64];
@@ -343,8 +372,10 @@ mod linux {
     use rustix::fs::{CWD, Mode, OFlags, RawDir, openat};
     use rustix::time::Timespec;
 
-    use super::files::{GuardFiles, candidate, command, parse_pid, read_look, write_limit};
-    use super::{Decision, Guard, GuardShared, LOOK_INTERVAL, WALK_MAX, WALK_TIME};
+    use super::files::{
+        GuardFiles, candidate, command, holds_memory, parse_pid, read_look, write_limit,
+    };
+    use super::{Decision, EXIT_WAIT, Guard, GuardShared, LOOK_INTERVAL, WALK_MAX, WALK_TIME};
     use crate::oom::{OomKill, OomRecord, OomScope};
 
     /// Starts the guard's thread over the cgroup at `dir`. `mark` marks a leader the guard
@@ -419,6 +450,15 @@ mod linux {
                     shared.rescues.fetch_add(1, Ordering::AcqRel);
                     shared.rescued.store(true, Ordering::Release);
                 }
+                // The memory of the last kill, the kernel's or the guard's own, is on its way back: to
+                // end another process, or the same one again, frees nothing sooner.
+                Decision::End(_)
+                    if record
+                        .killed_within(EXIT_WAIT)
+                        .is_some_and(|pid| holds_memory(&proc_dir, pid)) =>
+                {
+                    wait_for_memory(&files, &mut guard, &reading, &mut events, &mut stat);
+                }
                 Decision::End(_) => {
                     let limit_pages = guard.limit() / agentrun_sentry_memory::PAGE_BYTES;
                     let margin_pages = margin(guard.limit()) / agentrun_sentry_memory::PAGE_BYTES;
@@ -426,14 +466,21 @@ mod linux {
                     walk(&proc_dir, &mut dir_buffer, &mut choice);
                     match choice.victim() {
                         Some(victim) => {
+                            // The kernel may have ended a process during the walk, most likely
+                            // this one; it counts the kill before it sends the signal.
+                            if let Some(now) = read_look(&files, &mut events, &mut stat)
+                                && now.oom_kills > reading.oom_kills
+                            {
+                                wait_for_memory(&files, &mut guard, &now, &mut events, &mut stat);
+                                continue;
+                            }
                             let pid = rustix::process::Pid::from_raw(victim.pid as i32);
                             if let Some(pid) = pid
                                 && rustix::process::kill_process(pid, rustix::process::Signal::KILL)
                                     .is_ok()
                             {
-                                shared.early_kills.fetch_add(1, Ordering::AcqRel);
                                 mark(victim.pid);
-                                record.record(OomKill {
+                                let first = record.record(OomKill {
                                     pid: u64::from(victim.pid),
                                     process: command(&proc_dir, victim.pid),
                                     at_unix_ms: crate::unix_ms(),
@@ -442,6 +489,9 @@ mod linux {
                                         victim.resident_pages * agentrun_sentry_memory::PAGE_BYTES,
                                     ),
                                 });
+                                if first {
+                                    shared.early_kills.fetch_add(1, Ordering::AcqRel);
+                                }
                                 wait_for_memory(
                                     &files,
                                     &mut guard,
