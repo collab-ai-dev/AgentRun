@@ -117,7 +117,8 @@ Raise a tenant's `auth_epoch` only to cut a credential that leaked: a planned ro
 
 A key gets a new ID: an API server refuses another seed under the ID in use.
 
-1. Add the new public half beside the old one to `ticket_keys` of every public ingress and to the ticket keys of every node, reload them, and wait for all of them.
+1. Add the new public half beside the old one to `ticket_keys` of every public ingress and to the ticket keys of every node, reload them, and wait for all of them. On a node its file lies in
+the directory of the old one: a network process that holds itself to a ruleset (`node.landlock`) reads no other, refuses the reload and keeps its keys.
 
 2. On every API server, add it to `ticket.verifier_keys`, set `ticket.signing_key_id` to the new ID, put the new seed into a file for `ticket.signing_seed_file`, and send
 `SIGHUP`. The log says "tickets are signed with another key". A refused reload names what it found and signs with the old key.

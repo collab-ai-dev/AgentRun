@@ -9,6 +9,7 @@ use agentrun_sdk::models::{
     ForkRequest, PauseRequest, ResizeRequest, ResumeRequest, RollbackRequest, SnapshotRequest,
 };
 use agentrun_sdk::{Client, ForkOutcome, PauseOutcome, SnapshotOutcome};
+use agentrun_vmm_ir::DriveRole;
 use agentrun_vmm_simulated::Edge;
 use serde_json::json;
 
@@ -1494,11 +1495,6 @@ fn restart_network_process() -> Outcome {
 /// The remote process's reads answered on a ring thread.
 const RING_READS: &str = "agentrun_remote_ublk_reads_total{path=\"ring\"}";
 
-/// A re-read of the guest's root past its page cache: the caches dropped, then every file of the
-/// root's system directories read whole.
-const RE_READ: &str = "sync; echo 3 > /proc/sys/vm/drop_caches; \
-     tar cf - /bin /sbin /lib /usr 2>/dev/null | wc -c";
-
 /// The remote process's ring-thread reads, 0 where it counts none yet; its scrape must answer.
 fn ring_reads(node: &Node) -> Result<f64, String> {
     Ok(node.remote_metrics()?.value(RING_READS).unwrap_or(0.0))
@@ -1524,24 +1520,36 @@ pub(crate) fn restart_remote(node: &mut Node) -> Outcome {
     )
 }
 
-/// The guest `id` of `node` has its root on a device of the remote process: a re-read of it past
-/// the guest's dropped page cache moves the count of the process's ring threads.
+/// The guest `id` of `node` has its root over a device of the remote process, under a writer of its
+/// own: a read of it past the guest's dropped page cache moves the count of the process's ring
+/// threads. The host keeps what the device served in a page cache of its own, so each call reads
+/// the 8 MiB from `mib` on, which no other call read.
 pub(crate) async fn root_is_read_over_the_ring(
     node: &Node,
     client: &Client,
     id: &agentrun_sdk::SandboxId,
+    mib: u32,
 ) -> Outcome {
+    let vmm = crate::further::vmm_of(node, id)?;
+    let layout = vmm.manifest.spec.layout();
+    let disk = layout
+        .drive(DriveRole::TemplateDisk)
+        .ok_or("the guest has no root disk")?
+        .guest_path();
     let before = ring_reads(node)?;
-    let (code, out) = exec(client, id, &["/bin/sh", "-c", RE_READ]).await?;
+    let read = format!(
+        "sync; echo 3 > /proc/sys/vm/drop_caches; dd if={disk} of=/dev/null bs=1M skip={mib} count=8"
+    );
+    let (code, out) = exec(client, id, &["/bin/sh", "-c", &read]).await?;
     ensure!(
         code == 0,
-        "the guest's re-read of its root answered {code}: {out}"
+        "the guest's read of its root {disk} answered {code}: {out}"
     );
     let after = ring_reads(node)?;
     ensure!(
         after > before,
-        "the remote process counted no read of the guest's root on its ring threads \
-         ({RING_READS} {before} before the re-read, {after} after)"
+        "the remote process counted no read of the guest's root {disk} on its ring threads \
+         ({RING_READS} {before} before the read, {after} after)"
     );
     Ok(())
 }

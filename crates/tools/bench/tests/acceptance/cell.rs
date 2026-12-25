@@ -97,12 +97,19 @@ impl Pki {
 
     /// Writes `name`'s certificate, key and the CA under `dir`.
     fn identity(&self, dir: &Path, name: &str) -> Result<IdentityFiles, String> {
-        let mut params =
-            CertificateParams::new(vec!["localhost".to_owned()]).ctx("identity params")?;
+        self.identity_of(dir, name, &["localhost"])
+    }
+
+    /// As [`Pki::identity`], for the hosts `hosts`.
+    fn identity_of(&self, dir: &Path, name: &str, hosts: &[&str]) -> Result<IdentityFiles, String> {
+        let hosts: Vec<String> = hosts.iter().map(|&host| host.to_owned()).collect();
+        let mut params = CertificateParams::new(hosts).ctx("identity params")?;
         params
             .subject_alt_names
             .push(SanType::IpAddress(std::net::IpAddr::from([127, 0, 0, 1])));
         params.distinguished_name.push(DnType::CommonName, name);
+        // A strict verifier, as Python's since 3.13, takes no certificate without it.
+        params.use_authority_key_identifier_extension = true;
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
@@ -288,8 +295,12 @@ pub struct CellSetup {
     pub links: bool,
     /// Lines appended to each replica's `[api_server]` section.
     pub api_server: String,
+    /// Lines appended to each replica's `[e2b]` section.
+    pub e2b: String,
     /// Flags appended to the admin worker's.
     pub admin_flags: Vec<String>,
+    /// The longest a move's round may take and be its last, in milliseconds.
+    pub round_residual_ms: u32,
     /// Lines appended to the tenant `acme`'s section.
     pub tenant: String,
     /// Lines appended to each node's configuration.
@@ -305,7 +316,9 @@ impl Default for CellSetup {
             admin: true,
             links: false,
             api_server: String::new(),
+            e2b: String::new(),
             admin_flags: Vec::new(),
+            round_residual_ms: 200,
             tenant: String::new(),
             node: String::new(),
         }
@@ -348,6 +361,8 @@ fn replica_text(
     let nodes = setup.nodes;
     let redis = setup.redis.as_deref();
     let api_server = &setup.api_server;
+    let round_residual_ms = setup.round_residual_ms;
+    let e2b = &setup.e2b;
     let tenant = &setup.tenant;
     let r = root.display();
     // Over a real backend the cell's default guest is the nodes' own (its memory as the kit
@@ -395,7 +410,7 @@ signing_seed_file = "{r}/s/ticket-seed"
 
 [e2b]
 path_prefix = "/e2b"
-
+{e2b}
 [data_plane]
 token_file = "{r}/s/dp"
 
@@ -414,7 +429,7 @@ retry_attempts = 3
 retry_window_secs = 120
 rounds = {rounds}
 round_residual_mib = 32
-round_residual_ms = 200
+round_residual_ms = {round_residual_ms}
 rounds_secs = 10
 hold_margin_secs = 60
 
@@ -920,6 +935,44 @@ impl Cell {
         .ctx("an identity of the cell")
     }
 
+    /// Has replica `index` sign tickets with the key `kid` of `seed` from now on, where the
+    /// verifiers hold `verifiers`, by their IDs and public halves.
+    pub fn sign_with(
+        &mut self,
+        index: usize,
+        kid: &str,
+        seed: &str,
+        verifiers: &[(&str, &str)],
+    ) -> Outcome {
+        let file = self.root.join("s").join(format!("ticket-seed-{kid}"));
+        secret(&file, seed)?;
+        let replica = &mut self.replicas[index];
+        let mut text: toml::Table = toml::from_str(&replica.config_text).ctx("the file")?;
+        let keys = verifiers.iter().map(|(kid, public)| {
+            toml::Value::Table(toml::Table::from_iter([
+                ("kid".to_owned(), toml::Value::from(*kid)),
+                ("public_key".to_owned(), toml::Value::from(*public)),
+            ]))
+        });
+        let ticket = text
+            .get_mut("ticket")
+            .and_then(toml::Value::as_table_mut)
+            .ok_or("the file has no [ticket]")?;
+        ticket.insert("signing_key_id".to_owned(), toml::Value::from(kid));
+        let seed_file = toml::Value::from(file.display().to_string());
+        ticket.insert("signing_seed_file".to_owned(), seed_file);
+        ticket.insert(
+            "verifier_keys".to_owned(),
+            toml::Value::Array(keys.collect()),
+        );
+        replica.config_text = toml::to_string(&text).ctx("the file")?;
+        let config = ServerConfig::parse(&replica.config_text).ctx("the new configuration")?;
+        let server = replica.server.clone().ok_or("the replica does not run")?;
+        self.runtime
+            .block_on(server.reload(config))
+            .ctx("the replica's reload")
+    }
+
     /// Boots replica `index` over the store and serves it.
     pub fn start_replica(&mut self, index: usize) -> Outcome {
         let replica = &self.replicas[index];
@@ -1312,6 +1365,11 @@ impl Cell {
             return Err(format!("the anchor read answers {}", answer.status));
         }
         Ok(answer.body)
+    }
+
+    /// An identity `name` of the cell's CA for the hosts `hosts`.
+    pub fn identity_for(&self, name: &str, hosts: &[&str]) -> Result<IdentityFiles, String> {
+        self.pki.identity_of(&self.root.join("pki"), name, hosts)
     }
 
     /// The tenant's client of replica `index`.

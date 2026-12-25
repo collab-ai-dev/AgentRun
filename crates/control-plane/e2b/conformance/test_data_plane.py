@@ -31,7 +31,8 @@ def run(sbx, cmd, **options):
 
 
 def reached(sbx, family):
-    """Whether the guest reached the run's address of the family, and what it read."""
+    """Whether the guest reached the run's address of the family, and what it read. The node itself answers
+    a plain HTTP request that the policy denies, with a 403."""
     host, port = target.reach(family)
     name = f"[{host}]" if ":" in host else host
     try:
@@ -40,7 +41,8 @@ def reached(sbx, family):
         return False, f"exit {error.exit_code}: {' '.join(error.stderr.split())[:160]}"
     except TimeoutException:
         return False, "timed out"
-    return line.startswith("HTTP/"), line[:120] or "no answer"
+    answered = line.startswith("HTTP/") and line.split()[1:2] != ["403"]
+    return answered, line[:120] or "no answer"
 
 
 def need(family):

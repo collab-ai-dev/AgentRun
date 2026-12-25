@@ -151,6 +151,10 @@ pub async fn fork_children(
                 value["state"] == serde_json::json!("succeeded"),
                 "the fork's operation ends {value}"
             );
+            // A fork succeeds with the children that found room: say why the others did not.
+            if value["fork"]["failed"].as_u64().unwrap_or(0) > 0 {
+                eprintln!("the fork's progress: {}", value["fork"]);
+            }
             value["result"]["sandbox_ids"]
                 .as_array()
                 .into_iter()

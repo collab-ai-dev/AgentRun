@@ -24,6 +24,7 @@ A scenario passes only on the host its release names, recorded as [test-strategy
 | Scenario | Pass condition |
 |---|---|
 | E2B | The pinned SDK's test suite against the facade |
+| Key change | The ticket signing key and the forwarding key are replaced in the runbook's order under requests and open WebSockets: no request is refused and no socket is cut, and a ticket of the removed key is refused |
 | Warm stock (cell) | Takes of frozen stock under a burst; a take with live mounts |
 | Cell lifecycle | Every R1 lifecycle scenario through the API servers, on three nodes and two replicas |
 | Store outage | With the store down: creates and takes go on; store writes fail retryably; after it returns, the cell converges |

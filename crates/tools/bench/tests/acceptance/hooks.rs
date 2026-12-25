@@ -28,6 +28,50 @@ const READY_HOLD_SECS: u64 = 6;
 const HOOK_HOLD_SECS: u64 = 10;
 const SETTLE: Duration = Duration::from_secs(60);
 
+/// The hooked template's program, its readiness and its hooks.
+fn start_script() -> String {
+    format!(
+        "touch /var/tmp/hook.hold; sleep {READY_HOLD_SECS}; touch /var/tmp/hooked.ready; exec sleep 2147483647"
+    )
+}
+
+const BEFORE_CHECKPOINT: &str = "echo before_checkpoint >> /var/tmp/hook.runs";
+
+fn after_restore_script() -> String {
+    format!(
+        "echo ${{AGENTRUN_HOOK_REASON}} >> /var/tmp/hook.runs; \
+         if [ -e /var/tmp/hook.fail ]; then exit 7; fi; \
+         if [ -e /var/tmp/hook.hold ]; then rm -f /var/tmp/hook.hold; sleep {HOOK_HOLD_SECS}; fi"
+    )
+}
+
+/// Registers the hooked template for the tenant `acme` with the start and the hooks of
+/// [`node_lines`], and answers its whole name: warm stock is of registered templates only.
+fn register(cell: &Cell) -> Result<String, String> {
+    let hook = |script: &str, timeout_ms: u64| {
+        json!({
+            "action": {"kind": "exec", "argv": ["/bin/sh", "-c", script]},
+            "mode": "sync", "on_failure": "ignore", "timeout_ms": timeout_ms
+        })
+    };
+    let start = json!({
+        "argv": ["/bin/sh", "-c", start_script()],
+        "env": {},
+        "readiness": {
+            "probe": {"kind": "exec", "argv": ["test", "-e", "/var/tmp/hooked.ready"]},
+            "period_ms": 200, "timeout_secs": 120
+        },
+        "envd": false,
+        "hooks": {
+            "before_checkpoint": hook(BEFORE_CHECKPOINT, 10_000),
+            "after_restore": hook(&after_restore_script(), 30_000)
+        }
+    });
+    cell.register_root_template(HOOKED, &crate::real::kit()?.root_manifest, Some(start))?;
+    let tenant = cell.tenant.ok_or("the cell names no tenant `acme`")?;
+    Ok(format!("{}/{HOOKED}", tenant.as_str()))
+}
+
 /// The node-file lines of the hooked template: none on the simulated backend, whose guest holds
 /// its hooks in process.
 pub fn node_lines() -> Result<String, String> {
@@ -35,14 +79,7 @@ pub fn node_lines() -> Result<String, String> {
         return Ok(String::new());
     }
     let kit = crate::real::kit()?;
-    let start = format!(
-        "touch /var/tmp/hook.hold; sleep {READY_HOLD_SECS}; touch /var/tmp/hooked.ready; exec sleep 2147483647"
-    );
-    let after = format!(
-        "echo ${{AGENTRUN_HOOK_REASON}} >> /var/tmp/hook.runs; \
-         if [ -e /var/tmp/hook.fail ]; then exit 7; fi; \
-         if [ -e /var/tmp/hook.hold ]; then rm -f /var/tmp/hook.hold; sleep {HOOK_HOLD_SECS}; fi"
-    );
+    let (start, after) = (start_script(), after_restore_script());
     Ok(format!(
         r#"
 [template.artifacts.{HOOKED}]
@@ -55,7 +92,7 @@ env = {{}}
 readiness = {{ probe = {{ kind = "exec", argv = ["test", "-e", "/var/tmp/hooked.ready"] }}, period_ms = 200, timeout_secs = 120 }}
 
 [template.artifacts.{HOOKED}.start.hooks.before_checkpoint]
-action = {{ kind = "exec", argv = ["/bin/sh", "-c", "echo before_checkpoint >> /var/tmp/hook.runs"] }}
+action = {{ kind = "exec", argv = ["/bin/sh", "-c", {BEFORE_CHECKPOINT:?}] }}
 mode = "sync"
 on_failure = "ignore"
 timeout_ms = 10000
@@ -313,14 +350,14 @@ pub fn v03_take() -> Outcome {
         ]
         .map(str::to_owned)
         .to_vec(),
-        node: node_lines()?,
         ..CellSetup::default()
     })?;
+    let template = register(&cell)?;
     let tenant = cell.tenant.ok_or("no tenant")?.as_str().to_owned();
     let client = cell.client(0)?;
     cell.block_on(async {
         let profile = model(
-            json!({"source": {"kind": "boot", "template": HOOKED}, "count": 1, "frozen_count": 1}),
+            json!({"source": {"kind": "boot", "template": template}, "count": 1, "frozen_count": 1}),
         )?;
         client
             .set_warm_profile("take-pool", &profile)
@@ -328,7 +365,7 @@ pub fn v03_take() -> Outcome {
             .ctx("set a frozen warm profile")
     })?;
     let take: agentrun_sdk::models::CreateSandboxRequest = model(json!({
-        "source": {"kind": "boot", "template": HOOKED},
+        "source": {"kind": "boot", "template": template},
         "delivery": {"warm": "prefer"}
     }))?;
     let node = &cell.nodes[0];

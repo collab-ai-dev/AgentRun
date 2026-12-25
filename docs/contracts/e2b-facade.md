@@ -313,13 +313,15 @@ case is reported as skipped with the reason, never as passed, and a need that no
 | Data plane (live only) | commands; environment variables; files; resume keeps processes; reconnect; the metadata document's ID; port 80; a restored credential; the default template; 4 egress-reach cases |
 | Owed in the live target | a directory watch; a daemon replacement; traffic that triggers auto-resume; ticket expiry; the live refusals of `network.rules` and `mcp`; a live `volumeMounts` mount; a list of archived sandboxes; `is_running()` |
 
-A change of the pinned daemon release or of the SDK release runs the live target before it lands.
+A change of the pinned daemon release or of the SDK release runs the live target before it lands. The acceptance scenario
+`r2.e2b.conformance` is that target on one host: a cell whose node boots real guests, the public ingress behind a TLS front, and a
+root image with what the SDK's commands need. It mounts no provider volume and its guests have no IPv6, so it skips the cases of both.
 
 Who installs the SDK gets its newest release, so candidates run against the simulated cell: `scripts/e2b-candidate.py [release]...`
 runs the suite with each release that is named, else with the newest, and a job does that once a week. A release from 2.51.0 on sends a
 create and a connect to paths of their own, and one before 2.68.1 began to require two members that no answer had.
 
-| Release | Simulated cell |
-|---|---|
-| 2.26.0, qualified | 55 of 55 cases, 2026-12-25 |
-| 2.38.0, 2.46.4, 2.51.0, 2.53.1, 2.60.0, 2.68.1 (the newest of that day) | 55 of 55 cases each, 2026-12-25 |
+| Release | Simulated cell | Live cell |
+|---|---|---|
+| 2.26.0, qualified | 55 of 55 cases, 2026-12-25 | 64 of 64 cases on Firecracker, aarch64, daemon 0.5.28, 2026-12-25; 22 skipped: 14 need the simulated cell, 3 IPv6, 5 a provider volume |
+| 2.38.0, 2.46.4, 2.51.0, 2.53.1, 2.60.0, 2.68.1 (the newest of that day) | 55 of 55 cases each, 2026-12-25 | not run |

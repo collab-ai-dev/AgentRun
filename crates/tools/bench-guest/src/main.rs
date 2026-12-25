@@ -6,7 +6,7 @@
 //! - `load`: CPU load on some threads, the neighbours a probe runs beside.
 //! - `echo`: a TCP or UDP echo server, the far end of a round trip or a hop.
 //! - `answer`: an HTTP/1.0 service that answers each request and closes, the far end of a port
-//!   stream whose end is checked.
+//!   stream whose end is checked; a WebSocket's bytes come back.
 //! - `first-packet`: the time until a first TCP connect succeeds, after a restore.
 //! - `vsock-connect`, `dns-query`, `sweep`, `udp-ask`: what the guest reaches (isolation checks);
 //!   each answers one JSON line, the last one written.

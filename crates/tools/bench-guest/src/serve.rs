@@ -40,6 +40,11 @@ pub(crate) fn load(threads: usize, duration: Duration, stop: &Arc<AtomicBool>) -
 pub(crate) const HTTP_ANSWER: &[u8] =
     b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nagentrun-answer\n";
 
+/// What [`answer_http`] answers a request for a WebSocket: from here on the stream's bytes come
+/// back. The accept value is the one of the key `dGhlIHNhbXBsZSBub25jZQ==`, which a client of this
+/// program sends: a proxy in between lets no answer through that does not accept its key.
+pub(crate) const UPGRADE_ANSWER: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+
 /// The longest request head [`answer_http`] reads before it answers.
 const HEAD_MAX: usize = 16 * 1024;
 
@@ -53,12 +58,13 @@ pub(crate) fn echo_tcp(listener: TcpListener, stop: &Arc<AtomicBool>) -> Result<
 
 /// Answers every connection's request with [`HTTP_ANSWER`] and closes it, until `stop`. The
 /// request is read to the blank line that ends its head, or to the client's half-close where
-/// that comes first: a client that half-closes after its request still reads the answer.
+/// that comes first: a client that half-closes after its request still reads the answer. A request
+/// for a WebSocket is answered [`UPGRADE_ANSWER`], and its stream echoes until the client ends it.
 pub(crate) fn answer_http(listener: TcpListener, stop: &Arc<AtomicBool>) -> Result<()> {
-    serve_tcp(listener, stop, |stream, _| answer_stream(stream))
+    serve_tcp(listener, stop, answer_stream)
 }
 
-fn answer_stream(mut stream: TcpStream) {
+fn answer_stream(mut stream: TcpStream, stop: &AtomicBool) {
     if stream.set_nonblocking(false).is_err()
         || stream.set_nodelay(true).is_err()
         || stream.set_read_timeout(Some(HEAD_WAIT)).is_err()
@@ -73,6 +79,15 @@ fn answer_stream(mut stream: TcpStream) {
             Ok(read) => head.extend_from_slice(&chunk[..read]),
             Err(_) => return,
         }
+    }
+    if String::from_utf8_lossy(&head)
+        .to_ascii_lowercase()
+        .contains("\r\nupgrade: websocket\r\n")
+    {
+        if stream.write_all(UPGRADE_ANSWER).is_ok() {
+            echo_stream(stream, stop);
+        }
+        return;
     }
     // The stream's drop closes it: the close is the end of the answer.
     let _ = stream.write_all(HTTP_ANSWER);

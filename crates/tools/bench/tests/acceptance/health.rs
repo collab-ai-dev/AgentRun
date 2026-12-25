@@ -255,13 +255,14 @@ async fn oom_kills(
     within(KILL_COUNTED, || Ok(kills(&usage(node, id)?).0 >= 1)).await?;
     let (count, recent) = kills(&usage(node, id)?);
     let last = recent.last().cloned().unwrap_or_default();
+    let recent = json!(recent);
     // Which of the kernel and the guard reaches it first is a race; each counts once.
     if count != 1
         || last["process"] != json!("tail")
         || !["cgroup", "early"].contains(&last["scope"].as_str().unwrap_or_default())
     {
         faults.push(format!(
-            "after one OOM kill the usage counts {count}, its last: {last}"
+            "after one OOM kill the usage counts {count}: {recent}"
         ));
     }
     // A kill the exec did not suffer itself is counted, and not reported to it.
@@ -273,10 +274,11 @@ async fn oom_kills(
         ));
     }
     within(KILL_COUNTED, || Ok(kills(&usage(node, id)?).0 >= 2)).await?;
-    let (count, _) = kills(&usage(node, id)?);
+    let (count, recent) = kills(&usage(node, id)?);
     if count != 2 {
+        let recent = json!(recent);
         faults.push(format!(
-            "after the descendant's OOM kill the usage counts {count}, not 2"
+            "after the descendant's OOM kill the usage counts {count}, not 2: {recent}"
         ));
     }
     Ok(())

@@ -46,6 +46,7 @@ fn ask(address: std::net::SocketAddr, request: &[u8], half_close: bool) -> Vec<u
 
 #[test]
 fn an_http_request_is_answered_and_its_stream_closed_even_after_a_half_close() {
+    use std::io::{Read as _, Write as _};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -59,6 +60,22 @@ fn an_http_request_is_answered_and_its_stream_closed_even_after_a_half_close() {
     assert_eq!(ask(address, request, true), HTTP_ANSWER);
     // A client that half-closes before its head's blank line is answered at its close.
     assert_eq!(ask(address, b"GET / HTTP/1.0\r\n", true), HTTP_ANSWER);
+    // A WebSocket's bytes come back until its client ends it.
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    let wait = Some(Duration::from_secs(5));
+    stream.set_read_timeout(wait).unwrap();
+    let request = b"GET / HTTP/1.1\r\nHost: g\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+    stream.write_all(request).unwrap();
+    let mut answer = vec![0u8; UPGRADE_ANSWER.len()];
+    stream.read_exact(&mut answer).unwrap();
+    assert_eq!(answer, UPGRADE_ANSWER);
+    for message in [b"one", b"two"] {
+        stream.write_all(message).unwrap();
+        let mut echoed = [0u8; 3];
+        stream.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, message);
+    }
+    drop(stream);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     serving.join().unwrap().unwrap();
 }

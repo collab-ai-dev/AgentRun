@@ -33,6 +33,9 @@
 //! - `AGENTRUN_ACCEPTANCE_TOOLS_DRIVE`: the tools drive (its attestation beside it);
 //! - `AGENTRUN_ACCEPTANCE_ROOT_MANIFEST`: the template root's manifest, as `agentrun-remote-image
 //!   encode-overlay` writes it;
+//! - `AGENTRUN_ACCEPTANCE_SDK_ROOT_MANIFEST`: the manifest of a root that the E2B SDK's commands run
+//!   in: it has `/bin/bash`, `/usr/bin/nice`, `/usr/bin/ionice` and the account `user` (default: the
+//!   template root's, for one that has them);
 //! - `AGENTRUN_ACCEPTANCE_BOOT_ARGS`: the base command line, where the backend's default does not
 //!   fit the host;
 //! - `AGENTRUN_ACCEPTANCE_DIR`: where node directories are made (default
@@ -195,6 +198,7 @@ pub struct Kit {
     pub kernel: PathBuf,
     pub tools: PathBuf,
     pub root_manifest: PathBuf,
+    pub sdk_root_manifest: PathBuf,
     pub boot_args: Option<String>,
     pub dir: PathBuf,
     pub logs: PathBuf,
@@ -258,6 +262,10 @@ fn read_kit() -> Result<Kit, String> {
         kernel: path_var("AGENTRUN_ACCEPTANCE_KERNEL")?,
         tools: path_var("AGENTRUN_ACCEPTANCE_TOOLS_DRIVE")?,
         root_manifest: path_var("AGENTRUN_ACCEPTANCE_ROOT_MANIFEST")?,
+        sdk_root_manifest: match std::env::var_os("AGENTRUN_ACCEPTANCE_SDK_ROOT_MANIFEST") {
+            Some(_) => path_var("AGENTRUN_ACCEPTANCE_SDK_ROOT_MANIFEST")?,
+            None => path_var("AGENTRUN_ACCEPTANCE_ROOT_MANIFEST")?,
+        },
         boot_args: std::env::var("AGENTRUN_ACCEPTANCE_BOOT_ARGS").ok(),
         dir,
         logs,
@@ -771,6 +779,17 @@ impl Proc {
     /// Its process ID.
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Sends it a signal.
+    pub fn signal(&self, signal: rustix::process::Signal) -> Result<(), String> {
+        let pid = i32::try_from(self.pid()).map_err(|e| e.to_string())?;
+        rustix::process::Pid::from_raw(pid)
+            .ok_or("no process")
+            .and_then(|pid| {
+                rustix::process::kill_process(pid, signal).map_err(|_| "it takes no signal")
+            })
+            .map_err(|why| format!("signal `agentrund {}`: {why}", self.what))
     }
 
     /// Whether it still runs; else how it ended.

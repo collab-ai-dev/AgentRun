@@ -78,6 +78,8 @@ normalized `Host` is regenerated and an origin-form target forwarded; `Connectio
 framing fields or `Upgrade`; hop-by-hop headers go in both directions; request trailers are discarded;
 conflicting `Content-Length` values are refused. The version and the end of the upstream's connection are
 that hop's own: the guest's connection takes the next request, on a new upstream connection where the first ended.
+The worker answers a request that it does not forward itself, the body naming the reason: `400` for one it
+refuses, `403` for one that the policy denies, `502` where the upstream takes no connection or fails.
 
 **TLS and ECH.** An inspecting binding gives its guest no ECH configuration: the DNS proxy answers with the
 header and question alone where an answer holds an `SVCB` or `HTTPS` record with an `ech` parameter. A guest

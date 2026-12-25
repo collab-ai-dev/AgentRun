@@ -72,11 +72,14 @@ async fn until_reads(
     }
 }
 
-/// A two-node cell and a 4-vCPU guest whose readers run; the reads logged before the move.
+/// A two-node cell and a 4-vCPU guest whose readers run; the reads logged before the move. No
+/// round of the cell's moves is short enough to be the last, so the rounds end at their bound,
+/// whatever the host's speed.
 fn readers_running() -> Result<(Cell, Client, SandboxId, usize), String> {
     let cell = Cell::new(&CellSetup {
         nodes: 2,
         replicas: 1,
+        round_residual_ms: 1,
         ..CellSetup::default()
     })?;
     let client = cell.client(0)?;
@@ -213,7 +216,7 @@ pub fn dirty_record() -> Outcome {
     readers_held(&cell, &client, &id, before)?;
     ensure!(
         rounds >= 3,
-        "the forced move took {rounds} rounds: the readers' DMA should keep each above the residual"
+        "the forced move took {rounds} rounds, though none is short enough to be the last"
     );
     Ok(())
 }

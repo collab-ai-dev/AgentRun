@@ -12,7 +12,8 @@ the facade over the simulated backend, which answers in seconds and has no guest
     E2B_COMPAT_TEMPLATE                        a template whose start runs the SDK daemon (envd)
     E2B_COMPAT_PLAIN_TEMPLATE                  a template that runs no daemon
     E2B_COMPAT_SNAPSHOT_TEMPLATE               a template with a startup snapshot (optional)
-    E2B_COMPAT_REACH_V4, E2B_COMPAT_REACH_V6   `<addr>:80` a guest reaches, per family the guests have
+    E2B_COMPAT_REACH_V4, E2B_COMPAT_REACH_V6   `<addr>:80` a guest reaches, per family the guests have;
+                                               what listens there answers no 403, the node's own refusal
     E2B_COMPAT_VOLUME, E2B_COMPAT_VOLUME_QUERY a provider volume `<provider>://<volume>[/<subpath>]` and its
                                                options (`secret=…&access=…&cache=…`)
     E2B_COMPAT_USER                            the guest user commands run as; unset is the SDK's default

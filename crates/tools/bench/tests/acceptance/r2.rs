@@ -72,11 +72,14 @@ fn lifecycle_cell() -> Result<Cell, String> {
 /// The E2B SDK release the verification script pins and builds an environment for.
 const E2B_SDK_VERSION: &str = "2.26.0";
 
+/// What a scenario that needs the SDK says without one.
+pub(crate) const NO_E2B_SDK: &str = "no pinned E2B SDK: set AGENTRUN_E2B_SDK_PYTHON to its environment's interpreter, or build it with the verification script's e2b-conformance gate (it looks under AGENTRUN_E2B_SDK_CACHE, XDG_CACHE_HOME or ~/.cache)";
+
 /// The pinned SDK's interpreter: the one named by `AGENTRUN_E2B_SDK_PYTHON`, else the environment
 /// the verification script builds, found where it builds it (`AGENTRUN_E2B_SDK_CACHE`, else
 /// `XDG_CACHE_HOME/agentrun/e2b-sdk`, else `~/.cache/agentrun/e2b-sdk`), so a host whose cache
 /// was moved still finds it.
-fn e2b_sdk_python() -> Option<std::path::PathBuf> {
+pub(crate) fn e2b_sdk_python() -> Option<std::path::PathBuf> {
     let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     if let Some(python) = set("AGENTRUN_E2B_SDK_PYTHON") {
         return Some(python.into());
@@ -99,7 +102,7 @@ fn e2b_sdk_python() -> Option<std::path::PathBuf> {
 
 fn e2b_sdk() -> Outcome {
     let Some(python) = e2b_sdk_python() else {
-        return Err("no pinned E2B SDK: set AGENTRUN_E2B_SDK_PYTHON to its environment's interpreter, or build it with the verification script's e2b-conformance gate (it looks under AGENTRUN_E2B_SDK_CACHE, XDG_CACHE_HOME or ~/.cache)".to_owned());
+        return Err(NO_E2B_SDK.to_owned());
     };
     let cell = cell(1, 1)?;
     // The facade starts only a registered template whose start runs the SDK daemon, on the
@@ -147,7 +150,7 @@ fn e2b_sdk() -> Outcome {
 /// that plays that order back.
 fn startup_recorded() -> Outcome {
     let cell = cell(2, 1)?;
-    let (client, template) = prepare_startup(&cell)?;
+    let (client, template) = prepare_startup(&cell, "base")?;
     startup_recorded_over(&cell, &client, &template)
 }
 
@@ -157,7 +160,7 @@ fn startup_recorded() -> Outcome {
 /// driver asks the recorded first reads of the page cache ahead.
 fn startup_read_ahead() -> Outcome {
     let cell = cell(1, 1)?;
-    let (client, template) = prepare_startup(&cell)?;
+    let (client, template) = prepare_startup(&cell, "base")?;
     let node = &cell.nodes[0];
     if crate::real::is_real() {
         crate::node::until(
@@ -233,7 +236,7 @@ fn fetched_closures(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<S
 /// served, and reads the decoded image's first reads ahead.
 fn startup_distributed() -> Outcome {
     let cell = cell(2, 1)?;
-    let (client, template) = prepare_startup(&cell)?;
+    let (client, template) = prepare_startup(&cell, "base")?;
     cell.block_on(async {
         let request: agentrun_sdk::models::TemplateDistributionRequest =
             model(json!({"level": "full", "flat_memory": true}))?;
@@ -412,7 +415,7 @@ fn startup_distributed() -> Outcome {
 /// template in the background.
 fn startup_hot() -> Outcome {
     let cell = cell(2, 1)?;
-    let (client, template) = prepare_startup(&cell)?;
+    let (client, template) = prepare_startup(&cell, "base")?;
     cell.block_on(async {
         let request: agentrun_sdk::models::TemplateDistributionRequest =
             model(json!({"level": "hot"}))?;
@@ -585,7 +588,7 @@ fn hydration_running() -> Outcome {
         node: "\n[hydration]\nmax_bytes = 1\n".to_owned(),
         ..CellSetup::default()
     })?;
-    let (client, template) = prepare_startup(&cell)?;
+    let (client, template) = prepare_startup(&cell, "base")?;
     // On real hardware the node that built the checkpoint is drained, so the restore runs on
     // the other node, over the memory device of the published chain.
     let restorer = if crate::real::is_real() {
@@ -649,11 +652,13 @@ fn hydration_running() -> Outcome {
     }
     // The guest's memory and disk stay on the devices: the next process of the same data takes
     // them over under the running guest and serves its reads.
-    cell.block_on(crate::r1::root_is_read_over_the_ring(node, &client, &id))?;
+    cell.block_on(crate::r1::root_is_read_over_the_ring(node, &client, &id, 0))?;
     crate::r1::restart_remote(&mut cell.nodes[restorer])?;
     let node = &cell.nodes[restorer];
-    cell.block_on(crate::r1::root_is_read_over_the_ring(node, &client, &id))
-        .map_err(|error| format!("after the remote process restarted: {error}"))?;
+    cell.block_on(crate::r1::root_is_read_over_the_ring(
+        node, &client, &id, 64,
+    ))
+    .map_err(|error| format!("after the remote process restarted: {error}"))?;
     // The guest ends: nothing keeps its objects, and a sweep gives them up to the budget.
     cell.block_on(async { client.delete_sandbox(&id).await.ctx("kill") })?;
     let swept = || node.log_lines("control", "the hydration store is swept to its budget");
@@ -674,7 +679,7 @@ fn discovery_peer() -> Outcome {
         node: "\n[remote_read]\nbackground_peer_first = true\n".to_owned(),
         ..CellSetup::default()
     })?;
-    let (client, template) = prepare_startup(&cell)?;
+    let (client, template) = prepare_startup(&cell, "base")?;
     let distribute = |level: &str| {
         cell.block_on(async {
             let request: agentrun_sdk::models::TemplateDistributionRequest =
@@ -783,14 +788,23 @@ fn discovery_peer() -> Outcome {
     Ok(())
 }
 
-/// Registers the template `base` and prepares its startup checkpoint through the cell; answers a
+/// Registers the template `name` and prepares its startup checkpoint through the cell; answers a
 /// client of the cell and the template's name.
 pub(crate) fn prepare_startup(
     cell: &Cell,
+    name: &str,
 ) -> Result<(agentrun_sdk::Client, agentrun_sdk::TemplateName), String> {
-    cell.register_envd_template("base", "0.2.0")?;
+    cell.register_envd_template(name, "0.2.0")?;
+    prepare_registered(cell, name)
+}
+
+/// Prepares the startup checkpoint of the registered template `name`, as [`prepare_startup`].
+pub(crate) fn prepare_registered(
+    cell: &Cell,
+    name: &str,
+) -> Result<(agentrun_sdk::Client, agentrun_sdk::TemplateName), String> {
     let tenant = cell.tenant.ok_or("the cell names no tenant `acme`")?;
-    let template = agentrun_sdk::TemplateName::new(tenant, "base").ctx("template name")?;
+    let template = agentrun_sdk::TemplateName::new(tenant, name).ctx("template name")?;
     let client = cell.client(0)?;
     cell.block_on(async {
         let request: agentrun_sdk::models::TemplateStartupRequest =
@@ -1278,11 +1292,11 @@ fn cell_snapshot() -> Outcome {
 
 fn cell_fork() -> Outcome {
     // Without publication every child restores on its parent's node: nine sandboxes on one node,
-    // which its ledger admits whatever the host's CPUs and `/tmp`.
+    // which its ledger admits whatever the host's CPUs and the volume of the nodes' directories.
     let cell = Cell::new(&CellSetup {
         nodes: 3,
         replicas: 2,
-        node: crate::node::sim_room(),
+        node: crate::node::disk_room(),
         ..CellSetup::default()
     })?;
     let client = cell.client(0)?;
@@ -1850,7 +1864,7 @@ pub(crate) fn hydration_survives() -> Outcome {
         nodes: 2,
         ..CellSetup::default()
     })?;
-    let (client, template) = prepare_startup(&cell)?;
+    let (client, template) = prepare_startup(&cell, "base")?;
     let built = cell
         .nodes
         .iter()

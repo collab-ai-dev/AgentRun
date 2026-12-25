@@ -36,6 +36,7 @@ mod paged;
 mod partial;
 mod ports;
 mod pressure;
+mod public;
 mod r1;
 mod r2;
 mod raw;
@@ -43,6 +44,7 @@ mod readrecord;
 mod real;
 mod rest;
 mod runner;
+mod sdksuite;
 mod selfcheck;
 mod slot;
 mod steps;
@@ -96,6 +98,8 @@ fn main() {
     catalog.extend(r1::catalog());
     catalog.extend(isolation::catalog());
     catalog.extend(r2::catalog());
+    catalog.extend(public::catalog());
+    catalog.extend(sdksuite::catalog());
     catalog.extend(rest::catalog());
     catalog.extend(cli::catalog());
     runner::main(catalog)

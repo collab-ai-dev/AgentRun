@@ -635,6 +635,16 @@ pub fn sim_room() -> String {
     }
 }
 
+/// The lines with which one node of any backend has the disk of a cell's nine default sandboxes
+/// on a small volume: the most the disk factor may be. Guests that write little fill none of it.
+pub fn disk_room() -> String {
+    if crate::real::is_real() {
+        "\n[capacity.disk]\novercommit = 16\n".to_owned()
+    } else {
+        sim_room()
+    }
+}
+
 fn merge_table(base: &mut toml::Table, extra: toml::Table) {
     for (key, value) in extra {
         match (base.get_mut(&key), value) {
@@ -972,6 +982,55 @@ impl Node {
             "the network process listens",
             Duration::from_secs(20),
             || std::net::TcpStream::connect(data).is_ok(),
+        )
+    }
+
+    /// Has the network process of a real node read its keys again: these ticket keys, by their IDs
+    /// and public halves, each in a file beside the first one's, and the keys of the forwarded
+    /// metadata, the newest first. Waits until it says that it took them.
+    pub fn take_keys(&self, tickets: &[(&str, &str)], forwarding: &[&str]) -> Outcome {
+        let Some(Side::Real(process)) = &self.net else {
+            return Err("the node runs no network process of its own".to_owned());
+        };
+        let first = &self.configuration.auth.ticket_keys;
+        let directory = first
+            .first()
+            .and_then(|key| key.public_key_file.parent())
+            .ok_or("the node names no ticket key")?;
+        let mut keys = toml::value::Array::new();
+        for (kid, public) in tickets {
+            let file = directory.join(format!("{kid}.pub"));
+            std::fs::write(&file, public).map_err(|e| format!("{}: {e}", file.display()))?;
+            keys.push(toml::Value::Table(toml::Table::from_iter([
+                ("kid".to_owned(), toml::Value::from(*kid)),
+                (
+                    "public_key_file".to_owned(),
+                    toml::Value::from(file.display().to_string()),
+                ),
+            ])));
+        }
+        let path = self.node_file();
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        let mut node: toml::Table = toml::from_str(&text).map_err(|e| e.to_string())?;
+        node.get_mut("auth")
+            .and_then(toml::Value::as_table_mut)
+            .ok_or("the node file has no [auth]")?
+            .insert("ticket_keys".to_owned(), toml::Value::Array(keys));
+        let text = toml::to_string(&node).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| format!("{path}: {e}"))?;
+        let own = self.root.join(OWN_FILES);
+        secret(&own.join("forwarding.key"), &forwarding.join("\n"))?;
+
+        let taken = || {
+            self.log_lines("net", "the ticket and forwarded metadata keys are reloaded")
+                .len()
+        };
+        let before = taken();
+        process.signal(rustix::process::Signal::HUP)?;
+        until(
+            "the network process takes its keys",
+            Duration::from_secs(20),
+            || taken() > before,
         )
     }
 
