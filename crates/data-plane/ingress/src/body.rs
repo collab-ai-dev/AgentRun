@@ -11,7 +11,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use agentrun_relay::{BodyProgress, UnreadBody};
+use agentrun_http_server::UnreadBody;
+use agentrun_relay::BodyProgress;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming, SizeHint};

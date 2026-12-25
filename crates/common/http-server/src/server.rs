@@ -22,6 +22,7 @@ use tokio_util::task::TaskTracker;
 use tower::ServiceExt as _;
 
 use crate::activity::{Activity, Socket};
+use crate::linger::{LingerIo, Unread};
 use crate::metrics::{Cut, METRICS};
 
 /// What a listener's connections may take. Each process passes its own numbers.
@@ -125,11 +126,12 @@ async fn connection<S, A, M>(
 {
     let activity = Activity::new();
     let address = Arc::new(address);
+    let unread = Unread::default();
     let service = service_fn({
-        let activity = Arc::clone(&activity);
+        let (activity, unread) = (Arc::clone(&activity), unread.clone());
         move |request: Request<Incoming>| {
             let open = activity.open();
-            let mut request = request.map(Body::new);
+            let mut request = unread.watch(request).map(Body::new);
             mark(&address, request.extensions_mut());
             let router = router.clone();
             async move {
@@ -147,7 +149,7 @@ async fn connection<S, A, M>(
         .header_read_timeout(None)
         .max_buf_size(bounds.head_bytes.max(MIN_BUFFER))
         .keep_alive(true);
-    let socket = Socket::new(io, Arc::clone(&activity));
+    let socket = LingerIo::new(Socket::new(io, Arc::clone(&activity)), unread);
     let mut conn = pin!(
         builder
             .serve_connection(TokioIo::new(socket), service)

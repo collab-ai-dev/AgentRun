@@ -904,7 +904,9 @@ version = "0.1.0"
 dependencies = [
  "agentrun-metrics",
  "axum",
+ "bytes",
  "http",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "ipnet",
@@ -1357,6 +1359,7 @@ dependencies = [
  "agentrun-desktop-protocol",
  "agentrun-error",
  "agentrun-guest-wire",
+ "agentrun-http-server",
  "agentrun-identity",
  "agentrun-metrics",
  "agentrun-node-channel",

@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use agentrun_http_server::{LingerIo, Unread};
 use agentrun_tls::{HopConnection, HopListener, HopPeer, HopStream};
 use ahash::AHashMap;
 use axum::Router;
@@ -437,6 +438,7 @@ struct Requests {
     peer: HopPeer,
     activity: Arc<Activity>,
     leaving: CancellationToken,
+    unread: Unread,
 }
 
 impl hyper::service::Service<Request<Incoming>> for Requests {
@@ -448,7 +450,7 @@ impl hyper::service::Service<Request<Incoming>> for Requests {
     fn call(&self, request: Request<Incoming>) -> Self::Future {
         let exchange = self.activity.begin();
         let leaving = (request.version() < Version::HTTP_2).then(|| self.leaving.clone());
-        let mut request = request.map(Body::new);
+        let mut request = self.unread.watch(request).map(Body::new);
         request.extensions_mut().insert(self.peer.clone());
         let answer = self.router.clone().oneshot(request);
         Box::pin(async move {
@@ -501,16 +503,19 @@ async fn connection(stream: HopStream, peer: HopPeer, router: Router, stop: Stop
     };
     let Some(is_h2) = is_h2 else { return };
     let activity = Activity::new(is_h2);
+    let unread = Unread::default();
     let requests = Requests {
         router,
         peer,
         activity: Arc::clone(&activity),
         leaving: stop.leaving,
+        unread: unread.clone(),
     };
     let socket = Socket {
         stream,
         activity: Arc::clone(&activity),
     };
+    let socket = LingerIo::new(socket, unread);
     let builder = builder();
     let mut served = pin!(builder.serve_connection(TokioIo::new(socket), requests));
     let mut finish = pin!(stop.finish.cancelled());

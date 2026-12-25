@@ -12,15 +12,20 @@
 //! second cuts the rest. An upgraded connection leaves the server at its upgrade: whoever took it
 //! bounds and ends it.
 //!
+//! An answer that was given before the request's body was read reaches a client that is still sending:
+//! [`LingerIo`] ends the connection so, here and on the listeners of the other processes.
+//!
 //! [`TrustedProxies`] tells the client's address behind the proxies in front.
 
 #![forbid(unsafe_code)]
 
 mod activity;
 mod client;
+mod linger;
 mod metrics;
 mod server;
 
 pub use client::{TrustedProxies, X_FORWARDED_FOR};
+pub use linger::{LINGER, LINGER_QUIET, LingerIo, Unread, UnreadBody};
 pub use metrics::{Cut, METRICS, ServerMetrics};
 pub use server::{ServeBounds, Stop, serve};

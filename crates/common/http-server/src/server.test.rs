@@ -155,3 +155,16 @@ async fn a_stop_lets_an_answer_end_and_its_second_step_cuts_the_rest() {
         .unwrap()
         .unwrap();
 }
+
+/// A client that sends its whole body before it reads gets the answer, and not a reset.
+#[tokio::test]
+async fn an_answer_before_the_body_was_read_reaches_the_client() {
+    let (address, _stop, _serving) = start(bounds()).await;
+    let mut request =
+        b"POST /nowhere HTTP/1.1\r\nhost: a\r\ncontent-length: 1048576\r\n\r\n".to_vec();
+    request.resize(request.len() + (1 << 20), 7);
+    for _ in 0..20 {
+        let (answer, _) = until_closed(address, &request).await;
+        assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+    }
+}

@@ -17,6 +17,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_http_server::{LingerIo, Unread};
 use axum::Router;
 use axum::serve::Listener;
 use hyper::service::{Service, service_fn};
@@ -108,11 +109,13 @@ where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let asked = CancellationToken::new();
+    let unread = Unread::default();
+    let stream = LingerIo::new(stream, unread.clone());
     let service = {
         let (asked, router) = (asked.clone(), TowerToHyperService::new(router));
         service_fn(move |request| {
             asked.cancel();
-            router.call(request)
+            router.call(unread.watch(request))
         })
     };
     let mut builder = auto::Builder::new(TokioExecutor::new());

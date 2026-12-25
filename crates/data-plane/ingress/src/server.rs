@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::task::{Poll, ready};
 use std::time::Duration;
 
-use agentrun_relay::{LingerIo, Unread};
+use agentrun_http_server::{LingerIo, Unread};
 use agentrun_tls::{HEAD_BYTES, HEAD_HEADERS};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};

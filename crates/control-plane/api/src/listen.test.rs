@@ -372,3 +372,21 @@ async fn http2_shares_one_connection_and_ends_with_its_requests() {
     assert_eq!(slow.await.unwrap().unwrap().status(), 200);
     served.serving.await.unwrap().unwrap();
 }
+
+/// A client that sends its whole body before it reads gets the refusal, and not a reset.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_before_the_body_was_read_reaches_the_client() {
+    let served = served(8, 8).await;
+    let body = vec![7_u8; 1 << 20];
+    for _ in 0..20 {
+        let mut client = served.connect().await;
+        send(
+            &mut client,
+            "POST /nowhere HTTP/1.1\r\nhost: here\r\ncontent-length: 1048576\r\n\r\n",
+        )
+        .await;
+        client.write_all(&body).await.unwrap();
+        let answer = closed(&mut client).await;
+        assert!(answer.starts_with(b"HTTP/1.1 404"), "{answer:?}");
+    }
+}

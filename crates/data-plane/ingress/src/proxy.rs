@@ -25,10 +25,11 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use agentrun_http_server::UnreadBody;
 use agentrun_identity::RequestId;
 use agentrun_relay::{
     CopyEnd, Direction, NOT_HERE_HEADER, NOT_SWITCHED_HEADER, Silence, StallBody, StallBounds,
-    StallTable, StallWatch, Unanswered, UnreadBody, await_head, copy_both,
+    StallTable, StallWatch, Unanswered, await_head, copy_both,
 };
 use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
 use agentrun_ticket::{
