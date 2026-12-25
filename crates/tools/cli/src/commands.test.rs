@@ -345,3 +345,49 @@ async fn a_list_follows_every_page_with_all() {
         "{heads:?}"
     );
 }
+
+#[tokio::test]
+async fn metrics_go_to_standard_output_or_to_a_new_file_of_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("api.prom");
+    let file = path.to_str().unwrap();
+    // The server writes JSON: a body of any text serves.
+    let served = json!("agentrun_events_total 3");
+    let (endpoint, seen) = server(vec![
+        (200, served.clone()),
+        (200, served.clone()),
+        (200, served),
+    ])
+    .await;
+    let given = ["--endpoint", &endpoint, "--token", "scraper", "metrics"];
+    let with = |more: &[&str]| cli(&[&given[..], more].concat());
+
+    let Outcome::Print(output) = run(&with(&[])).await.unwrap() else {
+        panic!("a result");
+    };
+    let text = "\"agentrun_events_total 3\"";
+    assert_eq!(*output, Output::Metrics(text.to_string()));
+    assert_eq!(output.render(crate::output::Format::Text), text);
+    assert_eq!(output.json()["metrics"], text);
+
+    let to_file = with(&["--path", "/metrics", "--file", file]);
+    let Outcome::Print(output) = run(&to_file).await.unwrap() else {
+        panic!("a result");
+    };
+    assert_eq!(output.json(), json!({"file": file, "bytes": text.len()}));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    // A file that is there stays as it is.
+    let error = run(&to_file).await.unwrap_err();
+    assert!(matches!(error, CliError::WriteFile { .. }), "{error:?}");
+
+    let paths: Vec<String> = seen.lock().iter().map(|one| one.head.clone()).collect();
+    assert!(
+        paths[0].starts_with("GET /internal/v1/metrics "),
+        "{paths:?}"
+    );
+    assert!(paths[1].starts_with("GET /metrics "), "{paths:?}");
+}

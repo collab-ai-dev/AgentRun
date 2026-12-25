@@ -23,7 +23,7 @@
 | `agentrun-agent` | PID 1 of a Linux guest; `--net-init`; `--env-exec`; `--android-init`, `--android-ready`, `--android-exec`; `--wire-version` |
 | `agentrun-api-server`, `agentrun-admin`, `agentrun-collector`, `agentrun-store`, `agentrun-store-maintenance`, `agentrun-ingress`, `agentrun-desktop-gateway`, `agentrun-operator` | `--config FILE` (or flags), `--check` |
 | `agentrun-oci-template`, `agentrun-remote-image` | Template image tools ([artifacts/template-images.md](../artifacts/template-images.md)) |
-| `agentrun` (CLI) | Tenant and operator commands over the public API: sandboxes, templates, toolkits, desktops, diagnostics |
+| `agentrun` (CLI) | Tenant and operator commands over the public API: sandboxes, templates, toolkits, desktops, diagnostics; `metrics` reads the exposition of one process ([metrics.md](metrics.md#where-metrics-are-served)) |
 
 ## Standing rules
 

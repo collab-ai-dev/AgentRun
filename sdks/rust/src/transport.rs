@@ -13,8 +13,8 @@ use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::RootCertStore;
-use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpStream;
 use tower::Service;
 
@@ -45,6 +45,35 @@ impl fmt::Debug for Roots {
     }
 }
 
+/// The certificate that the client shows to a server that asks for one, and its key.
+#[derive(Clone)]
+pub(crate) struct ClientIdentity {
+    chain: Vec<CertificateDer<'static>>,
+    key: Arc<PrivateKeyDer<'static>>,
+}
+
+impl ClientIdentity {
+    /// Parses a certificate with its chain, and its private key, each PEM text.
+    pub(crate) fn parse(chain: &[u8], key: &[u8]) -> Result<Self> {
+        let key = PrivateKeyDer::from_pem_slice(key).map_err(|error| {
+            TlsSnafu {
+                reason: format!("a PEM private key does not parse: {error}"),
+            }
+            .build()
+        })?;
+        Ok(ClientIdentity {
+            chain: parse_pem(chain)?,
+            key: Arc::new(key),
+        })
+    }
+}
+
+impl fmt::Debug for ClientIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ClientIdentity({} certificates)", self.chain.len())
+    }
+}
+
 /// Parses every certificate of a PEM bundle.
 pub(crate) fn parse_pem(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
     let mut certs = Vec::new();
@@ -68,7 +97,7 @@ pub(crate) fn parse_pem(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
     Ok(certs)
 }
 
-fn tls_config(roots: &Roots) -> Result<rustls::ClientConfig> {
+fn tls_config(roots: &Roots, identity: Option<&ClientIdentity>) -> Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -78,14 +107,12 @@ fn tls_config(roots: &Roots) -> Result<rustls::ClientConfig> {
             }
             .build()
         })?;
-    let config = match roots {
+    let builder = match roots {
         Roots::Native => match builder.clone().with_native_roots() {
-            Ok(builder) => builder.with_no_client_auth(),
+            Ok(builder) => builder,
             // A host without a root store still reaches `http` endpoints; an `https` one then
             // fails its certificate check, which names the cause.
-            Err(_) => builder
-                .with_root_certificates(RootCertStore::empty())
-                .with_no_client_auth(),
+            Err(_) => builder.with_root_certificates(RootCertStore::empty()),
         },
         Roots::Only(certs) => {
             let mut store = RootCertStore::empty();
@@ -97,10 +124,20 @@ fn tls_config(roots: &Roots) -> Result<rustls::ClientConfig> {
                     .build()
                 })?;
             }
-            builder.with_root_certificates(store).with_no_client_auth()
+            builder.with_root_certificates(store)
         }
     };
-    Ok(config)
+    match identity {
+        Some(identity) => builder
+            .with_client_auth_cert(identity.chain.clone(), identity.key.clone_key())
+            .map_err(|error| {
+                TlsSnafu {
+                    reason: format!("the client's certificate is not usable: {error}"),
+                }
+                .build()
+            }),
+        None => Ok(builder.with_no_client_auth()),
+    }
 }
 
 /// The pooled client and the connector it dials with.
@@ -117,15 +154,20 @@ impl fmt::Debug for Transport {
 }
 
 impl Transport {
-    /// A transport trusting `roots`, bounding each connect by `connect_timeout`.
-    pub(crate) fn new(roots: &Roots, connect_timeout: Duration) -> Result<Self> {
+    /// A transport trusting `roots` and showing `identity` where a server asks for one, bounding
+    /// each connect by `connect_timeout`.
+    pub(crate) fn new(
+        roots: &Roots,
+        identity: Option<&ClientIdentity>,
+        connect_timeout: Duration,
+    ) -> Result<Self> {
         let mut http = HttpConnector::new();
         http.enforce_http(false);
         http.set_nodelay(true);
         http.set_connect_timeout(Some(connect_timeout));
         http.set_keepalive(Some(Duration::from_secs(30)));
         let connector = HttpsConnectorBuilder::new()
-            .with_tls_config(tls_config(roots)?)
+            .with_tls_config(tls_config(roots, identity)?)
             .https_or_http()
             .enable_http1()
             .wrap_connector(http);

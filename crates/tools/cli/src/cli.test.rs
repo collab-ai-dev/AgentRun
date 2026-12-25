@@ -561,3 +561,17 @@ fn value_parsers() {
     assert!(parse_template("T0A1B2C3/base").is_err());
     assert!(parse_key("").is_err());
 }
+
+#[test]
+fn a_certificate_and_its_key_go_together() {
+    let cli = parse(&["metrics", "--cert-file", "c.pem", "--key-file", "k.pem"]);
+    let Command::Metrics(args) = cli.command else {
+        panic!("metrics");
+    };
+    assert_eq!(args.path, "/internal/v1/metrics");
+    assert!(args.cert_file.is_some() && args.key_file.is_some() && args.file.is_none());
+    for alone in ["--cert-file", "--key-file"] {
+        let refused = refuse(&["metrics", alone, "x.pem"]);
+        assert_eq!(refused, ErrorKind::MissingRequiredArgument);
+    }
+}

@@ -95,14 +95,14 @@ fn read_grant(path: &Path) -> Result<(DesktopGrant, SandboxId), CliError> {
 }
 
 /// Writes a new file that only its owner can read, and refuses one that exists.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    // The guest makes an account for this password next: a grant lost here leaves an account that
-    // nobody can open or close.
+    // A desktop's grant is written before the guest makes an account for its password: a grant
+    // lost here leaves an account that nobody can open or close.
     #[allow(clippy::disallowed_methods)]
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     if written.is_err() {

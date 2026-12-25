@@ -37,9 +37,6 @@ managed-cell-acceptance	the template at hot, laid out on two nodes that did not 
 managed-cell-acceptance	the template at head, laid out on two nodes that did not build it, holding its chain and filling none of its data	0269
 managed-cell-acceptance	and its new node started no VM for it	0269
 managed-cell-acceptance	the node phase of a guest's toolkit mounts	0269
-managed-cell-acceptance	agentrun metrics --output	0269
-managed-cell-acceptance	the dump is private to its owner	0269
-managed-cell-acceptance	agentrun metrics --path against agentrun-store	0269
 managed-cell-acceptance	every node runs a build of the same agent wire major at a newer minor	0269
 managed-cell-acceptance	a startup snapshot laid out, and its fills in	0269
 managed-cell-acceptance	the tools image the templates pin	0269

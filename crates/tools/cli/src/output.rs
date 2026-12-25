@@ -90,6 +90,13 @@ pub enum Output {
     },
     /// A command's whole output (JSON); text streams it as it runs instead.
     Exec(ExecOutput),
+    /// A process's metrics, as it served them.
+    Metrics(String),
+    /// The file that holds a process's metrics.
+    MetricsFile {
+        file: String,
+        bytes: usize,
+    },
 }
 
 /// A model's wire text: an enum's value, a scalar, or compact JSON.
@@ -293,6 +300,8 @@ impl Output {
             } => {
                 json!({"digest": digest, "canonical_bytes": canonical_bytes, "document": document})
             }
+            Output::Metrics(exposition) => json!({"metrics": exposition}),
+            Output::MetricsFile { file, bytes } => json!({"file": file, "bytes": bytes}),
             Output::Binding(binding) => value(binding.as_ref()),
             Output::Ticket(ticket) => value(ticket),
             Output::Stat(stat) => value(stat),
@@ -586,6 +595,10 @@ impl Output {
                 ("digest", digest.clone()),
                 ("canonical_bytes", canonical_bytes.to_string()),
             ]),
+            Output::Metrics(exposition) => exposition.clone(),
+            Output::MetricsFile { file, bytes } => {
+                pairs(&[("file", file.clone()), ("bytes", bytes.to_string())])
+            }
             Output::Binding(binding) => pairs(&[
                 ("phase", wire(&binding.phase)),
                 ("desired_revision", binding.desired_revision.to_string()),

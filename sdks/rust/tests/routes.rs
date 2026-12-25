@@ -1121,3 +1121,26 @@ async fn an_endpoint_prefix_is_kept() {
     assert_eq!(recorded.target, format!("/gateway/v1/sandboxes/{SANDBOX}"));
     assert_eq!(recorded.header("authorization"), None);
 }
+
+#[tokio::test]
+async fn metrics_come_as_the_process_served_them() {
+    let text = "# TYPE agentrun_events_total counter\nagentrun_events_total 3\n";
+    let mock = mock(Reply::Typed {
+        status: 200,
+        content_type: "text/plain; version=0.0.4",
+        body: text.to_string(),
+    })
+    .await;
+    let read = client(&mock).metrics("/internal/v1/metrics").await.unwrap();
+    assert_eq!(read, text);
+    let request = mock.only();
+    expect(&request, "GET", "/internal/v1/metrics", false, None);
+    assert_eq!(request.header("accept"), Some("text/plain"));
+    for path in ["metrics", "", "/metrics?all=1", "/metrics#top"] {
+        let error = client(&mock).metrics(path).await.unwrap_err();
+        assert!(error.to_string().contains("path"), "{path}: {error}");
+    }
+    let refused = self::mock(support::error(403, "forbidden", false)).await;
+    let error = client(&refused).metrics("/internal/v1/metrics").await;
+    assert_eq!(error.unwrap_err().status(), Some(403));
+}

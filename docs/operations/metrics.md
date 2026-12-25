@@ -24,6 +24,8 @@
 | Public ingress | `--metrics-listen` (`127.0.0.1:2681`), never the public listener |
 | Desktop gateway | `metrics_listen` (`127.0.0.1:2684`), with `/livez` and `/readyz` |
 
+`agentrun metrics` prints the exposition of the process at `--endpoint`, or writes it with `--file` to a new file that only its owner reads: `--path` names where the process serves it (`/internal/v1/metrics` by default), the token file is a scraper's, and `--cert-file` with `--key-file` name the certificate that a cell's listeners ask for over TLS.
+
 Families are named `agentrun_<area>_<name>` and owned by the page of their area; a family's labels are bounded sets, never a sandbox ID or a tenant ID, with two exceptions: the five usage families of the control process (`agentrun_sandbox_cpu_seconds_total`, `agentrun_sandbox_memory_bytes`, `agentrun_sandbox_memory_peak_bytes`, `agentrun_sandbox_io_read_bytes_total`, `agentrun_sandbox_io_write_bytes_total`) carry `sandbox_id` and `tenant_id` and read each VMM's cgroup at a scrape, which is why a scrape renders on a blocking thread in the reads lane; and the warm controller's series by profile carry `tenant` and `profile`, at most 1,024 series together.
 
 ## Control process

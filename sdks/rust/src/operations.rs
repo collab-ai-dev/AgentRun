@@ -5,6 +5,7 @@ use std::fmt;
 use std::time::Duration;
 
 use agentrun_api::models::{Operation, OperationState, Snapshot, SnapshotList};
+use bytes::Bytes;
 use http::Method;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -13,7 +14,9 @@ use tokio::time::Instant;
 
 use crate::client::Client;
 use crate::endpoint::segment;
-use crate::error::{DecodeSnafu, ProtocolSnafu, ReadBodySnafu, Result, TimeoutSnafu};
+use crate::error::{
+    DecodeSnafu, InvalidArgumentSnafu, ProtocolSnafu, ReadBodySnafu, Result, TimeoutSnafu,
+};
 use crate::page::{Page, PageQuery, Pager};
 use crate::sse::{SseEvent, SseParser};
 
@@ -130,6 +133,21 @@ fn operation_path(id: &str) -> Result<String> {
 }
 
 impl Client {
+    /// `GET` of the metrics that the endpoint's process serves at `path`, in the Prometheus text
+    /// format as they came. The caller's token is one that the process lets read them.
+    pub async fn metrics(&self, path: &str) -> Result<Bytes> {
+        if !path.starts_with('/') || path.contains(['?', '#']) {
+            return InvalidArgumentSnafu {
+                what: "path",
+                reason: format!("{path:?} is not a path from / without a query"),
+            }
+            .fail();
+        }
+        let mut call = self.call(Method::GET, path.to_string(), &[200]);
+        call.accept = "text/plain";
+        Ok(self.send(call).await?.body)
+    }
+
     /// `GET /v1/operations/{id}`: the operation's snapshot.
     pub async fn get_operation(&self, id: &str) -> Result<Operation> {
         self.send(self.call(Method::GET, operation_path(id)?, &[200]))

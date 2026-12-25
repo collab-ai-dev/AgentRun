@@ -24,7 +24,7 @@ use crate::error::{
     TimeoutSnafu, TransportSnafu, UnexpectedAnswerSnafu,
 };
 use crate::retry::{Failure, Replay, RetryPolicy, Verdict, advised_wait, judge};
-use crate::transport::{Roots, Transport, parse_pem};
+use crate::transport::{ClientIdentity, Roots, Transport, parse_pem};
 
 /// The request header that names a request.
 pub const REQUEST_ID_HEADER: &str = "x-agentrun-request-id";
@@ -56,6 +56,7 @@ pub struct ClientBuilder {
     connect_timeout: Duration,
     helper_timeout: Duration,
     roots: Roots,
+    identity: Option<ClientIdentity>,
     ambiguous_create: AmbiguousCreate,
     user_agent: String,
 }
@@ -69,6 +70,7 @@ impl fmt::Debug for ClientBuilder {
             .field("request_timeout", &self.request_timeout)
             .field("connect_timeout", &self.connect_timeout)
             .field("roots", &self.roots)
+            .field("identity", &self.identity)
             .field("ambiguous_create", &self.ambiguous_create)
             .finish()
     }
@@ -110,6 +112,13 @@ impl ClientBuilder {
     /// Trusts only the certificate authorities of this PEM bundle, in place of the host's.
     pub fn root_certificates_pem(mut self, pem: &[u8]) -> Result<Self> {
         self.roots = Roots::Only(parse_pem(pem)?);
+        Ok(self)
+    }
+
+    /// Shows this certificate to a server that asks for one, as a cell's own listeners do: the
+    /// certificate with its chain, and its private key, each PEM text.
+    pub fn client_certificate_pem(mut self, chain: &[u8], key: &[u8]) -> Result<Self> {
+        self.identity = Some(ClientIdentity::parse(chain, key)?);
         Ok(self)
     }
 
@@ -160,7 +169,7 @@ impl ClientBuilder {
             }
             .fail();
         }
-        let transport = Transport::new(&self.roots, self.connect_timeout)?;
+        let transport = Transport::new(&self.roots, self.identity.as_ref(), self.connect_timeout)?;
         Ok(Client {
             inner: Arc::new(Inner {
                 endpoint,
@@ -311,6 +320,7 @@ impl Client {
             connect_timeout: Duration::from_secs(10),
             helper_timeout: crate::HELPER_TIMEOUT,
             roots: Roots::Native,
+            identity: None,
             ambiguous_create: AmbiguousCreate::default(),
             user_agent: concat!("agentrun-sdk/", env!("CARGO_PKG_VERSION")).to_string(),
         }

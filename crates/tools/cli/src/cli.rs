@@ -81,6 +81,27 @@ pub enum Command {
     /// Operations: read one, or wait for its end.
     #[command(subcommand)]
     Operation(OperationCommand),
+    /// The metrics of the process at the endpoint, as it serves them: an operator's command.
+    Metrics(MetricsArgs),
+}
+
+/// The options of `metrics`.
+#[derive(Debug, Args)]
+pub struct MetricsArgs {
+    /// Where the process serves them: an API server and the store at this default, every other
+    /// process at `/metrics` of its metrics listener.
+    #[arg(long, default_value = "/internal/v1/metrics")]
+    pub path: String,
+    /// Writes them to this new file, which only its owner can read, not to standard output.
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+    /// A PEM file of the certificate to show, with its chain: a cell's listeners ask for one
+    /// over TLS.
+    #[arg(long, requires = "key_file")]
+    pub cert_file: Option<PathBuf>,
+    /// The PEM file of that certificate's private key.
+    #[arg(long, requires = "cert_file")]
+    pub key_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]

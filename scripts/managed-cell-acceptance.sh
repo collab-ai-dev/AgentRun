@@ -3786,6 +3786,28 @@ scrape_check() { # <label> <file> <families...>
   fi
 }
 
+# The operator's command writes a process's metrics to a new file that only its owner reads.
+cli_metrics_check() { # <label> <base-url> <token name> <families...>
+  local label="$1" url="$2" token="$3" file mode
+  shift 3
+  file="${work}/cli-${token}.prom"
+  rm -f -- "${file}"
+  local -a as=(--endpoint "${url}" --token-file "${secrets}/${token}")
+  local -a shown=()
+  if [[ "${url}" == https://* ]]; then
+    as+=(--ca-file "${certs}/ca.crt")
+    [[ -f "${certs}/drill.crt" ]] && shown=(--cert-file "${certs}/drill.crt" --key-file "${certs}/drill.key")
+  fi
+  if ! "${bin}/agentrun" "${as[@]}" metrics "${shown[@]}" --file "${file}" > "${file}.out" 2>&1; then
+    acc_fail "agentrun metrics --file against ${label}: $(tail -1 "${file}.out")"
+    return
+  fi
+  acc_pass "agentrun metrics --file against ${label}"
+  mode="$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "${file}")"
+  acc_expect "the dump of ${label} is private to its owner" 0o600 "${mode}"
+  scrape_check "the dump of ${label}" "${file}" "$@"
+}
+
 section_metrics() {
   acc_note "metrics"
   local k status file url routes routes_total=0 age
@@ -3871,9 +3893,8 @@ section_metrics() {
   scrape_check "the proxy" "${file}" agentrun_events_total agentrun_http_requests_total agentrun_http_request_duration_seconds
   status="$(mc_http "${work}/denied.json" GET "${proxy_url}/metrics" -)"
   if [[ "${status}" != 200 ]]; then acc_pass "the proxy's public listener serves no /metrics (${status})"; else acc_fail "the proxy's public listener serves /metrics"; fi
-  acc_unported "agentrun metrics --output" "the agentrun CLI has no metrics command"
-  acc_unported "the dump is private to its owner" "the agentrun CLI has no metrics command"
-  acc_unported "agentrun metrics --path against agentrun-store" "the agentrun CLI has no metrics command"
+  cli_metrics_check "the API server" "${api_url}" metrics-scraper-token agentrun_template_reads_total
+  cli_metrics_check "the store" "${store_url}" store-scraper-token agentrun_http_requests_total
 }
 
 section_kill() {
