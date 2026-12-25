@@ -62,6 +62,19 @@ def function(script, name):
     return found.group(0)
 
 
+def required(schema):
+    """The fields that the internal contract requires of `schema`."""
+    contract = os.path.join(SCRIPTS, "..", "specs", "openapi", "internal.yaml")
+    with open(contract) as handle:
+        found = re.search(rf"^    {schema}:\n(?:      .*\n)*?      required: \[(.*)\]$", handle.read(), re.M)
+    return [name.strip() for name in found.group(1).split(",")]
+
+
+def unnamed(schema, text):
+    """The required fields of `schema` that a body written as `text` does not name."""
+    return [name for name in required(schema) if not re.search(rf"\b{name}\b", text)]
+
+
 class Checks(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -633,6 +646,19 @@ acc_unported() {{ :; }}
         self.broken(self.published("start"), "made from its source")
 
     # The suites that a runner may leave out.
+
+    def test_a_body_that_a_drill_writes_itself_names_every_required_field(self):
+        for script in ("paged-checkpoint-acceptance.sh", "hydration-acceptance.sh"):
+            restore = re.search(r"\{request_id: \$request.*?archive_target: [^}]*\}", source(script), re.S).group()
+            for schema in ("NodeRestoreRequest", "SandboxRestoreSpec", "ReadyArtifactDescriptor"):
+                self.assertEqual(unnamed(schema, restore), [], f"{script}: {schema}")
+            self.assertEqual(unnamed("NodeMutationRequest", function(script, "mutation")), [])
+            self.assertEqual(unnamed("NodePauseRequest", function(script, "pause_body")), [])
+            self.assertEqual(unnamed("NodeRestoreRequest", restore.replace("virt:", "")), ["virt"])
+        egress = source("native-egress-acceptance.sh")
+        create = re.search(r"^create = \{.*?^\}$", egress, re.M | re.S).group()
+        for schema in ("NodeCreateRequest", "NodeWorkload"):
+            self.assertEqual(unnamed(schema, create), [], schema)
 
     def test_a_skip_that_no_line_lists_does_not_pass(self):
         suite = "agentrun-vmm-firecracker|--test binary|"

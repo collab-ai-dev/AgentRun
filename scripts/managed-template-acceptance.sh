@@ -536,7 +536,7 @@ operation_names() { # <field>: what the ended publication ${pub_op} made, by its
 
 captured() { # <label> <name>: the version's one checkpoint is what the publication captured of its source
   local record="${report_dir}/$2-registration.json"
-  http "${record}" GET "${store_url}/internal/v1/templates/${tenant_id}/$2" "${secrets}/store-token" > /dev/null
+  http "${record}" GET "${store_url}/internal/v1/templates/${tenant_id}/$2?reader=${tenant_id}" "${secrets}/store-token" > /dev/null
   acc_expect "$1: the snapshot is the capture, made from its source" "$(operation_names startup_artifact_id) source" \
     "$(jpy "${record}" '"%s %s" % (d["startups"][0]["artifact_id"], d["startups"][0]["producer"])')"
   acc_unported "$1: the version keeps its source's layers" "${layers_unported}"

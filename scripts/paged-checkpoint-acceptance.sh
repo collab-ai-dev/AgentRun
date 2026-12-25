@@ -655,7 +655,7 @@ restore_raw() { # <label> <rootfs JSON array>: prints the new sandbox's ID; fail
                memory_chain: $p.memory_chain, rootfs_chain: $p.rootfs_chain}},
      restore_spec: ($r | {template_ref, backend, cpu_template, resources, class, limits, labels,
                           effective_lifecycle, effective_network, created_at}),
-     remote_memory: ["device"],
+     virt: "any", remote_memory: ["device"],
      rootfs: $rootfs,
      lease_expires_at: ($now + 3600000), expires_at: $r.expires_at,
      network_authority: {mandatory_epoch: ($r.effective_network.policy.mandatory_epoch // 0)},
