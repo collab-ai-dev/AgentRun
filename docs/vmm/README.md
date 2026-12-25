@@ -268,6 +268,7 @@ of each VM whose VMM is gone and retires its empty cgroup leaf.
 | Request | Firecracker | Cloud Hypervisor |
 |---|---|---|
 | Control request | 2 s | 10 s a request |
+| Start of a booted guest | 10 s: within the request the VMM reads the guest kernel, about 30 MB, from the node's disk where the page cache does not hold it. With a control request's 2 s, a disk that others kept busy lost a boot | 10 s |
 | Snapshot create and load, a round's copy | The larger of 120 s and the guest's memory at 64 MiB/s (a bound, not a measured rate): a 64 GiB guest gets 1,024 s; a fixed wait would give up on a VMM still writing | The larger of 10 s and the memory at 64 MiB/s |
 | Pause or resume | 35 s (above Firecracker's own 30 s vCPU acknowledgement wait) | 10 s |
 | The socket of a new or stocked process | 2 s (a constant) | 15 s (`vmm.cloud_hv.api_ready_timeout_ms`) |

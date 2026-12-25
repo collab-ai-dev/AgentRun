@@ -70,6 +70,7 @@ fn features() -> NodeFeatures {
 fn timeouts() -> Timeouts {
     Timeouts {
         control: Duration::from_secs(2),
+        boot: Duration::from_secs(2),
         snapshot_floor: Duration::from_secs(5),
         pause_resume: Duration::from_millis(300),
         api_ready: Duration::from_secs(2),
@@ -470,6 +471,23 @@ fn a_boot_request_past_its_bound_ends_the_process_not_applied() {
         format!("{error:?}").contains("no answer within 200 ms"),
         "{error:?}"
     );
+}
+
+/// The start of a booted guest reads its kernel from the node's disk: a disk that others keep busy
+/// may take longer than a control request has.
+#[test]
+fn a_guest_s_start_has_a_bound_of_its_own() {
+    let node = node_timed(
+        features(),
+        Timeouts {
+            control: Duration::from_millis(200),
+            boot: Duration::from_secs(5),
+            ..timeouts()
+        },
+    );
+    let slow = || Behavior::Hang(Duration::from_millis(600));
+    node.host.arm("PUT /actions", slow(), 1);
+    node.create(&node.description()).unwrap();
 }
 
 #[test]

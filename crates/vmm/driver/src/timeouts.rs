@@ -38,6 +38,9 @@ pub const UNPLUG_STALL: Duration = Duration::from_secs(10);
 pub struct Timeouts {
     /// One control request, a dirty-page harvest among them.
     pub control: Duration,
+    /// The request that starts a booted guest. Within it the VMM reads the guest's kernel, tens of
+    /// megabytes, from the node's disk where the page cache does not hold it.
+    pub boot: Duration,
     /// The floor of a snapshot's create or load and of a round's copy.
     pub snapshot_floor: Duration,
     /// A pause or a resume.
@@ -53,6 +56,7 @@ impl Timeouts {
     /// acknowledgement wait; a socket 2 s (Firecracker listens about 1 ms after `exec`).
     pub const FIRECRACKER: Timeouts = Timeouts {
         control: Duration::from_secs(2),
+        boot: Duration::from_secs(10),
         snapshot_floor: Duration::from_secs(120),
         pause_resume: Duration::from_secs(35),
         api_ready: Duration::from_secs(2),
@@ -63,6 +67,7 @@ impl Timeouts {
     /// (`vmm.cloud_hv.api_ready_timeout_ms`, 15,000).
     pub const CLOUD_HYPERVISOR: Timeouts = Timeouts {
         control: Duration::from_secs(10),
+        boot: Duration::from_secs(10),
         snapshot_floor: Duration::from_secs(10),
         pause_resume: Duration::from_secs(10),
         api_ready: Duration::from_secs(15),

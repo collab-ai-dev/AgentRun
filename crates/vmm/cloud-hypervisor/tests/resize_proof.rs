@@ -70,6 +70,7 @@ fn node() -> Node {
     config.host_cpu_identity = b"test-cpu".to_vec();
     config.timeouts = Timeouts {
         control: Duration::from_millis(400),
+        boot: Duration::from_millis(400),
         snapshot_floor: Duration::from_secs(2),
         pause_resume: Duration::from_millis(400),
         api_ready: Duration::from_millis(400),

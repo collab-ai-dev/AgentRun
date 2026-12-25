@@ -1008,7 +1008,11 @@ impl Inner {
             }
             taken
                 .api
-                .put_empty(endpoint::BOOT, &[], Instant::now() + control)
+                .put_empty(
+                    endpoint::BOOT,
+                    &[],
+                    Instant::now() + self.config.timeouts.boot,
+                )
                 .map_err(|error| error.into_driver("vm.boot", Disposition::NotApplied))?;
             laps.lap(StartStep::Configure);
             Ok(manifest)

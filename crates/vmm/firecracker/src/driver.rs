@@ -906,13 +906,21 @@ impl FirecrackerDriver {
             }
             inner
                 .api()
-                .call(call, &[], self.config.timeouts.control)
+                .call(call, &[], self.boot_bound(call))
                 .map_err(|error| self.abandon(&Self::parts(&inner), "create", error))?;
         }
         inner.state.lock().phase = Phase::Running;
         laps.lap(StartStep::Configure);
         tracing::debug!(backend_id = %inner.backend_id, %op, "booted");
         Ok(FirecrackerVm { inner })
+    }
+
+    /// The bound of one of a boot's requests: the last of them reads the guest's kernel.
+    pub(crate) fn boot_bound(&self, call: &ApiCall) -> Duration {
+        match call {
+            ApiCall::InstanceStart => self.config.timeouts.boot,
+            _ => self.config.timeouts.control,
+        }
     }
 
     fn load(&self, op: OperationId, request: &RestoreRequest<'_>) -> Result<FirecrackerVm> {

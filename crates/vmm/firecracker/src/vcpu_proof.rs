@@ -150,7 +150,7 @@ impl FirecrackerDriver {
             ApiCall::InstanceStart,
         ];
         for call in &calls {
-            api.call(call, &[], self.config.timeouts.control)
+            api.call(call, &[], self.boot_bound(call))
                 .map_err(|error| format!("{}: {error}", call.name()))?;
         }
         let child = launched.leaf.vcpu_threads();
