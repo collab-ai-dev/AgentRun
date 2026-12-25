@@ -87,6 +87,25 @@ fn the_warm_workload_holds_every_invariant() {
     assert!(report.stats.stock_builds > 0, "{report}");
 }
 
+/// A node dies while its tenants press their quota, and a reconcile comes between a charge and its
+/// sandbox: whether a run looks after every step or once a second, what the reconcile could not
+/// count is excused, also once the next one counts it.
+#[test]
+fn what_a_reconcile_came_too_early_for_is_no_excess() {
+    for check_every_step in [true, false] {
+        let report = run(SimConfig {
+            nodes: 12,
+            rate_per_sec: 20,
+            load: Duration::from_secs(62),
+            settle: Duration::from_secs(20),
+            check_every_step,
+            ..SimConfig::of(Workload::Warm, 5_001)
+        });
+        assert!(report.passed(), "{report}");
+        assert!(report.stats.quota_full > 0, "{report}");
+    }
+}
+
 #[test]
 fn one_seed_replays_one_run() {
     for workload in Workload::ALL {

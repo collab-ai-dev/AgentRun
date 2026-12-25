@@ -163,6 +163,28 @@ fn a_tenant_past_its_quota_is_found() {
     assert_eq!(kind, ViolationKind::Quota, "{detail}");
 }
 
+/// What a reconcile came too early for is over the bound until it ends, and nothing new is.
+#[test]
+fn an_excess_that_was_excused_falls_and_does_not_rise_again() {
+    let counted = |s: &Simulation| s.checks.counted.sandboxes.len() >= 6 && s.alive.len() >= 6;
+    let mut s = until(Workload::Quota, |c| c.dwell_min_ms = 15_000, counted);
+    let one = *s.alive.first().unwrap();
+    let tenant = s.lives[&one].tenant;
+    let (count, excused) = s.quota_counts()[&tenant];
+    for of in s.tenants.iter_mut().filter(|t| t.id == tenant) {
+        (of.quota.limit, of.quota.margin) = (count - excused - 2, 0);
+    }
+    s.checks.quota_carried.insert(tenant, 2);
+    s.check_quota();
+    assert_eq!(s.violation_count, 0, "{:?}", s.violations);
+    s.alive.remove(&one);
+    s.check_quota();
+    assert_eq!(s.checks.quota_carried[&tenant], 1);
+    s.alive.insert(one);
+    let (kind, detail) = broken(&mut s);
+    assert_eq!(kind, ViolationKind::Quota, "{detail}");
+}
+
 /// The reconcile left a tenant out whose sandboxes all ended: its counter stays where it was, and
 /// its creates are refused for sandboxes nobody has.
 #[test]

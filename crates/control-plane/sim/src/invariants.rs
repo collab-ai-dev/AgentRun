@@ -3,7 +3,7 @@
 //! | Invariant | Broken when |
 //! |---|---|
 //! | No sandbox placed twice | a sandbox ID is admitted while it lives, given to two creates, or a create is answered twice; a create keeps a second running sandbox past the grace a stray's kill needs |
-//! | Quota within its margin | a tenant's sandboxes on live nodes, less those no reconcile could count, exceed its limit plus its margin |
+//! | Quota within its margin | a tenant's sandboxes on live nodes, less those no reconcile could count and what is left of those at the reconcile that counted them, exceed its limit plus its margin |
 //! | No quota held for nothing | after a reconcile a tenant's counter holds more than the sandboxes that lived when the rosters were read and the charges taken since: its creates would be refused for sandboxes nobody has; or no reconcile was written although every fault healed |
 //! | Fair share within the policy | a replica's filed order decides other than the decision that compares every tenant; a grant takes a tenant past its maximum share |
 //! | Every create resolved | a create is not answered by its timeout; a refused create leaves a running sandbox past the grace; an ambiguous answer omits a sandbox its create left |
@@ -118,6 +118,9 @@ pub struct Checks {
     pub counted: Counted,
     /// Each node's life changes, oldest first.
     pub history: BTreeMap<usize, Vec<(UnixMs, Life)>>,
+    /// The excess that was excused when the last applied reconcile counted it. Nothing is admitted
+    /// on its account, so it only falls.
+    pub quota_carried: BTreeMap<TenantId, u64>,
     /// The largest excess over a tenant's limit plus margin no reconcile excuses, per tenant.
     pub quota_excess: BTreeMap<TenantId, u64>,
     /// Sandboxes excused from the quota count at the last check, largest seen.
@@ -349,14 +352,11 @@ impl Simulation {
     }
 
     /// Notes what a newly applied reconcile counted: the live rosters its holder read in the
-    /// same poll.
-    fn check_reconciles(&mut self) {
-        let entries = self.quota_log.entries();
-        if entries.len() == self.checks.reconciles {
-            return;
-        }
-        let fresh = entries[self.checks.reconciles..].to_vec();
-        self.checks.reconciles = entries.len();
+    /// same poll. So this follows every step, however seldom a run checks the rest: a moment later
+    /// the rosters hold sandboxes that the reconcile did not count.
+    pub(crate) fn check_reconciles(&mut self) {
+        let fresh = self.quota_log.since(self.checks.reconciles);
+        self.checks.reconciles += fresh.len();
         for entry in fresh.into_iter().filter(|e| e.applied) {
             let now_ms = self.clock.now_i64();
             self.check_counters(UnixMs(u64::try_from(entry.at_ms).unwrap_or(0)));
@@ -377,6 +377,7 @@ impl Simulation {
                     );
                 }
             }
+            self.carry_excess();
             self.checks.counted = Counted {
                 at: Some(UnixMs(u64::try_from(entry.at_ms).unwrap_or(0))),
                 sandboxes,
@@ -480,8 +481,38 @@ impl Simulation {
     /// took the place of a charge which went back twice: by a reconcile that did not count it any
     /// more, and by its own return after that.
     fn check_quota(&mut self) {
+        let counts = self.quota_counts();
+        let mut found = Vec::new();
+        for tenant in &self.tenants {
+            if tenant.quota.mode != QuotaMode::Approx {
+                continue;
+            }
+            let (count, excused) = counts.get(&tenant.id).copied().unwrap_or_default();
+            self.checks.quota_excused = self.checks.quota_excused.max(excused);
+            let excess = count.saturating_sub(tenant.quota.bound());
+            let carried = self.checks.quota_carried.entry(tenant.id).or_default();
+            *carried = (*carried).min(excess);
+            let unexcused = excess.saturating_sub(excused + *carried);
+            if excess > 0 {
+                let worst = self.checks.quota_excess.entry(tenant.id).or_default();
+                *worst = (*worst).max(unexcused);
+            }
+            if unexcused > 0 {
+                found.push(format!(
+                    "tenant {} holds {count} sandboxes on live nodes ({excused} no reconcile could count, {carried} more than its bound since the last one counted them) over its limit {} plus margin {}",
+                    tenant.id, tenant.quota.limit, tenant.quota.margin
+                ));
+            }
+        }
+        for detail in found {
+            self.violate(ViolationKind::Quota, detail);
+        }
+    }
+
+    /// Each tenant's sandboxes on live nodes, and how many of them are excused.
+    fn quota_counts(&self) -> BTreeMap<TenantId, (u64, u64)> {
         let mut counts: BTreeMap<TenantId, (u64, u64)> = BTreeMap::new();
-        let counted_at = self.checks.counted.at;
+        let counted = &self.checks.counted;
         for id in &self.alive {
             let Some(life) = self.lives.get(id) else {
                 continue;
@@ -493,39 +524,29 @@ impl Simulation {
             entry.0 += 1;
             let record = self.creates.get(&life.operation);
             let local = record.is_some_and(|r| r.charge == Charge::Local);
-            let before = match (record.and_then(|r| r.acquired_at), counted_at) {
+            let before = match (record.and_then(|r| r.acquired_at), counted.at) {
                 (Some(acquired), Some(at)) => acquired <= at,
                 _ => false,
             };
-            let unseen = !self.checks.counted.sandboxes.contains(id);
-            if local || (before && unseen) {
+            if local || (before && !counted.sandboxes.contains(id)) {
                 entry.1 += 1;
             }
         }
-        let mut found = Vec::new();
-        for tenant in &self.tenants {
-            if tenant.quota.mode != QuotaMode::Approx {
-                continue;
-            }
-            let (count, excused) = counts.get(&tenant.id).copied().unwrap_or_default();
-            let returned = &self.checks.counted.returned;
-            let excused = excused + returned.get(&tenant.id).copied().unwrap_or(0);
-            self.checks.quota_excused = self.checks.quota_excused.max(excused);
-            let bound = tenant.quota.bound();
-            if count > bound {
-                let excess = count - bound;
-                let worst = self.checks.quota_excess.entry(tenant.id).or_default();
-                *worst = (*worst).max(excess.saturating_sub(excused));
-            }
-            if count.saturating_sub(excused) > bound {
-                found.push(format!(
-                    "tenant {} holds {count} sandboxes on live nodes ({excused} no reconcile could count) over its limit {} plus margin {}",
-                    tenant.id, tenant.quota.limit, tenant.quota.margin
-                ));
-            }
+        for (tenant, returned) in &counted.returned {
+            counts.entry(*tenant).or_default().1 += returned;
         }
-        for detail in found {
-            self.violate(ViolationKind::Quota, detail);
+        counts
+    }
+
+    /// A reconcile counts from here on what was excused until now: what of it is over a tenant's
+    /// bound lives on, and its counter admits nothing until that has ended.
+    fn carry_excess(&mut self) {
+        let counts = self.quota_counts();
+        for tenant in &self.tenants {
+            let (count, excused) = counts.get(&tenant.id).copied().unwrap_or_default();
+            let carried = self.checks.quota_carried.entry(tenant.id).or_default();
+            let excess = count.saturating_sub(tenant.quota.bound());
+            *carried = excess.min(excused + *carried);
         }
     }
 

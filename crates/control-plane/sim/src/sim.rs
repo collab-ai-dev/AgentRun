@@ -754,6 +754,8 @@ impl Simulation {
         self.pump_admins();
         if self.config.check_every_step {
             self.check_step();
+        } else {
+            self.check_reconciles();
         }
         Ok(true)
     }

@@ -36,6 +36,12 @@ impl QuotaLog {
         self.entries.lock().clone()
     }
 
+    /// The reconciles after the first `known`.
+    pub fn since(&self, known: usize) -> Vec<Reconcile> {
+        let entries = self.entries.lock();
+        entries.get(known..).unwrap_or_default().to_vec()
+    }
+
     /// The last reconcile that applied.
     pub fn last_applied(&self) -> Option<Reconcile> {
         self.entries
