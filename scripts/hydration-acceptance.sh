@@ -48,7 +48,7 @@ usage: scripts/hydration-acceptance.sh --image FILE --mount DIR [options]
                                 published chain); remote forces served  [assembled]
   --store-image IMAGE           the store's container image, already on the host (never pulled)
                                                                         [rustfs/rustfs:latest]
-  --slow-mbit N                 the store's egress while a fill runs, in Mbit/s [16]
+  --slow-mbit N                 the store's egress while a fill runs, in Mbit/s [100]
 USAGE
 }
 
@@ -69,7 +69,7 @@ firecracker="${AGENTRUN_FIRECRACKER:-}" kernel="${AGENTRUN_KERNEL:-}" tools="${A
 rootfs="${AGENTRUN_ROOTFS:-}" probe_v4="${AGENTRUN_PROBE_V4:-}" probe_v6="${AGENTRUN_PROBE_V6:-}"
 dns_resolver="${AGENTRUN_DNS_RESOLVER:-}"
 memory_backend="device" rootfs_source="image" realization="assembled"
-store_image="rustfs/rustfs:latest" slow_mbit=16
+store_image="rustfs/rustfs:latest" slow_mbit=100
 
 while (( $# )); do
   case "$1" in
@@ -845,41 +845,43 @@ await_fill_start() {
   acc_fail "step 2: no fill started within 60 s"
   return 1
 }
-# The fill can finish before the stop: what the guest read is in the node's sparse cache, and a
-# device's read-ahead reads more of the chain than a pager's faults do. Finished means no partial
-# file under the staging directory and a whole file over 1 MiB outside it: the chain's page data
-# is the one object larger than a bitmap.
-filled_at_stop() {
-  local staging="${hydrated}/.staging"
-  [[ -z $(find "${staging}" -type f -print -quit 2>/dev/null) ]] \
-    && [[ -n $(find "${hydrated}" -path "${staging}" -prune -o -type f -size +1M -print -quit 2>/dev/null) ]]
+# The fill must be stopped in its middle, so the store is slowed before the restore: at the host's
+# own speed the whole chain is filled within a second, and nothing is left to resume.
+# The counter is the running process's own, so it is read before that process is replaced again.
+await_resumed() {
+  local deadline=$((SECONDS + 60)) resumed
+  while :; do
+    resumed=$(remote_metric agentrun_remote_fill_resumed_bytes_total)
+    if (( ${resumed:-0} > 0 )); then
+      acc_pass "step 2: the next fill resumed the ${resumed} bytes the stopped one had written"
+      return 0
+    fi
+    (( SECONDS < deadline )) || break
+    sleep 1
+  done
+  acc_fail "step 2: the next fill resumed ${resumed:-no counted} bytes of the stopped one"
 }
 
 step_2() {
   acc_note "step 2: restored paged from object storage, and filled across a remote-process restart"
-  local finished=0 staged
+  local staged
+  shape_store
   restored=$(restore first) || return 1
   acc_pass "step 2: the publication runs as ${restored}"
   await_value "step 2: one memory backing serves it" 1 10 memory_backings
   acc_expect "step 2: rootfs backings" "${served_disk}" "$(disk_backings)"
-  expect_sums "step 2: the pattern reads back from the store" "${first_sums}" "${restored}"
-  shape_store
   await_fill_start
-  sleep 8
-  filled_at_stop && finished=1
+  sleep 5
   acc_stop_checked node-remote
-  if (( finished )); then
-    acc_note "step 2: the fill had already finished when the remote process stopped (a device's read-ahead reads more of the chain than a pager's faults)"
+  staged=$(find "${hydrated}/.staging" -type f -size +1M -print -quit 2>/dev/null)
+  if [[ -n ${staged} ]]; then
+    acc_pass "step 2: the staging directory holds what the stopped fill assembled (${staged##*/})"
   else
-    staged=$(find "${hydrated}/.staging" -type f -print -quit 2>/dev/null)
-    if [[ -n ${staged} ]]; then
-      acc_pass "step 2: the staging directory holds what the stopped fill assembled (${staged##*/})"
-    else
-      acc_fail "step 2: the stopped fill left nothing under the staging directory"
-    fi
+    acc_fail "step 2: the stopped fill left nothing under the staging directory"
   fi
   start_remote || return 1
-  expect_sums "step 2: the guest still reads the pattern through the replacement" "${first_sums}" "${restored}"
+  await_resumed
+  expect_sums "step 2: the guest reads the pattern from the store, through the replacement" "${first_sums}" "${restored}"
 }
 
 step_3() {
@@ -927,7 +929,7 @@ await_filled() {
 
 step_4() {
   acc_note "step 4: the chain is filled"
-  local filled resumed
+  local filled
   await_filled
   unshape_store
   if (( served_disk )); then
@@ -938,12 +940,6 @@ step_4() {
     else
       acc_fail "step 4: no fill of the disk's chain filled an object"
     fi
-  fi
-  resumed=$(remote_metric agentrun_remote_fill_resumed_bytes_total)
-  if (( ${resumed:-0} > 0 )); then
-    acc_pass "step 4: the next fills resumed the ${resumed} bytes the stopped ones had written"
-  else
-    acc_fail "step 4: the next fills resumed ${resumed:-no counted} bytes of the stopped ones"
   fi
 }
 
