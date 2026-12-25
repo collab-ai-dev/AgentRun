@@ -2117,6 +2117,9 @@ E2B_SDK_SHA256 = "55cdb88b30d3026084fff862275815d88ffd37665814f73f09beea9c057de5
 # numbers are exact, so a case that is lost, or that a target quietly stops being able to serve, is seen.
 E2B_CASES = (55, 31)
 E2B_COUNT = re.compile(r"^e2b conformance: (\d+) of (\d+) cases passed \((\d+) skipped", re.M)
+# The JavaScript SDK takes the same cases; those that are the cell's own rather than an SDK's it leaves to the Python one.
+E2B_JS_CASES = (55, 11)
+E2B_JS_COUNT = re.compile(r"^e2b js conformance: (\d+) of (\d+) cases passed \((\d+) skipped", re.M)
 
 
 def e2b_digest_problems(name, actual, expected):
@@ -2125,8 +2128,8 @@ def e2b_digest_problems(name, actual, expected):
     return []
 
 
-def e2b_count_problems(output, cases):
-    counts = E2B_COUNT.findall(output)
+def e2b_count_problems(output, cases, count=E2B_COUNT):
+    counts = count.findall(output)
     if not counts:
         return ["the E2B SDK suite reported no count: it did not run"]
     passed, ran, skipped = (int(n) for n in counts[-1])
@@ -2181,6 +2184,31 @@ def e2b_sdk_python():
     return python
 
 
+def e2b_sdk_javascript():
+    """A directory outside the repository whose node_modules holds the pinned JavaScript SDK and its closure, each
+    package checked by the digest in the lock file; no package runs a script of its own."""
+    import shutil
+
+    base = os.environ.get("AGENTRUN_E2B_SDK_CACHE") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "agentrun", "e2b-sdk"
+    )
+    pins = os.path.join(ROOT, "crates", "control-plane", "e2b", "conformance", "js")
+    release = json.loads(read(os.path.join(pins, "package.json")))["dependencies"]["e2b"]
+    home = os.path.join(base, f"js-{release}")
+    stamp = os.path.join(home, ".agentrun-installed")
+    wanted = read(os.path.join(pins, "package-lock.json"))
+    if os.path.exists(stamp) and read(stamp) == wanted:
+        return home
+    shutil.rmtree(home, ignore_errors=True)
+    os.makedirs(home)
+    for name in ("package.json", "package-lock.json"):
+        shutil.copy(os.path.join(pins, name), home)
+    run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--silent"], cwd=home)
+    with open(stamp, "w", encoding="utf-8") as handle:
+        handle.write(wanted)
+    return home
+
+
 def gate_e2b_conformance():
     import hashlib
 
@@ -2198,18 +2226,21 @@ def gate_e2b_conformance():
     }.items():
         line = "e2b conformance: {} of {} cases passed ({} skipped; e2b==0)\n".format(*counts)
         prove(e2b_count_problems, (line, E2B_CASES), f"E2B SDK suite, {label}")
+        prove(e2b_count_problems, (line, E2B_JS_CASES, E2B_JS_COUNT), f"E2B JavaScript SDK suite, {label}")
     python = e2b_sdk_python()
-    env = dict(ENV, AGENTRUN_E2B_SDK_PYTHON=python)
+    javascript = e2b_sdk_javascript()
+    env = dict(ENV, AGENTRUN_E2B_SDK_PYTHON=python, AGENTRUN_E2B_SDK_JS=javascript)
     printable = "cargo test --locked -p agentrun-cp-e2b --test sdk -- --nocapture"
-    print(f"  $ AGENTRUN_E2B_SDK_PYTHON={python} {printable}", flush=True)
+    print(f"  $ AGENTRUN_E2B_SDK_PYTHON={python} AGENTRUN_E2B_SDK_JS={javascript} {printable}", flush=True)
     result = subprocess.run(
         printable.split(), cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     )
     output = result.stdout
-    print("\n".join(line for line in output.splitlines() if re.match(r"(ok   |skip |FAIL |e2b conformance:|refused:)", line)))
+    print("\n".join(line for line in output.splitlines() if re.match(r"(ok   |skip |FAIL |e2b (js )?conformance:|refused:)", line)))
     if result.returncode != 0:
         print(output[-8000:])
     bad = e2b_count_problems(output, E2B_CASES)
+    bad += [f"JavaScript: {problem}" for problem in e2b_count_problems(output, E2B_JS_CASES, E2B_JS_COUNT)]
     if result.returncode != 0 and not bad:
         bad = [f"`{printable}` exited {result.returncode}"]
     if bad:

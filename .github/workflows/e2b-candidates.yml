@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       releases:
-        description: Releases of the SDK, with spaces (else the newest)
+        description: Releases of the SDK, with spaces, js@ before one of the JavaScript SDK (else the newest of both)
         required: false
 
 permissions:
@@ -31,6 +31,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Toolchain (pinned by rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
+      # The newest JavaScript releases need the newest Node 22.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: actions/cache@v4
         with:
           path: |
@@ -38,13 +42,13 @@ jobs:
             ~/.cargo/git
           key: ${{ runner.os }}-e2b-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: ${{ runner.os }}-e2b-
-      - name: The newest release, or those asked for
+      - name: The newest releases, or those asked for
         env:
           RELEASES: ${{ inputs.releases }}
         run: |
           status=0
           # shellcheck disable=SC2086
-          python3 scripts/e2b-candidate.py ${RELEASES:-newest} | tee "$RUNNER_TEMP/candidates.txt" || status=${PIPESTATUS[0]}
+          python3 scripts/e2b-candidate.py $RELEASES | tee "$RUNNER_TEMP/candidates.txt" || status=${PIPESTATUS[0]}
           { echo '```'; cat "$RUNNER_TEMP/candidates.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
         shell: bash

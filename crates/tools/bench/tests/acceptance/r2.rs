@@ -76,6 +76,15 @@ const E2B_SDK_VERSION: &str = "2.26.0";
 /// What a scenario that needs the SDK says without one.
 pub(crate) const NO_E2B_SDK: &str = "no pinned E2B SDK: set AGENTRUN_E2B_SDK_PYTHON to its environment's interpreter, or build it with the verification script's e2b-conformance gate (it looks under AGENTRUN_E2B_SDK_CACHE, XDG_CACHE_HOME or ~/.cache)";
 
+/// What a scenario that needs the JavaScript SDK says without one.
+pub(crate) const NO_E2B_JAVASCRIPT_SDK: &str = "no pinned E2B JavaScript SDK: set AGENTRUN_E2B_SDK_JS to the directory whose node_modules holds it (npm ci --ignore-scripts in a copy of the suite's js directory)";
+
+/// The directory whose `node_modules` holds the pinned JavaScript SDK.
+pub(crate) fn e2b_sdk_javascript() -> Option<std::path::PathBuf> {
+    let named = std::env::var_os("AGENTRUN_E2B_SDK_JS").filter(|value| !value.is_empty())?;
+    Some(named.into())
+}
+
 /// The pinned SDK's interpreter: the one named by `AGENTRUN_E2B_SDK_PYTHON`, else the environment
 /// the verification script builds, found where it builds it (`AGENTRUN_E2B_SDK_CACHE`, else
 /// `XDG_CACHE_HOME/agentrun/e2b-sdk`, else `~/.cache/agentrun/e2b-sdk`), so a host whose cache

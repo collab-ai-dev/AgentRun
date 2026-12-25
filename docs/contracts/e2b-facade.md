@@ -11,13 +11,13 @@
 
 The facade is compatible with the public E2B Python SDK release **`e2b==2.26.0`** (PyPI, uploaded
 2026-06-06; wheel `e2b-2.26.0-py3-none-any.whl`, SHA-256
-`55cdb88b30d3026084fff862275815d88ffd37665814f73f09beea9c057de5bc`). It is compatible with the
+`55cdb88b30d3026084fff862275815d88ffd37665814f73f09beea9c057de5bc`) and with the JavaScript SDK release
+**`e2b@2.28.0`** (npm, of the same day). It is compatible with the
 public E2B SDK, not with any other product's API. Other SDK releases are candidates until the
-qualification suite below passes against them in both targets. The JavaScript SDK is not qualified.
+qualification suite below passes against them in both targets.
 
 Evidence (sandbox-lab): observed code and a recorded live run of the same suite against 2.26.0,
-33 of 33 cases on a dual-stack cell. The current guest daemon release has no recorded live run;
-see [Qualification](#qualification).
+33 of 33 cases on a dual-stack cell. The runs against this facade are in [Qualification](#qualification).
 
 ## Shape
 
@@ -206,6 +206,11 @@ What the 2.26.0 SDK raises (evidence: the SDK's `handle_api_exception` and its s
 | `create` with `envdVersion` below 0.1.0 | The SDK kills the sandbox and raises `TemplateException` |
 | Any other status ≥ 300 | `SandboxException("<status>: <message>")` |
 
+The JavaScript SDK reads the same answers, under its own class names (`AuthenticationError`, `RateLimitError`, `SandboxNotFoundError`,
+`SandboxError`) and with timeouts in milliseconds. Two of its calls tell more: `pause` answers `false` for a `409`, and an upload or a command
+goes through an HTTP client that speaks HTTP/2 where the front offers it. It finds a `404` by the member `code` of the body, so every
+error of the facade carries its status there.
+
 ## The guest daemon (envd)
 
 | Item | Rule |
@@ -306,6 +311,10 @@ target names what it can do beside the facade: a guest behind each sandbox (a ce
 that it reads, other tenants' keys and a rate verdict that it sets (the simulated cell). A case names what it needs; without it the
 case is reported as skipped with the reason, never as passed, and a need that nobody knows ends the run.
 
+The JavaScript suite is one file, `js/suite.mjs`, with the cases of the Python one under the same names. It leaves the 20 cases that ask
+the cell rather than an SDK (guest ports, egress, the metadata address, mounted volumes) to the Python suite by name, and refuses to run
+where the two lists differ otherwise.
+
 | Group | Cases |
 |---|---|
 | Control plane (both targets) | create; create with no template; create from a snapshot; `set_timeout`; connect extends and resumes; a second pause; kill twice; kill and pause at timeout; metrics; list by metadata, by state and by page; 3 egress shapes; 12 refusals; the refusals of a volume name |
@@ -314,14 +323,16 @@ case is reported as skipped with the reason, never as passed, and a need that no
 | Owed in the live target | a directory watch; a daemon replacement; traffic that triggers auto-resume; ticket expiry; the live refusals of `network.rules` and `mcp`; a live `volumeMounts` mount; a list of archived sandboxes; `is_running()` |
 
 A change of the pinned daemon release or of the SDK release runs the live target before it lands. The acceptance scenario
-`r2.e2b.conformance` is that target on one host: a cell whose node boots real guests, the public ingress behind a TLS front, and a
+`r2.e2b.conformance`, or `r2.e2b.conformance-js` for the JavaScript SDK, is that target on one host: a cell whose node boots real guests, the public ingress behind a TLS front, and a
 root image with what the SDK's commands need. It mounts no provider volume and its guests have no IPv6, so it skips the cases of both.
 
 Who installs the SDK gets its newest release, so candidates run against the simulated cell: `scripts/e2b-candidate.py [release]...`
-runs the suite with each release that is named, else with the newest, and a job does that once a week. A release from 2.51.0 on sends a
+runs the suite with each release that is named (`js@` before one of the JavaScript SDK), else with the newest of both, and a job does that once a week. A release from 2.51.0 on sends a
 create and a connect to paths of their own, and one before 2.68.1 began to require two members that no answer had.
 
 | Release | Simulated cell | Live cell |
 |---|---|---|
 | 2.26.0, qualified | 55 of 55 cases, 2026-12-25 | 64 of 64 cases on Firecracker, aarch64, daemon 0.5.28, 2026-12-25; 22 skipped: 14 need the simulated cell, 3 IPv6, 5 a provider volume |
 | 2.38.0, 2.46.4, 2.51.0, 2.53.1, 2.60.0, 2.68.1 (the newest of that day) | 55 of 55 cases each, 2026-12-25 | not run |
+| JavaScript 2.28.0, qualified | 55 of 55 cases, 2026-12-25 | 52 of 52 cases on Firecracker, aarch64, daemon 0.5.28, Node 22.22, 2026-12-25; 14 skipped, which need the simulated cell |
+| JavaScript 2.38.3, 2.46.1, 2.51.0, 2.55.0, 2.62.2, 2.68.0 (the newest of that day) | 55 of 55 cases each, 2026-12-25 | not run |

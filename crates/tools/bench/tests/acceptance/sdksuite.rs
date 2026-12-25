@@ -1,5 +1,5 @@
-//! The SDK's conformance suite on a cell: every case that the facade's crate keeps, through the
-//! pinned SDK, with guests behind it. The SDK reaches a guest as `<port>-<sandbox>.<domain>` on
+//! The conformance suites of the two SDKs, the Python and the JavaScript one, on a cell: every case
+//! that the facade's crate keeps, through the pinned SDK, with guests behind it. The SDK reaches a guest as `<port>-<sandbox>.<domain>` on
 //! port 443, so the cell gets a public ingress and, before it, the suite's TLS front. Every name
 //! below `localhost` is this host, and the guests' egress cases dial the isolation witness.
 
@@ -21,8 +21,12 @@ const FRONT_PORT: u16 = 443;
 /// Every case, on a host of few processors.
 const BOUND: Duration = Duration::from_secs(1_500);
 
-/// The suite: the runner, what it imports, and the TLS front.
-const SUITE: [(&str, &str); 7] = [
+/// The suites: each runner, what it reads beside it, and the TLS front.
+const SUITE: [(&str, &str); 8] = [
+    (
+        "js/suite.mjs",
+        include_str!("../../../../control-plane/e2b/conformance/js/suite.mjs"),
+    ),
     (
         "run.py",
         include_str!("../../../../control-plane/e2b/conformance/run.py"),
@@ -59,7 +63,14 @@ pub fn catalog() -> Vec<Scenario> {
             "r2.e2b.conformance",
             "R2",
             "The SDK's conformance suite passes against a cell: commands, files, ports and egress of real guests",
-            conformance,
+            python,
+        )
+        .within(BOUND + Duration::from_secs(300)),
+        Scenario::run(
+            "r2.e2b.conformance-js",
+            "R2",
+            "The JavaScript SDK does what the Python one does against a cell: commands, their streams and files of real guests",
+            javascript,
         )
         .within(BOUND + Duration::from_secs(300)),
     ]
@@ -76,10 +87,10 @@ impl Drop for Stopped {
 }
 
 /// The suite's TLS front of every sandbox's host, before the ingress.
-fn front(cell: &Cell, python: &Path, suite: &Path, ingress: &Ingress) -> Result<Stopped, String> {
+fn front(cell: &Cell, suite: &Path, ingress: &Ingress) -> Result<Stopped, String> {
     let files = cell.identity_for("front", &[&format!("*.{DOMAIN}")])?;
     let log = suite.join("front.log");
-    let mut front = Command::new(python)
+    let mut front = Command::new("python3")
         .arg("-I")
         .arg(suite.join("tls_front.py"))
         .args(["--upstream", &ingress.address.port().to_string()])
@@ -106,9 +117,30 @@ fn front(cell: &Cell, python: &Path, suite: &Path, ingress: &Ingress) -> Result<
     Ok(front)
 }
 
-fn conformance() -> Outcome {
+fn python() -> Outcome {
     crate::real::needs_real("the suite's cases run in guests")?;
     let python = crate::r2::e2b_sdk_python().ok_or(crate::r2::NO_E2B_SDK)?;
+    conformance(|suite| {
+        let mut command = Command::new(&python);
+        command.arg("-I").arg(suite.join("run.py")).arg("-v");
+        command
+    })
+}
+
+fn javascript() -> Outcome {
+    crate::real::needs_real("the suite's cases run in guests")?;
+    let sdk = crate::r2::e2b_sdk_javascript().ok_or(crate::r2::NO_E2B_JAVASCRIPT_SDK)?;
+    conformance(|suite| {
+        let mut command = Command::new("node");
+        command
+            .arg(suite.join("js/suite.mjs"))
+            .env("AGENTRUN_E2B_SDK_JS", &sdk);
+        command
+    })
+}
+
+/// A cell with the suite's templates and its public door, and `runner` against it.
+fn conformance(runner: impl Fn(&Path) -> Command) -> Outcome {
     crate::isolation::witness()?;
     let cell = Cell::new(&CellSetup {
         e2b: format!("sdk_domain = \"{DOMAIN}\"\n"),
@@ -126,29 +158,28 @@ fn conformance() -> Outcome {
     cell.register_root_template("plain", &crate::real::kit()?.root_manifest, Some(idle))?;
 
     let suite = cell.root.join("suite");
-    std::fs::create_dir_all(&suite).ctx("the suite's directory")?;
+    std::fs::create_dir_all(suite.join("js")).ctx("the suite's directory")?;
     for (name, text) in SUITE {
         std::fs::write(suite.join(name), text).ctx("write the suite")?;
     }
     let ingress = Ingress::start(&cell, DOMAIN)?;
-    let _front = front(&cell, &python, &suite, &ingress)?;
-    run(&cell, &python, &suite)
+    let _front = front(&cell, &suite, &ingress)?;
+    run(&cell, runner(&suite), &suite)
 }
 
 /// Runs the suite and prints its lines; every case that ran has to pass.
-fn run(cell: &Cell, python: &Path, suite: &Path) -> Outcome {
+fn run(cell: &Cell, mut runner: Command, suite: &Path) -> Outcome {
     let api = format!("http://{}", cell.replicas[0].address);
     let out: PathBuf = suite.join("out.txt");
     let output = std::fs::File::create(&out).ctx("the suite's output")?;
-    let mut child = Command::new(python)
-        .arg("-I")
-        .arg(suite.join("run.py"))
-        .arg("-v")
+    let authority = cell.root.join("pki/ca.crt");
+    let mut child = runner
         .env_remove("E2B_SANDBOX_URL")
         .env("E2B_API_URL", format!("{api}/e2b"))
         .env("E2B_API_KEY", E2B_KEY)
         .env("E2B_DOMAIN", DOMAIN)
-        .env("SSL_CERT_FILE", cell.root.join("pki/ca.crt"))
+        .env("SSL_CERT_FILE", &authority)
+        .env("NODE_EXTRA_CA_CERTS", &authority)
         .env("E2B_COMPAT_TEMPLATE", "base")
         .env("E2B_COMPAT_PLAIN_TEMPLATE", "plain")
         .env("E2B_COMPAT_SNAPSHOT_TEMPLATE", "snap")

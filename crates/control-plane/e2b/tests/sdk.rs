@@ -1,11 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! The official E2B Python SDK against the facade over the in-memory backend (templates `base`, `snap`
-//! and `plain`), served on a loopback listener: the same suite that a cell runs, against a target with no
-//! guest and with a clock, native creates, tenants and a rate verdict that the suite reads and sets.
+//! The official E2B SDKs, the Python and the JavaScript one, against the facade over the in-memory
+//! backend (templates `base`, `snap` and `plain`), served on a loopback listener: the same suites that a
+//! cell runs, against a target with no guest and with a clock, native creates, tenants and a rate verdict
+//! that a suite reads and sets.
 //!
-//! The suite runs only where `AGENTRUN_E2B_SDK_PYTHON` names a Python interpreter with the pinned SDK
-//! installed (the verification script builds one); elsewhere the test reports that it did not run. Beside
+//! A suite runs only where the environment names its SDK: `AGENTRUN_E2B_SDK_PYTHON` a Python interpreter
+//! with the pinned one installed, `AGENTRUN_E2B_SDK_JS` a directory whose `node_modules` holds it (the
+//! verification script makes both); elsewhere the test reports that it did not run. Beside
 //! the facade, the server answers a few simulator routes under `/_sim` that the suite drives: the clock
 //! (advancing it acts on every passed deadline), the native creates the facade made, the rate verdict and
 //! a sandbox's native record.
@@ -13,6 +15,7 @@
 #[allow(dead_code)]
 mod support;
 
+use std::ffi::OsStr;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
@@ -28,8 +31,11 @@ use axum::routing::{get, post};
 use serde_json::{Value, json};
 use support::{Harness, Memory, SDK_DOMAIN, alice, bob, revoked};
 
-/// The interpreter that runs the suite.
+/// The interpreter that runs the Python suite.
 const PYTHON: &str = "AGENTRUN_E2B_SDK_PYTHON";
+
+/// The directory the JavaScript suite takes its SDK from.
+const JAVASCRIPT: &str = "AGENTRUN_E2B_SDK_JS";
 
 /// Where the facade is mounted, as an API server nests it.
 const PREFIX: &str = "/e2b";
@@ -109,21 +115,17 @@ fn serve(app: Router) -> (SocketAddr, tokio::runtime::Runtime) {
     (address, runtime)
 }
 
-#[test]
-fn the_official_sdk_passes_the_simulated_qualification_suite() {
-    let Some(python) = std::env::var_os(PYTHON) else {
-        eprintln!(
-            "the E2B SDK suite did not run: {PYTHON} names no interpreter with the pinned SDK"
-        );
-        return;
-    };
+/// Runs the suite `file` with `program` against a fresh facade.
+fn passes(program: &OsStr, file: &str, arguments: &[&str]) {
     let harness = Harness::mounted(Some(PREFIX));
     let app = harness.app().merge(simulator(Arc::clone(&harness.backend)));
     let (address, runtime) = serve(app);
-    let suite = Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance/run.py");
-    let status = Command::new(python)
+    let suite = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("conformance")
+        .join(file);
+    let status = Command::new(program)
         .arg(&suite)
-        .arg("-v")
+        .args(arguments)
         .env("E2B_API_URL", format!("http://{address}{PREFIX}"))
         .env("E2B_API_KEY", alice())
         .env("E2B_DOMAIN", SDK_DOMAIN)
@@ -139,5 +141,30 @@ fn the_official_sdk_passes_the_simulated_qualification_suite() {
         .status()
         .unwrap();
     runtime.shutdown_background();
-    assert!(status.success(), "the E2B SDK suite failed: {status}");
+    assert!(
+        status.success(),
+        "the E2B SDK suite {file} failed: {status}"
+    );
+}
+
+#[test]
+fn the_official_sdk_passes_the_simulated_qualification_suite() {
+    let Some(python) = std::env::var_os(PYTHON) else {
+        eprintln!(
+            "the E2B SDK suite did not run: {PYTHON} names no interpreter with the pinned SDK"
+        );
+        return;
+    };
+    passes(&python, "run.py", &["-v"]);
+}
+
+#[test]
+fn the_official_javascript_sdk_passes_the_same_cases() {
+    if std::env::var_os(JAVASCRIPT).is_none() {
+        eprintln!(
+            "the E2B JavaScript SDK suite did not run: {JAVASCRIPT} names no directory with the pinned SDK"
+        );
+        return;
+    }
+    passes(OsStr::new("node"), "js/suite.mjs", &[]);
 }
