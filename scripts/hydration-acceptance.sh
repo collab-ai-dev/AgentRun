@@ -845,8 +845,19 @@ await_fill_start() {
   acc_fail "step 2: no fill started within 60 s"
   return 1
 }
+staged_file() { find "${hydrated}/.staging" -type f -size +1M -print -quit 2>/dev/null; }
 # The fill must be stopped in its middle, so the store is slowed before the restore: at the host's
-# own speed the whole chain is filled within a second, and nothing is left to resume.
+# own speed the whole chain is filled within a second, and nothing is left to resume. A fill gives
+# way to the guest's own reads, so when its first bytes land is not known: they are waited for.
+await_staged() {
+  local deadline=$((SECONDS + 60)) staged
+  while (( SECONDS < deadline )); do
+    staged=$(staged_file)
+    [[ -n ${staged} ]] && return 0
+    sleep 0.2
+  done
+  acc_note "step 2: the fill staged nothing within 60 s"
+}
 # The counter is the running process's own, so it is read before that process is replaced again.
 await_resumed() {
   local deadline=$((SECONDS + 60)) resumed
@@ -871,9 +882,9 @@ step_2() {
   await_value "step 2: one memory backing serves it" 1 10 memory_backings
   acc_expect "step 2: rootfs backings" "${served_disk}" "$(disk_backings)"
   await_fill_start
-  sleep 5
+  await_staged
   acc_stop_checked node-remote
-  staged=$(find "${hydrated}/.staging" -type f -size +1M -print -quit 2>/dev/null)
+  staged=$(staged_file)
   if [[ -n ${staged} ]]; then
     acc_pass "step 2: the staging directory holds what the stopped fill assembled (${staged##*/})"
   else
