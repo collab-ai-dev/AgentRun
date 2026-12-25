@@ -435,34 +435,27 @@ shm_kib() { # <id>: the size of the guest's /dev/shm in KiB, as its mount states
   [[ "${row}" =~ size=([0-9]+)k ]] && echo "${BASH_REMATCH[1]}"
 }
 
-holders() { # <name> <any|level>: the nodes its distribution names, sorted, space-separated
-  local out="${work}/distribution.$BASHPID.json" level="$2"
+holders() { # <name> <any|level>: how many nodes its distribution says hold it. A tenant reads no node's name.
+  local out="${work}/distribution.$BASHPID.json" of='True'
   http "${out}" GET "${api_url}/v1/templates/${tenant_id}/$1/distribution" "${tenant_token}" > /dev/null
-  if [[ "${level}" == any ]]; then
-    # A node that holds any level holds the manifest.
-    jpy "${out}" '" ".join(sorted({n for h in d["holders"] for n in h["nodes"]}))'
-  else
-    jpy "${out}" "\" \".join(sorted(n for h in d[\"holders\"] if h[\"level\"] == \"${level}\" for n in h[\"nodes\"]))"
-  fi
+  # A node that holds any level holds the manifest.
+  [[ "$2" == any ]] || of="h[\"level\"] == \"$2\""
+  jpy "${out}" "max([h[\"nodes\"] for h in d[\"holders\"] if ${of}], default=0)"
   rm -f "${out}"
 }
 
-holds() { # <name> <any|level> <node id>...: every node named holds it at that level
-  local have node
-  have=" $(holders "$1" "$2") "
-  shift 2
-  for node in "$@"; do
-    [[ "${have}" == *" ${node} "* ]] || return 1
-  done
+holds() { # <name> <any|level> <count>: so many nodes hold it at that level
+  local have
+  have="$(holders "$1" "$2")"
+  [[ "${have}" =~ ^[0-9]+$ ]] && (( have >= $3 ))
 }
 
-registered_artifact() { # <name>: the artifact of the template's latest version
-  call "${tenant_token}" GET "/v1/templates/${tenant_id}/$1"
-  jv "${last}" artifact_id
-}
-pulled() { # <index> <artifact>: the node's pull of the template ended with the node holding it
-  acc_log_plain "$(node_log "$1")" 2>/dev/null | grep -F "a pushed template's pull ended" \
-    | grep -F "template=${2:-none} " | grep -q 'end=Held'
+pulled() { # <index> <name> [level]: the node's pull of the template's latest version ended with the node holding it
+  local manifest
+  call "${tenant_token}" GET "/v1/templates/${tenant_id}/$2"
+  manifest="$(jv "${last}" manifest_digest)"
+  [[ -n "$(acc_log_plain "$(node_log "$1")" 2>/dev/null | grep -F "a pushed template's pull ended" \
+    | grep -F "manifest=${manifest:-none} level=${3:-}" | grep 'end=Held')" ]]
 }
 
 op_state=""
@@ -1001,8 +994,8 @@ section_registration() {
 section_hot() {
   acc_note "hot: the level a name has from its first registration"
   check "within 60 s ${node_ids[0]} holds drill-base's manifest without being asked" \
-    mc_until 60 holds drill-base any "${node_ids[0]}"
-  check "node_a pulled the template's manifest" mc_until 10 pulled 0 "$(registered_artifact drill-base)"
+    mc_until 60 holds drill-base any 1
+  check "node_a pulled the template's manifest" mc_until 10 pulled 0 drill-base
   create "$(boot_body "$(tref drill-base)")"
   acc_expect "a boot of drill-base answers" 201 "${st}"
   acc_expect "it is served from the template" template "$(jv "${last}" served_from)"
@@ -1028,10 +1021,10 @@ section_full() {
   start_node 1
   acc_note "${node_ids[1]} started at $(node_url 1)"
   check "within 120 s both nodes hold drill-base's manifest" \
-    mc_until 120 holds drill-base any "${node_ids[0]}" "${node_ids[1]}"
-  check "node_b had pulled the template ahead of the start" mc_until 10 pulled 1 "$(registered_artifact drill-base)"
+    mc_until 120 holds drill-base any 2
+  check "node_b had pulled the template ahead of the start" mc_until 10 pulled 1 drill-base
   check "within 600 s both nodes hold every block of drill-base" \
-    mc_until 600 holds drill-base full "${node_ids[0]}" "${node_ids[1]}"
+    mc_until 600 holds drill-base full 2
   local k fetched served=0 value
   for k in 0 1; do
     fetched="$(fetched_of "$k")"
@@ -1072,9 +1065,9 @@ section_withdrawal() {
   acc_expect "drill-base's distribution withdrawn answers" 200 "${st}"
   acc_expect "its level" null "$(jv "${last}" level)"
   check "the withdrawal evicts nothing: both nodes still hold drill-base" \
-    holds drill-base any "${node_ids[0]}" "${node_ids[1]}"
+    holds drill-base any 2
   sleep 15
-  check "15 s later both nodes still hold drill-base" holds drill-base any "${node_ids[0]}" "${node_ids[1]}"
+  check "15 s later both nodes still hold drill-base" holds drill-base any 2
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -1388,7 +1381,8 @@ for direct in report.get("direct") or []:
   call "${tenant_token}" PUT "/v1/templates/${tenant_id}/drill-overlay/distribution" '{"level":"full"}'
   acc_expect "drill-overlay: distributed full answers" 200 "${st}"
   check "drill-overlay: within 600 s ${node_ids[1]} holds every block" \
-    mc_until 600 holds drill-overlay full "${node_ids[1]}"
+    mc_until 600 pulled 1 drill-overlay Full
+  check "drill-overlay: and its distribution counts it" mc_until 30 holds drill-overlay full 1
 
   create "$(boot_body "$(tref drill-overlay)")"
   source="${sid}"

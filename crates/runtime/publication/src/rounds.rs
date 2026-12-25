@@ -118,7 +118,14 @@ pub fn encode_stop(
         },
         stop,
     )?;
-    Ok(encoded.identity())
+    let chain = encoded.identity();
+    tracing::info!(
+        artifact = %order.artifact_id,
+        %chain,
+        generations = encoded.document.generations.len(),
+        "a stop is encoded over its rounds"
+    );
+    Ok(chain)
 }
 
 /// The root's chain at a round's cut, whose newest sealed delta is `sealed`: each delta encoded

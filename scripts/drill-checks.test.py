@@ -524,8 +524,12 @@ printf 'torn' > "${T}/node/vms/vm-1/torn.json"
 
     LINES = ["node_lines", "line_field"]
 
-    def climbed(self, generations, folds="0"):
-        """The guest of the deepest chain, whose stops log `generations`, one a move."""
+    def climbed(self, generations, folds="0", rounds=False):
+        """The guest of the deepest chain, whose stops log `generations`, one a move; over their
+        `rounds` it is the remote process that logs them."""
+        said, log = f"a handoff's memory is sealed artifact=art1 sealed_bytes=5 join_pages=0 runs=1 folds={folds}", "node.log"
+        if rounds:
+            said, log = "a stop is encoded over its rounds artifact=art1 chain=sha256:aa", "remote.log"
         stubs = f"""
 moves=0
 levels=({generations})
@@ -536,19 +540,24 @@ kill_sandbox() {{ :; }}
 next_node() {{ echo 0; }}
 guest() {{ echo same; }}
 move() {{
-  local n; n="$(cat "${{T}}/moves" 2>/dev/null || echo 0)"; echo "$(( n + 1 ))" > "${{T}}/moves"
-  [[ -n "${{levels[n]:-}}" ]] && echo "INFO x: a handoff's memory is sealed artifact=art1 sealed_bytes=5 join_pages=0 runs=1 generations=${{levels[n]}} folds={folds}" >> "${{T}}/node.log"
+  local n; n="$(cat "${{T}}/moves")"; n="${{n:-0}}"; echo "$(( n + 1 ))" > "${{T}}/moves"
+  [[ -n "${{levels[n]:-}}" ]] && echo "INFO x: {said} generations=${{levels[n]}}" >> "${{T}}/{log}"
   echo "completed running_on_target"
 }}
 """
-        return self.verdicts(CELL, self.LINES + ["section_deepest_chain"], stubs, "section_deepest_chain")
+        stubs += 'remote_log() { echo "${T}/remote.log"; }\n'
+        for name in ("moves", "node.log", "remote.log"):
+            self.write(name, "")
+        return self.verdicts(CELL, self.LINES + ["stops_of", "section_deepest_chain"], stubs, "section_deepest_chain")
 
     def test_a_chain_that_no_move_finds_folded_does_not_pass(self):
         self.sound(self.climbed("0 3 4 5 6 7 8 2"))
+        self.sound(self.climbed("0 3 4 5 6 7 8 2", rounds=True))
+        self.sound(self.climbed("0 3 4 5 6", folds="1"))
         self.broken(self.climbed(" ".join(str(n) for n in range(1, 71))), "no move found")
-        os.remove(os.path.join(self.dir.name, "moves"))
-        os.remove(os.path.join(self.dir.name, "node.log"))
-        self.broken(self.climbed(""), "logged no a handoff's memory is sealed")
+        self.broken(self.climbed(""), "logged no stop of it")
+        # A stop that said nothing is not judged by the line of the stop before it.
+        self.broken(self.climbed("0 3 4"), "logged no stop of it")
 
     def hot(self, ready, rose):
         self.write("node.log", ready)

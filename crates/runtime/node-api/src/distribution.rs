@@ -379,6 +379,7 @@ impl PushedTemplates {
                     ),
                     end => tracing::info!(
                         template = %template.artifact_id,
+                        manifest = %template.manifest_digest,
                         level = ?template.level,
                         ?end,
                         took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),

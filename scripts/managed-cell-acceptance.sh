@@ -2353,7 +2353,9 @@ teardown() {
     for (( k = 0; k < nodes; k++ )); do rclone_stop "$k"; done
     stop_s3
     for (( k = 0; k < nodes; k++ )); do
-      acc_close_backings "$(node_run "$k")"
+      # What the lost node's remote process served ended with it.
+      grep -qxF -- "${node_ids[k]}" "${report_dir}/host-loss/lost-node" 2>/dev/null \
+        || acc_close_backings "$(node_run "$k")"
       acc_stop_checked "$(node_stem "$k")-remote"
     done
     [[ -d "${config_dir}" ]] && cp -r "${config_dir}" "${report_dir}/" 2>/dev/null
@@ -4528,11 +4530,18 @@ handoff_touch_ms() { # <id> <file>: the host-timed read of the file minus an emp
   echo $(( (c - b) - (b - a) ))
 }
 
+stops_of() { # <index>: the node's lines of each move's stop that say how deep the guest's memory chain is, in order
+  # The control process seals a stop's layers; the remote process encodes a stop over its rounds.
+  { node_lines "$1" "a handoff's memory is sealed"
+    acc_log_plain "$(remote_log "$1")" 2>/dev/null | grep -F "a stop is encoded over its rounds"; } | sort -s -k1,1
+}
+
 section_deepest_chain() {
   acc_note "a move of a guest at the deepest chain"
-  # Each move adds a layer to the guest's memory chain. The chain is folded before it has no room
-  # for another: while its guest runs, or by the stop that finds it at its limit.
-  local id k t i line status before after generations deepest=0 folded=""
+  # Each move adds to the guest's memory chain: a layer where the stop captures all that the guest
+  # wrote, a generation for each round and one for the stop where rounds ran before it. A chain with
+  # no room for another is folded, or begins anew with a stop that captures every page.
+  local id k t i line status before after generations deepest=0 folded="" stops
   id="$(new_sandbox "$(boot_body)")" || { acc_fail "the guest of the deepest chain was not served"; return; }
   guest "${id}" 'head -c 16777216 /dev/urandom > /dev/shm/kept' > /dev/null
   before="$(guest "${id}" 'sha256sum /dev/shm/kept | cut -d" " -f1' | tr -d '\r')"
@@ -4543,18 +4552,19 @@ section_deepest_chain() {
     guest "${id}" "head -c 1048576 /dev/urandom > /dev/shm/written" > /dev/null
     k="$(owner_index "${id}")"; k="${k:-0}"
     t="$(next_node "${k}")"
+    stops="$(stops_of "${k}" | wc -l)"
     read -r status _ <<< "$(move "${id}" "${t}")"
     if [[ "${status}" != completed ]]; then
       acc_fail "move ${i} of the guest at ${deepest} generations ended ${status:-unanswered}"
       break
     fi
-    line="$(node_lines "${k}" "a handoff's memory is sealed" | tail -1)"
+    line="$(stops_of "${k}" | tail -1)"
     generations="$(line_field generations <<< "${line}")"
-    if [[ ! "${generations}" =~ ^[0-9]+$ ]]; then
-      acc_fail "the source of move ${i} logged no a handoff's memory is sealed"
+    if [[ ! "${generations}" =~ ^[0-9]+$ ]] || (( $(stops_of "${k}" | wc -l) <= stops )); then
+      acc_fail "the source of move ${i} logged no stop of it"
       break
     fi
-    if (( generations < deepest )) || (( $(line_field folds <<< "${line}") > 0 )); then
+    if (( generations < deepest )) || [[ "$(line_field folds <<< "${line}")" =~ ^[1-9] ]]; then
       folded="${i}"
       break
     fi
@@ -5453,11 +5463,14 @@ race_kill_at_anchor() { # <label> <node|api-server>: an archived resume whose ta
   status_is "${label}: the retried resume answers 200" 200 "${status}"
   mc_until 60 running_on_one "${id}"
   acc_expect "${label}: one node runs it" 1 "$(nodes_running "${id}")"
-  acc_expect "${label}: its anchor is active at tenancy 1" "active 1" "$(anchor_summary "${id}")"
+  # The tenancy goes up with each node that the sandbox was given to: the killed one, then the next.
+  local tenancy=1
+  [[ "${what}" == node ]] && tenancy=2
+  acc_expect "${label}: its anchor is active at tenancy ${tenancy}" "active ${tenancy}" "$(anchor_summary "${id}")"
   if [[ "${what}" == node ]]; then
     k="$(node_index_of_id "${victim:-}")"
     if [[ -n "${k}" ]]; then
-      acc_close_backings "$(node_run "$k")"
+      # Its remote process was killed too, and what that served ended with it.
       start_remote "$k"
       start_control "$k"
     fi
