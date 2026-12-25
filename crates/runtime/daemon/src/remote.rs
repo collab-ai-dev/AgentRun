@@ -32,16 +32,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cell::CellClient;
 use crate::error::{DaemonError, Result, boxed};
-use crate::start::{
-    LANDLOCK, Progress, RunMode, Step, not_composed, not_restricted, refuse_unrestricted, step,
-};
+use crate::start::{LANDLOCK, Progress, RunMode, Step, not_composed, step};
 use crate::systemd::Manager;
 
 /// The remote process's start order.
 pub const START_ORDER: &[Step] = &[
     step("take the descriptors systemd kept"),
     step("check the thread bound against the host's limits"),
-    not_restricted(LANDLOCK),
+    step(LANDLOCK),
     step("lock the remote lock"),
     step("raise the descriptor limit and mark an I/O flusher"),
     step("build the serving and background runtimes"),
@@ -117,23 +115,23 @@ pub fn own_start_time() -> u64 {
 /// The ublk device plane of a Linux host that qualifies ublk: the host's capabilities decided
 /// for the remote process, the driver's features read, the mark minted in
 /// `pool.ublk.mark_directory`, its starts supplied by the device stock (`pool.ublk`).
-/// Embedded (no host qualification), no plane runs.
+/// Without `probes` (embedded, with no host qualification) no plane runs.
 #[cfg(target_os = "linux")]
 fn device_plane(
     configuration: &NodeConfiguration,
     settings: &ProcessSettings,
-    mode: RunMode,
+    probes: Option<agentrun_capability::ProbeContext>,
 ) -> Result<
     Option<agentrun_remote::driver::stock::StockedPlane<agentrun_remote::driver::ublk::UblkPlane>>,
 > {
     use agentrun_capability::{CapabilityFamily, HostCapabilities, HostProber, Process};
     use agentrun_remote::driver::ahead::{AheadPlane, AheadSettings, StartedAhead};
     use agentrun_remote::driver::stock::{PlaneStock, StockSettings, StockedPlane};
-    if !mode.qualify_host {
+    let Some(probes) = probes else {
         return Ok(None);
-    }
+    };
     let wanted = crate::backend::decided_capabilities(Process::Remote, None, configuration);
-    let prober = HostProber::new(crate::backend::probe_context(Some(configuration)));
+    let prober = HostProber::new(probes);
     let host =
         HostCapabilities::decide(Process::Remote, &wanted, &prober, &CapabilityFamily::new())
             .map_err(boxed("qualify the host"))?;
@@ -383,7 +381,6 @@ pub fn run(
     stop: CancellationToken,
     mode: RunMode,
 ) -> Result<()> {
-    refuse_unrestricted("remote process", configuration.node.landlock)?;
     let mut progress = Progress::new("remote", START_ORDER, &manager);
     progress.enter("take the descriptors systemd kept");
     let kept = manager.take_inherited(CHANNEL_SOCKET);
@@ -395,6 +392,17 @@ pub fn run(
         // Embedded, the host's limits are a test runner's.
         Err(error) if !mode.qualify_host => tracing::warn!(%error, "the thread bound is not held"),
         Err(error) => return Err(boxed("check the thread bound")(error)),
+    }
+
+    // What the probes know of the host's accounts, which the ruleset leaves out.
+    let probes = mode
+        .qualify_host
+        .then(|| crate::backend::probe_context(Some(configuration)));
+    if mode.qualify_host {
+        progress.enter(LANDLOCK);
+        crate::restrict::restrict("remote process", configuration.node.landlock, |abi| {
+            crate::restrict::remote(abi, configuration, &settings)
+        })?;
     }
 
     progress.enter("lock the remote lock");
@@ -454,7 +462,7 @@ pub fn run(
             &settings,
             listener,
             manager,
-            mode,
+            probes,
             device_reads,
             background,
         )
@@ -505,7 +513,7 @@ async fn start(
     settings: &ProcessSettings,
     listener: tokio::net::UnixListener,
     manager: &Manager,
-    mode: RunMode,
+    probes: Option<agentrun_capability::ProbeContext>,
     device_reads: tokio::runtime::Handle,
     background: tokio::runtime::Handle,
 ) -> Result<RemoteProcess> {
@@ -526,12 +534,12 @@ async fn start(
     let composed = compose(
         settings,
         composition,
-        device_plane(configuration, settings, mode)?,
+        device_plane(configuration, settings, probes)?,
     )
     .await;
     #[cfg(not(target_os = "linux"))]
     let composed = {
-        let _ = mode;
+        let _ = probes;
         compose::<agentrun_remote::compose::NoPlane>(settings, composition, None).await
     };
     let Composed {

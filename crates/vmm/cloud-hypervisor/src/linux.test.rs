@@ -54,8 +54,10 @@ fn a_spawn_gives_no_descriptor_and_runs_jailed_in_its_leaf() {
     let ruleset = RulesetPlan {
         abi: 6,
         handled_fs: 0,
+        handled_net: 0,
         scoped: 0,
         rules: Vec::new(),
+        ports: Vec::new(),
     };
     let account = AccountConfig {
         base: 100_000,

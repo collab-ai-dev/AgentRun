@@ -494,7 +494,9 @@ impl Cell {
         .ctx("the ticket seed")?
         .issuer_key()
         .public_key_text();
-        std::fs::write(root.join("ticket-k1.pub"), ticket_public).ctx("the ticket key")?;
+        // Apart from the nodes' keys: each network process reads the key's whole directory.
+        std::fs::create_dir_all(root.join("tickets")).ctx("the ticket keys")?;
+        std::fs::write(root.join("tickets/k1.pub"), ticket_public).ctx("the ticket key")?;
         let mut store = StoreProcess {
             path: root.join("store.db"),
             address: SocketAddr::from(([127, 0, 0, 1], free_port()?)),
@@ -1087,7 +1089,7 @@ impl Cell {
             Managed {
                 instance: instance_of(at),
                 fact_port: fact,
-                ticket_key: self.root.join("ticket-k1.pub"),
+                ticket_key: self.root.join("tickets/k1.pub"),
                 identity_token: format!("{name}-identity-token-0123456789"),
                 control_token: format!("{name}-control-token-0123456789"),
                 origin: self.root.join("origin"),

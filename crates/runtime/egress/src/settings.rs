@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agentrun_node_config::NetworkSettings;
+use agentrun_node_config::{Choice, NetworkSettings};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use snafu::{ResultExt, ensure};
@@ -48,6 +48,8 @@ pub struct WorkerSettings {
     pub deny_files: Vec<PathBuf>,
     /// The internal allow file, which opens parts of the private ranges, in the version's copy.
     pub internal_allow_file: Option<PathBuf>,
+    /// Whether the worker holds itself to a Landlock ruleset (`node.landlock`).
+    pub landlock: Choice,
 }
 
 impl Default for WorkerSettings {
@@ -67,6 +69,7 @@ impl Default for WorkerSettings {
             audit_queue_records: 8_192,
             deny_files: Vec::new(),
             internal_allow_file: None,
+            landlock: Choice::Off,
         }
     }
 }

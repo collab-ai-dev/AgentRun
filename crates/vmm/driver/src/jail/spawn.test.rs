@@ -14,8 +14,10 @@ fn plan(slots: &[i32]) -> SpawnPlan {
         ruleset: RulesetPlan {
             abi: 6,
             handled_fs: 0,
+            handled_net: 0,
             scoped: 0,
             rules: Vec::new(),
+            ports: Vec::new(),
         },
         account: AccountConfig {
             base: 100_000,

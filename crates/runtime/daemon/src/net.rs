@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::backend::{decided_capabilities, probe_context, user_id};
 use crate::error::{DaemonError, Result, boxed};
-use crate::start::{LANDLOCK, Progress, RunMode, Step, not_restricted, refuse_unrestricted, step};
+use crate::start::{LANDLOCK, Progress, RunMode, Step, step};
 use crate::systemd::Manager;
 
 /// The network process's start order.
@@ -36,7 +36,7 @@ pub const START_ORDER: &[Step] = &[
     step("load the configuration"),
     step("check the network account"),
     step("decide the host capabilities"),
-    not_restricted(LANDLOCK),
+    step(LANDLOCK),
     step("read the ticket keys and the forwarded metadata key"),
     step("take the kept listeners or bind them; keep them in the descriptor store"),
     step("send READY=1"),
@@ -158,13 +158,16 @@ pub fn run(
     stop: CancellationToken,
     mode: RunMode,
 ) -> Result<()> {
-    refuse_unrestricted("network process", configuration.node.landlock)?;
     let mut progress = Progress::new("net", START_ORDER, &manager);
     progress.enter("check the network account");
     if mode.qualify_host {
-        let passwd = std::fs::read_to_string("/etc/passwd")
-            .map_err(|error| DaemonError::io("read", "/etc/passwd", error))?;
-        check_account(&passwd)?;
+        // The candidate of a hot upgrade runs as its predecessor, which checked, and whose
+        // ruleset leaves out the accounts.
+        if !agentrun_owner_ingress::upgrade::is_candidate() {
+            let passwd = std::fs::read_to_string("/etc/passwd")
+                .map_err(|error| DaemonError::io("read", "/etc/passwd", error))?;
+            check_account(&passwd)?;
+        }
         progress.enter("decide the host capabilities");
         let wanted = decided_capabilities(Process::Network, None, configuration);
         let prober = HostProber::new(probe_context(Some(configuration)));
@@ -173,6 +176,26 @@ pub fn run(
     }
     let settings = NetSettings::of(configuration, mode.qualify_host.then_some(0))?;
     let section = configuration.net();
+    if let Some(dir) = settings.channel.parent() {
+        make_private_dir(dir)?;
+    }
+
+    // Before any other thread, and before the keys: what the start cannot read under its ruleset,
+    // a reload could not either.
+    if mode.qualify_host {
+        progress.enter(LANDLOCK);
+        let (executable, _) = upgrade_command();
+        crate::restrict::restrict("network process", section.landlock, |abi| {
+            Ok(crate::restrict::network(
+                abi,
+                configuration,
+                node_file,
+                &settings,
+                &executable,
+            ))
+        })?;
+    }
+    agentrun_telemetry::start_log_writer().map_err(boxed("start the log writer"))?;
 
     progress.enter("read the ticket keys and the forwarded metadata key");
     let ingress = Arc::new(ingress(&section, &settings)?);
@@ -201,9 +224,6 @@ pub fn run(
             .map_err(boxed("take the inherited listeners"))?;
         let candidate = inherited.from_predecessor;
         let fresh = inherited.is_empty();
-        if let Some(dir) = settings.channel.parent() {
-            make_private_dir(dir)?;
-        }
         let mut listeners =
             Listeners::take_or_bind(&mut inherited, settings.data, &settings.channel)
                 .map_err(boxed("bind the listeners"))?;

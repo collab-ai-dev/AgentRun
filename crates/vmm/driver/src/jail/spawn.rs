@@ -37,7 +37,7 @@ use crate::jail::descriptors::{
 use crate::jail::ruleset::RulesetPlan;
 
 #[cfg(target_os = "linux")]
-pub use linux::{landlock_abi, step_name};
+pub use linux::{landlock_abi, restrict_self, step_name};
 
 /// One VMM's spawn: everything the child does between `clone3` and `execve`, fixed before the
 /// clone so the child only replays it.

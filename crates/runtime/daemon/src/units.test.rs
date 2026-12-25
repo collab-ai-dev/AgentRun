@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use agentrun_node_config::{CapacityComponents, MemoryProtection, NodeSettings};
+use agentrun_node_config::{CapacityComponents, MemoryProtection, NodeConfiguration, NodeSettings};
 
 use super::{UnitFile, exec_command, exec_words};
 use crate::command::Command;
@@ -312,15 +312,29 @@ fn the_network_unit_hides_the_node_s_directories_and_secrets() {
         drop_in.get("Service", "BindReadOnlyPaths"),
         Some(system.join("vms").display().to_string().as_str())
     );
-    let hidden = drop_in.get("Service", "InaccessiblePaths").unwrap();
-    for secret in ["admin.token", "control.token", "node.token", "ticket.seed"] {
+    let lists = drop_in.all("Service", "InaccessiblePaths");
+    let hidden: Vec<_> = lists
+        .iter()
+        .flat_map(|list| list.split_whitespace())
+        .filter_map(|path| path.strip_prefix('-'))
+        .collect();
+    assert!(hidden.contains(&"/etc/agentrun/node.token"));
+    // Every secret the example names, but one beneath the directories the unit covers.
+    let example = std::fs::read_to_string(deploy().join("../agentrund.example.toml")).unwrap();
+    let example = NodeConfiguration::parse(&example).unwrap();
+    for secret in crate::restrict::secrets(&example) {
         assert!(
-            hidden.contains(&format!("-/etc/agentrun/{secret}")),
-            "{secret}"
+            secret.starts_with(&system) || hidden.iter().any(|path| secret.starts_with(path)),
+            "{}",
+            secret.display()
         );
     }
-    assert!(
-        !hidden.contains("forwarding"),
-        "the network process reads its own key"
-    );
+    let ingress = &example.network.ingress;
+    let tls = ingress.tls.as_ref().unwrap();
+    for own in [&ingress.forwarded_metadata_key_file, &tls.key_file] {
+        assert!(
+            !hidden.iter().any(|path| own.starts_with(path)),
+            "the network process reads its own key"
+        );
+    }
 }

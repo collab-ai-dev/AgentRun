@@ -230,6 +230,11 @@ impl Inherited {
 
 static ADOPTED: AtomicBool = AtomicBool::new(false);
 
+/// Whether this process is the candidate of a hot upgrade: its predecessor started it.
+pub fn is_candidate() -> bool {
+    std::env::var_os(UPGRADE_ENV).is_some()
+}
+
 /// Adopts the descriptors this process inherited, once: a candidate's from
 /// [`UPGRADE_ENV`], else the service manager's for this pid. A second call answers none.
 pub fn inherited() -> Result<Inherited> {

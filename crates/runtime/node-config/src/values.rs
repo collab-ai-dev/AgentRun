@@ -11,7 +11,7 @@ use crate::error::{Violation, Violations};
 
 /// The choice of an optional host capability: probe and use it where present, require it, or
 /// leave it off.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Choice {
     /// Use it where the probe finds it.

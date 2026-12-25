@@ -71,7 +71,7 @@ unimplemented when a template names it.
 | `firecracker_pagemap` | control | optional (`written_pages`, `auto`) | The rounds proof with pagemap, and a paused VM's start of the dirty log; Linux 6.7 | VMs restored from a file run on the dirty log |
 | `firecracker_read_advice` | control | optional (`burst_restores_at` 0 is off) | A VMM keeps advice for a load | Every restore reads around its faults |
 | `landlock` | control | **required** | The kernel's Landlock ABI is 4 or later; each VMM is restricted at `min(kernel ABI, 6)` | The host fails qualification `host.landlock` and the node does not start ([D-18](../decisions/register.md#deviations-from-sandbox-lab)) |
-| `process_landlock` | network, remote, egress workers | optional (`node.landlock`, `off`) | As `landlock` | Those processes hold no ruleset. No build gives them one yet: under `on` they refuse to start |
+| `process_landlock` | network, remote, egress workers | optional (`node.landlock`, `off`) | As `landlock` | Those processes hold no ruleset ([security/isolation.md](../security/isolation.md#the-rulesets-of-the-node-processes)) |
 | `cgroup_io`, `cgroup_pids` | control | optional (`auto`) | The root delegates the controller | The controller is not enabled. Without `io` the bytes a VMM reads and writes are not counted: they are missing from the sandbox's usage and its [metrics](../operations/metrics.md#control-process) |
 | `userfaultfd` | control | optional (`remote_memory.userfaultfd`, `off`) | `/dev/userfaultfd` and missing-fault support | No pager (no plan takes one) |
 | `lower_dax` | control | optional (`remote_block.lower_dax`, `auto`) | The pmem device proof: four guests at once each run from a read-only pmem device mounted with DAX | Overlay images are block devices |

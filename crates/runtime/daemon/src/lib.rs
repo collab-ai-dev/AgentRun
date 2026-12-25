@@ -38,6 +38,7 @@ pub mod net;
 pub mod probes;
 pub mod publish_tools;
 pub mod remote;
+pub mod restrict;
 pub mod setup;
 pub mod start;
 pub mod systemd;

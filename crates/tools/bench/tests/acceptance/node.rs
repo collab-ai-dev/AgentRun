@@ -40,6 +40,9 @@ pub const OTHER_TOKEN: &str = "globex-tenant-token-0123456789";
 pub const ADMIN_TOKEN: &str = "operator-admin-token-0123456789";
 /// The cell's bearer on the node control API.
 pub const CONTROL_TOKEN: &str = "cell-control-token-0123456789";
+/// A node's directory of the files its network process reads again: the node file, the ticket key
+/// and the forwarding key, apart from the node's secrets, which its ruleset keeps from it.
+const OWN_FILES: &str = "etc";
 /// The forwarded metadata key: 32 bytes as unpadded base64url.
 pub const FORWARDING_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
@@ -501,7 +504,7 @@ fn node_file(
     remote_metrics: u16,
 ) -> Result<String, String> {
     let ticket_key = managed.map_or_else(
-        || format!("{}/system/ticket.pub", root.display()),
+        || format!("{}/{OWN_FILES}/ticket.pub", root.display()),
         |managed| managed.ticket_key.display().to_string(),
     );
     let kid = if managed.is_some() { "k1" } else { "dev" };
@@ -546,6 +549,12 @@ fn node_file(
     } else {
         "[vmm]\nbackend = \"simulated\"\n".to_owned()
     };
+    // A real node's processes hold themselves to their rulesets, or do not start.
+    let landlock = if crate::real::is_real() {
+        "landlock = \"on\"\n"
+    } else {
+        ""
+    };
     let _ = root_path;
     Ok(format!(
         r#"[node]
@@ -553,7 +562,7 @@ node_id = "{name}"
 system_dir = "{root}/system"
 run_dir = "{root}/run"
 stop_drain_secs = 1
-{managed}
+{landlock}{managed}
 [api]
 listen = "127.0.0.1:{api}"
 {advertise}
@@ -569,7 +578,7 @@ metrics_listen = "127.0.0.1:{remote_metrics}"
 
 [network.ingress]
 listen = "127.0.0.1:{data}"
-forwarded_metadata_key_file = "{root}/forwarding.key"
+forwarded_metadata_key_file = "{root}/{OWN_FILES}/forwarding.key"
 
 [artifact_storage.origin]
 kind = "filesystem"
@@ -745,7 +754,9 @@ impl Node {
         let data = free_port()?;
         let remote_metrics = free_port()?;
         let text = node_file(&setup, managed.as_ref(), &root, api, data, remote_metrics)?;
-        std::fs::write(root.join("node.toml"), &text).map_err(|e| e.to_string())?;
+        let own = root.join(OWN_FILES);
+        std::fs::create_dir_all(&own).map_err(|e| e.to_string())?;
+        std::fs::write(own.join("node.toml"), &text).map_err(|e| e.to_string())?;
         let configuration = NodeConfiguration::parse(&text).map_err(|e| e.to_string())?;
         configuration
             .validate()
@@ -766,7 +777,7 @@ impl Node {
                 )?;
             }
         }
-        secret(&root.join("forwarding.key"), FORWARDING_KEY)?;
+        secret(&own.join("forwarding.key"), FORWARDING_KEY)?;
         std::fs::create_dir_all(root.join("system")).map_err(|e| e.to_string())?;
         if setup.cell.is_none() {
             control::mint_dev_ticket_key(&configuration).map_err(|e| e.to_string())?;
@@ -1082,7 +1093,11 @@ impl Node {
 
     /// The node file's path.
     fn node_file(&self) -> String {
-        self.root.join("node.toml").display().to_string()
+        self.root
+            .join(OWN_FILES)
+            .join("node.toml")
+            .display()
+            .to_string()
     }
 
     /// The running control process, in this process.

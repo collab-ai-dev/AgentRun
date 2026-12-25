@@ -341,7 +341,7 @@ The node's memory is the sum of bounded terms ([architecture/budgets.md](../arch
 | Hot paths log nothing | A relay loop, a read path and a fault path log only at an error or an end |
 | `perf=debug` | Each create and restore logs one line of its timed parts (connect, handshake, agent marks, phases), so a burst can be split without a profiler |
 | Rate | A repeated error logs once per interval with a count |
-| Writer | A process writes its log to standard error through one `tracing` subscriber. The processes whose guests set how fast they log (the network process) and every egress worker use the lossy writer: events go through a queue of 8,192 to a writer thread (`log-writer`, which batches what it drains and flushes when the queue is empty), so the thread that logs never waits for the journal; an event that finds the queue full is dropped and counted in `agentrun_log_events_dropped_total`, which every process exports, at zero where nothing drops |
+| Writer | A process writes its log to standard error through one `tracing` subscriber. The processes whose guests set how fast they log (the network process) and every egress worker use the lossy writer: events go through a queue of 8,192 to a writer thread (`log-writer`, which batches what it drains and flushes when the queue is empty), so the thread that logs never waits for the journal; the writer thread starts once the process has [restricted itself](../security/isolation.md#the-rulesets-of-the-node-processes), and the few lines before it go straight to standard error; an event that finds the queue full is dropped and counted in `agentrun_log_events_dropped_total`, which every process exports, at zero where nothing drops |
 
 ## The metrics library
 

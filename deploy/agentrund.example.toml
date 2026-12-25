@@ -50,7 +50,9 @@ max_concurrent_restores = 1024
 stop_drain_secs = 10
 # A Landlock ruleset for the network and remote processes and the egress workers. The default is
 # `off`; `auto` here confines them where the kernel has Landlock and runs them unconfined where it
-# does not, and `on` refuses a start without it.
+# does not, and `on` refuses a start without it. The network process reads the whole directory of
+# each of its own files (this file, its keys, its TLS files): the network unit's drop-in hides the
+# other processes' secrets there, and a file added beside them belongs in its list.
 landlock = "auto"
 # The whole of one exchange with an API server, its bounded body included (1 to 60).
 control_request_timeout_secs = 5

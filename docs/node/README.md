@@ -94,7 +94,7 @@ A configuration that mixes the two modes is refused.
 | Path (default) | Holder | Contents |
 |---|---|---|
 | `/etc/agentrun/config.toml` | all three | The node configuration |
-| `/etc/agentrun/*.token`, `ticket.seed` | control | Credentials. The network unit cannot read them (`InaccessiblePaths=`). |
+| `/etc/agentrun/*.token`, `ticket.seed`, `tls/node.key`, `tenants/`, `mount-credentials/` | control; `node.token` and `tls/node.key` also remote | Credentials. The network unit cannot read them (`InaccessiblePaths=`). |
 | `/var/lib/agentrun` (`node.system_dir`) | control, remote | `node.sqlite`, `live/`, `diagnostics.sqlite`, `owner.key`, `range-identity.key`, `vms/` (each VMM's control directory: sockets, logs, owner manifest), `exports/`, `templates/` and `template-heads/` (the templates held whole and at their head), `sparse-chunks/`, `egress-workers/`, the jail stock record, the records the control and remote processes share, the empty memory bases. Any filesystem; its disk fails as the whole node |
 | `/var/lib/agentrun/vms` | control, read by network | One directory per VMM, with its vsock sockets |
 | `node.data_dirs` (one on each disk; default the system directory) | control, remote, VMMs | A shard each: `deltas/`, `hydrated/`, `decoded/`, `materialized/`, `snapshots/`, `flat-memory/`, `memory-parts/`, `retained-bases/`; the first also `scratch-bases/` ([node/disks/roots.md](disks/roots.md#data-directories)). The system directory may be one of them. ext4 in production |

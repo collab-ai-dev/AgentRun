@@ -1470,8 +1470,15 @@ _acc_net_unit_text() {
           secret="$(acc_toml_get "${config}" auth "${secret}" "")"
           [[ -n "${secret}" ]] && printf 'InaccessiblePaths=-%s\n' "${secret}"
         done
-        secret="$(acc_toml_get "${config}" node node_token_file "")"
-        [[ -n "${secret}" ]] && printf 'InaccessiblePaths=-%s\n' "${secret}"
+        for secret in "node node_token_file" "tls key_file" "mounts credentials_dir"; do
+          secret="$(acc_toml_get "${config}" ${secret} "")"
+          [[ -n "${secret}" ]] && printf 'InaccessiblePaths=-%s\n' "${secret}"
+        done
+        acc_toml_get "${config}" auth tenants "[]" | python3 -I -c '
+import json, sys
+for tenant in json.load(sys.stdin):
+    if tenant.get("token_file"):
+        print("InaccessiblePaths=-" + tenant["token_file"])'
         ;;
       *) printf '%s\n' "${line}" ;;
     esac

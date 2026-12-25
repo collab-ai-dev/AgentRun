@@ -43,6 +43,12 @@ pub mod access {
     pub const FILE: u64 = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCTL_DEV;
 }
 
+/// Landlock's network access rights (ABI 4).
+pub mod net {
+    pub const BIND_TCP: u64 = 1 << 0;
+    pub const CONNECT_TCP: u64 = 1 << 1;
+}
+
 /// Landlock's scopes (ABI 6).
 pub mod scope {
     pub const ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
@@ -125,14 +131,24 @@ pub struct PathRule {
     pub directory: bool,
 }
 
+/// One rule: a TCP port on which the rights hold; port 0 is a bind to a port the kernel chooses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortRule {
+    pub port: u16,
+    pub access: u64,
+}
+
 /// A planned ruleset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RulesetPlan {
     pub abi: u32,
     /// Every right the ruleset handles: what no rule grants is denied.
     pub handled_fs: u64,
+    /// Every TCP right the ruleset handles. A VMM's handles none: its network namespace holds it.
+    pub handled_net: u64,
     pub scoped: u64,
     pub rules: Vec<PathRule>,
+    pub ports: Vec<PortRule>,
 }
 
 impl RulesetPlan {
@@ -182,8 +198,10 @@ impl RulesetPlan {
         RulesetPlan {
             abi,
             handled_fs: handled,
+            handled_net: 0,
             scoped: scoped(abi),
             rules,
+            ports: Vec::new(),
         }
     }
 

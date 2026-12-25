@@ -27,15 +27,15 @@ use snafu::IntoError as _;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{DaemonError, Result};
-use crate::start::{LANDLOCK, Progress, RunMode, Step, not_restricted, refuse_unrestricted, step};
+use crate::start::{LANDLOCK, Progress, RunMode, Step, step};
 use crate::systemd::{Manager, without_inherited};
 
 /// An egress worker's start order.
 pub const START_ORDER: &[Step] = &[
     step("read the version's settings"),
     step("read the address denials"),
+    step(LANDLOCK),
     step("open the audit file"),
-    not_restricted(LANDLOCK),
     step("bind the management socket"),
     step("send READY=1"),
     step("serve the management connection"),
@@ -178,6 +178,21 @@ pub fn run(
     progress.enter("read the address denials");
     let denials = Denials::read(&settings)
         .map_err(|reason| DaemonError::refused(format!("the address denials: {reason}")))?;
+
+    if mode.qualify_host {
+        progress.enter(LANDLOCK);
+        if let Some(dir) = socket.parent() {
+            std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
+        }
+        crate::restrict::restrict("egress worker", settings.landlock, |abi| {
+            Ok(crate::restrict::egress(
+                abi,
+                socket,
+                settings.audit_file.as_deref(),
+            ))
+        })?;
+    }
+    agentrun_telemetry::start_log_writer().map_err(crate::error::boxed("start the log writer"))?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(BLOCKING_THREADS)
@@ -633,7 +648,10 @@ pub fn retain(
     }
     let _ = std::fs::remove_file(&staged);
 
-    let settings = WorkerSettings::from_network(&configuration.network);
+    let settings = WorkerSettings {
+        landlock: configuration.node.landlock,
+        ..WorkerSettings::from_network(&configuration.network)
+    };
     let json = settings.to_json().map_err(|error| {
         DaemonError::refused(format!("the worker's settings do not encode: {error}"))
     })?;
@@ -709,7 +727,6 @@ pub fn first_group(
     launcher: Arc<dyn agentrun_node::egress::WorkerLauncher>,
 ) -> Result<(agentrun_node::egress::EgressSupervisor, FirstGroup)> {
     let began = Instant::now();
-    refuse_unrestricted("egress workers", configuration.node.landlock)?;
     let supervisor = new_supervisor(configuration, launcher);
     let taken = supervisor.recover();
     let not_retained = match retain(configuration, source) {
