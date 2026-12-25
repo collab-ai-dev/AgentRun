@@ -1026,6 +1026,9 @@ async fn the_log_names_a_session_and_none_of_its_secrets() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
+    // While one subscriber lives alone, a log line first reached by a thread of another test is
+    // judged by that thread's subscriber, which is none, and stays off for every thread.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _capture = tracing::subscriber::set_default(subscriber);
     let harness = Harness::start(|settings| {
         settings.trusted_proxies = TrustedProxies::new(vec!["127.0.0.0/8".parse().unwrap()]);
