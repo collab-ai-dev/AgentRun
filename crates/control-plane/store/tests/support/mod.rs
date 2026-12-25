@@ -14,12 +14,16 @@ use agentrun_cp_store::backend::{
     Access, Cond, Database, Horizon, Lock, ManualClock, Row, Select, Tx, Value as Cell,
 };
 use agentrun_cp_store::http::{self, AppState, Tokens};
-use agentrun_cp_store::logic::{artifacts, toolkits};
+use agentrun_cp_store::logic::{artifacts, operations, toolkits};
 use agentrun_cp_store::schema::Table;
 use agentrun_cp_store::{CallBounds, Store};
 use agentrun_identity::{ArtifactId, ArtifactPurpose, NodeTag, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::boundary;
-use agentrun_internal_api::models::{self, NodeInstanceKey};
+use agentrun_internal_api::models::{
+    self, NodeBootRegistered, NodeInstanceKey, NodePublishStartup, NodeStart,
+    NodeTemplatePrepareRequest, OperationCreateRequest, OperationKind, PublishedStartupPlan,
+    RequestedCompletion, TemplatePublishPlan,
+};
 use agentrun_metrics::Registry;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -945,6 +949,74 @@ pub fn startup_record(owner: &str, template: &str, startup: &str) -> Value {
             "producer": "start"
         }
     })
+}
+
+/// The checkpoint a publication of `owner` staged, sealed and made ready.
+pub async fn made_by_a_publication(h: &Harness, owner: &str, n: u128) -> String {
+    let create = operation_of("fork", op(n), owner, &format!("publish-{n}"), "a");
+    let mut create: OperationCreateRequest = boundary::from_value(create).unwrap();
+    create.kind = OperationKind::TemplatePublish;
+    create.requested_completion = RequestedCompletion::TemplateRegistered;
+    let plan = create.coordinator_plan.as_mut().unwrap();
+    let id = create.artifact_stage.as_ref().unwrap().artifact_id.clone();
+    let mut publish = TemplatePublishPlan::default();
+    publish.request.mutation = plan.fork_source_request.take().unwrap().mutation;
+    publish.request.sandbox_id = create.sandbox_id.clone().unwrap();
+    publish.artifact_id = version_of(owner, n);
+    publish.request.source.artifact_id = template_artifact(owner, 1);
+    publish.startup = Some(PublishedStartupPlan {
+        snapshot_artifact_id: id.clone(),
+        ..PublishedStartupPlan::default()
+    });
+    publish.request.startup = Some(NodePublishStartup {
+        snapshot_artifact_id: id.clone(),
+        version_artifact_id: version_of(owner, n),
+        ..NodePublishStartup::default()
+    });
+    plan.template_publish = Some(publish);
+    h.write(|tx| operations::create(tx, &create, 100)).unwrap();
+    finish_checkpoint(h, &id, n).await;
+    id
+}
+
+/// The version that publication `n` of `owner` is to register.
+pub fn version_of(owner: &str, n: u128) -> String {
+    template_artifact(owner, 1_000 + n)
+}
+
+/// The checkpoint a startup build of the version `template` staged, sealed and made ready.
+pub async fn made_by_a_build(h: &Harness, owner: &str, template: &str, n: u128) -> String {
+    let create = operation_of("fork", op(n), owner, &format!("build-{n}"), "a");
+    let mut create: OperationCreateRequest = boundary::from_value(create).unwrap();
+    create.kind = OperationKind::TemplatePrepare;
+    create.requested_completion = RequestedCompletion::ArtifactReady;
+    create.sandbox_id = None;
+    let id = create.artifact_stage.as_ref().unwrap().artifact_id.clone();
+    let plan = create.coordinator_plan.as_mut().unwrap();
+    plan.target_node = plan.source_node.take();
+    let mut request = NodeTemplatePrepareRequest {
+        mutation: plan.fork_source_request.take().unwrap().mutation,
+        artifact_id: id.clone(),
+        ..NodeTemplatePrepareRequest::default()
+    };
+    let mut boot = NodeBootRegistered::default();
+    boot.registered.artifact_id = template.to_owned();
+    request.workload.start = NodeStart::NodeBootRegistered(boot);
+    plan.template_prepare_request = Some(request);
+    h.write(|tx| operations::create(tx, &create, 100)).unwrap();
+    finish_checkpoint(h, &id, n).await;
+    id
+}
+
+async fn finish_checkpoint(h: &Harness, id: &str, n: u128) {
+    for (verb, body) in [
+        ("seal", seal(op(n), &node("node-a", 1))),
+        ("ready", ready(id, op(n), &format!("publish-{n}"))),
+    ] {
+        h.post(&format!("/internal/v1/artifacts/{id}:{verb}"), ADMIN, body)
+            .await
+            .expect(200);
+    }
 }
 
 /// The rows, by table, and the statements a body read through a transaction.

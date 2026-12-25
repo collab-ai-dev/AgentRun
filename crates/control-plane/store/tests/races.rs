@@ -612,6 +612,75 @@ fn a_row_that_is_held_too_long_is_given_up_once() {
 
 /// A new version, a checkpoint for the version before it and a delete of that version all take
 /// the name's row first, so that none waits for another in a circle.
+/// The end of a build past its deadline meets the worker that has its version start from its
+/// checkpoint: the operation ends as what the store holds then says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_ends_as_failed_or_has_its_version() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let base = template_artifact(&t, 1);
+    let version = typed(registration(&t, "base", &base, "o1"));
+    h.write(|tx| templates::register(tx, &version)).unwrap();
+    let mut ends = BTreeMap::new();
+    for round in 1..=ROUNDS {
+        let id = op(round);
+        let is_publication = round % 2 == 0;
+        let checkpoint = if is_publication {
+            made_by_a_publication(&h, &t, round).await
+        } else {
+            made_by_a_build(&h, &t, &base, round).await
+        };
+        let made = version_of(&t, round);
+        let mut next = registration(&t, "next", &made, "o1");
+        next["startup"] = startup_record(&t, &made, &checkpoint)["startup"].clone();
+        next["startup"]["tools_drive_digest"] = json!(digest(TOOLS));
+        let next = typed(next);
+        let record = typed(startup_record(&t, &base, &checkpoint));
+        let answers = h.race(2, |i, tx| {
+            stagger(round, i);
+            if i == 0 {
+                let failure = OperationFailureRequest {
+                    error: InternalError {
+                        code: InternalErrorCode::AttemptExpired,
+                        message: "late".to_owned(),
+                        public_detail: None,
+                        retryable: false,
+                        request_id: id,
+                    },
+                    caller: None,
+                };
+                operations::fail(tx, &id, &failure).map(drop)
+            } else if is_publication {
+                templates::register(tx, &next).map(drop)
+            } else {
+                templates::record_startup(tx, &record).map(drop)
+            }
+        });
+        assert!(answers[0].is_ok(), "{answers:?}");
+        let ended = h.read(|tx| operations::get(tx, &id)).unwrap();
+        let named = if is_publication { &made } else { &base };
+        let starts = h
+            .read(|tx| templates::starting_from(tx, named, &checkpoint))
+            .unwrap()
+            .is_some();
+        let state = artifact(&h, &checkpoint).unwrap();
+        match ended.status {
+            OperationStatus::Completed => {
+                assert!(answers[1].is_ok() && starts, "{answers:?}");
+                assert_eq!(state, ("ready".to_owned(), 1));
+            }
+            _ => {
+                assert!(is_lost(&answers[1]) && !starts, "{answers:?}");
+                assert_eq!(state, ("deleting".to_owned(), 0));
+                let left = h.read(|tx| artifacts::load(tx, &made, Lock::None, false));
+                assert!(left.unwrap().is_none());
+            }
+        }
+        *ends.entry(format!("{:?}", ended.status)).or_insert(0) += 1;
+    }
+    eprintln!("a build's end against its version: {ends:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_versions_of_a_name_are_written_from_three_sides() {
     let h = Harness::new();
