@@ -34,6 +34,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -192,16 +193,30 @@ def series(tree):
     return [os.path.join(directory, name) for name in names]
 
 
+ARCHITECTURES = ("aarch64", "x86_64")
+
+
 def test_selections(tree):
-    """The lines of upstream/patches/<tree>/tests: (package, filter, extra cargo test options)."""
+    """The lines of upstream/patches/<tree>/tests that this machine runs: (package, filter, extra
+    cargo test options). A line that starts with `[<architecture>]` runs on that one only."""
     path = os.path.join(patch_dir(tree), "tests")
     if not os.path.exists(path):
         return []
     out = []
     for number, line in read_list(path):
         words = shlex.split(line)
+        only = re.fullmatch(r"\[(\w+)\]", words[0])
+        if only:
+            if only.group(1) not in ARCHITECTURES:
+                raise UpstreamError(f"{rel(path)}:{number}: {words[0]} names none of {', '.join(ARCHITECTURES)}")
+            words = words[1:]
         if len(words) < 2:
-            raise UpstreamError(f"{rel(path)}:{number}: a line is `<package> <test filter> [cargo test option...]`")
+            raise UpstreamError(
+                f"{rel(path)}:{number}: a line is `[<architecture>] <package> <test filter> [cargo test option...]`, "
+                "the architecture optional"
+            )
+        if only and only.group(1) != platform.machine().replace("arm64", "aarch64"):
+            continue
         out.append((words[0], words[1], words[2:]))
     return out
 

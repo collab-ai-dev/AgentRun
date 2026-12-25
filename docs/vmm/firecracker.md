@@ -131,7 +131,25 @@ The node gives the first NIC's queue at descriptor 3, then one per NIC.
 | Item | Specification |
 |---|---|
 | Behavior | A pmem backing file is sized by [Block device size](#block-device-size): `BLKGETSIZE64` for a block device, `lseek(SEEK_END)` for a regular file; an error fails the device, never panics |
-| Proof | Boot four guests at once, each from the tools drive attached as a read-only pmem device over a loop device and mounted with DAX; each guest runs programs from it and ends, and each VMM exits cleanly (capabilities `firecracker_pmem_device` and `lower_dax`). A host whose KVM cannot serve a read-only pmem device's DAX mapping ends a VMM with an error, and the proof fails. One guest is not enough: a nested aarch64 host let one in nine through, and the kept answer would then have the node lose tenants' guests |
+| Proof | Boot four guests at once, each from the tools drive attached as a read-only pmem device over a loop device and mounted with DAX; each guest runs programs from it and ends, and each VMM exits cleanly (capabilities `firecracker_pmem_device` and `lower_dax`). A host whose KVM cannot serve a read-only pmem device's DAX mapping ends a VMM with an error, and the proof fails. One guest is not enough: whether a guest meets such an access depends on what the host has mapped before it, and an answer kept from a lucky guest would have the node lose tenants' guests |
+
+## Cache maintenance on read-only memory
+
+**Problem.** A guest that maps a page as executable invalidates the instruction cache for it (`IC IVAU`) on an aarch64
+CPU without `CTR_EL0.DIC`. With DAX over a read-only pmem device this may be the guest's first access to the page. The
+architecture reports the fault as a write, so KVM takes it for a write to a read-only slot, has no syndrome to decode
+it by, and fails `KVM_RUN` with `ENOSYS`: upstream ends the VMM, and the guest is lost.
+
+| Item | Specification |
+|---|---|
+| Behavior | An aarch64 VM enables `KVM_CAP_ARM_NISV_TO_USER` where KVM has it (Linux 5.5). At `KVM_EXIT_ARM_NISV` with the CM bit in the syndrome the vCPU thread moves the PC past the instruction and runs on. Any other access KVM cannot decode ends the vCPU with an error that names the address |
+| Why it is safe | The guest cannot have written the page, so there is nothing to clean; KVM invalidates the instruction cache itself when it first maps a page as executable |
+| Seccomp | The `vcpu` filter allows `KVM_SET_ONE_REG` on aarch64 |
+| Cost | One exit to the VMM for each cache line of a page that stage 2 does not map yet; none on a CPU with `CTR_EL0.DIC`, whose guests issue no `IC IVAU` |
+| Proof | None of its own: [Pmem size](#pmem-size)'s guests meet it |
+
+Cloud Hypervisor maps a lower privately and writable, so KVM serves the same access as a write and the guest runs on;
+each page it first reaches this way becomes a private copy of that VMM.
 
 ## vCPU threads in a prepared cgroup
 

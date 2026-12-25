@@ -86,6 +86,8 @@ impl KvmVm {
             }
         }
 
+        super::cache_maintenance::hand_over(&common.fd);
+
         Ok(KvmVm {
             common,
             irqchip_handle: None,

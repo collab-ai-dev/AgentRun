@@ -452,7 +452,8 @@ a proof that only booted a VM with a read-only pmem device over a 2 MiB loop dev
 Apple M3, Linux 7.0 as the guest's hypervisor), where a guest that runs a program from a read-only pmem device mounted with DAX ends
 its VMM: `KVM_RUN` fails with `ENOSYS` ("KVM failed to emulate an instruction") at the first exec from the device. The same image runs
 without DAX, and with DAX over a writable pmem device. A lower image is shared by every guest over it, so it is never attached
-writable. **Reading taken**: the proof boots a guest from the tools drive attached as a read-only pmem device over a loop device,
+writable. The access is the guest kernel's `IC IVAU` on a page no stage 2 entry maps, which the VMM now skips
+([vmm/firecracker.md](../vmm/firecracker.md#cache-maintenance-on-read-only-memory)). **Reading taken**: the proof boots a guest from the tools drive attached as a read-only pmem device over a loop device,
 mounted with DAX; the guest's init, run from the device, runs one more program from it and exits, the kernel reboots, and the VMM
 must exit cleanly within 30 s. Both capabilities take that answer, since a served image as pmem is mapped the same way; a node with
 no tools drive runs no such proof and attaches no pmem. Its answer is kept under a name of its own, so an answer an earlier proof kept
