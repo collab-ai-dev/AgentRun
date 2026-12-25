@@ -33,6 +33,8 @@ pub struct ChurnFigures {
     pub lives: u64,
     /// The steps that failed, by step; each slot went on.
     pub failures: BTreeMap<String, u64>,
+    /// Why the first of each of them failed.
+    pub first_failures: BTreeMap<String, String>,
     /// The line through each size after the warm-up.
     pub slopes: BTreeMap<String, Slope>,
     /// The sizes that stayed above what they were before the load.
@@ -42,14 +44,17 @@ pub struct ChurnFigures {
 #[derive(Debug, Default)]
 struct Tally {
     is_over: AtomicBool,
-    /// When a life ended, and the span of its create and of its command.
-    lives: Mutex<Vec<(Instant, Duration, Duration)>>,
-    failures: Mutex<BTreeMap<String, u64>>,
+    /// When a life ended, and the spans of its create, its command and its end.
+    lives: Mutex<Vec<(Instant, [Duration; 3])>>,
+    /// How often each step failed, and why it did first.
+    failures: Mutex<BTreeMap<String, (u64, String)>>,
 }
 
 impl Tally {
-    fn failed(&self, step: &str) {
-        *self.failures.lock().entry(step.to_owned()).or_default() += 1;
+    fn failed(&self, step: &str, why: &LevelsError) {
+        let mut failures = self.failures.lock();
+        let (count, _) = (failures.entry(step.to_owned())).or_insert_with(|| (0, why.to_string()));
+        *count += 1;
     }
 }
 
@@ -106,33 +111,35 @@ pub(crate) async fn churn(
 
     let left = drained(node, &before, args).await?;
     let warm = began + Duration::from_secs(args.warmup_secs);
-    let (mut creates, mut execs) = (Vec::new(), Vec::new());
-    for (ended, create, exec) in tally.lives.lock().iter() {
-        if *ended >= warm {
-            creates.push(*create);
-            execs.push(*exec);
-        }
-    }
-    let judged = args.duration_secs.saturating_sub(args.warmup_secs);
-    report.rate_per_sec = (judged > 0).then(|| creates.len() as f64 / judged as f64);
-    for (name, spans) in [("create", &creates), ("exec", &execs)] {
-        (report.populations).insert(name.to_owned(), Population::of(spans));
+    let judged: Vec<[Duration; 3]> = (tally.lives.lock().iter())
+        .filter_map(|(ended, spans)| (*ended >= warm).then_some(*spans))
+        .collect();
+    let lives = judged.len() as u64;
+    let secs = args.duration_secs.saturating_sub(args.warmup_secs);
+    report.rate_per_sec = (secs > 0).then(|| lives as f64 / secs as f64);
+    for (at, name) in ["create", "exec", "delete"].into_iter().enumerate() {
+        let spans: Vec<Duration> = judged.iter().map(|spans| spans[at]).collect();
+        (report.populations).insert(name.to_owned(), Population::of(&spans));
     }
     let slopes = sizes.judge(args.warmup_secs as f64);
     let mut wrong = growing(&slopes);
     wrong.extend(left.iter().cloned());
-    let failures = tally.failures.lock().clone();
+    let (mut failures, mut first_failures) = (BTreeMap::new(), BTreeMap::new());
+    for (step, (count, why)) in std::mem::take(&mut *tally.failures.lock()) {
+        failures.insert(step.clone(), count);
+        first_failures.insert(step, why);
+    }
     let failed: u64 = failures.values().sum();
-    if failed * 20 > creates.len() as u64 {
+    if failed * 20 > lives {
         wrong.push(format!(
-            "{failed} steps failed in {} lives: {failures:?}",
-            creates.len()
+            "{failed} steps failed in {lives} lives: {failures:?}, first for {first_failures:?}"
         ));
     }
     report.churn = Some(ChurnFigures {
         population: args.population,
-        lives: creates.len() as u64,
+        lives,
         failures,
+        first_failures,
         slopes,
         left,
     });
@@ -158,23 +165,28 @@ async fn live_once(
     turn: u64,
     tally: &Tally,
 ) {
-    let Ok(created) = node.create(request).await else {
-        tally.failed("create");
-        // A node that refuses refuses at once: the slot does not spin.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        return;
+    let created = match node.create(request).await {
+        Ok(created) => created,
+        Err(why) => {
+            tally.failed("create", &why);
+            // A node that refuses refuses at once: the slot does not spin.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            return;
+        }
     };
     let ran = node
         .exec(&created.id, &args.exec_argv, args.sandbox_user.as_deref())
         .await;
     tokio::time::sleep(dwell(args, turn)).await;
+    let ending = Instant::now();
     let deleted = node.delete(&created.id).await;
-    if deleted.is_err() {
-        tally.failed("delete");
+    let delete = ending.elapsed();
+    if let Err(why) = deleted {
+        tally.failed("delete", &why);
     }
     match ran {
-        Ok(exec) => (tally.lives.lock()).push((Instant::now(), created.span, exec)),
-        Err(_) => tally.failed("exec"),
+        Ok(exec) => (tally.lives.lock()).push((Instant::now(), [created.span, exec, delete])),
+        Err(why) => tally.failed("exec", &why),
     }
 }
 

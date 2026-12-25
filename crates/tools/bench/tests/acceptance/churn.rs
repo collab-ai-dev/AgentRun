@@ -14,14 +14,18 @@
 //!
 //! | Variable | What it sets |
 //! |---|---|
-//! | `AGENTRUN_CHURN_SECS` | How long the load lasts (30) |
+//! | `AGENTRUN_CHURN_SECS` | How long the load lasts (30; 120 with real guests) |
 //! | `AGENTRUN_CHURN_WARMUP_SECS` | What of it is not judged (a third) |
-//! | `AGENTRUN_CHURN_POPULATION` | Sandboxes at once (24) |
+//! | `AGENTRUN_CHURN_POPULATION` | Sandboxes at once (24; 6 with real guests) |
 //! | `AGENTRUN_CHURN_DWELL_MS`, `_DWELL_SPREAD_MS` | How long each is kept (500, 250) |
 //! | `AGENTRUN_CHURN_ARCHIVE_EVERY` | One life in this many is paused to its archive (50) |
 //! | `AGENTRUN_CHURN_RESTART_SECS` | A replica restarts this often (half of the load) |
 //! | `AGENTRUN_CHURN_REPORT` | The report's file |
 //! | `AGENTRUN_CHURN_LEAK_BYTES` | A defect: this much stays for each create |
+//!
+//! With real guests every life begins with a cold boot, and a host that is itself a guest makes few
+//! of them at once: bare VMMs there end one boot in two seconds however many start together. So a
+//! run with them holds fewer sandboxes for longer, and is judged by whether each slot turned over.
 //!
 //! The whole cell and its load are one process here, so the memory is that of all of them. It is
 //! judged from 16 minutes on, so a run under 27 says nothing of it.
@@ -90,13 +94,19 @@ fn number(name: &str, otherwise: u64) -> u64 {
         .unwrap_or(otherwise)
 }
 
+/// How long the load lasts, in seconds.
+fn load_secs() -> u64 {
+    number("SECS", if crate::real::is_real() { 120 } else { 30 }).max(10)
+}
+
 impl Plan {
     fn read() -> Plan {
-        let secs = number("SECS", 30).max(10);
+        let secs = load_secs();
+        let population = if crate::real::is_real() { 6 } else { 24 };
         Plan {
             secs,
             warmup_secs: number("WARMUP_SECS", secs / 3).min(secs / 2),
-            population: number("POPULATION", 24).max(1),
+            population: number("POPULATION", population).max(1),
             dwell_ms: number("DWELL_MS", 500),
             dwell_spread_ms: number("DWELL_SPREAD_MS", 250),
             archive_every: number("ARCHIVE_EVERY", 50).max(1),
@@ -108,7 +118,7 @@ impl Plan {
 
 /// The scenario's bound: the load, the drain, and what a cell takes to start.
 pub fn bound() -> Duration {
-    Duration::from_secs(number("SECS", 30)) + DRAIN + Duration::from_secs(120)
+    Duration::from_secs(load_secs()) + DRAIN + Duration::from_secs(120)
 }
 
 /// What the slots did.
@@ -256,11 +266,18 @@ pub fn one_node() -> Outcome {
     let mut node = crate::node::Node::new(setup)?;
     node.start()?;
     let endpoint = format!("http://{}", node.api);
+    let population = number("POPULATION", 8);
+    // How fast a real guest boots is the host's: there each slot has to turn over.
+    let least = if crate::real::is_real() {
+        population
+    } else {
+        100
+    };
     let control = node.control_token()?;
     let args = agentrun_bench::levels::args::LevelArgs::parse_from([
         "agentrun-bench",
         "--level=churn",
-        "--population=8",
+        &format!("--population={population}"),
         "--dwell-ms=200",
         "--dwell-spread-ms=100",
         "--duration-secs=40",
@@ -281,7 +298,12 @@ pub fn one_node() -> Outcome {
     let report = agentrun_bench::levels::run::run(&args, None).ctx("the churn level")?;
     ensure!(report.failure.is_none(), "{:?}", report.failure);
     let churn = report.churn.unwrap_or_default();
-    ensure!(churn.lives >= 100, "{} lives: {churn:?}", churn.lives);
+    ensure!(
+        churn.lives >= least,
+        "{} lives, whose steps took {:?}: {churn:?}",
+        churn.lives,
+        report.populations
+    );
     ensure!(!churn.slopes.is_empty(), "no size of the node was read");
     Ok(())
 }

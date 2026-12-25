@@ -437,7 +437,12 @@ collector prunes it is reported and not judged. Then the load ends, and within 1
 
 `agentrun-bench --level churn` is the same for one node with guests that are real: `--population` slots, each guest kept 10 to 15 s, 600 s for its
 figures and `--duration-secs 3600` for what grows. It reads the sizes from the node's metrics, so memory, descriptors and network
-namespaces are read by whoever runs it on the host. Scenario `r1.churn` runs it against a simulated node.
+namespaces are read by whoever runs it on the host. Scenario `r1.churn` runs it against one node for 40 s.
+
+With real guests every life begins with a cold boot, which costs the host's time: on a nested host (6 CPUs, aarch64, M-373) bare Firecracker
+VMMs of 512 MiB end 0.34, 0.41, 0.52 and 0.50 boots a second when 1, 2, 4 and 8 start at once, and the level's creates come at the
+same rate with a median of 1.9, 3.3, 9.3 and 21.6 s. So `r2.churn` holds 6 sandboxes for 120 s there instead of 24 for 30 s, and
+both ask only that each slot turned over.
 
 A run in the tests lasts half a minute: it finds a leak of a count, and says of memory that it is too short to judge. Memory and descriptors are
 judged from 16 minutes on, since a scheduler keeps an operation for ten minutes after its end and a node its end for fifteen, and only if ten
