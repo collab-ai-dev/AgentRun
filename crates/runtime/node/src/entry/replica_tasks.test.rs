@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_identity::SandboxId;
-use agentrun_node_store::ReplicaRow;
+use agentrun_node_store::{ReplicaRow, WriterUse};
 use agentrun_publication::{EncodedContent, FailureClass, PublicationOutcome};
 use parking_lot::Mutex;
 
-use super::DueRound;
+use super::{DueRound, ReplicaWork};
+use crate::engine::Claimed;
 use crate::entry::ReplicaReport;
 use crate::metrics::METRICS;
 use crate::testing::{FakeNode, OnReplicaCommit};
@@ -195,6 +196,48 @@ fn lateness_is_counted_and_the_oldest_replica_s_age_is_shown() {
     assert!(late() > before, "a round began a period late");
     assert_eq!(age(), 0, "both replicas are current");
     assert!(ids.iter().all(|id| row(&node, *id).round == 1));
+}
+
+/// A pass that read a row before its step ended would take the round again that the step committed,
+/// and show the guest's replica as old for another period.
+#[test]
+fn a_row_read_before_the_end_of_its_step_is_not_acted_on() {
+    let node = FakeNode::new();
+    let (first, stepped) = (protected(&node, 60), protected(&node, 300));
+    let engine = node.engine();
+    engine.run_replicas();
+    node.clock.advance(300_000);
+    let now = crate::Clock::now_ms(&node.clock);
+    let tasks = &engine.core.replica_tasks;
+    let claimed = tasks.tasks.claim(stepped, ReplicaWork::Call, 1, false);
+    assert_eq!(claimed, Claimed::Taken);
+    let unseen = protected(&node, 300);
+    let work = std::thread::scope(|threads| {
+        let pass = node.host.unanswered(|| {
+            let pass =
+                threads.spawn(|| engine.plan_replicas(Default::default(), &mut Default::default()));
+            // The pass notes the unseen run, reads the rows, and waits for the host's word on the
+            // first guest.
+            while !tasks.state.lock().known.contains(&unseen) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let mut committed = row(&node, stepped);
+            committed.committed_at_ms = Some(now);
+            committed.next_at_ms = now + 300_000;
+            let store = engine.store().node();
+            store
+                .write(WriterUse::StepRecords, |txn| txn.put_replica(&committed))
+                .unwrap();
+            tasks.caught_up(&stepped);
+            tasks.tasks.stepped(stepped, false, None);
+            pass
+        });
+        pass.join().unwrap()
+    });
+    assert_eq!(work, [(first, ReplicaWork::Round)]);
+    let behind: Vec<SandboxId> = tasks.state.lock().behind.keys().copied().collect();
+    assert_eq!(behind, [first]);
 }
 
 #[test]

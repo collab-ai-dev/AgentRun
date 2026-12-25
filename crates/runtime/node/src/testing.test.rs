@@ -194,6 +194,12 @@ impl FakeHost {
         self.state.lock().tap_queues = queues;
     }
 
+    /// Runs `during` while no question to the host is answered.
+    pub fn unanswered<R>(&self, during: impl FnOnce() -> R) -> R {
+        let _held = self.state.lock();
+        during()
+    }
+
     /// Every VMM uses `usec` more CPU time.
     pub fn burn_cpu(&self, usec: u64) {
         let mut state = self.state.lock();

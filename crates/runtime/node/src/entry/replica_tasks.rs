@@ -230,6 +230,7 @@ impl<D: Driver + 'static> Engine<D> {
         let (held, _) = tasks.tasks.held();
         // Rounds that wait for a place stay due: they must not fill the page of the others.
         let page = PASS + held + tasks.state.lock().behind.len();
+        let stepping = tasks.tasks.stepping();
         let read = core.store.node().read(|view| {
             let mut rows = Vec::new();
             for sandbox in &names {
@@ -262,6 +263,14 @@ impl<D: Driver + 'static> Engine<D> {
                     let _ = tasks
                         .tasks
                         .claim(sandbox, ReplicaWork::Call, CALLS_AT_ONCE, true);
+                }
+                continue;
+            }
+            if stepping.contains(&sandbox) {
+                // Its step ended since: a round or a commit that this row does not show would be
+                // done again. The step's end woke the loop for another pass.
+                if named {
+                    tasks.tasks.wake.keep(sandbox);
                 }
                 continue;
             }

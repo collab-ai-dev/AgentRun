@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use agentrun_identity::SandboxId;
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 
 use crate::engine::Wake;
@@ -76,6 +76,16 @@ impl<C: Copy + PartialEq> Tasks<C> {
             },
         );
         Claimed::Taken
+    }
+
+    /// The sandboxes that threads step. A loop asks before it reads the rows: the row of one of
+    /// them may be read from before the end of its step, and be acted on after it.
+    pub(crate) fn stepping(&self) -> AHashSet<SandboxId> {
+        let claims = self.claims.lock();
+        let stepping = claims
+            .iter()
+            .filter(|(_, claim)| matches!(claim, Claim::Stepping { .. }));
+        stepping.map(|(sandbox, _)| *sandbox).collect()
     }
 
     /// Whether a thread steps `sandbox`.
