@@ -93,12 +93,32 @@ async fn a_websocket_opens_through_a_cleartext_owner() {
     a_websocket_opens_and_keeps_its_order(false).await;
 }
 
+/// Raises the soft limit of open files to `wanted`, as far as the hard one lets it: both ends of
+/// each connection are this process's, and a Linux shell starts it with 1,024.
+fn allow_open_files(wanted: u64) {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    let limit = getrlimit(Resource::Nofile);
+    let wanted = limit.maximum.map_or(wanted, |hard| hard.min(wanted));
+    if limit.current.is_some_and(|soft| soft < wanted) {
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(wanted),
+                maximum: limit.maximum,
+            },
+        )
+        .unwrap();
+    }
+}
+
 /// Connections that nobody handshakes cost a client of the node nothing: neither those that send
 /// nothing nor those that stop in the middle of their first message.
 #[tokio::test]
 async fn silent_peers_of_a_node_keep_no_client_waiting() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    allow_open_files(4_096);
     let path = public_path(echo_websocket, true).await;
     let owner = path.owner.trim_start_matches("https://").to_owned();
     let mut silent = Vec::new();

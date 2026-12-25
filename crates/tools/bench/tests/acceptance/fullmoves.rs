@@ -46,14 +46,14 @@ fn memory(node: &Node) -> Result<(u64, u64), String> {
     Ok((sold, sold.saturating_sub(taken)))
 }
 
-/// Creates a guest of `mem_mib`; none where no node has room for it.
-async fn create(client: &Client, mem_mib: u64) -> Result<Option<SandboxId>, String> {
+/// Creates a guest of `mem_mib`; the refusal's words where no node has room for it.
+async fn create(client: &Client, mem_mib: u64) -> Result<Result<SandboxId, String>, String> {
     let request = model(json!({"source": {
         "kind": "boot", "template": crate::node::TEMPLATE, "mem_mib": mem_mib,
     }}))?;
     match client.create_sandbox(&request).await {
-        Ok(created) => Ok(Some(id_of(&created)?)),
-        Err(error) if code_of(&error) == "capacity_unavailable" => Ok(None),
+        Ok(created) => Ok(Ok(id_of(&created)?)),
+        Err(error) if code_of(&error) == "capacity_unavailable" => Ok(Err(error.to_string())),
         Err(error) => Err(format!("a guest of {mem_mib} MiB: {error}")),
     }
 }
@@ -71,8 +71,8 @@ fn fill(cell: &Cell, client: &Client, node: &Node) -> Outcome {
         }
         let made = cell.block_on(create(client, size))?;
         ensure!(
-            made.is_some(),
-            "{} has {left} MiB to fill and refuses {size}",
+            made.is_ok(),
+            "{} has {left} MiB to fill and refuses {size}: {made:?}",
             node.setup.name
         );
     }
@@ -108,7 +108,7 @@ pub fn full_targets() -> Outcome {
     let (_, before) = memory(source)?;
     let made = |mem_mib| {
         let made = cell.block_on(create(&client, mem_mib))?;
-        made.ok_or_else(|| format!("the source has no room for {mem_mib} MiB"))
+        made.map_err(|why| format!("the source has no room for {mem_mib} MiB: {why}"))
     };
     let mut movers = vec![made(MOVER_MIB)?];
     let charge = before - memory(source)?.1;
@@ -121,7 +121,9 @@ pub fn full_targets() -> Outcome {
         "the targets keep room for {places} guests alone"
     );
     while (movers.len() as u64) < places - RIVALS {
-        movers.push(made(MOVER_MIB)?);
+        let more = made(MOVER_MIB);
+        movers
+            .push(more.map_err(|why| format!("after {} of {places} guests, {why}", movers.len()))?);
     }
     drain(source, "POST")?;
     for node in targets {
@@ -147,11 +149,11 @@ pub fn full_targets() -> Outcome {
             cell.runtime.spawn(async move {
                 while !is_over.load(Ordering::Relaxed) && started.elapsed() < RIVALS_FOR {
                     match create(&client, MOVER_MIB).await {
-                        Ok(Some(id)) => {
+                        Ok(Ok(id)) => {
                             got.fetch_add(1, Ordering::Relaxed);
                             let _ = client.delete_sandbox(&id).await;
                         }
-                        Ok(None) | Err(_) => {
+                        Ok(Err(_)) | Err(_) => {
                             refused.fetch_add(1, Ordering::Relaxed);
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }
