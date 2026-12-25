@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentrun_cp_derived::{DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCounter};
+use agentrun_cp_store::anchor;
+use agentrun_cp_store::logic::anchors;
 use agentrun_error::PublicCode;
 use agentrun_identity::{InstanceId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::feed::FeedMark;
@@ -223,7 +225,10 @@ pub struct StoreState {
     /// The settles asked for: the node, and after which sandbox.
     pub settle_calls: Vec<(String, Option<String>)>,
     pub anchors: BTreeMap<String, SandboxAnchor>,
+    /// The commands that were applied to an anchor, or were so before.
     pub anchor_writes: Vec<(String, AnchorCommand)>,
+    /// How long a command for an anchor is under way to the store.
+    pub anchor_writes_take: Duration,
     /// The calls about sandboxes' anchors.
     pub anchor_calls: usize,
     pub archived_counts: Vec<TenantArchivedCount>,
@@ -741,17 +746,61 @@ impl StoreApi for FakeStore {
         sandbox_id: &str,
         command: &AnchorCommand,
     ) -> CallResult<AnchorWrite> {
-        self.state.lock().anchor_calls += 1;
+        let takes = {
+            let mut s = self.state.lock();
+            s.anchor_calls += 1;
+            s.anchor_writes_take
+        };
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
+        let now = self.now();
+        let conflict = || refused(InternalErrorCode::LifecycleConflict, 409);
         if let AnchorCommand::DeleteAnchorCommand(d) = command
             && let Some(fence) = &d.node_fence
         {
             self.fenced(fence.reap_fence)?;
+            if !anchors::is_fresh(fence.probe.probed_at, now) {
+                return Err(conflict());
+            }
         }
-        self.state
-            .lock()
-            .anchor_writes
-            .push((sandbox_id.to_owned(), command.clone()));
-        Ok(AnchorWrite::default())
+        let mut s = self.state.lock();
+        let waits = |a: &SandboxAnchor| id_of(a) == sandbox_id;
+        let pending = s.pending_anchors.iter().position(waits);
+        let current = (s.anchors.get(sandbox_id).cloned())
+            .or_else(|| pending.map(|at| s.pending_anchors[at].clone()));
+        let rule = anchors::command_of(command).unwrap();
+        let context = anchor::Context {
+            now,
+            sandbox_id: sandbox_id.to_owned(),
+            tenant_id: String::new(),
+            caller_bears_tag: true,
+            caller_withdrawn: false,
+            owner_withdrawn: false,
+            handoff: false,
+        };
+        let next = match anchor::apply(current.as_ref(), &rule, &context) {
+            Ok(anchor::Decision::Write(next)) => next,
+            Ok(anchor::Decision::Replay) => current.clone(),
+            Err(anchor::Refused::Superseded | anchor::Refused::Stale) => {
+                return Err(refused(InternalErrorCode::AnchorSuperseded, 409));
+            }
+            Err(anchor::Refused::Deleted) => return Err(refused(InternalErrorCode::Gone, 410)),
+            Err(_) => return Err(conflict()),
+        };
+        let written = (sandbox_id.to_owned(), command.clone());
+        s.anchor_writes.push(written);
+        let next = next.expect("a command leaves an anchor");
+        if let Some(at) = pending
+            && !matches!(&next, SandboxAnchor::ActiveAnchor(a) if a.pending.is_some())
+        {
+            s.pending_anchors.remove(at);
+        }
+        s.anchors.insert(sandbox_id.to_owned(), next.clone());
+        Ok(AnchorWrite {
+            anchor: next,
+            replaced: current,
+        })
     }
 
     async fn archived_counts(&self) -> CallResult<ArchivedAnchorCounts> {

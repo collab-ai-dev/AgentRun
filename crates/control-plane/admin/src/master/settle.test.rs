@@ -293,8 +293,8 @@ async fn a_target_never_heard_is_asked_for_a_while_before_it_is_passed_over() {
         rounds.push(done.unwrap());
         rig.clock.advance(4_000);
     }
-    // Three questions and ten seconds after the answer.
-    assert_eq!(rounds, [0, 0, 0, 0, 0, 1, 1]);
+    // Three questions and ten seconds after the answer, and then nothing waits any more.
+    assert_eq!(rounds, [0, 0, 0, 0, 0, 1, 0]);
 }
 
 #[tokio::test]

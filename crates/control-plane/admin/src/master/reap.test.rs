@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use agentrun_cp_derived::DeadlineEntry;
 use agentrun_internal_api::models::{ActiveAnchor, AnchorCommand, PendingRestore};
@@ -6,6 +7,7 @@ use ahash::AHashMap;
 
 use super::*;
 use crate::clock::Clock;
+use crate::config::Settings;
 use crate::facts::NodeView;
 use crate::testkit::{Rig, T0, identity, node_record, pass_time, view};
 
@@ -348,6 +350,26 @@ async fn no_tombstone_goes_out_once_its_evidence_is_old() {
         node.reap(&mut left).await;
         let writes = rig.store.state.lock().anchor_writes.len();
         assert_eq!(writes, written, "{age_ms}");
+    }
+}
+
+/// A worker that stops between its evidence and the store's transaction, or whose word is long on
+/// its way, ends nothing by what it saw; the next round asks the node again.
+#[tokio::test(start_paused = true)]
+async fn a_tombstone_that_arrives_after_its_evidence_is_old_ends_nothing() {
+    for (takes_ms, written) in [(6_000, 0), (4_900, 1)] {
+        let rig = Rig::live(Settings::default());
+        let (registry, held) = silent_node(&rig).await;
+        let unreachable = (identity("n1", 1), Probe::Unreachable);
+        rig.facts.state.lock().probes.extend([unreachable]);
+        rig.store.state.lock().anchor_writes_take = Duration::from_millis(takes_ms);
+        assert_eq!(round(&rig, &registry, held).await.unwrap(), written);
+        assert!(rig.store.state.lock().anchor_calls > 0);
+        assert_eq!(rig.store.state.lock().anchor_writes.len(), written);
+
+        rig.store.state.lock().anchor_writes_take = Duration::ZERO;
+        round(&rig, &registry, rig.hold().await).await.unwrap();
+        assert_eq!(rig.store.state.lock().anchor_writes.len(), 1);
     }
 }
 

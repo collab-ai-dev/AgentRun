@@ -372,6 +372,11 @@ fn require_recovery(
     }
 }
 
+/// Whether what a probe found at `probed_at` still says something of its node at `now`.
+pub fn is_fresh(probed_at: i64, now: i64) -> bool {
+    (now - PROBE_FRESH_MS..=now + PROBE_FRESH_MS).contains(&probed_at)
+}
+
 /// Checks the evidence a lost-node reap's Delete carries, in the transaction: the tenure is
 /// current, the probe at most 5 s old at the transaction's read, the incarnation still admitted,
 /// and `last_contact_at` the value the decision saw. The evidence is about one node and about time,
@@ -424,8 +429,7 @@ fn check_reap(
             "the sandbox's deadline has not passed",
         );
     }
-    if fence.probe.probed_at < now - PROBE_FRESH_MS || fence.probe.probed_at > now + PROBE_FRESH_MS
-    {
+    if !is_fresh(fence.probe.probed_at, now) {
         return refuse(
             Refusal::LifecycleConflict,
             "the probe is not fresh at the transaction's time",
