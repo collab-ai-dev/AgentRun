@@ -358,10 +358,15 @@ Calls and time, on 2026-12-25 at `bdf83006`; the judgement of a new holder with 
   probe without an answer makes a node unreachable, so a shorter one would judge a slow node.
 - The first warm round spreads its questions over 5 s on purpose. A warm create takes a node longer than 5 ms, so the time to fill a cell is
   that of its virtual machines and not the one of this table.
+- **What a large cell's rounds take of a processor**, the worker's part and that of its peers in memory together, in a release build on an
+  Apple M3 (medians of 3 runs, 2026-12-25): the first contacts 306 ms and the later ones 4; the judgement of a new holder 207 ms, 82 with
+  nothing changed and 90 with nodes silent for an hour; the moves 0.5 ms; the first warm round 69 ms, one that finds every profile empty
+  1.2 s and one with complete stock 14 ms; the 2,000 startup builds 237 ms.
 
 The small cell runs with every test and has a fixed limit of calls for each round and peer (test
 `a_round_costs_a_small_cell_no_more_calls_than_this`). The large one prints the table: `cargo test -p agentrun-cp-admin --lib
-a_large_cell_keeps_its_periods -- --ignored --nocapture`. Neither says what processor time or memory a round takes.
+a_large_cell_keeps_its_periods -- --ignored --nocapture` (`--release` for the last column, the processor's work). Neither says what
+memory a round takes.
 
 ## Control store
 

@@ -337,6 +337,9 @@ fn tenant_name(at: usize) -> String {
 struct Round {
     name: &'static str,
     took: Duration,
+    /// What this machine worked for it: the worker's part and that of its peers in memory, for a
+    /// paused clock lets nobody wait.
+    work: Duration,
     /// How long each step of it took.
     steps: Vec<(&'static str, Duration)>,
     calls: Tally,
@@ -558,6 +561,7 @@ impl Cell {
         let before = STEPS.map(|(step, _)| seconds.sum_of(step));
         self.meter.take();
         let started = tokio::time::Instant::now();
+        let began = std::time::Instant::now();
         // The worker claims beside its rounds.
         let claims = async {
             loop {
@@ -569,6 +573,7 @@ impl Cell {
             () = round => {}
             () = claims => {}
         }
+        let work = began.elapsed();
         let took = started.elapsed();
         let step = |((step, name), before): ((Step, &'static str), u64)| {
             let nanos = seconds.sum_of(step) - before;
@@ -578,6 +583,7 @@ impl Cell {
         Round {
             name,
             took,
+            work,
             steps: steps.filter(|(_, took)| !took.is_zero()).collect(),
             calls: self.meter.take(),
         }
@@ -788,18 +794,18 @@ const PEERS: [&str; 4] = ["store", "Redis", "nodes", "API servers"];
 
 fn table(size: Size, rounds: &[Round]) -> String {
     let mut text = format!("{size:?}\n");
-    text += "| Round | Store | Redis | Nodes | API servers | Sent | Time | Longest step |\n";
-    text += "|---|---|---|---|---|---|---|---|\n";
+    text += "| Round | Store | Redis | Nodes | API servers | Sent | Time | Longest step | Work |\n";
+    text += "|---|---|---|---|---|---|---|---|---|\n";
     for round in rounds {
         let sent = PEERS.map(|peer| round.sent_to(peer));
         let [store, redis, nodes, api] = sent.map(|(calls, _)| calls);
         let kib = sent.map(|(_, bytes)| bytes).iter().sum::<usize>() / 1_024;
         let longest = round.steps.iter().max_by_key(|(_, took)| *took);
         let step = longest.map_or(String::new(), |(name, took)| format!("{name} {took:?}"));
-        let (name, took) = (round.name, round.took);
+        let (name, took, work) = (round.name, round.took, round.work);
         writeln!(
             text,
-            "| {name} | {store} | {redis} | {nodes} | {api} | {kib} KiB | {took:?} | {step} |"
+            "| {name} | {store} | {redis} | {nodes} | {api} | {kib} KiB | {took:?} | {step} | {work:?} |"
         )
         .unwrap();
     }
