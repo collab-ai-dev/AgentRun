@@ -27,6 +27,8 @@ use tokio::sync::watch;
 
 /// Between two looks at the secret files.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
+/// How long after a claim that the store did not answer the next one is made.
+const CLAIM_AGAIN: Duration = Duration::from_secs(5);
 
 static REGISTRY: Registry = Registry::new();
 
@@ -258,7 +260,7 @@ async fn run(flags: Flags, config: CollectorConfig) -> Result<ExitCode, String> 
         holder,
         settings,
         origin,
-        store,
+        Arc::clone(&store),
         nodes,
         Arc::new(SystemClock),
     );
@@ -304,8 +306,14 @@ async fn run(flags: Flags, config: CollectorConfig) -> Result<ExitCode, String> 
                 ExitCode::SUCCESS
             });
         }
+        // A round that got no tenure for want of an answer did nothing: the next one waits for the
+        // store, not for the round period.
+        let pause = match failed && !store.is_answered() {
+            true => settings.interval().min(CLAIM_AGAIN),
+            false => settings.interval(),
+        };
         tokio::select! {
-            _ = tokio::time::sleep(settings.interval()) => {}
+            _ = tokio::time::sleep(pause) => {}
             _ = stop_rx.wait_for(|stop| *stop) => {
                 tracing::info!("stopped");
                 return Ok(ExitCode::SUCCESS);

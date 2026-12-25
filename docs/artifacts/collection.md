@@ -16,7 +16,7 @@ the copy rows in the control store.
 | Setting | Default | Meaning |
 |---|---|---|
 | `collector.mode` | `dry_run` | `dry_run`, `observe` or `enforce` ([Modes](#modes-and-rollout)); the configuration file refuses `enforce` for now |
-| `collector.interval_secs` | 600 | The round period |
+| `collector.interval_secs` | 600 | The round period. After a claim of the tenure that the store did not answer, the next round begins 5 s later |
 | `collector.lease_ttl_secs` | 60 | The origin tenure's lease; renewed every third of it |
 | `collector.min_object_age_secs` | 86400 | A backstop: a copy whose upload (the origin's last-modified time) is younger than this is never a candidate. The release of a record does not restart it: a copy older than this whose last record was released is a candidate in the next round |
 | `collector.max_candidates` | 10000 | Objects a round condemns at most, each with at most 256 of its copies, the oldest first. The next round goes on after the last of them |
