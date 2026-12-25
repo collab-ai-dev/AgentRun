@@ -599,6 +599,46 @@ async fn a_restore_at_another_incarnation_or_past_its_lease_is_refused() {
     assert_ne!(past.status, StatusCode::OK);
 }
 
+/// A child on another node reads from its first read where this names the node: discovery names it
+/// seconds later, when a small checkpoint is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publication_names_the_node_that_holds_it_where_it_serves_peers() {
+    let endpoint = internal::NodePeerEndpoint {
+        endpoint_id: "ab".repeat(32),
+        direct_addresses: vec!["192.0.2.7:7446".to_owned()],
+    };
+    for stated in [Some(endpoint.clone()), None] {
+        let states = stated.clone();
+        let node = TestNode::build(
+            |_, api| {
+                api.peer_endpoint =
+                    agentrun_node_api::PeerEndpointSource::new(move || states.clone());
+            },
+            true,
+        );
+        let artifact = snapshot(&node);
+        let path = format!("/internal/v1/artifacts/{artifact}/publication");
+        let order = json!({"operation_id": Uuid::now_v7(), "fence": 1});
+        for (method, body) in [("PUT", Some(order)), ("GET", None)] {
+            let answer = call(&node.router(), method, &path, Some(CONTROL), &[], body).await;
+            assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
+            valid::<internal::NodePublicationStatus>(&answer.body);
+            let status: internal::NodePublicationStatus =
+                serde_json::from_value(answer.body).unwrap();
+            let named = status.holder.map(|holder| {
+                assert_eq!(holder.instance.node_id, "node1");
+                assert_eq!(
+                    holder.instance.instance_uid,
+                    node.api.engine().identity().instance().uuid()
+                );
+                (holder.endpoint_id, holder.direct_addresses)
+            });
+            let expected = stated.clone().map(|e| (e.endpoint_id, e.direct_addresses));
+            assert_eq!(named, expected);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_publication_job_starts_answers_and_cancels_at_its_fence() {
     let node = TestNode::new();

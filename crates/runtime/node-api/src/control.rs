@@ -2735,7 +2735,6 @@ fn artifact_of(target: &str) -> Result<agentrun_identity::ArtifactId> {
     agentrun_identity::ArtifactId::parse(target).context(IdentitySnafu { what: "artifact" })
 }
 
-/// The wire status of a publication job.
 /// The shape a publication's checkpoint was captured at: vCPUs, memory and disk in MiB, where
 /// the node holds its record.
 type CapturedShape = Option<(u32, u64, u64)>;
@@ -2747,9 +2746,26 @@ fn captured_shape<D: Driver + 'static>(engine: &Engine<D>, artifact: &ArtifactId
         .map(|record| (record.size.vcpus(), record.size.mem_mib(), record.disk_mib))
 }
 
+/// This node as a holder of what it publishes, where its remote process serves its peers: a child
+/// on another node reads from it from its first read, before any discovery.
+fn as_holder<D: Driver + 'static>(shared: &Shared<D>) -> Option<internal::PeerHolder> {
+    let endpoint = shared.settings.peer_endpoint.get()?;
+    let identity = shared.engine.identity();
+    Some(internal::PeerHolder {
+        instance: internal::NodeInstanceKey {
+            node_id: identity.node_id().to_string(),
+            instance_uid: identity.instance().uuid(),
+        },
+        endpoint_id: endpoint.endpoint_id,
+        direct_addresses: endpoint.direct_addresses,
+    })
+}
+
+/// The wire status of a publication job.
 fn publication_wire(
     status: &PublicationStatus,
     shape: CapturedShape,
+    holder: Option<internal::PeerHolder>,
 ) -> internal::NodePublicationStatus {
     let content = status.content.as_ref();
     let phase = match status.phase {
@@ -2804,7 +2820,7 @@ fn publication_wire(
         }),
         object_count: content.map(|content| content.objects),
         failure,
-        holder: None,
+        holder,
     }
 }
 
@@ -2850,7 +2866,11 @@ async fn publication_start<D: Driver + 'static>(
                 Ok((status, captured_shape(engine, &artifact)))
             })
             .await?;
-        Ok(json(StatusCode::OK, &publication_wire(&status, shape)))
+        let holder = as_holder(&shared);
+        Ok(json(
+            StatusCode::OK,
+            &publication_wire(&status, shape, holder),
+        ))
     }
     .await;
     answer(result, OperationKind::Other)
@@ -2870,7 +2890,11 @@ async fn publication_status<D: Driver + 'static>(
             .await?;
         let status = status
             .ok_or_else(|| NodeApiError::not_found(format!("a publication job of {target}")))?;
-        Ok(json(StatusCode::OK, &publication_wire(&status, shape)))
+        let holder = as_holder(&shared);
+        Ok(json(
+            StatusCode::OK,
+            &publication_wire(&status, shape, holder),
+        ))
     }
     .await;
     answer(result, OperationKind::Other)
@@ -2906,7 +2930,7 @@ async fn publication_cancel<D: Driver + 'static>(
             })
             .await?
             .ok_or_else(|| NodeApiError::not_found(format!("a publication job of {target}")))?;
-        Ok(json(StatusCode::OK, &publication_wire(&status, None)))
+        Ok(json(StatusCode::OK, &publication_wire(&status, None, None)))
     }
     .await;
     answer(result, OperationKind::Other)
