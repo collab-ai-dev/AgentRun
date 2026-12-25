@@ -103,13 +103,13 @@ pub fn router(state: State, served: Served) -> Router {
         router = router.merge(internal_router(&state));
     }
     // How many nodes a cell has is no business of a tenant.
-    let ready = match served {
-        Served::Internal => axum::routing::get(readyz_of_nodes),
-        Served::All | Served::Public => axum::routing::get(readyz),
-    };
+    let with_nodes = served == Served::Internal;
     router
         .route("/healthz", axum::routing::get(healthz))
-        .route("/readyz", ready)
+        .route(
+            "/readyz",
+            axum::routing::get(move |state| readyz(state, with_nodes)),
+        )
         .fallback(fallback)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(state)
@@ -133,14 +133,16 @@ fn readiness(state: &Shared) -> (StatusCode, &'static str) {
     }
 }
 
-async fn readyz(axum::extract::State(state): axum::extract::State<State>) -> Response {
-    readiness(&state).into_response()
-}
-
-/// The same answer with how many of the admitted nodes stated what they hold since the replica
-/// started. A node that did not is no reason to take the replica out of service.
-async fn readyz_of_nodes(axum::extract::State(state): axum::extract::State<State>) -> Response {
+/// The replica's readiness; `with_nodes`, also how many of the admitted nodes stated what they hold
+/// since the replica started. A node that did not is no reason to take the replica out of service.
+async fn readyz(
+    axum::extract::State(state): axum::extract::State<State>,
+    with_nodes: bool,
+) -> Response {
     let (status, state_word) = readiness(&state);
+    if !with_nodes {
+        return (status, state_word).into_response();
+    }
     let (reported, admitted) = state.facts.reported();
     let body = serde_json::json!({
         "state": state_word,
