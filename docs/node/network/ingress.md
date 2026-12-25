@@ -77,8 +77,9 @@ The agent, port, internal and desktop routes all wait here.
 keepalive after 15 s of quiet, so this judges liveness, never whether a command prints). A port stream
 ends after `stream_idle_timeout_secs` (610) with no byte either way. Its caller may name another bound in `x-agentrun-stream-idle-secs`, 60 to
 86,400, of which the node grants at most `port_stream_idle_max_secs` (86,400): the desktop gateway does, for a desktop with a still picture sends
-nothing, and the gateway's own pings tell whether its browser is there. So does an answer to a plain request
-(`agentrun_net_silent_exchanges_total`): a guest that says nothing more, or a client that stopped reading, holds no session for ever,
+nothing, and the gateway's own pings tell whether its browser is there. A stream held so to a real guest still echoed after 900 s without
+a byte, and one with no bound of its own had ended after 610 s ([M-374](../../provenance.md)). A silent answer to a plain request ends by
+the same bound (`agentrun_net_silent_exchanges_total`): a guest that says nothing more, or a client that stopped reading, holds no session for ever,
 and the sandbox may pause for idleness. **An event stream must send something at least every 10 minutes**; a comment line is enough.
 
 The owner strips `Authorization`, `Cookie` and the capability header before the guest. It removes every header in which a client may claim
