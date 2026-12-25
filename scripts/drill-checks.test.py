@@ -284,7 +284,7 @@ artifact_record() { printf '{"durable_locations":["origin://origin/roots/second"
 artifact_state() { cat "${T}/artifact" 2>/dev/null || echo ready; }
 collect_round() { :; }
 condemned='{"candidates":[{"key":"blobs/sha256:orphan","copies":["c"]}],"doomed":["blobs/sha256:orphan"],"artifacts":[]}'
-latest_purged() { echo "${condemned}"; }
+latest_condemnation() { echo "${condemned}"; }
 wait_state() { :; }
 state_of() { echo running; }
 """
@@ -304,19 +304,20 @@ state_of() { echo running; }
     # -- what a collector's rounds took
 
     def test_the_list_of_a_condemnation_is_read_by_its_number(self):
-        # The list route answers a purged condemnation without what it took.
+        # The list route answers a condemnation without what it took. The latest may be one that
+        # observes, which is decided and not purged until the round after it.
         stubs = r"""
 origin_id=origin
 store_call() {
   case "$3" in
-    */condemnations) echo '{"condemnations":[{"condemnation_id":2,"state":"purged","candidates":[]},{"condemnation_id":3,"state":"recorded","candidates":[]}]}' ;;
-    */condemnations/2) echo '{"condemnation_id":2,"candidates":[{"key":"blobs/a","copies":["c"]}]}' ;;
+    */condemnations) echo '{"condemnations":[{"condemnation_id":2,"state":"purged","candidates":[]},{"condemnation_id":3,"state":"decided","candidates":[]}]}' ;;
+    */condemnations/3) echo '{"condemnation_id":3,"candidates":[{"key":"blobs/a","copies":["c"]}]}' ;;
     *) echo '{}' ;;
   esac > "${last}"
 }
 """
-        body = 'c="$(latest_purged)"; echo "PASS $(takes "${c}" blobs/a) $(takes "${c}" blobs/b)"'
-        lines = self.verdicts(CELL, ["condemnations", "latest_purged", "takes"], stubs, body)
+        body = 'c="$(latest_condemnation)"; echo "PASS $(takes "${c}" blobs/a) $(takes "${c}" blobs/b)"'
+        lines = self.verdicts(CELL, ["condemnations", "latest_condemnation", "takes"], stubs, body)
         self.assertEqual(lines, ["PASS true false"])
 
     def test_a_boot_snapshot_is_read_after_its_first_line(self):

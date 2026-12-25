@@ -3502,10 +3502,10 @@ section_paused_relief() {
 }
 
 condemnations() { store_call "${secrets}/store-collector-token" GET "/internal/v1/origins/${origin_id}/condemnations$1"; }
-latest_purged() { # the latest purged condemnation with all it took, as JSON
+latest_condemnation() { # the latest condemnation with all it took, as JSON
   local id
   condemnations "" > /dev/null
-  id="$(jpy "${last}" 'max(c["condemnation_id"] for c in d["condemnations"] if c["state"] == "purged")')"
+  id="$(jpy "${last}" 'max(c["condemnation_id"] for c in d["condemnations"])')"
   condemnations "/${id}" > /dev/null
   cat "${last}"
 }
@@ -3560,11 +3560,16 @@ nodes_series() { # <series>: its sum over the nodes that run; "?" where one of t
   echo "${total}"
 }
 nodes_series_is() { [[ "$(nodes_series "$1")" == "$2" ]]; } # <series> <value>
+nodes_hold_one() { # whether a node holds a condemnation
+  local held
+  held="$(nodes_series agentrun_condemnations_held)"
+  [[ "${held}" =~ ^[0-9]+$ ]] && (( held > 0 ))
+}
 
 section_collection() {
   (( collection )) || return
   acc_note "collection"
-  local status artifact blob root blob_digest root_digest purged artifact_root
+  local status artifact blob root blob_digest root_digest condemned artifact_root
   status="$(pause "${first}" '{"retention":"archived"}')"
   status_is "the first sandbox's archive is accepted" 202 "${status}"
   mc_until 120 eval "[[ \"\$(anchor \"${first}\" > /dev/null; jv \"\${last}\" state)\" == archived ]]" \
@@ -3588,19 +3593,20 @@ section_collection() {
   cp "${work}/orphan-root" "${root}"
   collect_round dry_run
   check "after a dry run both orphans are still there" eval "[[ -f '${blob}' && -f '${root}' ]]"
-  purged="$(latest_purged)"
-  acc_expect "the latest purged condemnation ran dry" dry_run "$(jv - mode <<< "${purged}")"
-  acc_expect "its list names the orphan object" true "$(takes "${purged}" "blobs/sha256:${blob_digest}")"
-  acc_expect "its list names the orphan root" true "$(takes "${purged}" "roots/sha256:${root_digest}")"
+  condemned="$(latest_condemnation)"
+  acc_expect "the latest condemnation ran dry, and is done" "dry_run purged" "$(jv - mode <<< "${condemned}") $(jv - state <<< "${condemned}")"
+  acc_expect "its list names the orphan object" true "$(takes "${condemned}" "blobs/sha256:${blob_digest}")"
+  acc_expect "its list names the orphan root" true "$(takes "${condemned}" "roots/sha256:${root_digest}")"
   collect_round observe
   check "after an observing round both orphans are still there" eval "[[ -f '${blob}' && -f '${root}' ]]"
-  purged="$(latest_purged)"
-  acc_expect "the latest purged condemnation observed" observe "$(jv - mode <<< "${purged}")"
+  # The nodes hold it until the next round, and count what touches a copy of it meanwhile.
+  condemned="$(latest_condemnation)"
+  acc_expect "the latest condemnation observes, and is decided" "observe decided" "$(jv - mode <<< "${condemned}") $(jv - state <<< "${condemned}")"
   acc_expect "it dooms the orphan object, which no node claims" true \
-    "$(jpy - "'blobs/sha256:${blob_digest}' in d['doomed']" <<< "${purged}")"
-  acc_expect "it took no archive record" "[]" "$(jv - artifacts <<< "${purged}")"
+    "$(jpy - "'blobs/sha256:${blob_digest}' in d['doomed']" <<< "${condemned}")"
+  acc_expect "it took no archive record" "[]" "$(jv - artifacts <<< "${condemned}")"
   # A copy's key ends in the copy's own ID, which the object's name has not.
-  acc_expect "it does not name the root of the archive an anchor holds" false "$(takes "${purged}" "${artifact_root%.*}")"
+  acc_expect "it does not name the root of the archive an anchor holds" false "$(takes "${condemned}" "${artifact_root%.*}")"
   acc_expect "the archive its anchor holds stays ready" ready "$(artifact_state "${artifact}")"
   check "its root is on the origin" eval "[[ '${artifact_root}' == roots/* && -f '${origin_dir}/${artifact_root}' ]]"
   if acc_ported "an enforcing round takes both orphans and leaves the archive"; then
@@ -3614,8 +3620,8 @@ section_collection() {
     acc_unported "an enforcing round takes both orphans and leaves the archive" \
       "the collector refuses to run in enforce until a cell has observed under load"
   fi
-  mc_until 30 nodes_series_is agentrun_condemnations_held 0
-  acc_expect "the nodes let the purged condemnations go: they hold none" 0 "$(nodes_series agentrun_condemnations_held)"
+  mc_until 30 nodes_hold_one
+  check "the nodes hold it while its archive resumes" nodes_hold_one
   status="$(resume "${first}")"
   status_is "the archive resumes" 200 "${status}"
   wait_state "${first}" running 120 || acc_fail "the archived sandbox did not run again"
@@ -3631,12 +3637,16 @@ section_collection() {
   # A record let go of a moment ago still reaches its objects: an API server may answer a start
   # from what it read before. Its hour is longer than this drill.
   collect_round observe
-  purged="$(latest_purged)"
-  acc_expect "a round takes no record let go of within the hour" "[]" "$(jv - artifacts <<< "${purged}")"
-  acc_expect "nor does it name that record's root" false "$(takes "${purged}" "${artifact_root%.*}")"
-  acc_expect "the orphans it finds again are named again" true "$(takes "${purged}" "blobs/sha256:${blob_digest}")"
+  condemned="$(latest_condemnation)"
+  acc_expect "a round takes no record let go of within the hour" "[]" "$(jv - artifacts <<< "${condemned}")"
+  acc_expect "nor does it name that record's root" false "$(takes "${condemned}" "${artifact_root%.*}")"
+  acc_expect "the orphans it finds again are named again" true "$(takes "${condemned}" "blobs/sha256:${blob_digest}")"
   check "the guest restored from the archive still serves" eval "[[ \"\$(guest '${first}' 'echo served' | tr -d '\r')\" == served ]]"
   collection_again "${artifact}"
+  # A round gives up what the one before observed, and a dry one leaves nothing to hold.
+  collect_round dry_run
+  mc_until 30 nodes_series_is agentrun_condemnations_held 0
+  acc_expect "the nodes let go of the condemnations that are done: they hold none" 0 "$(nodes_series agentrun_condemnations_held)"
   section_recorded_archived
 }
 
@@ -3661,7 +3671,7 @@ collection_again() { # <the artifact of the archive before>: the same sandbox is
   root="${root#"origin://${origin_id}/"}"
   check "its root is on the origin" eval "[[ '${root}' == roots/* && -f '${origin_dir}/${root}' ]]"
   collect_round observe
-  acc_expect "a round does not name the second archive's root" false "$(takes "$(latest_purged)" "${root%.*}")"
+  acc_expect "a round does not name the second archive's root" false "$(takes "$(latest_condemnation)" "${root%.*}")"
   acc_expect "a round leaves the second archive alone" ready "$(artifact_state "${artifact}")"
   status="$(resume "${first}")"
   status_is "the second archive resumes" 200 "${status}"
