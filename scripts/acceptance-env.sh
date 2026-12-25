@@ -69,9 +69,13 @@ _acc_env_profile() {
     key="${BASH_REMATCH[2]}"
     value="${BASH_REMATCH[3]}"
     [[ -n "${!key+set}" ]] && continue
-    # A value written with `printf %q` reads back through eval of its quoting only.
+    # A value written with `printf %q` reads back through eval of its quoting only, or, where it
+    # is one bare word such as \[2001:db8::1\]:443, without its backslashes.
     if [[ "${value}" =~ ^[\'\"$] ]]; then
       eval "value=${value}"
+    elif [[ "${value}" == *\\* ]]; then
+      # shellcheck disable=SC2162  # taking the backslashes is the point
+      IFS= read value <<< "${value}"
     fi
     printf -v "${key}" '%s' "${value}"
     export "${key?}"

@@ -152,5 +152,26 @@ class Order(unittest.TestCase):
         self.assertEqual(alone, ["linux-kvm", "linux-kvm-cloudhv", "cell-burst"])
 
 
+class Profile(unittest.TestCase):
+    """What prepare-agentrun-runtime.sh prints, each value with printf %q, reads back as it was."""
+
+    VALUES = ("[2001:db8::1]:443", "192.0.2.1:443", "", "/srv/a b/kernel", "it's", "/srv/plain")
+
+    def test_a_printed_profile_reads_back_as_it_was(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            profile = os.path.join(scratch, "profile")
+            for value in self.VALUES:
+                with open(profile, "w") as handle:
+                    subprocess.run(["bash", "-c", 'printf "AGENTRUN_PROBE_V6=%q\\n" "$1"', "print", value],
+                                   stdout=handle, check=True)
+                ran = subprocess.run(
+                    ["bash", "-c", '. "$1"; printf "%s" "${AGENTRUN_PROBE_V6}"', "read",
+                     os.path.join(SCRIPTS, "acceptance-env.sh")],
+                    capture_output=True, text=True,
+                    env={"PATH": os.environ["PATH"], "HOME": scratch, "AGENTRUN_ENV_FILE": profile},
+                )
+                self.assertEqual((ran.returncode, ran.stdout), (0, value), ran.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

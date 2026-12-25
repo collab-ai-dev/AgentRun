@@ -416,6 +416,15 @@ fi
 for value in firecracker kernel rootfs probe_v4 probe_v6 dns_resolver; do
   [[ -n "${!value}" ]] || { echo "regression.sh: --${value//_/-} is required (or its AGENTRUN_ variable)" >&2; usage; }
 done
+# Every drill with a node asks this at its start and ends there: once is enough to say it.
+for item in "${selected[@]}"; do
+  case "${item}" in ci | suites | cloudhv-driver) continue ;; esac
+  for value in probe_v4 probe_v6; do
+    acc_reachable "${!value}" \
+      || usage_error "--${value//_/-} ${!value} is not reachable from this host: no drill's node would create"
+  done
+  break
+done
 # A --tools given without --busybox is the drive this run boots: a busybox only the environment
 # or a profile names does not override what the command line asked for.
 busybox_set_aside=""
