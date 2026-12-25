@@ -461,6 +461,184 @@ auth_epoch = 1
     text
 }
 
+/// The variable that has this binary run a replica: its index and its cell's directory.
+const REPLICA: &str = "AGENTRUN_ACCEPTANCE_REPLICA";
+
+/// How long a replica's process may take to serve.
+const SERVES_WITHIN: Duration = Duration::from_secs(30);
+
+fn replica_file(root: &Path, index: usize) -> PathBuf {
+    root.join(format!("api-{index}.toml"))
+}
+
+/// A replica in a process of its own, which a scenario ends as a host would: with no destructor
+/// run and no answer sent.
+#[derive(Debug)]
+pub struct ReplicaProcess {
+    pub address: SocketAddr,
+    /// What it says to the store, and hears of it.
+    pub store: crate::link::Link,
+    child: std::process::Child,
+}
+
+impl ReplicaProcess {
+    /// Ends it with `SIGKILL`.
+    pub fn kill(mut self) -> Outcome {
+        ensure!(!self.has_ended(), "the replica ended before it was killed");
+        self.child.kill().ctx("kill the replica")?;
+        self.child.wait().map(drop).ctx("the killed replica")
+    }
+
+    fn has_ended(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for ReplicaProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// In a child that the harness started for it: serves a replica until it is killed; `None` in
+/// every other run of the binary.
+pub fn replica_from_env() -> Option<i32> {
+    let named = std::env::var(REPLICA).ok()?;
+    let served = named.split_once(':').ok_or("an index and a directory");
+    let served = served.map_err(str::to_owned).and_then(|(index, root)| {
+        let index = index.parse().ctx("the replica's index")?;
+        let text = std::fs::read_to_string(replica_file(Path::new(root), index)).ctx("the file")?;
+        let runtime = crate::node::Runtime::new("replica", 4)?;
+        runtime.block_on(async {
+            let _serving = serve_replica(Path::new(root), index, &text).await?;
+            std::future::pending::<Outcome>().await
+        })
+    });
+    if let Err(error) = served {
+        eprintln!("a replica's process: {error}");
+    }
+    Some(1)
+}
+
+/// Boots replica `index` of the cell at `root` as `text` configures it, and serves it.
+async fn serve_replica(
+    root: &Path,
+    index: usize,
+    text: &str,
+) -> Result<
+    (
+        Arc<ApiServer>,
+        agentrun_cp_api::tasks::Tasks,
+        CancellationToken,
+    ),
+    String,
+> {
+    let config =
+        ServerConfig::parse(text).map_err(|e| format!("replica {index}'s configuration: {e}"))?;
+    let identity = HopIdentity::load(&IdentityFiles {
+        certificate: root.join(format!("pki/api-{index}.crt")),
+        key: root.join(format!("pki/api-{index}.key")),
+        ca: root.join("pki/ca.crt"),
+    })
+    .ctx("replica identity")?;
+    let address = config.api.listen;
+    let settings = ConnectorSettings::default();
+    let transport = Arc::new(HttpTransport::new(
+        Some(PooledConnector::new(identity.clone(), settings)),
+        settings.connect_timeout,
+    ));
+    let derived = match &config.redis {
+        Some(redis) => AnyBackend::Redis(
+            agentrun_cp_derived::redis::RedisBackend::connect_in_background(
+                &redis.url,
+                &DerivedConfig {
+                    key_prefix: redis.key_prefix.clone(),
+                    deadline_ms: redis.deadline_ms,
+                    directory_ttl_secs: redis.directory_ttl_secs,
+                    directory_batch_max: config.api_server.directory_batch_max,
+                    directory_pending_max: config.api_server.directory_pending_max,
+                },
+            )
+            .map_err(|e| format!("redis: {e}"))?,
+        ),
+        None => AnyBackend::Alone(NoBackend),
+    };
+    let domain = DomainId::parse(&config.placement.domain).ctx("placement domain")?;
+    let placement_settings = PlacementSettings {
+        round_interval_ms: config.placement.round_interval_ms,
+        node_connect_timeout_ms: config.placement.node_connect_timeout_ms,
+        node_request_timeout_ms: config.placement.node_request_timeout_ms,
+        create_wait_timeout_secs: config.placement.create_wait_timeout_secs,
+        create_retries: config.placement.create_retries,
+        clock_skew_allowance_ms: config.placement.clock_skew_allowance_ms,
+        ..PlacementSettings::default()
+    }
+    .validate()
+    .map_err(|e| format!("placement settings: {e}"))?;
+    let worker_identity = identity.clone();
+    let node_connections = config.placement.connector();
+    let placer: agentrun_cp_api::server::PlacerFactory = Box::new(move |nodes, client| {
+        let pool = PooledConnector::<tonic::body::Body>::new(worker_identity, node_connections);
+        let strays = Arc::new(agentrun_cp_api::placement::StrayReaper::new(
+            Arc::clone(nodes),
+            Arc::clone(client),
+        )?);
+        let worker = PlacementWorker::start(
+            WorkerConfig {
+                settings: placement_settings,
+                ..WorkerConfig::new(SchedulerInstanceId::new_v7(), domain)
+            },
+            WorkerParts {
+                dialer: TlsDialer::new(pool),
+                keyring: Arc::new(AdmittedTokens::new(Arc::clone(client))),
+                membership: Arc::new(TableMembership::new(Arc::clone(nodes))),
+                clock: Arc::new(WorkerClock),
+                strays: Some(Arc::clone(&strays) as Arc<_>),
+            },
+        )
+        .map_err(|source| {
+            agentrun_cp_api::ApiError::config(format!("the placement worker: {source}"))
+        })?;
+        Ok(Arc::new(WorkerPlacer::new(worker, strays)) as Arc<dyn Placer>)
+    });
+    let facts =
+        PooledConnector::<tonic::body::Body>::new(identity.clone(), ConnectorSettings::default());
+    let mode = config.transport().map_err(|e| e.to_string())?;
+    let server = ApiServer::boot(
+        config,
+        Parts {
+            transport,
+            clock: Arc::new(SystemClock::new()),
+            registry: &REGISTRY,
+            secrets: Arc::new(FileSecrets),
+            derived,
+            facts: Some(Arc::new(agentrun_cp_api::facts::TlsFactDialer::new(facts))),
+            nodes: Arc::default(),
+            placer,
+        },
+    )
+    .await
+    .map_err(|e| format!("replica {index} does not boot: {e:?}"))?;
+    let tasks = server.spawn_tasks();
+    let listener = HopListener::bind(
+        address,
+        ListenerSettings::new(mode, PeerCertificates::WherePresented),
+        Some(identity),
+    )
+    .await
+    .map_err(|e| format!("replica {index} cannot listen: {e}"))?;
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    let router = server.router();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { token.cancelled().await })
+            .await;
+    });
+    Ok((server, tasks, stop))
+}
+
 /// The cell runtime's workers: one a host CPU, at least 8 and at most 64.
 fn cell_threads() -> usize {
     std::thread::available_parallelism()
@@ -976,121 +1154,45 @@ impl Cell {
     /// Boots replica `index` over the store and serves it.
     pub fn start_replica(&mut self, index: usize) -> Outcome {
         let replica = &self.replicas[index];
-        let config = ServerConfig::parse(&replica.config_text)
-            .map_err(|e| format!("replica {index}'s configuration: {e}"))?;
-        let identity = HopIdentity::load(&IdentityFiles {
-            certificate: self.root.join(format!("pki/api-{index}.crt")),
-            key: self.root.join(format!("pki/api-{index}.key")),
-            ca: self.root.join("pki/ca.crt"),
-        })
-        .ctx("replica identity")?;
-        let address = replica.address;
-        let server = self.runtime.block_on(async {
-            let settings = ConnectorSettings::default();
-            let transport = Arc::new(HttpTransport::new(
-                Some(PooledConnector::new(identity.clone(), settings)),
-                settings.connect_timeout,
-            ));
-            let derived = match &config.redis {
-                Some(redis) => AnyBackend::Redis(
-                    agentrun_cp_derived::redis::RedisBackend::connect_in_background(
-                        &redis.url,
-                        &DerivedConfig {
-                            key_prefix: redis.key_prefix.clone(),
-                            deadline_ms: redis.deadline_ms,
-                            directory_ttl_secs: redis.directory_ttl_secs,
-                            directory_batch_max: config.api_server.directory_batch_max,
-                            directory_pending_max: config.api_server.directory_pending_max,
-                        },
-                    )
-                    .map_err(|e| format!("redis: {e}"))?,
-                ),
-                None => AnyBackend::Alone(NoBackend),
-            };
-            let domain = DomainId::parse(&config.placement.domain).ctx("placement domain")?;
-            let placement_settings = PlacementSettings {
-                round_interval_ms: config.placement.round_interval_ms,
-                node_connect_timeout_ms: config.placement.node_connect_timeout_ms,
-                node_request_timeout_ms: config.placement.node_request_timeout_ms,
-                create_wait_timeout_secs: config.placement.create_wait_timeout_secs,
-                create_retries: config.placement.create_retries,
-                clock_skew_allowance_ms: config.placement.clock_skew_allowance_ms,
-                ..PlacementSettings::default()
-            }
-            .validate()
-            .map_err(|e| format!("placement settings: {e}"))?;
-            let worker_identity = identity.clone();
-            let node_connections = config.placement.connector();
-            let placer: agentrun_cp_api::server::PlacerFactory = Box::new(move |nodes, client| {
-                let pool =
-                    PooledConnector::<tonic::body::Body>::new(worker_identity, node_connections);
-                let strays = Arc::new(agentrun_cp_api::placement::StrayReaper::new(
-                    Arc::clone(nodes),
-                    Arc::clone(client),
-                )?);
-                let worker = PlacementWorker::start(
-                    WorkerConfig {
-                        settings: placement_settings,
-                        ..WorkerConfig::new(SchedulerInstanceId::new_v7(), domain)
-                    },
-                    WorkerParts {
-                        dialer: TlsDialer::new(pool),
-                        keyring: Arc::new(AdmittedTokens::new(Arc::clone(client))),
-                        membership: Arc::new(TableMembership::new(Arc::clone(nodes))),
-                        clock: Arc::new(WorkerClock),
-                        strays: Some(Arc::clone(&strays) as Arc<_>),
-                    },
-                )
-                .map_err(|source| {
-                    agentrun_cp_api::ApiError::config(format!("the placement worker: {source}"))
-                })?;
-                Ok(Arc::new(WorkerPlacer::new(worker, strays)) as Arc<dyn Placer>)
-            });
-            let facts = PooledConnector::<tonic::body::Body>::new(
-                identity.clone(),
-                ConnectorSettings::default(),
-            );
-            let mode = config.transport().map_err(|e| e.to_string())?;
-            let server = ApiServer::boot(
-                config,
-                Parts {
-                    transport,
-                    clock: Arc::new(SystemClock::new()),
-                    registry: &REGISTRY,
-                    secrets: Arc::new(FileSecrets),
-                    derived,
-                    facts: Some(Arc::new(agentrun_cp_api::facts::TlsFactDialer::new(facts))),
-                    nodes: Arc::default(),
-                    placer,
-                },
-            )
-            .await
-            .map_err(|e| format!("replica {index} does not boot: {e:?}"))?;
-            let tasks = server.spawn_tasks();
-            let listener = HopListener::bind(
-                address,
-                ListenerSettings::new(mode, PeerCertificates::WherePresented),
-                Some(identity),
-            )
-            .await
-            .map_err(|e| format!("replica {index} cannot listen: {e}"))?;
-            let stop = CancellationToken::new();
-            let token = stop.clone();
-            let router = server.router();
-            tokio::spawn(async move {
-                let _ = axum::serve(listener, router)
-                    .with_graceful_shutdown(async move { token.cancelled().await })
-                    .await;
-            });
-            Ok::<_, String>((server, tasks, stop))
-        })?;
+        let serving = serve_replica(&self.root, index, &replica.config_text);
+        let (server, tasks, stop) = self.runtime.block_on(serving)?;
         let replica = &mut self.replicas[index];
-        replica.server = Some(server.0);
-        replica.tasks = server.1;
-        replica.stop = Some(server.2);
+        replica.server = Some(server);
+        replica.tasks = tasks;
+        replica.stop = Some(stop);
         Ok(())
     }
 
+    /// Runs replica `index` as a process of its own from here on, over a link to the store.
+    pub fn start_replica_process(&mut self, index: usize) -> Result<ReplicaProcess, String> {
+        self.kill_replica(index);
+        let store = crate::link::Link::start(&self.runtime, self.store.address)?;
+        let text = &self.replicas[index].config_text;
+        let mut text: toml::Table = toml::from_str(text).ctx("the file")?;
+        let section = text.get_mut("store").and_then(toml::Value::as_table_mut);
+        let url = toml::Value::from(format!("http://{}", store.address));
+        (section.ok_or("the file has no [store]")?).insert("url".to_owned(), url);
+        let text = toml::to_string(&text).ctx("the file")?;
+        std::fs::write(replica_file(&self.root, index), text).ctx("the file")?;
+        let exe = std::env::current_exe().ctx("the acceptance binary")?;
+        let child = std::process::Command::new(exe)
+            .env(REPLICA, format!("{index}:{}", self.root.display()))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .ctx("a replica's process")?;
+        let mut process = ReplicaProcess {
+            address: self.replicas[index].address,
+            store,
+            child,
+        };
+        until("the replica's process is ready", SERVES_WITHIN, || {
+            let ready = crate::raw::call(process.address, "GET", "/readyz", "", &[], None);
+            ready.is_ok_and(|answer| answer.status == 200) || process.has_ended()
+        })?;
+        ensure!(!process.has_ended(), "the replica's process ended");
+        Ok(process)
+    }
     /// Kills replica `index`: its listener closes and its tasks stop where they stand.
     pub fn kill_replica(&mut self, index: usize) {
         let replica = &mut self.replicas[index];

@@ -24,38 +24,52 @@ pub struct Link {
     drop_answers: Arc<AtomicBool>,
     /// What each connection relayed while answers were dropped, with when it began.
     dropped: Arc<Mutex<Vec<Relayed>>>,
-    /// The path whose requests stop on the link, and how many did.
-    held: Arc<Mutex<(Option<String>, usize)>>,
+    held: Arc<Mutex<Held>>,
 }
 
-/// Relays both ways until a side closes. A request to the path that the link holds is not relayed,
-/// nor is anything after it.
+/// The requests that stop on a link.
+#[derive(Debug, Default)]
+struct Held {
+    /// What such a request's first line ends with; `None` where none stops.
+    line: Option<String>,
+    /// Whether the request itself goes on and only its answer stops.
+    is_relayed: bool,
+    /// How many stopped.
+    count: usize,
+}
+
+/// Relays both ways until a side closes. Of a request that the link holds, the request or its
+/// answer is not relayed, nor is anything after it that way.
 async fn relay_both(
     inbound: &mut tokio::net::TcpStream,
     outbound: tokio::net::TcpStream,
-    held: &Mutex<(Option<String>, usize)>,
+    held: &Mutex<Held>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut from, mut back) = inbound.split();
     let (mut answers, mut to) = outbound.into_split();
+    let is_mute = AtomicBool::new(false);
     let requests = async {
         let mut buffer = vec![0u8; 16 * 1024];
         while let Ok(read) = from.read(&mut buffer).await {
             if read == 0 {
                 break;
             }
-            let stops = {
+            let (stops, is_relayed) = {
                 let mut held = held.lock();
-                let line = held.0.as_deref();
+                let line = held.line.as_deref();
                 let stops = line.is_some_and(|line| {
                     let mut windows = buffer[..read].windows(line.len());
                     windows.any(|bytes| bytes == line.as_bytes())
                 });
-                held.1 += usize::from(stops);
-                stops
+                held.count += usize::from(stops);
+                (stops, held.is_relayed)
             };
-            if stops {
+            if stops && !is_relayed {
                 std::future::pending::<()>().await;
+            }
+            if stops {
+                is_mute.store(true, Ordering::SeqCst);
             }
             if to.write_all(&buffer[..read]).await.is_err() {
                 break;
@@ -64,7 +78,18 @@ async fn relay_both(
         let _ = to.shutdown().await;
     };
     let back = async {
-        let _ = tokio::io::copy(&mut answers, &mut back).await;
+        let mut buffer = vec![0u8; 16 * 1024];
+        while let Ok(read) = answers.read(&mut buffer).await {
+            if read == 0 {
+                break;
+            }
+            if is_mute.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            if back.write_all(&buffer[..read]).await.is_err() {
+                break;
+            }
+        }
         let _ = back.shutdown().await;
     };
     tokio::join!(requests, back);
@@ -176,17 +201,36 @@ impl Link {
     /// Stops the next requests to `path` on the link: their sender waits, and the other side never
     /// sees them, until the link is cut or changed.
     pub fn hold(&self, path: &str) {
-        *self.held.lock() = (Some(format!(" {path} HTTP/1.1\r\n")), 0);
+        self.hold_at(format!(" {path} HTTP/1.1\r\n"), false);
+    }
+
+    /// Stops the next writes (`method` and `path`) on the link as [`Link::hold`] does.
+    pub fn hold_write(&self, method: &str, path: &str) {
+        self.hold_at(format!("{method} {path} HTTP/1.1\r\n"), false);
+    }
+
+    /// Relays the next writes (`method` and `path`) and stops their answers: the other side
+    /// applies them, and their sender never hears of it.
+    pub fn hold_answer(&self, method: &str, path: &str) {
+        self.hold_at(format!("{method} {path} HTTP/1.1\r\n"), true);
+    }
+
+    fn hold_at(&self, line: String, is_relayed: bool) {
+        *self.held.lock() = Held {
+            line: Some(line),
+            is_relayed,
+            count: 0,
+        };
     }
 
     /// How many requests the link holds.
     pub fn holds(&self) -> usize {
-        self.held.lock().1
+        self.held.lock().count
     }
 
     /// Ends what the link carries, and what it holds with it.
     fn close(&self) {
-        *self.held.lock() = (None, 0);
+        *self.held.lock() = Held::default();
         for handle in self.carried.lock().drain(..) {
             handle.abort();
         }

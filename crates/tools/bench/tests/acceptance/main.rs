@@ -27,6 +27,7 @@ mod health;
 mod hooks;
 mod images;
 mod isolation;
+mod kills;
 mod levels;
 mod link;
 mod livemounts;
@@ -89,6 +90,9 @@ fn main() {
     if let Some(code) = partial::engine::step_from_env() {
         std::process::exit(code);
     }
+    if let Some(code) = cell::replica_from_env() {
+        std::process::exit(code);
+    }
     if let Err(error) = real::choose() {
         eprintln!("{error}");
         std::process::exit(2);
@@ -98,6 +102,7 @@ fn main() {
     catalog.extend(r1::catalog());
     catalog.extend(isolation::catalog());
     catalog.extend(r2::catalog());
+    catalog.extend(kills::catalog());
     catalog.extend(public::catalog());
     catalog.extend(sdksuite::catalog());
     catalog.extend(rest::catalog());
