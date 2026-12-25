@@ -52,6 +52,11 @@ path = "src/public_path/owner_lookup.rs"
 name = "agentrun-bench-ticket-verify"
 path = "src/public_path/ticket_verify.rs"
 
+# What an API server spends to find who a token names, by how many it holds.
+[[bin]]
+name = "agentrun-bench-credential-lookup"
+path = "src/public_path/credential_lookup.rs"
+
 # What a relay's place in a replica costs, by threads.
 [[bin]]
 name = "agentrun-bench-admission"
