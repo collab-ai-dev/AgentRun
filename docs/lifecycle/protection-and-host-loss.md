@@ -74,8 +74,10 @@ carries the time that the anchor holds, from the read that looked for the owner.
 time alone does not say that something would be lost.
 
 **The limit.** Two rounds at once that each capture and encode for 5 s are 0.4 rounds a second: 120 busy sandboxes at a
-period of 300 s, or 24 at 60 s (arithmetic, not measured). A node with more falls behind: nothing refuses the protection of
-one more sandbox. `agentrun_replica_age_seconds` shows the oldest replica of a guest that did something since, and
+period of 300 s, or 24 at 60 s. The schedule itself adds next to nothing: 100 busy sandboxes of simulated guests at a period of
+300 s had 1,100 replicas in an hour, none older than 306.5 s, and no round began a period late ([M-372](../provenance.md)). How
+long a capture of real guests takes is their memory's and the store's. A node with more falls behind: nothing refuses the
+protection of one more sandbox. `agentrun_replica_age_seconds` shows the oldest replica of a guest that did something since, and
 `agentrun_replica_rounds_late_total` counts the rounds that began more than a period after they were due. Alert on both, and
 raise `rounds_at_once` where they rise: each round stops its guest for a moment and writes its memory.
 

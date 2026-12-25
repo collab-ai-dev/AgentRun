@@ -58,6 +58,13 @@ nothing either). Firecracker's virtio-mmio devices take wired SPIs and lose none
 qualified ([vmm/host-qualification.md](../vmm/host-qualification.md#supported-hosts)), and the node's Cloud Hypervisor
 scenarios wait for an x86_64 or bare-metal aarch64 host.
 
+**A guest above 1 GiB is slow there** (2026-12-25, the same host): a cold start takes 1.8 s with 512 MiB, 2.2 s with 1,024,
+22 s with 1,536 and 25 s with 2,048. A plain Firecracker with the same kernel, no drive and no node shows the same: the kernel
+reaches its end in 1.6 s of its own clock with 1,024 MiB and in 11.1 s with 2,048, slower by as much at every step, with few
+exits. Neither DAMON reclaim nor the order of free page reports changes it. **Reading taken**: a cost of the outer hypervisor.
+Measure starts on that host with guests of at most 1 GiB (`AGENTRUN_ACCEPTANCE_LEVELS_MEM_MIB`), and none of its times is
+authoritative.
+
 ## Found while running the acceptance scenarios on real KVM
 
 ### The KVM check on an arm64 host
