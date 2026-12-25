@@ -3,6 +3,7 @@ use std::sync::Arc;
 use agentrun_domain::RegisteredPin;
 use agentrun_error::{OperationKind, PublicCode};
 use agentrun_identity::TenantId;
+use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models as internal;
 use serde_json::Value;
 
@@ -81,7 +82,7 @@ impl Rig {
 #[tokio::test]
 async fn a_read_is_right_until_a_higher_generation_is_heard_of() {
     let rig = rig();
-    rig.catalog.names().learn(4);
+    rig.catalog.names().hear(FeedMark::new("e", 4));
     rig.answers(LATEST, stored(1));
     for hours in 0..5 {
         assert_eq!(rig.version("tenant01/base").await, 1);
@@ -89,7 +90,7 @@ async fn a_read_is_right_until_a_higher_generation_is_heard_of() {
     }
     assert_eq!(rig.reads(LATEST), 1, "no time ends it");
     rig.answers(LATEST, stored(2));
-    rig.catalog.names().learn(5);
+    rig.catalog.names().hear(FeedMark::new("e", 5));
     assert_eq!(rig.version("tenant01/base").await, 2);
     assert_eq!(rig.reads(LATEST), 2);
 }
@@ -157,7 +158,7 @@ async fn creates_that_ask_the_same_at_once_are_one_call_and_share_a_failure() {
     assert_eq!(rig.reads(LATEST), 1);
 
     rig.scripted.delay(Duration::from_secs(20));
-    rig.catalog.names().learn(1);
+    rig.catalog.names().hear(FeedMark::new("e", 1));
     for _ in 0..10 {
         let catalog = Arc::clone(&rig.catalog);
         asking.spawn(async move { catalog.template(tenant(), &pin("tenant01/base")).await });

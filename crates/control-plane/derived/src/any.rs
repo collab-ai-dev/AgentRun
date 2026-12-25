@@ -84,6 +84,14 @@ impl DerivedBackend for AnyBackend {
         each!(self, store => store.beat(key, replica, stays, alive_ms).await)
     }
 
+    async fn announce(&self, key: &str, epoch: &str, revision: u64) -> Result<bool> {
+        each!(self, store => store.announce(key, epoch, revision).await)
+    }
+
+    async fn hear(&self, key: &str, heard: &(dyn Fn(&str) + Send + Sync)) -> Result<()> {
+        each!(self, store => store.hear(key, heard).await)
+    }
+
     async fn now_ms(&self) -> Result<i64> {
         each!(self, store => store.now_ms().await)
     }

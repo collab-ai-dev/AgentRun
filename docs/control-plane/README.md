@@ -44,7 +44,7 @@ The derived state (Redis, or an in-process adapter) is a dependency, not a deplo
 |---|---|---|---|
 | Sandbox runtime, local TTL, resources | The owner node | The node database | Node recovery |
 | Tenants and policies, warm profiles, admitted nodes and tags, operations, anchors and tombstones, artifacts, copies and grants, templates and tools releases, condemnations | The control store | PostgreSQL (SQLite in development) | The database's own replication and point-in-time recovery |
-| Owner directory hints, approximate quota, lost-node deadline mirror, template reads, template generation announcements | Derived state | Redis, or API server memory | Node facts, reconciliation and the store |
+| Owner directory hints, approximate quota, lost-node deadline mirror, template generation announcements | Derived state | Redis, or API server memory | Node facts, reconciliation and the store |
 | Node view, placement operations, template catalog, policy snapshot, kept template reads | One API server | Process memory | Fact streams, the store, the client's retry |
 
 **The store keeps only what cannot be rebuilt; Redis is a weak dependency with explicit per-call degradation.**
@@ -67,7 +67,7 @@ template generation announcement through Redis.
 | Failure | Behavior |
 |---|---|
 | The store unreachable | Creates and takes go on from the last policy snapshot and the template catalog. Store writes fail: archived pause, fork, template writes, warm-profile writes, snapshot list and delete, node registration. A replica starts from its boot snapshot |
-| Redis unreachable | Directory writes queue; owner lookups skip the directory; quota follows each tenant's degrade mode; template reads skip the shared tier; announcements stop and the 5 s poll remains |
+| Redis unreachable | Directory writes queue; owner lookups skip the directory; quota follows each tenant's degrade mode; announcements stop and the 5 s poll remains |
 | One API server replica lost | Its in-flight requests fail; a create attempt it sent ends at its node when the attempt's budget passes |
 | The admin worker down | No durable operation advances, no template push, no quota reconciliation, no warm controller round; takes still refill their own stock |
 | A node unreachable | It holds nothing in placement and quota; its sandboxes answer `503` or resolve through their anchors ([control-plane/anchors.md](anchors.md)) |

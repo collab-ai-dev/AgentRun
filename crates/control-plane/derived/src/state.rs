@@ -79,6 +79,21 @@ impl<B: DerivedBackend> DerivedState<B> {
             .await
     }
 
+    /// Tells the other processes that the template generation reached `revision` of the history
+    /// `epoch`; whether it was news to the store.
+    pub async fn announce_generation(&self, epoch: &str, revision: u64) -> Result<bool> {
+        let key = self.config.generation_key();
+        self.backend.announce(&key, epoch, revision).await
+    }
+
+    /// Calls `heard` with the template generation the store keeps and with each one announced from
+    /// then on, as `<epoch>.<revision>`; answers when the subscription ends.
+    pub async fn hear_generations(&self, heard: &(dyn Fn(&str) + Send + Sync)) -> Result<()> {
+        self.backend
+            .hear(&self.config.generation_key(), heard)
+            .await
+    }
+
     /// Whether other processes read the store of this state.
     pub fn is_shared(&self) -> bool {
         self.backend.is_shared()

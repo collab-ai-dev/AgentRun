@@ -34,8 +34,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::boot;
+use crate::derived::Derived;
 use crate::error::{ApiError, Result};
-use crate::metrics::REPLICA_METRICS;
+use crate::metrics::{AnnouncementLabel, REPLICA_METRICS};
 use crate::store::StoreClient;
 
 /// The most names held, and the most bytes of them as the store encodes them. A name past either
@@ -256,6 +257,8 @@ pub struct TemplateCatalog {
     names: RwLock<Names>,
     /// The highest generation this replica has heard of.
     known: watch::Sender<FeedMark>,
+    /// The highest generation a write of this replica reached, which the others do not know yet.
+    own: watch::Sender<FeedMark>,
     bounds: (usize, usize),
 }
 
@@ -292,6 +295,7 @@ impl TemplateCatalog {
         TemplateCatalog {
             names: RwLock::default(),
             known,
+            own: watch::Sender::default(),
             bounds: (names, bytes),
         }
     }
@@ -315,11 +319,77 @@ impl TemplateCatalog {
         self.read().generation.clone()
     }
 
-    /// Somebody who knows named `revision` of the store's history: a write, an announcement.
-    /// Whether it is news.
-    pub fn learn(&self, revision: u64) -> bool {
-        let epoch = self.known().epoch;
-        raise(&self.known, FeedMark::new(epoch, revision))
+    /// A write of this replica reached `revision` of the store's history.
+    fn learn(&self, revision: u64) {
+        let mark = FeedMark::new(self.known().epoch, revision);
+        raise(&self.known, mark.clone());
+        // Before the first word of the store the replica cannot name its history.
+        if mark.known_epoch().is_some() {
+            raise(&self.own, mark);
+        }
+    }
+
+    /// Another replica said that the store reached `mark`; whether it is news. A mark of another
+    /// history than the known one is none: the store's own answer alone changes the history.
+    pub fn hear(&self, mark: FeedMark) -> bool {
+        let known = self.known();
+        if known.known_epoch().is_some_and(|epoch| epoch != mark.epoch) {
+            return false;
+        }
+        raise(&self.known, mark)
+    }
+
+    /// Tells the other replicas of this one's writes through `derived`, and hears of theirs, so
+    /// that a write shows everywhere before the next poll of the store. It never ends, and what is
+    /// lost on the way is found by that poll.
+    pub async fn exchange(&self, derived: &Derived) {
+        tokio::join!(self.announce(derived), self.follow_announcements(derived));
+    }
+
+    async fn announce(&self, derived: &Derived) {
+        let mut own = self.own.subscribe();
+        // The sender is this catalog's own.
+        while own.changed().await.is_ok() {
+            let mark = own.borrow_and_update().clone();
+            let event = match derived
+                .announce_generation(&mark.epoch, mark.revision)
+                .await
+            {
+                Ok(true) => AnnouncementLabel::Announced,
+                Ok(false) => continue,
+                Err(error) => {
+                    tracing::debug!(error = %error, "a template generation was not announced");
+                    AnnouncementLabel::Lost
+                }
+            };
+            REPLICA_METRICS
+                .template_announcements_total
+                .with(event)
+                .inc();
+        }
+    }
+
+    async fn follow_announcements(&self, derived: &Derived) {
+        let mut pause = PAUSES.0;
+        loop {
+            let subscribed = tokio::time::Instant::now();
+            let ended = derived
+                .hear_generations(&|mark| {
+                    if FeedMark::parse(mark).is_some_and(|mark| self.hear(mark)) {
+                        REPLICA_METRICS
+                            .template_announcements_total
+                            .with(AnnouncementLabel::Heard)
+                            .inc();
+                    }
+                })
+                .await;
+            tracing::debug!(?ended, "the announced template generations are not heard");
+            pause = match subscribed.elapsed() > PAUSES.1 {
+                true => PAUSES.0,
+                false => (pause * 2).min(PAUSES.1),
+            };
+            tokio::time::sleep(pause).await;
+        }
     }
 
     /// This replica wrote `name`, and the store marked it with `mark`: no answer from before the

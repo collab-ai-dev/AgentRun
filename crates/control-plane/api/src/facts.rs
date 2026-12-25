@@ -399,9 +399,24 @@ impl FactPlane {
         self.note_streams();
     }
 
+    /// How many of the followed nodes stated their roster since the replica started, and how many
+    /// it follows. While the first is lower, a list or a lookup may miss what a node holds.
+    pub fn reported(&self) -> (usize, usize) {
+        let nodes = self.nodes.lock();
+        let said = |node: &&Arc<Node>| node.said.lock().roster.is_some();
+        (nodes.values().filter(said).count(), nodes.len())
+    }
+
     fn note_streams(&self) {
+        let (reported, admitted) = self.reported();
         let nodes = self.nodes.lock();
         let open = nodes.values().filter(|node| node.said.lock().live).count();
+        for (gauge, count) in [
+            (&REPLICA_METRICS.api_nodes_admitted, admitted),
+            (&REPLICA_METRICS.api_nodes_reported, reported),
+        ] {
+            gauge.set(i64::try_from(count).unwrap_or(i64::MAX));
+        }
         for (label, count) in [
             (StreamLabel::Open, open),
             (StreamLabel::Closed, nodes.len() - open),

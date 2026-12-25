@@ -1448,6 +1448,14 @@ impl ApiServer {
             let catalog = Arc::clone(&catalog);
             async move { catalog.names().follow(catalog.store()).await }
         });
+        if self.derived.is_shared() {
+            let catalog = Arc::clone(&self.catalog);
+            let derived = Arc::clone(&self.derived);
+            tasks.restarted("template announcements", move || {
+                let (catalog, derived) = (Arc::clone(&catalog), Arc::clone(&derived));
+                async move { catalog.names().exchange(&derived).await }
+            });
+        }
         let creator = Arc::clone(self.state.service.creator());
         tasks.vital("template coverage", async move {
             loop {

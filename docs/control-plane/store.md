@@ -381,9 +381,8 @@ freshness and **never decides ownership, termination or authorization**.
 | `{prefix}:sandbox:{id}` | A directory entry ([control-plane/anchors.md](anchors.md#redis-form)) | The directory writer |
 | `{prefix}:quota:{tenant}` | `used` and the reconcile fence | API servers (acquire, adjust); reap owner (reconcile) |
 | `{prefix}:ttl:{node}:{instance}` | Sandbox deadlines of one node and a fence: one hash per node incarnation, no global index; each field a sandbox's tenancy, execution, state and bucketed expiry. Every write is a single-key compare-and-set on its `__fence` field (a lease cannot stop an old holder waking from a pause and lowering a deadline). A batch writes the difference between the current view and what it wrote before, so a sandbox that lives within one 30 s window is never written; it states how many rows it was made against ([below](#the-deadline-mirror)). The fenced `last_contact_at` write goes to the control store before the deadline write. **Reads go to the Redis primary, never a replica**: a lagging replica answers a lower deadline, which reaps early. A hash that cannot be read, or reads empty, means do not reap | Reap owner |
-| `{prefix}:template:{generation}:{reader}:{owner}:{name}:{selector}` | One tenant's template read, kept 1 hour | API servers |
 | `{prefix}:api-replicas` | A sorted set: when each API server last said that it lives ([api-servers.md](api-servers.md#rate-limits)) | API servers |
-| `{prefix}:template-generation` | The highest generation announced; also a publish channel | API servers |
+| `{prefix}:template-generation` | The highest template generation announced, as `<epoch>.<generation>` with the generation in 20 digits, kept 1 hour. It rises within an epoch, and another epoch replaces it. The channel of the same name carries each rise | API servers |
 
 Connection rules: a deadline outside 1 ms to 1 s, a prefix that is not 1 to 128 safe ASCII bytes,
 and a Redis clock more than 2 s from the process clock refuse the connection. Processes connect in
@@ -424,8 +423,7 @@ by their reason.
 | Quota acquire | The tenant's `redis_degrade`: `fail_closed` refuses `503`; `local_rate_limit` admits from a token bucket in the replica |
 | Quota adjust | Logged; the next reconcile corrects it |
 | Quota reconcile | Refused by Redis when the tenure is within 5 s of its end or the fence is older |
-| Template read | A miss; the read goes to the store |
-| Generation announce | Replicas follow writes by the 5 s policy poll |
+| Generation announce or hear | Replicas follow writes by the 5 s policy poll; the subscription is made again after 1 s doubling to 30 s |
 | Deadline mirror read | Fail closed: no read means no tombstone |
 
 ## Failure behavior

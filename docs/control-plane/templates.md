@@ -327,7 +327,7 @@ is left out and logged, and its creates use the tiers after the catalog.
 |---|---|
 | First read | The catalog page by page (256 a page) under the generation of the first page; the replica serves meanwhile |
 | Catch-up | On a higher generation, the changes since the one held (1,024 at most); an incomplete answer reads the whole catalog again |
-| Wake | A store answer that names a higher generation: the policy poll names it every 5 s, whether the policies changed or not, and a template write names its own mark. A failed read backs off up to 30 s |
+| Wake | A store answer that names a higher generation: the policy poll names it every 5 s, whether the policies changed or not, and a template write names its own mark. A generation of the same epoch that another replica announced through Redis wakes it too. A failed read backs off up to 30 s |
 | Kept file | The catalog is written to `<boot_snapshot_file>.templates` with the boot snapshot, where it changed; a replica that starts while the store is away starts from it. A file that was cut or changed is logged and left aside |
 
 The store marks a name with its new generation in the same transaction as every write that can change its entry; a delete of a checkpoint marks
@@ -347,8 +347,8 @@ moment ago is found at once.
 
 The store answers a write that changed a template (a registration, a delete, a distribution, the delete of a checkpoint) with the mark it left.
 The replica does not answer the names it changed from memory until its catalog has reached that mark, and asks the store meanwhile. So **its
-next create sees its own write**, also while an older transaction still holds the store's generation back. Other replicas follow by their
-policy poll.
+next create sees its own write**, also while an older transaction still holds the store's generation back. Other replicas follow by its
+announcement through Redis, or by their policy poll.
 
 ## Warm profiles
 

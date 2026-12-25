@@ -422,6 +422,7 @@ dependencies = [
  "agentrun-metrics",
  "ahash",
  "arc-swap",
+ "futures-util",
  "parking_lot",
  "proptest",
  "redis",

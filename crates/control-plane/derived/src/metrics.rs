@@ -35,6 +35,8 @@ pub enum CallLabel {
     Deadlines,
     /// A replica that says that it lives, and counts those that do.
     Replicas,
+    /// An announced template generation, told or read.
+    Announce,
     /// A read of the store's clock.
     Clock,
 }

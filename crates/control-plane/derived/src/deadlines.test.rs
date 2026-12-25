@@ -402,6 +402,14 @@ impl DerivedBackend for Unsteady {
         unreachable!("a deadline mirror has no replicas")
     }
 
+    async fn announce(&self, _: &str, _: &str, _: u64) -> Result<bool> {
+        unreachable!("a deadline mirror announces nothing")
+    }
+
+    async fn hear(&self, _: &str, _: &(dyn Fn(&str) + Send + Sync)) -> Result<()> {
+        unreachable!("a deadline mirror hears nothing")
+    }
+
     async fn now_ms(&self) -> Result<i64> {
         self.store.now_ms().await
     }

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::StreamExt as _;
 use redis::Script;
 
 use crate::backend::{
@@ -152,6 +153,24 @@ redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', string.format('%d', now - tonumb
 return redis.call('ZCARD', KEYS[1])
 ";
 
+/// Raises a generation, a string `<epoch>.<revision, 20 digits>`, and publishes it on the channel
+/// of its key's name: ARGV is the epoch, the revision and the key's life (seconds). One at or above
+/// it in the same epoch stays, and nothing is published.
+pub const ANNOUNCE_SCRIPT: &str = r"
+local mark = ARGV[1] .. '.' .. ARGV[2]
+local held = redis.call('GET', KEYS[1])
+if held and #held == #mark and string.sub(held, 1, #ARGV[1] + 1) == ARGV[1] .. '.' and held >= mark then
+  return 0
+end
+redis.call('SET', KEYS[1], mark, 'EX', ARGV[3])
+redis.call('PUBLISH', KEYS[1], mark)
+return 1
+";
+
+/// How long an announced generation is kept for a replica that subscribes later: one that starts
+/// after that reads the store's catalog whole anyway.
+const GENERATION_KEY_TTL_SECS: u64 = 3_600;
+
 /// The derived state in Redis.
 #[derive(Debug)]
 pub struct RedisBackend {
@@ -168,6 +187,7 @@ struct Scripts {
     quota_return: Script,
     quota_overwrite: Script,
     beat: Script,
+    announce: Script,
 }
 
 impl std::fmt::Debug for Scripts {
@@ -201,6 +221,7 @@ impl RedisBackend {
                 quota_return: Script::new(QUOTA_RETURN_SCRIPT),
                 quota_overwrite: Script::new(QUOTA_OVERWRITE_SCRIPT),
                 beat: Script::new(BEAT_SCRIPT),
+                announce: Script::new(ANNOUNCE_SCRIPT),
             },
         }))
     }
@@ -403,6 +424,44 @@ impl DerivedBackend for RedisBackend {
         self.link
             .ask(CallLabel::Replicas, invocation.invoke_async(&mut conn))
             .await
+    }
+
+    async fn announce(&self, key: &str, epoch: &str, revision: u64) -> Result<bool> {
+        let mut conn = self.link.connection(CallLabel::Announce)?;
+        let mut invocation = self.scripts.announce.key(key);
+        invocation
+            .arg(epoch)
+            .arg(padded(revision))
+            .arg(GENERATION_KEY_TTL_SECS);
+        let code: i64 = self
+            .link
+            .ask(CallLabel::Announce, invocation.invoke_async(&mut conn))
+            .await?;
+        Ok(code == 1)
+    }
+
+    async fn hear(&self, key: &str, heard: &(dyn Fn(&str) + Send + Sync)) -> Result<()> {
+        // A subscription takes a connection of its own.
+        let mut listener = self.link.listen(key).await?;
+        // Read after the subscription stands, so nothing falls between the two.
+        let mut conn = self.link.connection(CallLabel::Announce)?;
+        let held: Option<String> = self
+            .link
+            .ask(
+                CallLabel::Announce,
+                redis::cmd("GET").arg(key).query_async(&mut conn),
+            )
+            .await?;
+        if let Some(held) = held {
+            heard(&held);
+        }
+        let mut announced = listener.on_message();
+        while let Some(message) = announced.next().await {
+            if let Ok(mark) = message.get_payload::<String>() {
+                heard(&mark);
+            }
+        }
+        Ok(())
     }
 
     async fn now_ms(&self) -> Result<i64> {

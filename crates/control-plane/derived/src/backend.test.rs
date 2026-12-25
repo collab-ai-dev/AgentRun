@@ -159,3 +159,29 @@ async fn the_replicas_that_said_so_lately_live() {
     assert_eq!(b.beat("r", "b", false, 1_000).await.unwrap(), 0);
     assert!(NoBackend.beat("r", "a", true, 1_000).await.is_err());
 }
+
+#[tokio::test]
+async fn an_announced_generation_only_rises_within_its_history() {
+    let b = MemoryBackend::new(0);
+    assert!(b.announce("g", "e", 5).await.unwrap());
+    assert!(!b.announce("g", "e", 5).await.unwrap());
+    assert!(!b.announce("g", "e", 4).await.unwrap());
+    let marks = Mutex::new(Vec::new());
+    let note = |mark: &str| marks.lock().push(mark.to_owned());
+    let story = async {
+        tokio::task::yield_now().await;
+        assert!(b.announce("g", "e", 6).await.unwrap());
+        tokio::task::yield_now().await;
+        // The store was put back: its history is another one, and its generation lower.
+        assert!(b.announce("g", "f", 2).await.unwrap());
+        tokio::task::yield_now().await;
+    };
+    tokio::select! {
+        biased;
+        _ = b.hear("g", &note) => unreachable!("the memory of a test never ends a subscription"),
+        () = story => {}
+    }
+    assert_eq!(*marks.lock(), ["e.5", "e.6", "f.2"]);
+    assert!(NoBackend.announce("g", "e", 1).await.is_err());
+    assert!(NoBackend.hear("g", &note).await.is_err());
+}

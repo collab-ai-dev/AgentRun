@@ -21,7 +21,7 @@ The API server has no roles: one binary serves every route on one listener, and 
 | Warm controller | Warm controller | `/internal/v1/warm-stock:{resolve,create,list,kill}` |
 | Migration and lost nodes | Migrator | `POST /internal/v1/migrations`, `/internal/v1/sandboxes/{id}:recover`, `/internal/v1/nodes:heard` |
 | Migration and evacuation | Migrator or operator | `/internal/v1/migrations/{id}` and its verbs, `/internal/v1/evacuations` |
-| Health | None | `/healthz`, `/readyz` |
+| Health | None | `/healthz`, `/readyz`. The internal listener's `/readyz` answers `{state, nodes_admitted, nodes_reported}`: how many admitted nodes stated what they hold since the replica started, which does not change the status; the public one answers a word alone |
 
 **The gate of a router.** Each router stands behind the gate of its credential, and a gate reads the request's head only. It
 proves the caller, and for a tenant it also checks the policy and the budget of the route's group. It then hands the caller and
@@ -105,7 +105,7 @@ Give the process the sum of the three waits and 5 s more to stop: 90 s with the 
 | Template catalog sync | Reads the catalog whole once, then by changes when the store names a higher generation ([templates.md](templates.md#the-template-catalog)) |
 | Network catalog | Every second, syncs the network-policy versions of the tenants whose creates named one in the last 60 s, and reads the version of each tenant's `network_ceiling` that it does not know, at most 256 a second. Every start of a tenant pins its ceiling, a resume on the owner node included, so none waits for the store |
 | Toolkits | Reads the toolkit list every 5 s, where it changed |
-| Generation announcements | Subscribes to template generations other replicas announce through Redis |
+| Generation announcements | Announces each template generation the replica learned from the store through Redis, and hears those of the other replicas: a higher one wakes the catalog sync at once. An announcement names no template and grants nothing |
 | Redis connector | Connects in the background when the replica started without Redis |
 | Boot snapshot keeper | Writes the boot snapshot again every `boot_snapshot_interval_secs` (60) where a policy, a node, a tenant, a tools release or a known ceiling changed |
 | Reloader | Reloads tenants, credentials and the node table on `SIGHUP` |

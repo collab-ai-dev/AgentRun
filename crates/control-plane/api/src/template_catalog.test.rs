@@ -198,7 +198,7 @@ fn an_older_read_takes_nothing_back() {
     catalog.apply(&at(8), vec![entry("a", 2, None)]);
     assert_eq!(catalog.generation(), Some(at(9)));
     assert_eq!(latest(&catalog, "tenant01/a"), Some(3));
-    assert!(!catalog.learn(8));
+    assert!(!catalog.hear(at(8)));
     assert_eq!(catalog.known(), at(9));
 }
 
@@ -300,7 +300,7 @@ async fn the_task_reads_only_when_a_higher_generation_is_heard_of() {
         200,
         changes(5, &[entry("a", 2, None)], true),
     );
-    assert!(catalog.learn(5));
+    assert!(catalog.hear(at(5)));
     follows(&catalog, &store, 1).await;
     assert_eq!(latest(&catalog, "tenant01/a"), Some(2));
 }
@@ -330,7 +330,7 @@ async fn a_store_that_is_away_costs_no_answer_and_few_calls() {
     let (store, scripted) = store();
     let catalog = empty();
     catalog.install(&at(4), vec![entry("a", 1, None)]);
-    catalog.learn(5);
+    assert!(catalog.hear(at(5)));
     follows(&catalog, &store, 600_000).await;
     assert_eq!(latest(&catalog, "tenant01/a"), Some(1));
     let calls = scripted.count(STORE, "GET", &since(4));
@@ -395,4 +395,64 @@ fn a_file_of_the_catalog_starts_a_replica_and_a_damaged_one_does_not() {
 fn set_private(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_of_one_replica_is_known_to_the_other_at_once() {
+    let store = agentrun_cp_derived::MemoryBackend::new(0);
+    let shared = || {
+        let backend = Arc::new(agentrun_cp_derived::AnyBackend::Memory(store.clone()));
+        let config = agentrun_cp_derived::DerivedConfig::api_server("cell".to_owned());
+        Derived::new(backend, config).unwrap()
+    };
+    let (writer, reader) = (empty(), empty());
+    let (at_writer, at_reader) = (shared(), shared());
+    for catalog in [&writer, &reader] {
+        catalog.install(&at(4), vec![entry("a", 1, None)]);
+    }
+    let lives = async {
+        tokio::join!(writer.exchange(&at_writer), reader.exchange(&at_reader));
+    };
+    let count = |event| REPLICA_METRICS.template_announcements_total.get(event);
+    let lost = count(AnnouncementLabel::Lost);
+    let (announced, heard) = (
+        count(AnnouncementLabel::Announced),
+        count(AnnouncementLabel::Heard),
+    );
+    let story = async {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        writer.wrote(&named("tenant01/a"), 9);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(reader.known(), at(9), "no poll of the store was needed");
+        assert_eq!(count(AnnouncementLabel::Announced), announced + 1);
+        assert_eq!(
+            count(AnnouncementLabel::Heard),
+            heard + 1,
+            "the writer hears nothing new"
+        );
+        // What the shared store cannot take is lost, and the next write is told again.
+        store.fail_next(1);
+        writer.wrote(&named("tenant01/a"), 10);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(reader.known(), at(9));
+        assert_eq!(count(AnnouncementLabel::Lost), lost + 1);
+        writer.wrote(&named("tenant01/a"), 11);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(reader.known(), at(11));
+    };
+    tokio::select! {
+        () = lives => unreachable!("an exchange never ends"),
+        () = story => {}
+    }
+}
+
+#[test]
+fn an_announcement_of_another_history_changes_nothing() {
+    let catalog = empty();
+    assert!(
+        catalog.hear(at(3)),
+        "before the first word of the store any mark is news"
+    );
+    assert!(!catalog.hear(FeedMark::new("f", 90)));
+    assert_eq!(catalog.known(), at(3));
 }

@@ -352,3 +352,42 @@ async fn redis_counts_the_replicas_that_said_so_lately() {
         .unwrap();
     assert!(!there, "a count nobody beats for leaves the store");
 }
+
+#[tokio::test]
+async fn redis_tells_every_subscriber_of_a_higher_generation() {
+    let Some((redis, config)) = backend("generation").await else {
+        return;
+    };
+    let key = config.generation_key();
+    assert!(redis.announce(&key, "e", 9).await.unwrap());
+    assert!(!redis.announce(&key, "e", 9).await.unwrap());
+    let marks = parking_lot::Mutex::new(Vec::new());
+    let note = |mark: &str| marks.lock().push(mark.to_owned());
+    let heard = async |count: usize| {
+        while marks.lock().len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let story = async {
+        heard(1).await;
+        // By number, not by text: 10 is above 9.
+        assert!(redis.announce(&key, "e", 10).await.unwrap());
+        assert!(!redis.announce(&key, "e", 3).await.unwrap());
+        heard(2).await;
+        assert!(redis.announce(&key, "f", 2).await.unwrap());
+        heard(3).await;
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            ended = redis.hear(&key, &note) => unreachable!("the subscription ended: {ended:?}"),
+            () = story => {}
+        }
+    })
+    .await
+    .unwrap();
+    let padded = |epoch: &str, revision: u64| format!("{epoch}.{revision:020}");
+    assert_eq!(
+        *marks.lock(),
+        [padded("e", 9), padded("e", 10), padded("f", 2)]
+    );
+}

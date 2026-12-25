@@ -9,7 +9,7 @@ publish.workspace = true
 
 [features]
 # The real Redis client. Without it the derived state lives in a replica's memory.
-redis = ["dep:redis"]
+redis = ["dep:futures-util", "dep:redis"]
 
 [dependencies]
 agentrun-error.workspace = true
@@ -17,6 +17,7 @@ agentrun-identity.workspace = true
 agentrun-metrics.workspace = true
 ahash.workspace = true
 arc-swap.workspace = true
+futures-util = { workspace = true, optional = true }
 parking_lot.workspace = true
 redis = { workspace = true, optional = true }
 snafu.workspace = true

@@ -335,6 +335,18 @@ pub enum StreamLabel {
     Closed,
 }
 
+/// What became of a template generation that replicas tell each other through the shared store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "event")]
+pub enum AnnouncementLabel {
+    /// This replica wrote a template and told the others.
+    Announced,
+    /// This replica wrote a template and could not tell the others.
+    Lost,
+    /// Another replica told of a write this one did not know.
+    Heard,
+}
+
 /// What a roster frame did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "outcome")]
@@ -418,6 +430,10 @@ pub struct ReplicaMetrics {
     pub directory_owners: Gauge,
     /// The replica's fact streams, by whether the node has stated its roster on them.
     pub fact_streams: Gauge<StreamLabel, { StreamLabel::CARDINALITY }>,
+    /// Nodes the replica follows: admitted, registered, and with an address for their facts.
+    pub api_nodes_admitted: Gauge,
+    /// Those of them that stated their roster since the replica started.
+    pub api_nodes_reported: Gauge,
     /// Roster frames, by what they did.
     pub roster_frames_total: Counter<RosterFrameLabel, { RosterFrameLabel::CARDINALITY }>,
     /// Sandboxes a node reported that another node created and nothing moved: none is published.
@@ -452,6 +468,9 @@ pub struct ReplicaMetrics {
     pub operation_streams: Gauge,
     /// Event streams refused because their tenant or the replica holds too many.
     pub operation_streams_refused_total: Counter<Scope, { Scope::CARDINALITY }>,
+    /// Template generations told to the other replicas, or heard from them.
+    pub template_announcements_total:
+        Counter<AnnouncementLabel, { AnnouncementLabel::CARDINALITY }>,
     /// The registered names the replica's template catalog holds.
     pub template_catalog_names: Gauge,
     /// The bytes of those names as the store encodes them.

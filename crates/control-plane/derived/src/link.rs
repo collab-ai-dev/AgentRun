@@ -200,6 +200,22 @@ impl Link {
         UnavailableSnafu { reason }.fail()
     }
 
+    /// A connection of its own that hears what is published on `channel`.
+    pub(crate) async fn listen(&self, channel: &str) -> Result<redis::aio::PubSub> {
+        let subscribed = async {
+            let mut listener = self.shared.client.get_async_pubsub().await?;
+            listener.subscribe(channel).await?;
+            Ok(listener)
+        };
+        match tokio::time::timeout(CONNECT_DEADLINE, subscribed).await {
+            Ok(listener) => listener.map_err(client_error),
+            Err(_) => TimedOutSnafu {
+                deadline_ms: u64::try_from(CONNECT_DEADLINE.as_millis()).unwrap_or(u64::MAX),
+            }
+            .fail(),
+        }
+    }
+
     /// The answer of `work`, a call of the kind `call`, within the deadline.
     pub(crate) async fn ask<T>(
         &self,

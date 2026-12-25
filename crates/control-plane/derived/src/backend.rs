@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use ahash::AHashMap;
 use parking_lot::Mutex;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 use crate::directory::{Answer, Change, Entry, decide_publish, decide_remove};
 use crate::error::{CorruptSnafu, Result, UnavailableSnafu};
@@ -177,6 +177,23 @@ pub trait DerivedBackend: Send + Sync + 'static {
         alive_ms: i64,
     ) -> impl Future<Output = Result<u32>> + Send;
 
+    /// Raises the generation under `key` to `revision` of the history `epoch` and tells everyone
+    /// who hears `key`; whether it was news. A generation of another history is replaced.
+    fn announce(
+        &self,
+        key: &str,
+        epoch: &str,
+        revision: u64,
+    ) -> impl Future<Output = Result<bool>> + Send;
+
+    /// Calls `heard` with the generation under `key` and with each one announced from then on, as
+    /// `<epoch>.<revision>`; answers when the store ends the subscription.
+    fn hear(
+        &self,
+        key: &str,
+        heard: &(dyn Fn(&str) + Send + Sync),
+    ) -> impl Future<Output = Result<()>> + Send;
+
     /// The store's clock in Unix milliseconds.
     fn now_ms(&self) -> impl Future<Output = Result<i64>> + Send;
 }
@@ -188,6 +205,8 @@ struct Stored {
     quotas: AHashMap<String, Counter>,
     /// Under each key, when each replica last said that it lives.
     beats: AHashMap<String, AHashMap<String, i64>>,
+    /// Under each key, the generation announced last: its history and its revision.
+    generations: AHashMap<String, watch::Sender<Option<(String, u64)>>>,
 }
 
 /// A quota counter as the store holds it.
@@ -300,6 +319,14 @@ impl DerivedBackend for NoBackend {
     }
 
     async fn beat(&self, _: &str, _: &str, _: bool, _: i64) -> Result<u32> {
+        no_store()
+    }
+
+    async fn announce(&self, _: &str, _: &str, _: u64) -> Result<bool> {
+        no_store()
+    }
+
+    async fn hear(&self, _: &str, _: &(dyn Fn(&str) + Send + Sync)) -> Result<()> {
         no_store()
     }
 
@@ -601,6 +628,39 @@ impl DerivedBackend for MemoryBackend {
         }
         beats.retain(|_, at| *at > now - alive_ms);
         Ok(u32::try_from(beats.len()).unwrap_or(u32::MAX))
+    }
+
+    async fn announce(&self, key: &str, epoch: &str, revision: u64) -> Result<bool> {
+        self.gate()?;
+        let mut stored = self.stored.lock();
+        let generation = stored.generations.entry(key.to_owned()).or_default();
+        Ok(generation.send_if_modified(|held| {
+            let known = held
+                .as_ref()
+                .is_some_and(|(of, at)| of == epoch && *at >= revision);
+            if !known {
+                *held = Some((epoch.to_owned(), revision));
+            }
+            !known
+        }))
+    }
+
+    async fn hear(&self, key: &str, heard: &(dyn Fn(&str) + Send + Sync)) -> Result<()> {
+        self.gate()?;
+        let mut generation = {
+            let mut stored = self.stored.lock();
+            let generation = stored.generations.entry(key.to_owned()).or_default();
+            generation.subscribe()
+        };
+        loop {
+            let held = generation.borrow_and_update().clone();
+            if let Some((epoch, revision)) = held {
+                heard(&format!("{epoch}.{revision}"));
+            }
+            if generation.changed().await.is_err() {
+                return Ok(());
+            }
+        }
     }
 
     async fn now_ms(&self) -> Result<i64> {

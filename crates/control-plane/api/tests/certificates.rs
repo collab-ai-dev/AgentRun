@@ -123,4 +123,21 @@ async fn a_listener_of_their_own_takes_the_internal_routes_off_the_public_one() 
     ] {
         assert_eq!(status(router, path, token, None).await, expected, "{path}");
     }
+    // The internal listener alone says how much of the cell the replica has heard of.
+    let ready = async |router: &axum::Router| {
+        let request = axum::http::Request::get("/readyz")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let answer = tower::ServiceExt::oneshot(router.clone(), request)
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(answer.into_body(), 4_096)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    };
+    assert_eq!(ready(&public).await, "ready");
+    let said: serde_json::Value = serde_json::from_str(&ready(&internal).await).unwrap();
+    assert_eq!(said["state"], "ready");
+    assert!(said["nodes_reported"].as_u64() <= said["nodes_admitted"].as_u64());
 }

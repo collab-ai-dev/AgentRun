@@ -266,6 +266,8 @@ counted!("Redis", REDIS, DerivedBackend for MemoryBackend {
     quota_return(key: &str, charges: u64) -> Derived<u64>;
     quota_overwrite(counts: &[(String, u64)], round: QuotaRound) -> Derived<bool>;
     beat(key: &str, replica: &str, stays: bool, alive_ms: i64) -> Derived<u32>;
+    announce(key: &str, epoch: &str, revision: u64) -> Derived<bool>;
+    hear(key: &str, heard: &(dyn Fn(&str) + Send + Sync)) -> Derived<()>;
     now_ms() -> Derived<i64>;
 });
 

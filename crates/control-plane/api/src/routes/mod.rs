@@ -102,9 +102,14 @@ pub fn router(state: State, served: Served) -> Router {
     if served != Served::Public {
         router = router.merge(internal_router(&state));
     }
+    // How many nodes a cell has is no business of a tenant.
+    let ready = match served {
+        Served::Internal => axum::routing::get(readyz_of_nodes),
+        Served::All | Served::Public => axum::routing::get(readyz),
+    };
     router
         .route("/healthz", axum::routing::get(healthz))
-        .route("/readyz", axum::routing::get(readyz))
+        .route("/readyz", ready)
         .fallback(fallback)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(state)
@@ -114,15 +119,35 @@ async fn healthz() -> Response {
     (StatusCode::OK, "ok").into_response()
 }
 
-async fn readyz(axum::extract::State(state): axum::extract::State<State>) -> Response {
-    let not_ready = if state.stopping.is_cancelled() {
-        "the replica stops"
+/// Whether the replica takes requests, and in a word why not.
+fn readiness(state: &Shared) -> (StatusCode, &'static str) {
+    if state.stopping.is_cancelled() {
+        (StatusCode::SERVICE_UNAVAILABLE, "the replica stops")
     } else if state.placer.is_ready() {
-        return (StatusCode::OK, "ready").into_response();
+        (StatusCode::OK, "ready")
     } else {
-        "the placement engine cannot run a round"
-    };
-    (StatusCode::SERVICE_UNAVAILABLE, not_ready).into_response()
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the placement engine cannot run a round",
+        )
+    }
+}
+
+async fn readyz(axum::extract::State(state): axum::extract::State<State>) -> Response {
+    readiness(&state).into_response()
+}
+
+/// The same answer with how many of the admitted nodes stated what they hold since the replica
+/// started. A node that did not is no reason to take the replica out of service.
+async fn readyz_of_nodes(axum::extract::State(state): axum::extract::State<State>) -> Response {
+    let (status, state_word) = readiness(&state);
+    let (reported, admitted) = state.facts.reported();
+    let body = serde_json::json!({
+        "state": state_word,
+        "nodes_admitted": admitted,
+        "nodes_reported": reported,
+    });
+    (status, axum::Json(body)).into_response()
 }
 
 async fn fallback() -> Response {
