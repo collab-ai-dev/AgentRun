@@ -1675,7 +1675,20 @@ impl LocalAssembly {
                 mode: image_mode,
             });
         }
-        let image = checkpoint.join(&self.settings.memory_file);
+        let own = checkpoint.join(&self.settings.memory_file);
+        // A closure fetched without a served record holds its whole memory in the file its chain
+        // stands for, which is the base's where the checkpoint was taken as layers. The base of
+        // any other checkpoint is not its memory without the layers its hold keeps.
+        let base = checkpoint.join(MEMORY_BASE);
+        let image = if served.is_none()
+            && crate::entry::remote::is_fetched_closure(checkpoint)
+            && !own.is_file()
+            && base.is_file()
+        {
+            base
+        } else {
+            own
+        };
         // A chain over a template pushed here: the part's device presents the template's
         // generations as the device below it.
         if let Some(part) = part {

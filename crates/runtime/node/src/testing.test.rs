@@ -888,6 +888,11 @@ impl Driver for FakeDriver {
         let Some(saved) = FakeDriver::read_checkpoint(request.checkpoint) else {
             return Err(DriverError::unsupported("restore", "no checkpoint"));
         };
+        // An image that is not there maps nothing, as for the real drivers.
+        if let agentrun_vmm_driver::MemorySource::LocalImage { path, .. } = &request.memory {
+            std::fs::metadata(path)
+                .map_err(|error| DriverError::io("restore", Disposition::NotApplied, error))?;
+        }
         // A diff is never mapped as an image or a base, as the real drivers refuse it.
         if let agentrun_vmm_driver::MemorySource::LocalImage { path, .. }
         | agentrun_vmm_driver::MemorySource::Layers { base: path, .. } = &request.memory

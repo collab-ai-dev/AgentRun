@@ -197,7 +197,8 @@ out as it lays a disk out. Before the closure is placed, the remote process flat
 stands for (the flatten of the image catalog, with no part and no device). It reads the chain's objects from the
 publication store where a peer import or this node's publication left them whole, and from the hydration of a fetch
 beside the staging otherwise, each fetched by the copy the root grants. The file is sealed read-only and the closure
-keeps no served record, so the restore maps an image. A chain that does not decode is refused before anything is fetched.
+keeps no served record, so the restore maps an image: that file, whichever name it has, which is `memory.base` for a
+checkpoint taken as layers and the backend's own memory file otherwise. A chain that does not decode is refused before anything is fetched.
 The cost is the decode's writes of the non-zero pages inside the restore's budget, where a device would page them in.
 
 ### What the simulated backend states of its memory
