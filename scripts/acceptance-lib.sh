@@ -866,18 +866,20 @@ acc_require_socket_fit() {
 
 # acc_vmm_accounts: each VMM runs under an account of its own (its base plus its process id) in
 # the group agentrun.sysusers.conf makes, and opens /dev/userfaultfd through that group. A host
-# without the group gets it from the sysusers file (as agentrund --setup-host would), and the
+# without the group, or without the account of the nodes' children, gets them from the sysusers
+# file (as agentrund --setup-host would), and the
 # device is given to the group, mode 0660. Prints nothing on standard output, which a drill keeps
 # for its own report.
 acc_vmm_accounts() {
   local group="${ACC_VMM_GROUP:-agentrun-vmm}" sysusers="${ACC_TREE}/deploy/systemd/agentrun.sysusers.conf"
-  if ! getent group "${group}" > /dev/null; then
+  if ! getent group "${group}" > /dev/null || ! getent passwd agentrun-build > /dev/null; then
     command -v systemd-sysusers > /dev/null \
-      || acc_die "the host has no ${group} group, and making it needs systemd-sysusers (or agentrund --setup-host, a drill's --prepare-host)"
+      || acc_die "the host lacks the ${group} group or the agentrun-build account, and making them needs systemd-sysusers (or agentrund --setup-host, a drill's --prepare-host)"
     # An absolute path: a relative one is looked for in sysusers.d, not here.
     systemd-sysusers "${sysusers}" >&2 || acc_die "systemd-sysusers refused ${sysusers}"
   fi
   getent group "${group}" > /dev/null || acc_die "the host has no ${group} group after ${sysusers}"
+  getent passwd agentrun-build > /dev/null || acc_die "the host has no agentrun-build account after ${sysusers}"
   if [[ -c /dev/userfaultfd && "$(stat -c %G:%a /dev/userfaultfd)" != "${group}:660" ]]; then
     chgrp "${group}" /dev/userfaultfd && chmod 0660 /dev/userfaultfd \
       || acc_die "cannot give /dev/userfaultfd to ${group}"

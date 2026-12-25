@@ -20,7 +20,8 @@
 //! mark range, its guest /24) and its own network account, `agentrun-net-<node>`, never the
 //! shared `agentrun-net` the host's setup makes, since a node's start refuses a host where
 //! another node's claim names its account or overlaps its range. The run makes the accounts its
-//! slots lack with `systemd-sysusers` (system accounts with no login, which stay on the host), and
+//! slots lack, and the shared `agentrun-build` of the nodes' children, with `systemd-sysusers`
+//! (system accounts with no login, which stay on the host), and
 //! fails once, before any scenario, where it cannot. A node's network names (its namespaces, its
 //! uplink, its policy and claim tables) are removed when its scenario ends.
 //!
@@ -441,6 +442,10 @@ fn account(node: &str) -> String {
     format!("agentrun-net-{node}")
 }
 
+/// The account of the node's children that read a tenant's archive or a guest's disk, one for all
+/// the nodes of a host.
+const BUILD_ACCOUNT: &str = "agentrun-build";
+
 /// The UID of account `name` on this host, where it has one.
 fn uid_of(name: &str) -> Option<u32> {
     let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
@@ -460,31 +465,24 @@ pub fn net_uid(node: &str) -> Result<u32, String> {
     })
 }
 
-/// Makes the network accounts of the nodes of `slots` that the host lacks, with
-/// `systemd-sysusers` over an entry file in `dir`: system accounts with no login, as the host's
-/// setup makes `agentrun-net`. They stay on the host after the run.
+/// Makes the network accounts of the nodes of `slots`, and [`BUILD_ACCOUNT`], where the host
+/// lacks them, with `systemd-sysusers` over an entry file in `dir`: system accounts with no login,
+/// as the host's setup makes them. They stay on the host after the run.
 pub fn make_accounts(slots: &[u32], dir: &Path) -> Result<(), String> {
     let missing: Vec<String> = slots
         .iter()
         .flat_map(|slot| crate::slot::names(*slot))
-        .filter(|node| uid_of(&account(node)).is_none())
+        .map(|node| account(&node))
+        .chain([BUILD_ACCOUNT.to_owned()])
+        .filter(|name| uid_of(name).is_none())
         .collect();
     if missing.is_empty() {
         return Ok(());
     }
-    let named = missing
-        .iter()
-        .map(|node| account(node))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let named = missing.join(", ");
     let entries: String = missing
         .iter()
-        .map(|node| {
-            format!(
-                "u {} - \"AgentRun acceptance network process {node}\" - -\n",
-                account(node)
-            )
-        })
+        .map(|name| format!("u {name} - \"AgentRun acceptance\" - -\n"))
         .collect();
     let file = dir.join(format!("accounts-{}.conf", std::process::id()));
     std::fs::write(&file, entries).map_err(|e| format!("write {}: {e}", file.display()))?;
@@ -504,13 +502,12 @@ pub fn make_accounts(slots: &[u32], dir: &Path) -> Result<(), String> {
     };
     if let Some(why) = refused {
         return Err(format!(
-            "the run's nodes need the network accounts {named} (system accounts with no login): {why}"
+            "the run's nodes need the accounts {named} (system accounts with no login): {why}"
         ));
     }
-    match missing.iter().find(|node| uid_of(&account(node)).is_none()) {
-        Some(node) => Err(format!(
-            "systemd-sysusers made no account {}: make it as a system account with no login",
-            account(node)
+    match missing.iter().find(|name| uid_of(name).is_none()) {
+        Some(name) => Err(format!(
+            "systemd-sysusers made no account {name}: make it as a system account with no login"
         )),
         None => Ok(()),
     }
