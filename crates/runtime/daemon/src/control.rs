@@ -1633,7 +1633,8 @@ impl<B: Backend> ControlProcess<B> {
         let told = Arc::clone(&manager);
         let templates = configuration.template.clone();
         // Inventory, then the mount sessions' reconciliation, then the settling phase; then
-        // the node file's templates are registered (a held one answers at once).
+        // the node file's templates are registered (a held one answers at once), beside the serving.
+        engine.expect_configured(&templates);
         let settling = native.clone();
         let recovery = tokio::task::spawn_blocking(move || match mounts.start(&recovering) {
             Ok((inventory, settled)) => {

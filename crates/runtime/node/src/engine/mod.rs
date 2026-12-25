@@ -272,6 +272,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) warm_profiles: Mutex<Vec<crate::entry::WarmProfile>>,
     /// The templates whose startup build runs.
     pub(crate) startup_builds: Mutex<AHashSet<String>>,
+    /// The node file's templates whose registration has not ended: the node serves before it.
+    pub(crate) registering: Mutex<AHashSet<String>>,
     pub(crate) jobs: crate::entry::publish::JobTurns,
     /// The archives' loop.
     pub(crate) archive_tasks: crate::entry::archive_tasks::ArchiveTasks,
@@ -509,6 +511,7 @@ impl<D: Driver + 'static> Engine<D> {
             moves,
             warm_profiles: Mutex::new(Vec::new()),
             startup_builds: Mutex::new(AHashSet::new()),
+            registering: Mutex::new(AHashSet::new()),
             jobs: crate::entry::publish::JobTurns::new(),
             archive_tasks: crate::entry::archive_tasks::ArchiveTasks::new(),
             telling_failures: AtomicBool::new(false),

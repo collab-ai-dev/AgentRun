@@ -1160,34 +1160,57 @@ pub fn configured_registrations(
 }
 
 impl<D: Driver + 'static> Engine<D> {
+    /// Takes note of the templates the node file names, before the node serves: until
+    /// [`Engine::register_configured`] has ended with one, who asks for it is told to retry.
+    pub fn expect_configured(&self, settings: &agentrun_node_config::TemplateSettings) {
+        self.core
+            .registering
+            .lock()
+            .extend(settings.artifacts.keys().cloned());
+    }
+
     /// Registers every template the node file's `[template.artifacts]` names, once its inventory
     /// ended: a template that does not register (its root gone, its name held by other content)
     /// is skipped with a warning, and the node serves on. Answers how many the node holds.
     pub fn register_configured(&self, settings: &agentrun_node_config::TemplateSettings) -> usize {
         let mut held = 0;
-        for registration in configured_registrations(settings) {
-            let registration = match registration {
-                Ok(registration) => registration,
-                Err(reason) => {
-                    tracing::warn!(%reason, "a configured template is skipped");
-                    continue;
-                }
-            };
-            match self.register_template(&registration) {
-                Ok(RegisterOutcome::Registered(_) | RegisterOutcome::Held(_)) => held += 1,
-                Ok(RegisterOutcome::Conflict { held }) => tracing::warn!(
-                    template = %registration.name,
-                    held = %held.root,
-                    "a configured template's name holds other content: it is skipped"
-                ),
-                Err(error) => tracing::warn!(
-                    template = %registration.name,
-                    %error,
-                    "a configured template does not register: it is skipped"
-                ),
-            }
+        for (name, registration) in settings
+            .artifacts
+            .keys()
+            .zip(configured_registrations(settings))
+        {
+            held += usize::from(self.register_one_configured(registration));
+            self.core.registering.lock().remove(name);
         }
         held
+    }
+
+    /// Whether the node holds the template of `registration` now.
+    fn register_one_configured(
+        &self,
+        registration: std::result::Result<TemplateRegistration, String>,
+    ) -> bool {
+        let registration = match registration {
+            Ok(registration) => registration,
+            Err(reason) => {
+                tracing::warn!(%reason, "a configured template is skipped");
+                return false;
+            }
+        };
+        match self.register_template(&registration) {
+            Ok(RegisterOutcome::Registered(_) | RegisterOutcome::Held(_)) => return true,
+            Ok(RegisterOutcome::Conflict { held }) => tracing::warn!(
+                template = %registration.name,
+                held = %held.root,
+                "a configured template's name holds other content: it is skipped"
+            ),
+            Err(error) => tracing::warn!(
+                template = %registration.name,
+                %error,
+                "a configured template does not register: it is skipped"
+            ),
+        }
+        false
     }
 
     /// The mount slots a node-configured template's registration kept: none for another

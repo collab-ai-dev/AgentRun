@@ -466,8 +466,29 @@ fn the_node_file_s_templates_register_and_a_broken_one_is_skipped() {
     let registrations = super::configured_registrations(&settings);
     assert_eq!(registrations.len(), 3);
     assert_eq!(registrations.iter().filter(|r| r.is_err()).count(), 1);
-    assert_eq!(node.engine().register_configured(&settings), 1);
+    // The node serves while they register: a build of one is told to retry, of another name not.
+    let engine = node.engine();
+    let size = agentrun_domain::Size::new(1, 512).unwrap();
+    engine.expect_configured(&settings);
+    for name in ["py", "gone", "rootless"] {
+        let early = engine.build_startup(name, size).unwrap_err();
+        assert!(
+            agentrun_error::ErrorExt::is_retryable(&early),
+            "{name}: {early}"
+        );
+    }
+    assert!(matches!(
+        engine.build_startup("absent", size),
+        Err(crate::EngineError::TemplateNotFound { .. })
+    ));
+    assert_eq!(engine.register_configured(&settings), 1);
     assert!(node.assembly.resolve_template("py").is_ok());
+    // What did not register is not held, and no retry changes that.
+    assert!(engine.core.registering.lock().is_empty());
+    assert!(matches!(
+        engine.build_startup("gone", size),
+        Err(crate::EngineError::TemplateNotFound { .. })
+    ));
 }
 
 #[test]
