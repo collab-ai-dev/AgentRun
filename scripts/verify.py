@@ -737,7 +737,7 @@ def gate_documented_settings():
 
 
 # The programs whose files the judge reads, and the sections a page may name a setting under.
-DEFAULT_PROGRAMS = ("node", "api-server", "collector")
+DEFAULT_PROGRAMS = ("node", "api-server", "collector", "admin-worker")
 SETTING_ALIASES = {"api": ("api_server", "placement")}
 SIZES = {"KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40}
 TIMES = {"ms": 1, "s": 1_000, "min": 60_000, "h": 3_600_000}
@@ -817,9 +817,10 @@ def stated_defaults(pages):
             if columns is None:
                 columns = cells
                 continue
-            if columns[0] not in ("Key", "Setting") or "Default" not in columns or set(line) <= set("|-: "):
+            if columns[0] not in ("Key", "Setting", "Flag") or "Default" not in columns or set(line) <= set("|-: "):
                 continue
-            names = cell_settings(cells[0])
+            # The admin worker is the program that takes its settings as flags.
+            names = [f"admin.{n}" if columns[0] == "Flag" else n for n in cell_settings(cells[0])]
             if "(start value" in cells[columns.index("Default")]:
                 continue  # Where a team starts: the program has none.
             # What follows a colon, or stands in brackets, says more of the default.
@@ -869,13 +870,14 @@ def gate_documented_defaults():
     # One setting of each program at least: a file that lacks what its program needs answers nothing.
     page = (
         "| Key | Default |\n|---|---|\n| `placement.ticket_fanout`, `large_ticket_fanout` | 3, {} (at most 64) |\n"
-        "| `artifact_storage.origin.part_bytes` | 0 = 16 MiB |\n| `collector.interval_secs` | 600: a pass |\n"
+        "| `artifact_storage.origin.part_bytes` | 0 = 16 MiB |\n| `collector.interval_secs` | 600: a pass |\n\n"
+        "| Flag | Default |\n|---|---|\n| `interval_secs` | 5 |\n"
     )
     good, held = default_violations(stated_defaults([("x.md", page.format("8"))]), judge)
     wrong, _ = default_violations(stated_defaults([("x.md", page.format("9"))]), judge)
     nobody = "| Key | Default |\n|---|---|\n| `operations.made_up_secs` | 5 |\n"
     unknown, _ = default_violations(stated_defaults([("docs/operations/x.md", nobody)]), judge)
-    if good or held != 4 or wrong != ["x.md:3 says 9 for `placement.large_ticket_fanout`"] or len(unknown) != 1:
+    if good or held != 5 or wrong != ["x.md:3 says 9 for `placement.large_ticket_fanout`"] or len(unknown) != 1:
         raise GateFailure(f"the check of the defaults reads its planted pages as {good}, {held}, {wrong} and {unknown}")
     docs = text_files(["docs"])
     stated = stated_defaults([(os.path.relpath(p, ROOT), read(p)) for p in docs if p.endswith(".md")])

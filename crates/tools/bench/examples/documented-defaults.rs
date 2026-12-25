@@ -5,6 +5,8 @@
 
 use std::io::BufRead;
 
+use agentrun_cp_admin::config::Flags;
+use clap::Parser as _;
 use serde::de::DeserializeOwned;
 use toml::{Table, Value};
 
@@ -51,6 +53,7 @@ fn main() -> std::io::Result<()> {
             "node" => judge::<agentrun_node_config::NodeConfiguration>(NODE, setting),
             "api-server" => judge::<agentrun_cp_api::config::ServerConfig>(API_SERVER, setting),
             "collector" => judge::<agentrun_cp_collector::CollectorConfig>(COLLECTOR, setting),
+            "admin-worker" => judge_flag(setting),
             _ => Err(format!("refused no program {program}")),
         };
         println!("{}", answer.unwrap_or_else(|why| why).replace('\n', " "));
@@ -76,6 +79,31 @@ fn judge<C: DeserializeOwned + PartialEq>(required: &str, setting: &str) -> Resu
         .or_else(|_| read(Table::new()))
         .map_err(refused)?;
     Ok(if with == without { "default" } else { "other" }.to_owned())
+}
+
+/// The admin worker has flags and no file: a setting of the section `admin` is a flag of it.
+fn judge_flag(setting: &str) -> Result<String, String> {
+    let setting: Table = setting
+        .parse()
+        .map_err(|error| format!("refused {error}"))?;
+    let Some(Value::Table(flags)) = setting.get("admin") else {
+        return Ok("unknown".to_owned());
+    };
+    let words = flags.iter().flat_map(|(name, value)| {
+        let value = value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned);
+        [format!("--{}", name.replace('_', "-")), value]
+    });
+    let program = || std::iter::once("agentrun-admin".to_owned());
+    let refused = |error: clap::Error| match error.kind() {
+        clap::error::ErrorKind::UnknownArgument => "unknown".to_owned(),
+        kind => format!("refused {kind}"),
+    };
+    let with = Flags::try_parse_from(program().chain(words)).map_err(refused)?;
+    let without = Flags::try_parse_from(program()).map_err(refused)?;
+    let same = format!("{with:?}") == format!("{without:?}");
+    Ok(if same { "default" } else { "other" }.to_owned())
 }
 
 fn merge(into: &mut Table, more: Table) {
