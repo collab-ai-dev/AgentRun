@@ -190,6 +190,28 @@ async fn a_truncate_and_attributes_change_the_file() {
 }
 
 #[tokio::test]
+async fn a_file_longer_than_the_store_takes_is_refused_and_holds_nothing_up() {
+    let f = Fixture::new();
+    let volume = f.open().await;
+    let how = CreateHow::Unchecked(set());
+    let id = (volume.create(ROOT, "sparse", how, ROOT_CALLER).await).unwrap();
+    volume.write(id, 0, b"kept").await.unwrap();
+    for size in [MAX_FILE_BYTES + 1, u64::MAX] {
+        let long = SetAttributes {
+            size: Some(size),
+            ..set()
+        };
+        assert_eq!(volume.set_attributes(id, long).await, Err(Status::FBig));
+    }
+    for offset in [MAX_FILE_BYTES - 1, u64::MAX - 1] {
+        assert_eq!(volume.write(id, offset, b"xy").await, Err(Status::FBig));
+    }
+    assert_eq!(volume.attributes(id).unwrap().size, 4);
+    assert_eq!(volume.flush(true).await.owed, 0);
+    assert_eq!(f.s3.get("team/sparse").unwrap(), b"kept");
+}
+
+#[tokio::test]
 async fn removes_and_rmdirs_delete_and_an_emptied_implied_directory_keeps_a_marker() {
     let f = Fixture::new();
     f.s3.put("team/d/only.txt", b"x");
