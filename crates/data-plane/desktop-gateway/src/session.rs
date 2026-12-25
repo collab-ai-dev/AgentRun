@@ -170,6 +170,9 @@ impl Failure {
     }
 }
 
+/// How long a browser has to answer the gateway's close.
+const CLOSE_ANSWER: Duration = Duration::from_secs(2);
+
 /// The guest's TLS. Its bound on a handshake counts what the TLS took, so the buffer below it is
 /// inside that bound too.
 type GuestTls<S> = TlsStream<HandshakeBudget<BufReader<S>>>;
@@ -203,7 +206,8 @@ pub(crate) async fn run<C: PortConnector>(
     // Whoever stops the process waits for the places: this socket's goes when it was closed.
     match negotiated {
         None => {
-            close(&mut sink, GatewayClose::GatewayStopping, limits.io_timeout).await;
+            let reason = GatewayClose::GatewayStopping;
+            close(&mut sink, &mut stream, reason, limits.io_timeout).await;
         }
         Some(Err(failure)) => {
             METRICS.refusals_total.with(failure.refusal).inc();
@@ -222,7 +226,8 @@ pub(crate) async fn run<C: PortConnector>(
                 )
                 .await;
                 if matches!(sent, Ok(Ok(()))) {
-                    close(&mut sink, GatewayClose::Refused, limits.io_timeout).await;
+                    let reason = GatewayClose::Refused;
+                    close(&mut sink, &mut stream, reason, limits.io_timeout).await;
                 }
             }
         }
@@ -258,19 +263,27 @@ pub(crate) async fn run<C: PortConnector>(
                 "desktop session ended"
             );
             if let Some(reason) = end.close() {
-                close(&mut sink, reason, limits.io_timeout).await;
+                close(&mut sink, &mut stream, reason, limits.io_timeout).await;
             }
         }
     }
     let _ = timeout(limits.io_timeout, sink.close()).await;
 }
 
-async fn close(sink: &mut Sink, reason: GatewayClose, deadline: Duration) {
+/// Sends the close, and reads on until the browser answered it. A socket closed over what it did
+/// not read is reset, and a browser that was sending would get the reset and not the code, which
+/// tells it whether to come back.
+async fn close(sink: &mut Sink, stream: &mut Stream, reason: GatewayClose, deadline: Duration) {
     let frame = CloseFrame {
         code: reason.code(),
         reason: reason.reason().into(),
     };
-    let _ = timeout(deadline, sink.send(Message::Close(Some(frame)))).await;
+    let sent = timeout(deadline, sink.send(Message::Close(Some(frame)))).await;
+    // One that was silent for so long answers no close either.
+    if matches!(sent, Ok(Ok(()))) && reason != GatewayClose::BrowserSilent {
+        let answered = async { while let Some(Ok(_)) = stream.next().await {} };
+        let _ = timeout(CLOSE_ANSWER, answered).await;
+    }
 }
 
 /// The first binary message, within the read deadline; pings and pongs before it are skipped.

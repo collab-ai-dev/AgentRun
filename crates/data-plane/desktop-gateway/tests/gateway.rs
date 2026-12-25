@@ -435,7 +435,12 @@ impl Harness {
         owner_tls: Option<TlsAcceptor>,
         page: Option<&std::path::Path>,
     ) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Its connections take the bound over: a kernel that holds megabytes for a slow viewer would
+        // set the time of a test.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(64 << 10).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(128).unwrap();
         let address = listener.local_addr().unwrap();
         let guest = Guest::new();
         let owner = Owner::start(Arc::clone(&guest), owner_tls).await;
@@ -519,6 +524,16 @@ impl Harness {
         headers: &[(&'static str, &str)],
     ) -> Result<Browser, tungstenite::Error> {
         let stream = TcpStream::connect(self.address).await.unwrap();
+        self.browser_over(stream, path, origin, headers).await
+    }
+
+    async fn browser_over(
+        &self,
+        stream: TcpStream,
+        path: &str,
+        origin: Option<&str>,
+        headers: &[(&'static str, &str)],
+    ) -> Result<Browser, tungstenite::Error> {
         let mut request = format!("ws://{}{path}", self.address)
             .into_client_request()
             .unwrap();
@@ -537,7 +552,20 @@ impl Harness {
 
     /// A browser whose session is negotiated, and the gateway's response.
     async fn session(&self) -> (Browser, CleanPathResponse) {
-        let mut browser = self.browser(Some(ORIGIN)).await.unwrap();
+        self.session_with(None).await
+    }
+
+    /// A session of a browser whose kernel holds `unread` bytes at most for it.
+    async fn session_with(&self, unread: Option<u32>) -> (Browser, CleanPathResponse) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        if let Some(bytes) = unread {
+            socket.set_recv_buffer_size(bytes).unwrap();
+        }
+        let stream = socket.connect(self.address).await.unwrap();
+        let mut browser = self
+            .browser_over(stream, "/connect", Some(ORIGIN), &[])
+            .await
+            .unwrap();
         send(&mut browser, self.first().await).await;
         match answer(&mut browser).await {
             CleanPathAnswer::Response(response) => (browser, response),
@@ -616,7 +644,11 @@ async fn closed(browser: &mut Browser) -> Option<u16> {
             .expect("no close within 10 s");
         match next {
             None | Some(Err(_)) => return None,
-            Some(Ok(Message::Close(frame))) => return frame.map(|frame| u16::from(frame.code)),
+            Some(Ok(Message::Close(frame))) => {
+                // A browser answers a close by itself.
+                let _ = browser.flush().await;
+                return frame.map(|frame| u16::from(frame.code));
+            }
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
             Some(Ok(other)) => panic!("a message after the end: {other:?}"),
         }
@@ -1216,10 +1248,30 @@ async fn a_silent_browser_is_released_after_its_silence() {
     let took = began.elapsed();
     assert!(took >= Duration::from_millis(700), "{took:?}");
     assert!(took < Duration::from_millis(1_300), "{took:?}");
-    assert_eq!(
-        closed(&mut browser).await,
-        Some(GatewayClose::BrowserSilent.code())
-    );
+    // Read as bytes: the answers of a WebSocket to the pings before the close would find the socket
+    // closed.
+    let mut left = Vec::new();
+    browser.get_mut().read_to_end(&mut left).await.unwrap();
+    let reason = GatewayClose::BrowserSilent;
+    let mut close = vec![0x88, 2 + u8::try_from(reason.reason().len()).unwrap()];
+    close.extend(reason.code().to_be_bytes());
+    close.extend(reason.reason().as_bytes());
+    assert!(left.ends_with(&close), "{left:?}");
+}
+
+/// A page moves its mouse until it read the close: what it sent meanwhile costs it no code, and
+/// the code says whether to come back.
+#[tokio::test]
+async fn a_browser_that_sends_on_reads_why_it_was_closed() {
+    let harness = Harness::start(|_| {}).await;
+    let (mut old, _) = harness.session().await;
+    let (_new, _) = harness.session().await;
+    harness.guest.revoke.notify_one();
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        send(&mut old, vec![1; 64]).await;
+    }
+    assert_eq!(closed(&mut old).await, Some(GatewayClose::Replaced.code()));
 }
 
 #[tokio::test]
@@ -1247,7 +1299,8 @@ async fn a_slow_viewer_is_not_a_silent_one() {
         settings.limits.silence = Duration::from_millis(1_500);
     })
     .await;
-    let (mut browser, _) = harness.session().await;
+    // What the kernels between the two hold is a small part of the silence.
+    let (mut browser, _) = harness.session_with(Some(64 << 10)).await;
     let payload = vec![7u8; 512 << 10];
     for _ in 0..4 {
         send(&mut browser, payload.clone()).await;

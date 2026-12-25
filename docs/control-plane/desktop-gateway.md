@@ -137,6 +137,9 @@ byte follows it.
 
 A page reconnects only while its ticket is valid.
 
+After its close the gateway reads on until the browser answered it, for at most 2 s, and drops what comes: a socket closed over bytes that nobody read is reset, and a
+browser that was moving its mouse would learn of the reset and not of the code. It does not wait for a browser that was closed for its silence.
+
 ## Stop
 
 | Phase | `/readyz` | New sockets | Sessions | Ends |
