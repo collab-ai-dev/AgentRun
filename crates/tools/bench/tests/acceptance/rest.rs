@@ -460,6 +460,19 @@ fn further() -> Vec<Scenario> {
             "A port stream ends as soon as the guest's service answers and closes, and a client that half-closes after its request still reads the answer",
             crate::ports::a_port_stream_ends_when_the_guest_service_closes,
         ),
+        Scenario::run(
+            "further.18-silent-port-stream",
+            "R2",
+            "A port stream whose caller vouches for it outlives the node's bound of a silent one (15 minutes against 610 s only with AGENTRUN_ACCEPTANCE_LONG)",
+            crate::ports::a_silent_port_stream_lives_while_its_caller_vouches,
+        )
+        .within(Duration::from_secs(1_200)),
+        Scenario::run(
+            "further.19-port-stream-over-a-pause",
+            "R2",
+            "A pause ends an open port stream at its client, and the next stream wakes the sandbox and reaches the same program",
+            crate::ports::a_port_stream_after_a_pause_finds_the_same_program,
+        ),
     ]
 }
 

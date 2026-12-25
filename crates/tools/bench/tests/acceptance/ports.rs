@@ -6,20 +6,27 @@
 //! On a real backend the service is the guest program's `answer`, run in the guest. On the
 //! simulated one a guest's ports are the host's: the service is a listener of this process on the
 //! host's loopback, which the guest double's forward dials.
+//!
+//! further.18-silent-port-stream: a stream whose caller vouches for it outlives the node's bound of
+//! a silent one, and a stream without such a word ends at it.
+//!
+//! further.19-port-stream-over-a-pause: a pause ends an open stream at the client, and the next one
+//! wakes the sandbox and reaches the program that served the first.
 
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use agentrun_sdk::Client;
-use agentrun_sdk::data_plane::{DataPlaneTarget, ExecRequest, PortStream};
+use agentrun_sdk::data_plane::{DataPlaneTarget, ExecRequest, Execution, PortOptions, PortStream};
+use agentrun_sdk::{Client, SandboxId};
+use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::ensure;
-use crate::node::Node;
+use crate::node::{Node, NodeSetup};
 use crate::runner::Outcome;
-use crate::steps::{Ctx, boot_request, code_of, id_of};
+use crate::steps::{Ctx, boot_request, code_of, id_of, state};
 
 /// How long a stream may take to end once its request was sent: far below the ingress's cut of
 /// an idle stream, so a close that does not reach the client fails here.
@@ -151,6 +158,170 @@ async fn open(
             Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
         }
     }
+}
+
+/// The longest silence the full run holds, and the node's own bound that it passes.
+const FULL_SILENCE: Duration = Duration::from_secs(15 * 60);
+const FULL_BOUND: Duration = Duration::from_secs(610);
+/// The same two of the short run.
+const SHORT_SILENCE: Duration = Duration::from_secs(30);
+const SHORT_BOUND: Duration = Duration::from_secs(10);
+
+/// What a caller asks for that knows by other means whether its peer is there.
+const VOUCHED: Duration = Duration::from_secs(86_400);
+
+/// How long the bytes of an open stream may take to come back.
+const ECHO_WITHIN: Duration = Duration::from_secs(20);
+
+/// The guest program's echo service in `id`: it runs until the answer is dropped.
+async fn echo_service(client: &Client, id: &SandboxId) -> Result<Execution, String> {
+    crate::isolation::install(client, id).await?;
+    let agent = client.agent(id).await.ctx("connect to the guest agent")?;
+    let listen = format!("127.0.0.1:{GUEST_SERVICE_PORT}");
+    let program = crate::isolation::GUEST_PROGRAM;
+    agent
+        .exec(&ExecRequest::new([program, "echo", "--listen", &listen]))
+        .await
+        .ctx("start the guest's service")
+}
+
+/// Sends `text` and reads it back.
+async fn echoes(stream: &mut PortStream, text: &str) -> Outcome {
+    let turn = async {
+        stream.write_all(text.as_bytes()).await?;
+        stream.flush().await?;
+        let mut back = vec![0u8; text.len()];
+        stream.read_exact(&mut back).await?;
+        Ok::<_, std::io::Error>(back)
+    };
+    let back = tokio::time::timeout(ECHO_WITHIN, turn)
+        .await
+        .map_err(|_| format!("{text:?} did not come back in time"))?
+        .ctx("an echo")?;
+    ensure!(back == text.as_bytes(), "{text:?} came back as {back:?}");
+    Ok(())
+}
+
+/// How long `stream` stays open without a byte, at most `most`: `None` where it outlives that.
+async fn ends_after(stream: &mut PortStream, most: Duration) -> Result<Option<Duration>, String> {
+    let since = Instant::now();
+    let mut byte = [0u8; 1];
+    match tokio::time::timeout(most, stream.read(&mut byte)).await {
+        Err(_) => Ok(None),
+        Ok(Ok(0) | Err(_)) => Ok(Some(since.elapsed())),
+        Ok(Ok(_)) => Err("a silent stream carried a byte".to_owned()),
+    }
+}
+
+pub fn a_silent_port_stream_lives_while_its_caller_vouches() -> Outcome {
+    crate::real::needs_real("the silence passes through a guest's forward and its kernel")?;
+    crate::isolation::program()?;
+    let (silence, bound) = if std::env::var_os("AGENTRUN_ACCEPTANCE_LONG").is_some() {
+        (FULL_SILENCE, FULL_BOUND)
+    } else {
+        (SHORT_SILENCE, SHORT_BOUND)
+    };
+    let mut node = Node::new(NodeSetup {
+        extra: format!(
+            "[network.ingress]\nstream_idle_timeout_secs = {}\n",
+            bound.as_secs()
+        ),
+        ..NodeSetup::standalone("node-a")
+    })?;
+    node.start()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let created = client
+            .create_sandbox(&boot_request()?)
+            .await
+            .ctx("create by boot")?;
+        let id = id_of(&created)?;
+        let _service = echo_service(&client, &id).await?;
+        let mut target = client.data_plane(&id).await.ctx("the data plane")?;
+        let mut plain = open(&client, &mut target, GUEST_SERVICE_PORT).await?;
+        echoes(&mut plain, "plain").await?;
+        let options = PortOptions {
+            idle: Some(VOUCHED),
+            ..PortOptions::default()
+        };
+        let mut vouched = client
+            .connect_port_with(&mut target, GUEST_SERVICE_PORT, &options)
+            .await
+            .ctx("a stream with a bound of its own")?;
+        echoes(&mut vouched, "vouched").await?;
+        let (plain, vouched_end) = tokio::join!(
+            ends_after(&mut plain, silence),
+            ends_after(&mut vouched, silence)
+        );
+        let (plain, vouched_end) = (plain?, vouched_end?);
+        ensure!(
+            vouched_end.is_none(),
+            "a stream whose caller asked for {} s ended after {vouched_end:?} of silence",
+            VOUCHED.as_secs()
+        );
+        let ended = plain.ok_or_else(|| {
+            format!(
+                "a stream without a word lives after {} s",
+                silence.as_secs()
+            )
+        })?;
+        ensure!(
+            ended + Duration::from_secs(1) >= bound,
+            "a stream without a word ended after {ended:?}, before the node's bound of {bound:?}"
+        );
+        echoes(&mut vouched, "after the silence").await?;
+        println!(
+            "  {} s of silence: the vouched stream still echoes, the plain one ended after {:.1} s",
+            silence.as_secs(),
+            ended.as_secs_f64()
+        );
+        client.delete_sandbox(&id).await.ctx("delete")?;
+        Ok(())
+    })
+}
+
+pub fn a_port_stream_after_a_pause_finds_the_same_program() -> Outcome {
+    crate::real::needs_real("the program that serves both streams is a guest's process")?;
+    crate::isolation::program()?;
+    let node = Node::standalone("node-a")?;
+    let client = node.client()?;
+    node.block_on(async {
+        let created = client
+            .create_sandbox(&boot_request()?)
+            .await
+            .ctx("create by boot")?;
+        let id = id_of(&created)?;
+        let _service = echo_service(&client, &id).await?;
+        let mut target = client.data_plane(&id).await.ctx("the data plane")?;
+        let mut stream = open(&client, &mut target, GUEST_SERVICE_PORT).await?;
+        echoes(&mut stream, "before the pause").await?;
+        let paused =
+            crate::further::pause(&client, &id, json!({"retention": "node_local"})).await?;
+        ensure!(paused == "paused", "a pause answered `{paused}`");
+        let ended = ends_after(&mut stream, ECHO_WITHIN)
+            .await?
+            .ok_or("the pause left the client's stream open")?;
+        let read = client.get_sandbox(&id).await.ctx("a read")?;
+        ensure!(
+            state(&read) == "paused",
+            "the end of its stream left the sandbox `{}`",
+            state(&read)
+        );
+        // Nobody starts the service again: only the process of before the pause can answer.
+        let since = Instant::now();
+        let mut again = client
+            .connect_port(&mut target, GUEST_SERVICE_PORT)
+            .await
+            .ctx("a stream to the paused sandbox")?;
+        echoes(&mut again, "after the pause").await?;
+        println!(
+            "  the stream had ended {:.1} ms after the pause's answer; the next one woke the sandbox and echoed after {:.0} ms",
+            ended.as_secs_f64() * 1e3,
+            since.elapsed().as_secs_f64() * 1e3
+        );
+        client.delete_sandbox(&id).await.ctx("delete")?;
+        Ok(())
+    })
 }
 
 /// The service on the host's loopback: each request answered with [`ANSWER`] and closed, until
