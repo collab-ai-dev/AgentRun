@@ -167,6 +167,14 @@ mc_until() {{ shift; "$@" && return 0; cat "${{T}}/after" >> "${{T}}/held-connec
 
     SILENT = r"""
 echo 'node=silent-node/7 error=refused "cannot open a placement channel"' > "${T}/api.log"
+mkdir -p "${T}/secrets" "${T}/config" "${T}/work"
+secrets="${T}/secrets" config_dir="${T}/config" work="${T}/work"
+echo '[api]' > "${config_dir}/api-server.toml"
+admitted=0
+acc_secret() { echo secret > "$1"; }
+api_log_count() { echo 0; }
+# The replica calls the nodes that its file names once it has read it.
+reload_replica() { admitted="$(grep -c '^node_id = "silent-node"$' "${config_dir}/api-server.toml")"; :; }
 live_record() { echo '{"instance":{},"node_tag":"ab"}'; }
 acc_uuid_v7() { echo 7; }
 store_call() { echo 200; }
@@ -179,7 +187,8 @@ sleep() { now_ms=$(( ${now_ms:-0} + 10000 )); }
 api_metric() {
   case "$2" in
     agentrun_placement_dials_failed_total)
-      echo dial >> "${T}/dials"; wc -l < "${T}/dials" | tr -d ' ' ;;
+      (( admitted )) && echo dial >> "${T}/dials"
+      cat "${T}/dials" 2>/dev/null | wc -l | tr -d ' ' ;;
     agentrun_placement_live_nodes_lowest) echo 1 ;;
   esac
 }
@@ -194,6 +203,7 @@ api_metric() {
         self.sound(self.silent())
         still = "api_metric() { [[ $2 == *lowest ]] && echo 1 || echo 4; }"
         self.broken(self.silent(still), "the API server tried the silent node")
+        self.broken(self.silent("reload_replica() { :; }"), "the API server tried the silent node")
         live = "api_metric() { echo dial >> \"${T}/dials\"; [[ $2 == *lowest ]] && echo 2 || wc -l < \"${T}/dials\"; }"
         self.broken(self.silent(live), "the silent node does not count as live")
         self.broken(self.silent(': > "${T}/api.log"'), "and its log names the node")

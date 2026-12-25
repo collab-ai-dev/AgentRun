@@ -721,6 +721,8 @@ write_api_config() {
   acc_api_network "${f}"
   acc_toml_set "${f}" api listen "$(toml_str "127.0.0.1:${api_port}")"
   acc_toml_set "${f}" api transport '"loopback-cleartext"'
+  # The shipped file asks a platform caller for a certificate, which no cleartext call has.
+  acc_toml_set "${f}" api platform_certificates '"optional"'
   acc_toml_set "${f}" tls certificate_file "$(toml_str "${certs}/api-server.crt")"
   acc_toml_set "${f}" tls key_file "$(toml_str "${certs}/api-server.key")"
   acc_toml_set "${f}" tls ca_file "$(toml_str "${certs}/ca.crt")"

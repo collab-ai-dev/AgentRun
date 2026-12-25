@@ -956,9 +956,17 @@ def frame(control):
 
 
 def read_exact(n):
+    global spoke
     data = b""
     while len(data) < n:
-        chunk = raw.recv(n - len(data))
+        # Both ends say that they are there; the node ends a connection whose client is silent.
+        if time.monotonic() - spoke >= 15:
+            raw.sendall(frame({"op": "keepalive"}))
+            spoke = time.monotonic()
+        try:
+            chunk = raw.recv(n - len(data))
+        except TimeoutError:
+            continue
         if not chunk:
             raise EOFError
         data += chunk
@@ -966,7 +974,8 @@ def read_exact(n):
 
 
 raw.sendall(frame({"op": "hello", "wire": wire}))
-raw.settimeout(None)
+spoke = time.monotonic()
+raw.settimeout(5)
 try:
     while True:
         length = int.from_bytes(read_exact(4), "big")
@@ -1551,6 +1560,8 @@ write_api_config() { # <file> <port> <replica id> <boot snapshot file>
     acc_toml_set "${f}" api transport '"permissive"'
   else
     acc_toml_set "${f}" api transport '"loopback-cleartext"'
+    # The shipped file asks a platform caller for a certificate, which no cleartext call has.
+    acc_toml_set "${f}" api platform_certificates '"optional"'
   fi
   acc_toml_set "${f}" tls certificate_file "$(toml_str "${certs}/api-server.crt")"
   acc_toml_set "${f}" tls key_file "$(toml_str "${certs}/api-server.key")"
@@ -2654,7 +2665,7 @@ api_log_names() { # <fixed text> <name>: a line of the first replica's log holds
 
 section_silent_node() {
   acc_note "a silent admitted node"
-  local record uid status dials listed_at listed
+  local record uid status dials listed_at listed reloads f="${config_dir}/api-server.toml"
   record="$(live_record "${node_ids[0]}")"
   [[ "${record}" == "{"* ]] || { acc_fail "the store's registry holds no record of ${node_ids[0]}"; return; }
   uid="$(acc_uuid_v7)"
@@ -2672,6 +2683,14 @@ r["node_tag"] = tag[:-1] + ("b" if tag[-1] == "a" else "a")
 print(json.dumps(r))
 PY
 )"
+  # The replica calls only the nodes that its file admits.
+  acc_secret "${secrets}/silent-identity-token"
+  acc_secret "${secrets}/silent-control-token"
+  cp "${f}" "${work}/api-server.before-silent.toml"
+  printf '\n[[nodes]]\nnode_id = "silent-node"\ninstance_uid = "%s"\nidentity_token_file = "%s"\ncontrol_token_file = "%s"\n' \
+    "${uid}" "${secrets}/silent-identity-token" "${secrets}/silent-control-token" >> "${f}"
+  reloads="$(api_log_count 1 reloaded)"
+  check "the replica admits one more node on SIGHUP" reload_replica 1 "${reloads}"
   dials="$(api_metric 1 agentrun_placement_dials_failed_total)"
   status="$(store_call "${secrets}/store-token" POST /internal/v1/registry/nodes "${record}")"
   status_is "the store admits a silent node's record" 200 "${status}"
@@ -2707,6 +2726,9 @@ PY
   fi
   status="$(store_call "${secrets}/store-admin-token" DELETE "/internal/v1/registry/nodes/silent-node/incarnations/${uid}")"
   status_is "the silent node's incarnation is retired" 200 "${status}"
+  cp "${work}/api-server.before-silent.toml" "${f}"
+  reloads="$(api_log_count 1 reloaded)"
+  check "the replica admits it no longer on SIGHUP" reload_replica 1 "${reloads}"
 }
 
 error_code() { jpy "$1" '(d.get("code") or (d.get("error") or {}).get("code") or "") if isinstance(d, dict) else ""'; }
