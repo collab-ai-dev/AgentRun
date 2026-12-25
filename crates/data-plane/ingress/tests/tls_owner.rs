@@ -541,5 +541,22 @@ async fn an_ingress_takes_no_more_of_an_answer_than_its_client_reads_and_one_win
     }
     // What the sockets of this host hold between the three is in it.
     println!("{held} bytes on their way to a client that does not read");
-    assert!(held < 4 * 1024 * 1024, "{held} bytes");
+    assert!(
+        held < 4 * 1024 * 1024 + sockets_hold(),
+        "{held} bytes on a host whose sockets hold {}",
+        sockets_hold()
+    );
+}
+
+/// What the kernel may hold of an answer on its two hops, where it lets a socket's buffers grow and
+/// says how far (Linux: the last figure of `tcp_rmem` and `tcp_wmem`).
+fn sockets_hold() -> usize {
+    let most = |name: &str| {
+        let bounds = std::fs::read_to_string(format!("/proc/sys/net/ipv4/{name}"));
+        let last = bounds
+            .ok()
+            .and_then(|b| b.split_whitespace().last()?.parse().ok());
+        last.unwrap_or(0usize)
+    };
+    2 * (most("tcp_rmem") + most("tcp_wmem"))
 }

@@ -14,7 +14,9 @@ struct Host {
 
 impl Host {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        // Beneath no directory that a ruleset grants whole, as a temporary directory in /dev/shm is.
+        let temporary = Some(std::env::temp_dir()).filter(|dir| !dir.starts_with("/dev"));
+        let root = tempfile::tempdir_in(temporary.unwrap_or("/var/tmp".into())).unwrap();
         let at = |name: &str| root.path().join(name);
         for dir in [
             "etc/net/tickets",
@@ -76,8 +78,12 @@ impl Host {
     }
 
     fn network(&self) -> Grants {
+        self.network_at(6)
+    }
+
+    fn network_at(&self, abi: u32) -> Grants {
         network(
-            6,
+            abi,
             &self.configuration,
             Some(&self.at("etc/net/node.toml")),
             &self.settings(),
@@ -229,18 +235,19 @@ fn on_refuses_a_start_that_nothing_holds_and_auto_says_why() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_kernel_holds_a_thread_to_the_network_process_s_ruleset() {
+    use agentrun_vmm_driver::jail::ruleset::negotiate;
     use agentrun_vmm_driver::jail::spawn::{landlock_abi, restrict_self};
     use std::io::ErrorKind::PermissionDenied;
     use std::net::{TcpListener, TcpStream};
 
-    if landlock_abi().is_ok_and(|abi| abi < 4) || landlock_abi().is_err() {
+    let Some(abi) = landlock_abi().ok().and_then(|abi| negotiate(abi).ok()) else {
         eprintln!("skipped: the kernel has no Landlock of ABI 4");
         return;
-    }
+    };
     let host = Host::new();
     let outside = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let outside = outside.local_addr().unwrap();
-    let mut plan = host.network().plan;
+    let mut plan = host.network_at(abi).plan;
     // A port the kernel chooses, for a test beside others.
     plan.ports[0].port = 0;
     let held = std::thread::spawn(move || {
