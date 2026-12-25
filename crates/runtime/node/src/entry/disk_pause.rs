@@ -44,7 +44,7 @@ use crate::entry::environment::EnvironmentView;
 use crate::entry::pause::{PauseRun, capture_failed, runs_on, seal_failed, seal_pause};
 use crate::error::{EngineError, Result};
 use crate::kp;
-use crate::restore::{RestoreFailure, end_after_failure, guest_failure};
+use crate::restore::{RestoreFailure, end_after_failure, wait_failure};
 use crate::subsystems::{
     CancelFlag, EnvironmentDelivery, EnvironmentMode, GuestTarget, ResolvedTemplate,
 };
@@ -671,14 +671,14 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
         vsock: RunDir::new(&core.settings.system_dir, live.backend_id).vsock_socket(),
         gateway: core.network.gateway(),
     };
-    let cancel = CancelFlag::new();
+    let waiting = CancelFlag::new().or_exit(core.driver.when_ended(&live.vm));
     let expected =
         crate::subsystems::ready_expectation(&description, core.driver.capabilities().backend);
     if let Err(error) = core
         .guest
-        .wait_ready(&target, None, &expected, boot.deadline, &cancel)
+        .wait_ready(&target, None, &expected, boot.deadline, &waiting)
     {
-        let error = guest_failure(sandbox, error);
+        let error = wait_failure(sandbox, error, &waiting);
         return Err(end_after_failure(core, boot.operation, live, error));
     }
     core.driver.guest_answered(&live.vm);

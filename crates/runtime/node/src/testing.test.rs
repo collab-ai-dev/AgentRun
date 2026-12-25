@@ -272,6 +272,15 @@ impl FakeHost {
 
     /// The VMM dies on its own; `oom` marks an OOM kill in its leaf.
     pub fn crash(&self, backend: BackendId, oom: bool) {
+        self.end(backend, oom, ExitStatus::KILLED);
+    }
+
+    /// The guest ends itself, as one whose kernel panics does: its VMM exits in order.
+    pub fn end_guest(&self, backend: BackendId) {
+        self.end(backend, false, ExitStatus::Exited(0));
+    }
+
+    fn end(&self, backend: BackendId, oom: bool, status: ExitStatus) {
         let exit = {
             let mut state = self.state.lock();
             let Some(proc) = state.procs.get_mut(&backend) else {
@@ -283,7 +292,7 @@ impl FakeHost {
             proc.state = ProcState::Exited;
             Arc::clone(&proc.exit)
         };
-        exit.fire(ExitStatus::KILLED);
+        exit.fire(status);
     }
 
     /// Makes a VMM's guest silent or answering.

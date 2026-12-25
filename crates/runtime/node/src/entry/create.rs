@@ -46,7 +46,7 @@ use crate::error::{
 };
 use crate::kp;
 use crate::metrics::{OperationLabel, PhaseLabel, Timeline, record_ready, record_steps};
-use crate::restore::{RestoreFailure, RestoreInput, guest_failure, restore_vm};
+use crate::restore::{RestoreFailure, RestoreInput, guest_failure, restore_vm, wait_failure};
 use crate::subsystems::{GuestTarget, MountRefusal, MountedLive, ResolvedTemplate};
 
 /// What the admitting transaction found.
@@ -1792,20 +1792,19 @@ impl<D: Driver + 'static> Engine<D> {
             ));
         };
         timeline.lap(PhaseLabel::CreateResume);
-        let ready = core.guest.wait_ready_timed(
-            &target,
-            seed,
-            expected,
-            attempt.deadline(),
-            attempt.cancel_flag(),
-        );
+        let waiting = attempt
+            .cancel_flag()
+            .or_exit(core.driver.when_ended(&live.vm));
+        let ready =
+            core.guest
+                .wait_ready_timed(&target, seed, expected, attempt.deadline(), &waiting);
         let waited = timeline.lap(PhaseLabel::Readiness);
         match ready {
             Ok((_, parts)) => record_ready(timeline, waited, &parts),
             Err(error) => {
                 let error = match (attempt.check(), error) {
                     (Err(attempt_error), _) => attempt_error,
-                    (Ok(()), error) => guest_failure(sandbox, error),
+                    (Ok(()), error) => wait_failure(sandbox, error, &waiting),
                 };
                 return Err(self.end_failed(admitted, live, error));
             }

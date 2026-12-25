@@ -154,7 +154,7 @@ Processes: `CP` control process, `EW` egress worker, `RP` remote process, `NP` n
 | CL1 | COL | Condemnation recorded, delivery in flight | decide | The next holder finishes the unfinished condemnation | `SIGKILL` |
 | CL2 | COL | Lease below a third of its TTL | batch | No batch is sent | `SIGSTOP` |
 | CL3 | COL | A delete in flight lands after republication | — | It deletes nothing that a record names (V19) | `tc` delay on the origin link |
-| G1 | GA | Create step 16 | readiness | Bounded by the attempt; once the budget runs out the attempt ends `budget_exhausted` (a host fault, answered `capacity_unavailable`); a guest that fails with budget left is `guest_not_ready` and never retried | `SIGSTOP` the agent |
+| G1 | GA | Create step 16 | readiness | Bounded by the attempt; once the budget runs out the attempt ends `budget_exhausted` (a host fault, answered `capacity_unavailable`); a guest that fails with budget left is `guest_not_ready` and never retried; the exit of its VMM ends the wait at once | `SIGSTOP` the agent; `SIGKILL` the VMM |
 | G2 | GA | Silent while running | — | Unresponsive after 3 missed probes; nothing ends the sandbox | `SIGSTOP` the agent 200 s |
 | V1 | VMM | Driver `create` or `restore` | VMM answer | `not_applied`: unwind; `gone`: unwind, ambiguous; other: quarantine naming the backend ID | `SIGKILL` the VMM at BP in the call |
 

@@ -67,6 +67,7 @@ record and a connect ticket ([contracts/tickets.md](../contracts/tickets.md)).
 | A refusal before admission (typed, `not_applied`) | Places the operation again; spends no retry |
 | A host fault that the node unwound | Retries on another node, spending one of `create_retries` (1) |
 | A guest that did not become ready while the attempt had budget left | Never retries; the create fails (`guest_fault`) |
+| A VMM that exited before the guest's agent answered | Ends the attempt at once, whatever budget is left. An exit with 0 is a guest that ended itself (its kernel panicked or powered off): `guest_not_ready`, never retried. Another code or a signal is a host fault (`vmm_failed`): retries on another node |
 | An attempt whose budget ran out, at any stage, the readiness wait included | A host fault (`budget_exhausted`, answered `capacity_unavailable`, 503, retryable): a budget is the caller's choice, and a guest given longer may well have answered |
 | No answer, and the node is judged lost ([control-plane/scheduling.md](../control-plane/scheduling.md#attempts-and-retries)) | Passes the attempt over once the node is lost (silent for `node_silent_beats` beats and a `QueryOperation` unanswered), sends `CancelCreate`, and retries on another node. `clock_skew_allowance_ms` (1000) bounds only an unknown attempt on a node that is not judged lost |
 | A node already tried | Never tried again for this operation |
