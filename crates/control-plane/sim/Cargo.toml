@@ -38,6 +38,7 @@ snafu.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+agentrun-artifact-format = { workspace = true, features = ["test-support"] }
 agentrun-cp-admin = { workspace = true, features = ["test-support"] }
 # The coordinator's own timers follow the simulated time.
 tokio = { workspace = true, features = ["test-util"] }

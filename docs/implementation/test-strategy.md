@@ -144,10 +144,12 @@ agentrun-sim --workload churn-workload --seed 7 --reduce /tmp/reduced
 agentrun-sim --run /tmp/reduced/churn-workload-7.json --trace
 ```
 
-The admin worker's fork coordinator runs over the same store in a test of the simulator's package (`tests/forks.rs`): it is the production reconciler, and
+The admin worker's coordinators run over the same store in two tests of the simulator's package. In `tests/forks.rs` it is the fork coordinator: the production reconciler, and
 the nodes it calls are a model. Requests are lost, or arrive minutes after their sender gave up; nodes refuse, fail and fall silent; workers die between
 any two steps. Every fork ends; a child recorded as ready has exactly the one sandbox that the fork names, a rejected child has none, and the store
-refuses no step as malformed. `AGENTRUN_TEST_SEEDS=0..1000` runs other seeds than the forty of every change.
+refuses no step as malformed. In `tests/builds.rs` it is the publications of templates, the startup builds and the toolkit builds, whose nodes also forget a work as their processes restart and
+come back as another incarnation. A publication that completed made one version, every object of which its node stored, and one that failed made none and left no checkpoint; a toolkit
+and its operation end alike; no source outlives its build. `AGENTRUN_TEST_SEEDS=0..1000` runs other seeds than the forty of every change.
 
 `mobility-workload` does the same for handoffs, replicas and host loss, and `cell-workload` for the features of a cell. Every kind of invariant that a
 run of the whole cell checks has a test that plants its defect.

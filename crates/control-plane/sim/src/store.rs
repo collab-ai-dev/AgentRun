@@ -34,9 +34,9 @@ use agentrun_internal_api::models::{
     OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease, ReapLeaseClaim,
     RetiredIncarnations, RetiredRunsRequest, RetiredRunsSettled, SandboxAnchor,
     SandboxAnchorSnapshot, StoreDistributedTemplates, StoreTemplateRecord,
-    StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord, StoreWarmProfile,
-    StoreWarmProfileSet, TenantPolicy, TenantPolicySnapshot, TenantRecord, ToolkitReadyRequest,
-    ToolsReleases,
+    StoreTemplateRegistration, StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord,
+    StoreWarmProfile, StoreWarmProfileSet, TenantPolicy, TenantPolicySnapshot, TenantRecord,
+    ToolkitReadyRequest, ToolsReleases,
 };
 use agentrun_scheduling::NodeKey;
 use parking_lot::Mutex;
@@ -597,6 +597,15 @@ impl StoreApi for SimStore {
     ) -> CallResult<StoreTemplateRecord> {
         self.call("record a startup checkpoint", Access::Write, &|tx| {
             templates::record_startup(tx, record)
+        })
+    }
+
+    async fn register_template(
+        &self,
+        registration: &StoreTemplateRegistration,
+    ) -> CallResult<StoreTemplateRecord> {
+        self.call("register a template", Access::Write, &|tx| {
+            templates::register(tx, registration).map(|registered| registered.record)
         })
     }
 

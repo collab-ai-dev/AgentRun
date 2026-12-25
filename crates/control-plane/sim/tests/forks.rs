@@ -6,42 +6,32 @@
 //! `AGENTRUN_TEST_SEEDS=0..2000` runs other seeds than the usual ones.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod coordinator;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentrun_cp_admin::config::Settings;
-use agentrun_cp_admin::context::{Context, Ports};
-use agentrun_cp_admin::directory::DirectoryReader;
-use agentrun_cp_admin::metrics::METRICS;
 use agentrun_cp_admin::nodes::{EncodedPush, NodeApi, NodeTarget};
-use agentrun_cp_admin::reconcile::{Reconciler, internal_error, terminal};
-use agentrun_cp_admin::registry::RegistryFeed;
-use agentrun_cp_admin::tenure::Tenure;
+use agentrun_cp_admin::reconcile::internal_error;
 use agentrun_cp_admin::{CallError, CallResult};
-use agentrun_cp_derived::{DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCounter};
-use agentrun_cp_sim::admin::{AdminIo, KEY_PREFIX, SimFacts, SimMigrator, SimWarm};
-use agentrun_cp_sim::quota::{QuotaLog, SimQuotaSink};
 use agentrun_cp_sim::rng::SimRng;
 use agentrun_cp_sim::store::{SimStore, StoreFaults};
 use agentrun_cp_sim::time::SimClock;
 use agentrun_cp_store::backend::Access;
-use agentrun_cp_store::logic::{artifacts, notices, operations};
+use agentrun_cp_store::logic::{artifacts, notices};
 use agentrun_identity::{ArtifactId, ArtifactPurpose, OperationId, TenantId, Uuid};
 use agentrun_internal_api::models::*;
+use agentrun_internal_api::seal::SealKeys;
 use agentrun_scheduling::UnixMs;
+use coordinator::{CALL_TIMEOUT, Cell, NODES, TENANT, digest, no_such, node, seeds, uuid};
 use parking_lot::Mutex;
 
-const TENANT: &str = "t0a1b2c3";
-const NODES: usize = 4;
 const FORKS: u128 = 3;
-const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a fork may take, as the API server asks it.
 const LIFETIME_MS: i64 = 2_400_000;
-/// Past its deadline an operation is ended by the round, in a few minutes.
-const LAST_MS: i64 = 600_000;
 
 /// What goes wrong in a run, in parts per million of the calls or the works it is about.
 #[derive(Clone, Copy, Debug, Default)]
@@ -360,10 +350,6 @@ impl World {
 /// The name of an uploaded copy.
 const COPY: &str = "01900000000070008000000000000001";
 
-fn digest(n: u64) -> String {
-    format!("sha256:{n:064x}")
-}
-
 fn rejected(slot: u32, code: InternalErrorCode) -> CallResult<NodeMaterializeResult> {
     Ok(NodeMaterializeResult {
         outcome: NodeMaterializeOutcome::Rejected,
@@ -410,11 +396,6 @@ impl Nodes {
             }
         }
     }
-}
-
-fn no_such<T>(what: &'static str) -> CallResult<T> {
-    let code = InternalErrorCode::UnsupportedCombination;
-    Err(CallError::refused(what, 501, code, "not in this workload"))
 }
 
 impl NodeApi for Nodes {
@@ -582,36 +563,6 @@ impl NodeApi for Nodes {
     }
 }
 
-struct ForkPorts;
-
-impl Ports for ForkPorts {
-    type Store = SimStore;
-    type Nodes = Nodes;
-    type Warm = SimWarm;
-    type Migrator = SimMigrator;
-    type Facts = SimFacts;
-    type Quota = SimQuotaSink;
-    type Derived = MemoryBackend;
-}
-
-fn uuid(n: u128) -> Uuid {
-    Uuid::from_bytes((0x0190_0000_0000_7000_8000_0000_0000_0000 + n).to_be_bytes())
-}
-
-fn node(n: usize) -> NodeRecord {
-    NodeRecord {
-        instance: NodeInstanceKey {
-            node_id: format!("node-{n}"),
-            instance_uid: uuid(100 + n as u128),
-        },
-        node_tag: format!("node000{n}"),
-        control_address: format!("https://node-{n}.internal:2670"),
-        admitted: true,
-        beat_interval_secs: 5,
-        ..NodeRecord::default()
-    }
-}
-
 /// The checkpoint that a fork makes of its parent.
 fn checkpoint(fork: Uuid) -> String {
     let tenant = TenantId::parse(TENANT).unwrap();
@@ -681,172 +632,62 @@ fn fork(n: u128, now: i64, rng: &mut SimRng) -> OperationCreateRequest {
     }
 }
 
-/// A run's cell, which outlives its workers.
-struct Cell {
-    clock: SimClock,
-    store: SimStore,
-    nodes: Nodes,
-    due: Vec<(i64, OperationCreateRequest)>,
-}
-
-impl Cell {
-    fn view(&self, n: u128) -> InternalOperationView {
-        let id = uuid(n);
-        let read = |tx: &mut dyn agentrun_cp_store::backend::Tx| operations::get(tx, &id);
-        self.store.direct(Access::Read, &read).unwrap()
+/// Checks what the forks recorded against what the nodes hold, once everything came to rest.
+fn check(cell: &Cell<Nodes>) {
+    let owed = cell
+        .store
+        .direct(Access::Read, &|tx| notices::page(tx, 0, 1_000))
+        .unwrap();
+    let world = &mut *cell.nodes.0.lock();
+    // A node is told what it is owed when it speaks again.
+    for notice in owed.notices {
+        if notice.notice.kind == NodeNoticeKind::CancelForkChild {
+            world.cancel(&notice.notice.node_id, &notice.notice.subject);
+        }
     }
-
-    fn context(&self) -> Arc<Context<ForkPorts>> {
-        let derived = Arc::new(MemoryBackend::new(self.clock.now_i64()));
-        let config = DerivedConfig::admin_worker(KEY_PREFIX);
-        let quota = QuotaCounter::new(Arc::clone(&derived), config.clone()).unwrap();
-        let settings = Settings::default();
-        let clock: Arc<dyn agentrun_cp_admin::clock::Clock> = Arc::new(self.clock.clone());
-        Arc::new(Context {
-            registry: RegistryFeed::default(),
-            tenure: Tenure::new(
-                settings.cell_id.clone(),
-                "worker".to_owned(),
-                settings.lease_ttl,
-                Arc::clone(&clock),
-            ),
-            settings,
-            store: self.store.clone(),
-            nodes: self.nodes.clone(),
-            warm: None,
-            migrator: None,
-            facts: SimFacts::new(AdminIo::default()),
-            quota: SimQuotaSink::new(quota, QuotaLog::default(), self.clock.clone()),
-            deadlines: DeadlineMirror::new(Arc::clone(&derived), config.clone()),
-            directory: DirectoryReader::new(derived, config),
-            clock,
-            metrics: &METRICS,
-            toolkit_seal: Arc::default(),
-        })
+    // The last request arrives, and what it started comes to its end.
+    for _ in 0..2 {
+        cell.clock.advance_to(UnixMs(cell.clock.now().0 + 900_000));
+        world.settle();
     }
-
-    /// One worker's life: until every fork ended, or for `lives_ms`. Its runtime dies with it, in
-    /// the middle of whatever it does. Answers whether every fork ended.
-    fn work(&mut self, name: &str, lives_ms: Option<i64>) -> bool {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let (clock, from) = (self.clock.clone(), self.clock.now().0);
-            tokio::spawn(async move {
-                let start = tokio::time::Instant::now();
-                loop {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    clock.advance_to(UnixMs(from + start.elapsed().as_millis() as u64));
-                }
+    for n in 1..=FORKS {
+        let view = cell.view(n);
+        let holds = |slot: u32| -> Vec<&(String, String)> {
+            let mut of_fork = world.children.iter();
+            let of_slot = of_fork.by_ref().filter(|(_, child)| {
+                child.fork == view.operation_id && child.slot == slot && child.run == Run::Ready
             });
-            let reconciler = Arc::new(Reconciler::new(self.context(), name.to_owned()));
-            let (_stop, stopped) = tokio::sync::watch::channel(false);
-            let passes = Arc::clone(&reconciler);
-            tokio::spawn(async move { passes.dispatch(stopped).await });
-            tokio::spawn(async move {
-                loop {
-                    let _ = reconciler.round().await;
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+            of_slot.map(|(at, _)| at).collect()
+        };
+        for child in &view.children {
+            let (alive, slot) = (holds(child.slot), child.slot);
+            let why = format!("slot {slot} of {view:#?}, and its sandboxes {alive:?}");
+            match child.state {
+                OperationChildState::Ready => {
+                    assert_eq!(alive.len(), 1, "{why}");
+                    assert_eq!(Some(&alive[0].1), child.sandbox_id.as_ref(), "{why}");
                 }
-            });
-            let end = lives_ms.map(|ms| self.clock.now_i64() + ms);
-            loop {
-                let now = self.clock.now_i64();
-                while self.due.last().is_some_and(|(at, _)| *at <= now) {
-                    let (_, request) = self.due.pop().unwrap();
-                    let created = self
-                        .store
-                        .direct(Access::Write, &|tx| operations::create(tx, &request, 100));
-                    created.unwrap();
+                OperationChildState::Rejected => assert!(alive.is_empty(), "{why}"),
+                // Nobody could tell. It says so, and there is no second one.
+                OperationChildState::Indeterminate => assert!(alive.len() <= 1, "{why}"),
+                OperationChildState::Pending => {
+                    assert_eq!(view.status, OperationStatus::Failed, "{why}");
+                    assert!(alive.is_empty(), "{why}");
                 }
-                let done =
-                    self.due.is_empty() && (1..=FORKS).all(|n| terminal(self.view(n).status));
-                if done || end.is_some_and(|end| now >= end) {
-                    return done;
-                }
-                assert!(
-                    now < self.clock_limit(),
-                    "a fork never ends: {:#?}",
-                    (1..=FORKS).map(|n| self.view(n)).collect::<Vec<_>>()
-                );
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        })
-    }
-
-    fn clock_limit(&self) -> i64 {
-        let last = (1..=FORKS)
-            .filter(|_| self.due.is_empty())
-            .filter_map(|n| self.view(n).deadline)
-            .max();
-        last.map_or(i64::MAX, |deadline| deadline + LAST_MS)
-    }
-
-    /// Checks what the forks recorded against what the nodes hold, once everything came to rest.
-    fn check(&self) {
-        let owed = self
-            .store
-            .direct(Access::Read, &|tx| notices::page(tx, 0, 1_000))
-            .unwrap();
-        let world = &mut *self.nodes.0.lock();
-        // A node is told what it is owed when it speaks again.
-        for notice in owed.notices {
-            if notice.notice.kind == NodeNoticeKind::CancelForkChild {
-                world.cancel(&notice.notice.node_id, &notice.notice.subject);
             }
         }
-        // The last request arrives, and what it started comes to its end.
-        for _ in 0..2 {
-            self.clock.advance_to(UnixMs(self.clock.now().0 + 900_000));
-            world.settle();
-        }
-        for n in 1..=FORKS {
-            let view = self.view(n);
-            let holds = |slot: u32| -> Vec<&(String, String)> {
-                let mut of_fork = world.children.iter();
-                let of_slot = of_fork.by_ref().filter(|(_, child)| {
-                    child.fork == view.operation_id && child.slot == slot && child.run == Run::Ready
-                });
-                of_slot.map(|(at, _)| at).collect()
-            };
-            for child in &view.children {
-                let (alive, slot) = (holds(child.slot), child.slot);
-                let why = format!("slot {slot} of {view:#?}, and its sandboxes {alive:?}");
-                match child.state {
-                    OperationChildState::Ready => {
-                        assert_eq!(alive.len(), 1, "{why}");
-                        assert_eq!(Some(&alive[0].1), child.sandbox_id.as_ref(), "{why}");
-                    }
-                    OperationChildState::Rejected => assert!(alive.is_empty(), "{why}"),
-                    // Nobody could tell. It says so, and there is no second one.
-                    OperationChildState::Indeterminate => assert!(alive.len() <= 1, "{why}"),
-                    OperationChildState::Pending => {
-                        assert_eq!(view.status, OperationStatus::Failed, "{why}");
-                        assert!(alive.is_empty(), "{why}");
-                    }
-                }
-            }
-            let ready = |c: &InternalOperationChild| c.state == OperationChildState::Ready;
-            if view.status == OperationStatus::Failed {
-                assert!(view.error.is_some(), "{view:#?}");
-                assert!(!view.children.iter().any(ready), "{view:#?}");
-            } else {
-                assert!(
-                    view.children.is_empty() || view.children.iter().any(ready),
-                    "{view:#?}"
-                );
-            }
-        }
-        // The coordinator writes no step that the store's rules forbid. A conflict is a step of a
-        // pass that lost its lease, or that did not hear the answer to its last one.
-        for ((what, code), times) in self.store.log().refusals {
-            let step = what == "update an operation" && code == InternalErrorCode::InvalidRequest;
-            assert!(!step, "{times} steps were refused as invalid");
+        let ready = |c: &InternalOperationChild| c.state == OperationChildState::Ready;
+        if view.status == OperationStatus::Failed {
+            assert!(view.error.is_some(), "{view:#?}");
+            assert!(!view.children.iter().any(ready), "{view:#?}");
+        } else {
+            assert!(
+                view.children.is_empty() || view.children.iter().any(ready),
+                "{view:#?}"
+            );
         }
     }
+    cell.check_steps();
 }
 
 /// One seed's run; answers what happened in it and how long each fork took.
@@ -890,19 +731,14 @@ fn run(seed: u64, faults: Faults) -> (Seen, Vec<i64>) {
         clock,
         store,
         nodes,
+        operations: FORKS,
         due,
+        seal: SealKeys::default(),
     };
-    let mut life = 0;
-    loop {
-        let lives = (life < faults.deaths).then(|| rng.between(200, 60_000) as i64);
-        if cell.work(&format!("worker/{life}"), lives) {
-            break;
-        }
-        life += 1;
-        let down = rng.below(20_000);
-        cell.clock.advance_to(UnixMs(cell.clock.now().0 + down));
-    }
-    cell.check();
+    cell.run(faults.deaths, || {
+        (rng.between(200, 60_000) as i64, rng.below(20_000))
+    });
+    check(&cell);
     let took = (1..=FORKS).map(|n| {
         let view = cell.view(n);
         view.updated_at - view.created_at
@@ -910,15 +746,6 @@ fn run(seed: u64, faults: Faults) -> (Seen, Vec<i64>) {
     let took = took.collect();
     let seen = cell.nodes.0.lock().seen.clone();
     (seen, took)
-}
-
-fn seeds(usual: Range<u64>) -> Range<u64> {
-    let asked = std::env::var("AGENTRUN_TEST_SEEDS").ok();
-    let range = asked.as_deref().and_then(|asked| {
-        let (from, to) = asked.split_once("..")?;
-        Some(from.parse().ok()?..to.parse().ok()?)
-    });
-    range.unwrap_or(usual)
 }
 
 #[test]
