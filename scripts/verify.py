@@ -574,6 +574,57 @@ def gate_drill_metrics():
         raise GateFailure("a script reads a metric that no code declares: " + ", ".join(bad))
 
 
+# What reads a process's log in a drill: a helper that takes the text after the log it reads, or a
+# grep on a line that names such a log.
+LOG_HELPERS = r"\b(?:node_lines|mc_log_has|mc_logs_have|api_log_count|api_log_names|log_count|stops_of)\b"
+LOG_ARGUMENT = r"""(?:\s+(?:"\$\([^()]*(?:\([^()]*\))?[^()]*\)"|"\$[^"]*"|\$\{?\w+\}?|\d+|-\S+))*\s+(?:"([^"$]*)"|'([^']*)')"""
+LOG_READ = re.compile(LOG_HELPERS + LOG_ARGUMENT)
+LOG_GREP = re.compile(r"\bgrep\b" + LOG_ARGUMENT)
+LOG_NAMED = re.compile(r"\bacc_log_plain\b|\b(?:node|remote|net|api)_log\b")
+
+
+def drill_log_violations(scripts, written):
+    """A drill that looks for a line which no process writes waits for nothing, and fails or, where
+    it wants the line absent, always passes. Judged are texts of two words and more; a pattern, and
+    a text with numbers in it, is judged piece by piece."""
+    bad = []
+    for path, text in scripts:
+        for i, line in enumerate(text.split("\n")):
+            if line.lstrip().startswith("#"):
+                continue
+            read_for = LOG_READ.findall(line)
+            if LOG_NAMED.search(line):
+                read_for += LOG_GREP.findall(line)
+            for double, single in read_for:
+                for piece in re.split(r"[\\^$.*+?|()\[\]{}\d]+", double or single):
+                    piece = piece.strip(" :")
+                    if len(re.findall(r"[A-Za-z]{2,}", piece)) >= 2 and "=" not in piece and piece not in written:
+                        bad.append(f"{path}:{i + 1}: {piece}")
+    return bad
+
+
+def gate_drill_logs():
+    planted = [("x.sh", 'mc_log_has "$(node_log 0)" "a line nobody writes" || x\n')]
+    prove(drill_log_violations, (planted, 'info!("a line somebody writes")'), "drill logs")
+    grepped = [("x.sh", "n=\"$(acc_log_plain \"$(api_log)\" | grep -cF 'a line nobody writes')\"\n")]
+    prove(drill_log_violations, (grepped, ""), "drill logs")
+    if drill_log_violations(planted + grepped, 'info!("a line nobody writes")'):
+        raise GateFailure("the drill logs check refuses a line that the code writes")
+    written = []
+    for crate in workspace().values():
+        written += [read(p) for p in rust_files(crate.dir, include_tests=False)]
+    # A text that goes on in the next line of its source is one text.
+    written = re.sub(r"\\\n\s*", "", "\n".join(written))
+    scripts = [
+        (os.path.join("scripts", name), read(os.path.join(ROOT, "scripts", name)))
+        for name in sorted(os.listdir(os.path.join(ROOT, "scripts")))
+        if name.endswith(".sh")
+    ]
+    bad = drill_log_violations(scripts, written)
+    if bad:
+        raise GateFailure("a drill looks in a log for a text that no code writes: " + "; ".join(bad))
+
+
 # A backticked name in a page is read as a setting when it stands under a section of a configuration
 # file, or ends in a unit.
 SETTING_SECTIONS = (
@@ -2467,6 +2518,7 @@ GATES = [
     ("code-rules", gate_code_rules),
     ("metrics-text", gate_metrics_text),
     ("drill-metrics", gate_drill_metrics),
+    ("drill-logs", gate_drill_logs),
     ("documented-settings", gate_documented_settings),
     ("documented-defaults", gate_documented_defaults),
     ("contract-routes", gate_contract_routes),
