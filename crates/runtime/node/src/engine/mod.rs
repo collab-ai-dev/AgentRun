@@ -28,10 +28,10 @@ use std::sync::{Arc, Weak};
 use agentrun_domain::SandboxClass;
 use agentrun_identity::{ArtifactId, BackendId, ExecutionGeneration, OperationId, SandboxId};
 use agentrun_launch::{
-    Addition, AdmitConditions, BackendFit, HostMemoryAdmission, HostPressure, LaunchLease,
+    Addition, AdmitConditions, BackendFit, Charge, HostMemoryAdmission, HostPressure, LaunchLease,
     LaunchLedger, LaunchPlan, MemoryReading, MemoryReservation, MemorySources, NodeFacts,
-    PlanConditions, Planes, PressureThresholds, Refusal, Resolution, RestoreGate, RootRealization,
-    RootSources, StartKind as PlanStart, plan,
+    PlanConditions, Planes, PressureLevel, PressureThresholds, Refusal, Resolution, RestoreGate,
+    RootRealization, RootSources, StartKind as PlanStart, plan,
 };
 use agentrun_node_store::{
     Begun, NodeState, NodeStore, OperationDraft, PreparedOperation, PreparedRow, RowDraft,
@@ -1467,8 +1467,31 @@ impl<D: Driver + 'static> Core<D> {
             let beside = held.map(|offer| book.view_beside(offer).any_ceiling_reached());
             (reached, beside)
         });
+        self.pressure_with(reached, beside.unwrap_or(reached), read)
+    }
+
+    /// The host's pressure as a start meets it that holds the room `own` already: its own room
+    /// is no pressure to it.
+    pub(crate) fn pressure_beside_own(&self, own: &Charge) -> PressureLevel {
+        let (reached, beside) = self.with_book(|book| {
+            let view = book.view();
+            (
+                view.any_ceiling_reached(),
+                view.any_ceiling_reached_beside(own),
+            )
+        });
+        self.pressure_with(reached, beside, HostPressure::level)
+    }
+
+    /// Reads the pressure with the ledger's reading `beside`, and leaves it at `reached`.
+    fn pressure_with<R>(
+        &self,
+        reached: bool,
+        beside: bool,
+        read: impl FnOnce(&HostPressure) -> R,
+    ) -> R {
         let mut pressure = self.pressure.lock();
-        pressure.observe_ledger(beside.unwrap_or(reached));
+        pressure.observe_ledger(beside);
         let read = read(&pressure);
         pressure.observe_ledger(reached);
         read

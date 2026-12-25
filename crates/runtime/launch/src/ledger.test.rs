@@ -66,6 +66,7 @@ fn a_start_fits_exactly_at_the_ceiling_and_one_more_is_refused_with_its_shortfal
     }
     assert_eq!(ledger.view().free(), Charge::ZERO);
     assert!(ledger.view().any_ceiling_reached());
+    assert!(!ledger.view().any_ceiling_reached_beside(&guest()));
     let refusal = ledger
         .admit_start(sandbox(1, 3), guest(), AdmitConditions::OPEN)
         .unwrap_err();

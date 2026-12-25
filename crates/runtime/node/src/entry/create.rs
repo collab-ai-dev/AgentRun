@@ -1561,12 +1561,12 @@ impl<D: Driver + 'static> Engine<D> {
             return Ok(None);
         };
         let core = &self.core;
-        if core.pressure.lock().level() >= agentrun_launch::PressureLevel::Elevated {
+        let charge = core.with_book(|book| book.charge_in(record, ChargeClass::Full));
+        if core.pressure_beside_own(&charge) >= agentrun_launch::PressureLevel::Elevated {
             return Err(EngineError::refused(Refusal::capacity(
                 "the host's pressure builds no warm stock",
             )));
         }
-        let charge = core.with_book(|book| book.charge_in(record, ChargeClass::Full));
         core.stock
             .reserve_build(
                 request.sandbox_id,

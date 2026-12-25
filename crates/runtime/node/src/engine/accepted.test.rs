@@ -5,6 +5,7 @@ use agentrun_launch::MemoryReading;
 use agentrun_node_store::NodeState;
 
 use super::*;
+use crate::subsystems::TemplateHooks;
 use crate::testing::{FakeNode, sandbox, tenant};
 
 const GIB: u64 = 1 << 30;
@@ -121,6 +122,43 @@ fn accepted_creates_never_pass_the_ceiling() {
     // One that never starts leaves its place to the next at once.
     held.pop();
     held.push(engine.accept_create(&placed(&node, op())).unwrap());
+}
+
+/// The node of one is full of the stock it builds, and says so while the build runs.
+#[test]
+fn a_build_of_stock_is_not_refused_for_the_room_it_holds_itself() {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.ceiling = Charge::new(1, 1_000_000, 10_000_000, 100_000_000, 8);
+        settings.warm_max_fraction = 1.0;
+    });
+    let engine = node.engine();
+    let operation = op();
+    let stock = PlacedCreate {
+        builds_stock: true,
+        ..placed(&node, operation)
+    };
+    let _accepted = engine.accept_create(&stock).unwrap();
+    assert_eq!(engine.pressure(), PressureLevel::Critical);
+    let id = sandbox();
+    let mut create = node.boot_request(id);
+    create.placement_operation_id = Some(operation);
+    engine
+        .build_warm(crate::WarmBuildRequest {
+            create,
+            key: "k".to_owned(),
+            network_open: false,
+        })
+        .unwrap();
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Warm);
+    // To the next one the stock is what fills the node.
+    let next = PlacedCreate {
+        operation: op(),
+        ..stock
+    };
+    assert_eq!(
+        engine.accept_create(&next).unwrap_err().code(),
+        RefusalCode::CapacityUnavailable
+    );
 }
 
 #[test]
