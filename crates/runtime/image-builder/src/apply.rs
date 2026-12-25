@@ -18,6 +18,7 @@ use tar::EntryType;
 
 use crate::content::ContentStore;
 use crate::error::{Result, TarSnafu, refuse};
+use crate::pax::{ATTRIBUTES, Attributes, PaxReader, Record};
 use crate::tree::{
     FileData, Metadata, Node, NodeId, NodeKind, Place, StagingTree, join_path, split_path,
 };
@@ -160,7 +161,9 @@ fn apply(
             Box::new(zstd::stream::read::Decoder::new(reader).context(TarSnafu)?)
         }
     };
-    let mut archive = tar::Archive::new(DigestReader::new(decoded));
+    let attributes = Attributes::default();
+    let stream = PaxReader::new(DigestReader::new(decoded), attributes.clone());
+    let mut archive = tar::Archive::new(stream);
     let mut layer = Layer {
         tree,
         store,
@@ -170,10 +173,14 @@ fn apply(
     };
     for entry in archive.entries().context(TarSnafu)? {
         let mut entry = entry.context(TarSnafu)?;
-        layer.apply(&mut entry)?;
+        layer.apply(&mut entry, attributes.take())?;
     }
     let mut stats = layer.stats;
-    let (diff_id, tar_bytes) = archive.into_inner().finish().context(TarSnafu)?;
+    let (diff_id, tar_bytes) = archive
+        .into_inner()
+        .into_inner()
+        .finish()
+        .context(TarSnafu)?;
     stats.diff_id = diff_id;
     stats.tar_bytes = tar_bytes;
     Ok(stats)
@@ -190,7 +197,8 @@ struct Layer<'a> {
     /// Every path this layer placed, and each of its parents: what its own whiteouts keep.
     touched: HashSet<Vec<u8>>,
     stats: LayerStats,
-    /// Whether a directory keeps `trusted.overlay.opaque`.
+    /// Whether the stream is an overlay's: a directory keeps `trusted.overlay.opaque`, a whiteout is
+    /// a device, and a name that begins as an image's whiteout does is a name.
     keep_opaque: bool,
 }
 
@@ -209,7 +217,11 @@ impl Layer<'_> {
         }
     }
 
-    fn apply<R: Read>(&mut self, entry: &mut tar::Entry<'_, R>) -> Result<()> {
+    fn apply<R: Read>(
+        &mut self,
+        entry: &mut tar::Entry<'_, R>,
+        attributes: Vec<Record>,
+    ) -> Result<()> {
         let kind = entry.header().entry_type();
         if matches!(
             kind,
@@ -221,16 +233,18 @@ impl Layer<'_> {
             return Ok(());
         }
         let components = split_path(&entry.path_bytes())?;
-        if components.len() > 1 && components[0].starts_with(AUFS_PREFIX) {
+        let marks = !self.keep_opaque;
+        if marks && components.len() > 1 && components[0].starts_with(AUFS_PREFIX) {
             // An aufs metadata directory (`.wh..wh.plnk`, `.wh..wh.orph`) is no content.
             return Ok(());
         }
         if let Some(last) = components.last()
+            && marks
             && last.starts_with(WHITEOUT_PREFIX)
         {
             return self.whiteout(&components);
         }
-        let meta = self.metadata(entry)?;
+        let meta = self.metadata(entry, attributes)?;
         if components.is_empty() {
             if kind != EntryType::Directory {
                 return refuse("a layer entry", "a root that is not a directory");
@@ -380,7 +394,11 @@ impl Layer<'_> {
         Ok(())
     }
 
-    fn metadata<R: Read>(&mut self, entry: &mut tar::Entry<'_, R>) -> Result<Metadata> {
+    fn metadata<R: Read>(
+        &mut self,
+        entry: &mut tar::Entry<'_, R>,
+        attributes: Vec<Record>,
+    ) -> Result<Metadata> {
         let header = entry.header();
         let mode = header.mode().context(TarSnafu)?;
         let uid = header.uid().context(TarSnafu)?;
@@ -390,24 +408,26 @@ impl Layer<'_> {
         let (Ok(uid), Ok(gid)) = (u32::try_from(uid), u32::try_from(gid)) else {
             return refuse("a layer entry", "an owner past 2^32");
         };
-        let mut xattrs = BTreeMap::new();
         if let Some(extensions) = entry.pax_extensions().context(TarSnafu)? {
             for extension in extensions {
                 let extension = extension.context(TarSnafu)?;
-                let key = extension.key_bytes();
-                let value = extension.value_bytes();
-                if key == b"mtime" {
-                    if let Some((s, ns)) = parse_pax_time(value) {
-                        mtime = s;
-                        mtime_nsec = ns;
-                    }
-                } else if let Some(name) = key.strip_prefix(b"SCHILY.xattr.") {
-                    self.xattr(&mut xattrs, name.to_vec(), value.to_vec());
-                } else if let Some(name) = key.strip_prefix(b"LIBARCHIVE.xattr.") {
-                    match (percent_decode(name), libarchive_value(value)) {
-                        (Some(name), Some(value)) => self.xattr(&mut xattrs, name, value),
-                        _ => self.stats.dropped_xattrs += 1,
-                    }
+                if extension.key_bytes() == b"mtime"
+                    && let Some((s, ns)) = parse_pax_time(extension.value_bytes())
+                {
+                    mtime = s;
+                    mtime_nsec = ns;
+                }
+            }
+        }
+        let mut xattrs = BTreeMap::new();
+        let [plain, encoded] = ATTRIBUTES;
+        for (key, value) in attributes {
+            if let Some(name) = key.strip_prefix(plain) {
+                self.xattr(&mut xattrs, name.to_vec(), value);
+            } else if let Some(name) = key.strip_prefix(encoded) {
+                match (percent_decode(name), libarchive_value(&value)) {
+                    (Some(name), Some(value)) => self.xattr(&mut xattrs, name, value),
+                    _ => self.stats.dropped_xattrs += 1,
                 }
             }
         }

@@ -76,7 +76,8 @@ fn a_layer_encode_refuses_a_plan_it_cannot_read() {
         &plan,
         serde_json::to_vec(&serde_json::json!({
             "disk": {"dir": dir.path(), "base": base},
-            "layers": []
+            "lower": base,
+            "devices": []
         }))
         .unwrap(),
     )

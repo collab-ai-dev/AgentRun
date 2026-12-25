@@ -29,7 +29,9 @@ mod error;
 mod ext4;
 mod ext4read;
 mod hosts;
+mod mounted;
 mod overlay;
+mod pax;
 mod recipe;
 mod remote;
 mod sandbox;
@@ -51,6 +53,7 @@ pub use error::{BuildError, Result};
 pub use ext4::{EXT4_ACCEPTED_INCOMPAT, Ext4Superblock};
 pub use ext4read::{Ext4DirEntry, Ext4Inode, Ext4Reader, Extent as Ext4Extent, ROOT_INO};
 pub use hosts::{HostsSource, LOOPBACK_NAMES, ensure_loopback_names, names_localhost};
+pub use mounted::MountedVersion;
 pub use overlay::{
     DirectSubtree, LayerImage, OverlayBuild, OverlayOutput, OverlayRoot, prepare_direct,
 };

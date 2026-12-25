@@ -254,11 +254,11 @@ fn a_sandboxs_real_ext4_disk_publishes_its_next_version() {
         return;
     }
     let reader = Ext4Reader::open(Source::open(&disk).unwrap()).unwrap();
-    let lowers = [open(&layers[0])];
+    let lower = crate::MountedVersion::open(Source::open(&layers[0]).unwrap(), Vec::new()).unwrap();
     let mut change = Vec::new();
     let mut direct = Vec::new();
     let stats = SandboxLayer::default()
-        .encode(&reader, &lowers, &mut change, &mut direct)
+        .encode(&reader, &lower, &mut change, &mut direct)
         .unwrap();
     assert_eq!(stats.whiteouts, 1);
     let out = kit.path("out");

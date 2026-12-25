@@ -284,7 +284,7 @@ fn a_publication_cuts_frozen_and_uploads_the_next_version() {
     assert_eq!(cut_rows(&node), 0, "the row is discharged");
     assert_eq!(pins(&node), 0, "the pin goes with the publication");
     let plans = tools.plans.lock();
-    assert_eq!(plans[0].layers.len(), 1);
+    assert!(plans[0].devices.is_empty(), "the only layer is mounted");
 
     // The version: the image of metadata, the kept layer, the new layer, the upper.
     let roles: Vec<_> = published.images.iter().map(|i| i.role).collect();
@@ -589,20 +589,21 @@ impl PublishTools for RealTools {
         out: &Path,
         direct_out: &Path,
     ) -> Result<LayerReport, BoxError> {
-        use agentrun_image_builder::erofs::{ErofsImage, FileSource};
+        use agentrun_image_builder::erofs::FileSource;
         let head = plan.disk.head.as_deref().unwrap();
         let chain = agentrun_chains::DiskChain::from_head(&plan.disk.dir, head).unwrap();
         let reader = agentrun_chains::ChainReader::open(&chain, &plan.disk.base).unwrap();
         let disk = agentrun_image_builder::Ext4Reader::open(CutBytes(reader)).unwrap();
-        let layers: Vec<_> = plan
-            .layers
-            .iter()
-            .map(|path| ErofsImage::open(FileSource::open(path).unwrap()).unwrap())
-            .collect();
+        let open = |path: &PathBuf| FileSource::open(path).unwrap();
+        let version = agentrun_image_builder::MountedVersion::open(
+            open(&plan.lower),
+            plan.devices.iter().map(open).collect(),
+        )
+        .unwrap();
         let mut layer = Vec::new();
         let mut direct = Vec::new();
         let stats = agentrun_image_builder::SandboxLayer::default()
-            .encode(&disk, &layers, &mut layer, &mut direct)
+            .encode(&disk, &version, &mut layer, &mut direct)
             .unwrap();
         fs::write(out, layer).unwrap();
         fs::write(direct_out, direct).unwrap();

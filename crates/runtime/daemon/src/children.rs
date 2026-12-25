@@ -13,6 +13,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use agentrun_identity::Uuid;
+use agentrun_image_builder::erofs::FileSource;
 use agentrun_image_builder::{ToolkitBounds, ToolkitImage, ToolkitOwner};
 use serde::{Deserialize, Serialize};
 
@@ -194,15 +195,18 @@ pub fn toolkit_build(
     })
 }
 
-/// What `layer-encode` reads: the disk cut's chain and base, and the version's layers.
+/// What `layer-encode` reads: the disk cut's chain and base, and the version's images.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EncodePlan {
     /// The cut: its chain directory, its newest sealed delta, and the base image under the
     /// chain.
     pub disk: CutPlan,
-    /// The version's EROFS layers, top first.
-    pub layers: Vec<PathBuf>,
+    /// The EROFS image that the guest mounts under its overlay: the image of metadata over the
+    /// version's layers, or the only layer.
+    pub lower: PathBuf,
+    /// The layers under the image of metadata, the base first, as its device table has them.
+    pub devices: Vec<PathBuf>,
     /// The most entries of both streams.
     #[serde(default)]
     pub max_entries: Option<u64>,
@@ -236,6 +240,8 @@ pub struct EncodeReport {
     pub layer_bytes: u64,
     /// The entries of the direct subtrees' stream.
     pub direct_entries: u64,
+    /// The sockets left out of both streams.
+    pub sockets: u64,
 }
 
 /// A disk cut read through its chain, at any offset.
@@ -282,12 +288,13 @@ impl agentrun_layer_codec::ByteSource for CutSource {
     }
 }
 
-/// The files of an encode, open: the cut under its host-written headers, the version's layers and
+/// The files of an encode, open: the cut under its host-written headers, the version's images and
 /// the two streams to write. None of the guest's or an image's bytes has been read.
 #[derive(Debug)]
 pub struct EncodeFiles {
     cut: CutSource,
-    layers: Vec<agentrun_image_builder::erofs::FileSource>,
+    lower: FileSource,
+    devices: Vec<FileSource>,
     max_entries: Option<u64>,
     layer: std::fs::File,
     direct: std::fs::File,
@@ -319,12 +326,12 @@ pub fn open_encode(plan: &Path, out: &Path, direct_out: &Path) -> Result<EncodeF
             (None, size)
         }
     };
-    let layers = plan
-        .layers
-        .iter()
-        .map(|path| agentrun_image_builder::erofs::FileSource::open(path))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|error| DaemonError::refused(format!("the version's layers: {error}")))?;
+    let image = |path: &PathBuf| {
+        FileSource::open(path)
+            .map_err(|error| DaemonError::refused(format!("the version's images: {error}")))
+    };
+    let lower = image(&plan.lower)?;
+    let devices = plan.devices.iter().map(image).collect::<Result<Vec<_>>>()?;
     let create = |path: &Path| {
         std::fs::OpenOptions::new()
             .write(true)
@@ -334,7 +341,8 @@ pub fn open_encode(plan: &Path, out: &Path, direct_out: &Path) -> Result<EncodeF
     };
     Ok(EncodeFiles {
         cut: CutSource { chain, base, size },
-        layers,
+        lower,
+        devices,
         max_entries: plan.max_entries,
         layer: create(out)?,
         direct: create(direct_out)?,
@@ -345,12 +353,8 @@ pub fn open_encode(plan: &Path, out: &Path, direct_out: &Path) -> Result<EncodeF
 pub fn layer_encode(files: EncodeFiles) -> Result<EncodeReport> {
     let disk = agentrun_image_builder::Ext4Reader::open(files.cut)
         .map_err(|error| DaemonError::refused(format!("the disk: {error}")))?;
-    let layers = files
-        .layers
-        .into_iter()
-        .map(agentrun_image_builder::erofs::ErofsImage::open)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|error| DaemonError::refused(format!("the version's layers: {error}")))?;
+    let version = agentrun_image_builder::MountedVersion::open(files.lower, files.devices)
+        .map_err(|error| DaemonError::refused(format!("the version's images: {error}")))?;
     let mut encode = agentrun_image_builder::SandboxLayer::default();
     if let Some(entries) = files.max_entries {
         encode.bounds.entries = encode.bounds.entries.min(entries);
@@ -358,7 +362,7 @@ pub fn layer_encode(files: EncodeFiles) -> Result<EncodeReport> {
     let mut layer = std::io::BufWriter::with_capacity(1 << 20, files.layer);
     let mut direct = std::io::BufWriter::with_capacity(1 << 20, files.direct);
     let stats = encode
-        .encode(&disk, &layers, &mut layer, &mut direct)
+        .encode(&disk, &version, &mut layer, &mut direct)
         .map_err(|error| DaemonError::refused(format!("the encode: {error}")))?;
     for sink in [&mut layer, &mut direct] {
         std::io::Write::flush(sink)
@@ -371,6 +375,7 @@ pub fn layer_encode(files: EncodeFiles) -> Result<EncodeReport> {
         metacopies: stats.metacopies,
         layer_bytes: stats.layer_bytes,
         direct_entries: stats.direct_entries,
+        sockets: stats.sockets,
     })
 }
 
