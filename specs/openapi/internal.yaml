@@ -5202,6 +5202,9 @@ components:
         deadline: {type: [integer, "null"], format: int64}
         created_at: {type: integer, format: int64}
         updated_at: {type: integer, format: int64}
+        template_write:
+          description: Of a completed build, the name whose version it made startable, as the store has it at this answer.
+          $ref: "#/components/schemas/StoreTemplateWrite"
     LifecyclePolicy:
       type: object
       additionalProperties: false
@@ -8396,6 +8399,15 @@ components:
         owner: {$ref: "#/components/schemas/TenantId"}
         template: {$ref: "#/components/schemas/ArtifactId"}
         startup: {$ref: "#/components/schemas/TemplateStartup"}
+    StoreTemplateWrite:
+      description: The last write of a template's name. What was read of the name at a lower template generation than its mark may be of before the write.
+      type: object
+      additionalProperties: false
+      required: [owner, name, mark]
+      properties:
+        owner: {$ref: "#/components/schemas/TenantId"}
+        name: {type: string}
+        mark: {type: integer, format: int64, minimum: 1}
     StoreToolkit:
       type: object
       additionalProperties: false

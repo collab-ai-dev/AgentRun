@@ -554,7 +554,6 @@ pub struct Checkpoint {
 
 /// Puts a ready checkpoint of `owner`, kept at the origin `o1`, into the store; its artifact ID.
 pub async fn ready_checkpoint(store: &Router, owner: TenantId, of: Checkpoint) -> String {
-    let digest = |text: String| agentrun_identity::ContentDigest::of_bytes(text.as_bytes());
     let id = format!("art1-{owner}-0190f000aaaa7bbb8ccc2222222222{:02x}", of.n);
     let operation = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
         0x0190_f000_aaaa_7bbb_8ccc_0000_0000_0000 + u128::from(of.n),
@@ -564,6 +563,19 @@ pub async fn ready_checkpoint(store: &Router, owner: TenantId, of: Checkpoint) -
         "parent_id": null, "operation_id": operation,
     });
     store_admin(store, Method::POST, "/internal/v1/artifacts", staged).await;
+    finish_checkpoint(store, owner, &id, operation, of).await;
+    id
+}
+
+/// Seals the checkpoint `id` that `operation` staged and makes it ready.
+async fn finish_checkpoint(
+    store: &Router,
+    owner: TenantId,
+    id: &str,
+    operation: agentrun_identity::Uuid,
+    of: Checkpoint,
+) {
+    let digest = |text: String| agentrun_identity::ContentDigest::of_bytes(text.as_bytes());
     let sealed = json!({
         "operation_id": operation,
         "compatibility_fingerprint": "fp",
@@ -605,12 +617,40 @@ pub async fn ready_checkpoint(store: &Router, owner: TenantId, of: Checkpoint) -
         "disk_mib": 1024,
     });
     store_admin(store, Method::POST, &format!("{path}:ready"), ready).await;
-    id
 }
 
 /// Records the checkpoint `of` as the startup checkpoint of `owner`'s version `template`.
 pub async fn prepare(store: &Router, owner: TenantId, template: &str, of: Checkpoint) -> String {
     let id = ready_checkpoint(store, owner, of).await;
+    start_from(store, owner, template, &id, of).await;
+    id
+}
+
+/// Ends the startup build `operation` of `owner`'s version `template` with the checkpoint `of`, as
+/// the worker that lost the answer of its last step does; the checkpoint's artifact ID.
+pub async fn finish_build(
+    store: &Router,
+    owner: TenantId,
+    template: &str,
+    operation: &str,
+    of: Checkpoint,
+) -> String {
+    let path = format!("/internal/v1/operations/{operation}");
+    let build = store_admin(store, Method::GET, &path, Value::Null).await;
+    let id = build["artifact_stage"]["artifact_id"].as_str().unwrap();
+    let operation = agentrun_identity::Uuid::parse(operation).unwrap();
+    finish_checkpoint(store, owner, id, operation, of).await;
+    start_from(store, owner, template, id, of).await;
+    let failure = json!({"error": {
+        "code": "artifact_unavailable", "message": "its worker left", "retryable": true,
+        "request_id": operation
+    }});
+    let ended = store_admin(store, Method::POST, &format!("{path}/failure"), failure).await;
+    assert_eq!(ended["status"], "completed", "{ended}");
+    id.to_owned()
+}
+
+async fn start_from(store: &Router, owner: TenantId, template: &str, id: &str, of: Checkpoint) {
     let class = json!({
         "restore_format": {"family": "simulated", "revision": of.revision}, "cpu_template": "t2"
     });
@@ -621,7 +661,6 @@ pub async fn prepare(store: &Router, owner: TenantId, template: &str, of: Checkp
     }});
     let path = "/internal/v1/templates:startup";
     store_admin(store, Method::POST, path, body).await;
-    id
 }
 
 /// The header of the idempotency key `k`.

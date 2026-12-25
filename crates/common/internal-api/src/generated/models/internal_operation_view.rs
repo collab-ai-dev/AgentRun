@@ -46,6 +46,8 @@ pub struct InternalOperationView {
     pub created_at: i64,
     #[serde(rename = "updated_at")]
     pub updated_at: i64,
+    #[serde(rename = "template_write", skip_serializing_if = "Option::is_none")]
+    pub template_write: Option<models::StoreTemplateWrite>,
 }
 
 impl InternalOperationView {
@@ -92,6 +94,7 @@ impl InternalOperationView {
             deadline,
             created_at,
             updated_at,
+            template_write: None,
         }
     }
 }

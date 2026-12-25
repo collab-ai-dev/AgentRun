@@ -24,8 +24,8 @@ use agentrun_domain::template_readable;
 use agentrun_identity::{TemplateName, TenantId};
 use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
-    StoreTemplateRecord, TemplateCatalogChanges, TemplateCatalogEntry, TemplateCatalogPage,
-    TemplateCatalogVersion,
+    InternalOperationView, StoreTemplateRecord, TemplateCatalogChanges, TemplateCatalogEntry,
+    TemplateCatalogPage, TemplateCatalogVersion,
 };
 use agentrun_internal_api::path::InternalPath;
 use ahash::AHashMap;
@@ -409,6 +409,17 @@ impl TemplateCatalog {
         };
         self.change().wait_for(names, mark);
         self.learn(mark);
+    }
+
+    /// The store answered `operation`: whoever hears from this replica that a build is complete
+    /// gets no answer from before the build made its version startable.
+    pub fn heard_of(&self, operation: &InternalOperationView) {
+        if let Some(write) = &operation.template_write
+            && let Ok(owner) = TenantId::parse(&write.owner)
+            && let Ok(name) = TemplateName::new(owner, &write.name)
+        {
+            self.wrote(&name, write.mark);
+        }
     }
 
     /// The version of `name` that `reader` asks for, where the catalog can say what the store

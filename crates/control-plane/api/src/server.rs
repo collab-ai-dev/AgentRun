@@ -793,6 +793,7 @@ impl ApiServer {
             stopping: CancellationToken::new(),
             events: Arc::new(OperationWatch::new(
                 events_store,
+                Arc::clone(catalog.names()),
                 StreamBounds {
                     tenant: config.api_server.event_streams_per_tenant,
                     replica: config.api_server.event_streams_max,

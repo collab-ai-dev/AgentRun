@@ -79,6 +79,7 @@ fn view(
         deadline: None,
         created_at: 10,
         updated_at: 20,
+        template_write: None,
     }
 }
 
@@ -92,6 +93,7 @@ fn tenant() -> TenantId {
 
 struct Rig {
     store: Arc<Operations>,
+    templates: Arc<TemplateCatalog>,
     watch: Arc<OperationWatch>,
     auth: Arc<Auth>,
     stopping: CancellationToken,
@@ -105,12 +107,11 @@ impl Rig {
         let store = Arc::new(Operations::default());
         let transport = RouterTransport::new();
         transport.serve(STORE, store.router());
+        let client = StoreClient::new(Arc::new(transport), STORE, Arc::from("token"));
+        let templates = Arc::new(TemplateCatalog::new(client.template_generation()));
         let watch = Arc::new(OperationWatch::new(
-            Arc::new(StoreClient::new(
-                Arc::new(transport),
-                STORE,
-                Arc::from("token"),
-            )),
+            Arc::new(client),
+            Arc::clone(&templates),
             bounds,
         ));
         let policies = Arc::new(PolicyHolder::new());
@@ -133,6 +134,7 @@ impl Rig {
         tokio::spawn(Arc::clone(&watch).run());
         Rig {
             store,
+            templates,
             watch,
             auth: Arc::new(auth),
             stopping: CancellationToken::new(),
@@ -196,6 +198,27 @@ async fn a_stream_sends_the_newest_snapshot_and_ends_with_the_operation() {
     let mut late = late.into_body();
     assert!(next(&mut late).await.0.unwrap().contains("id: 6\n"));
     assert_eq!(next(&mut late).await.0, None);
+}
+
+/// The end of a build that a stream tells is news of the name too: nothing that was read of it
+/// before is answered after.
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_tells_the_end_of_a_build_ends_what_was_read_of_its_name() {
+    let rig = Rig::new(WIDE);
+    rig.store.put(id(1), 3, RUNS);
+    let mut body = rig.open(id(1), 0).into_body();
+    next(&mut body).await;
+    assert_eq!(rig.templates.known().revision, 0);
+    let mut done = view(id(1), 4, DONE);
+    done.template_write = Some(internal::StoreTemplateWrite {
+        owner: TENANT.to_owned(),
+        name: "python".to_owned(),
+        mark: 7,
+    });
+    rig.store.rows.lock().insert(id(1), done);
+    let (last, _) = next(&mut body).await;
+    assert!(last.unwrap().contains("\"state\":\"succeeded\""));
+    assert_eq!(rig.templates.known().revision, 7);
 }
 
 #[tokio::test(start_paused = true)]

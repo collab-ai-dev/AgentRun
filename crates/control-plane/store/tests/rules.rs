@@ -788,6 +788,41 @@ async fn a_build_that_has_its_version_completes_whatever_ends_it() {
     }
 }
 
+/// Whoever reads that a build is complete is told which name changed and when, so that nothing it
+/// read of the name before counts; an operation that runs, or made no version, names none.
+#[tokio::test]
+async fn a_completed_build_names_the_last_write_of_its_name() {
+    let h = Harness::new();
+    let (t, template) = with_version(&h).await;
+    let built = made_by_a_build(&h, &t, &template, 1).await;
+    let query = json!({"operations": [{"operation_id": op(1), "revision": 1}]});
+    let changed = async |h: &Harness| {
+        let path = format!("{OPERATIONS}:query");
+        let reply = h.post(&path, API, query.clone()).await;
+        reply.expect(200)["operations"].clone()
+    };
+    assert_eq!(operation(&h, op(1)).await["template_write"], Value::Null);
+    assert_eq!(changed(&h).await, json!([]));
+    let body = startup_record(&t, &template, &built);
+    let recorded = h.post("/internal/v1/templates:startup", ADMIN, body).await;
+    recorded.expect(200);
+    let mark = |reply: &Reply| -> u64 {
+        let mark = reply.headers["agentrun-template-mark"].to_str().unwrap();
+        mark.parse().unwrap()
+    };
+    fail(&h, 1).await;
+    let write = |mark: u64| json!({"owner": t, "name": "base", "mark": mark});
+    let read = operation(&h, op(1)).await;
+    assert_eq!(read["template_write"], write(mark(&recorded)));
+    assert_eq!(changed(&h).await, json!([read]));
+    // It is the name's last write at the answer: a later version is one too.
+    let next = registration(&t, "base", &template_artifact(&t, 2), "o2");
+    let next = h.post("/internal/v1/templates", API, next).await;
+    next.expect(201);
+    let read = operation(&h, op(1)).await;
+    assert_eq!(read["template_write"], write(mark(&next)));
+}
+
 /// A coordinator that goes on after its operation ended comes too late: the checkpoint is let go,
 /// and no version starts from it.
 #[tokio::test]

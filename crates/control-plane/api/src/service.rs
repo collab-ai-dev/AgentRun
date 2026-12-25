@@ -1295,7 +1295,7 @@ impl ApiService {
         }
         Ok(Reply {
             status: StatusCode::ACCEPTED,
-            body: convert::operation(&view)?,
+            body: self.operation_heard(&view)?,
             replayed: !created,
         })
     }
@@ -1320,7 +1320,7 @@ impl ApiService {
         if let Some(view) = earlier {
             return Ok(ControlFlow::Break(Reply {
                 status: StatusCode::ACCEPTED,
-                body: convert::operation(&view)?,
+                body: self.operation_heard(&view)?,
                 replayed: true,
             }));
         }
@@ -1890,6 +1890,12 @@ impl ApiService {
         self.tickets.port(caller.tenant, sandbox, port, request)
     }
 
+    /// What a caller is answered of an operation that the store answered.
+    fn operation_heard(&self, view: &internal::InternalOperationView) -> Result<public::Operation> {
+        self.create.catalog().names().heard_of(view);
+        convert::operation(view)
+    }
+
     /// Reads a cluster operation of the caller's.
     pub async fn operation(
         &self,
@@ -1898,7 +1904,7 @@ impl ApiService {
     ) -> Result<public::Operation> {
         let view = self.store.operation(operation).await?;
         match view {
-            Some(view) if view.tenant_id == caller.as_str() => convert::operation(&view),
+            Some(view) if view.tenant_id == caller.as_str() => self.operation_heard(&view),
             _ => Err(ApiError::refused(PublicCode::NotFound, "no such operation")),
         }
     }
@@ -2162,7 +2168,7 @@ impl ApiService {
             .await?;
         Ok(Reply {
             status: StatusCode::ACCEPTED,
-            body: convert::operation(&view)?,
+            body: self.operation_heard(&view)?,
             replayed: !created,
         })
     }
@@ -2253,7 +2259,7 @@ impl ApiService {
             .await?;
         Ok(Reply {
             status: StatusCode::ACCEPTED,
-            body: convert::operation(&view)?,
+            body: self.operation_heard(&view)?,
             replayed: !created,
         })
     }
@@ -2510,7 +2516,7 @@ impl ApiService {
             status: StatusCode::ACCEPTED,
             body: public::ToolkitAccepted {
                 toolkit,
-                operation: convert::operation(&view_op)?,
+                operation: self.operation_heard(&view_op)?,
             },
             replayed: !created,
         })

@@ -867,6 +867,8 @@ pub mod store_template_registration;
 pub use self::store_template_registration::StoreTemplateRegistration;
 pub mod store_template_startup_record;
 pub use self::store_template_startup_record::StoreTemplateStartupRecord;
+pub mod store_template_write;
+pub use self::store_template_write::StoreTemplateWrite;
 pub mod store_toolkit;
 pub use self::store_toolkit::StoreToolkit;
 pub mod store_toolkit_body;

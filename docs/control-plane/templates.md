@@ -351,6 +351,10 @@ The replica does not answer the names it changed from memory until its catalog h
 next create sees its own write**, also while an older transaction still holds the store's generation back. Other replicas follow by its
 announcement through Redis, or by their policy poll.
 
+A build changes its name in a write of the admin worker, which no replica makes. So the store's answer of a completed build
+(`template_write`) states the name and the mark of its last write, and a replica takes both as those of a write of its own before it tells
+the caller that the build succeeded, by a read or by the operation's stream. **Whoever reads the success restores what was built.**
+
 ## Warm profiles
 
 A tenant declares its own warm stock: `PUT /v1/warm-profiles/{profile_id}` sets a source and a total `count`, and optionally `frozen_count`

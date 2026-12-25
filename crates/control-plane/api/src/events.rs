@@ -32,6 +32,7 @@ use crate::convert;
 use crate::error::{ApiError, Result};
 use crate::metrics::{REPLICA_METRICS, Scope};
 use crate::store::StoreClient;
+use crate::template_catalog::TemplateCatalog;
 
 /// How often the operations that have a stream are read.
 pub const POLL: Duration = Duration::from_secs(1);
@@ -68,6 +69,7 @@ struct Held {
 #[derive(Debug)]
 pub struct OperationWatch {
     store: Arc<StoreClient>,
+    templates: Arc<TemplateCatalog>,
     bounds: StreamBounds,
     held: Mutex<Held>,
     opened: Notify,
@@ -110,9 +112,14 @@ fn is_over(operation: &Operation) -> bool {
 
 impl OperationWatch {
     /// No stream yet.
-    pub fn new(store: Arc<StoreClient>, bounds: StreamBounds) -> Self {
+    pub fn new(
+        store: Arc<StoreClient>,
+        templates: Arc<TemplateCatalog>,
+        bounds: StreamBounds,
+    ) -> Self {
         OperationWatch {
             store,
+            templates,
             bounds,
             held: Mutex::default(),
             opened: Notify::new(),
@@ -201,6 +208,7 @@ impl OperationWatch {
         };
         let mut read = Vec::with_capacity(changed.len());
         for view in &changed {
+            self.templates.heard_of(view);
             match convert::operation(view) {
                 Ok(operation) => read.push((view.operation_id, operation)),
                 Err(error) => tracing::warn!(

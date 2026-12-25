@@ -98,6 +98,55 @@ async fn a_class_with_no_live_node_is_a_conflict_and_leaves_no_operation() {
     assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
 }
 
+/// A caller that reads the end of its build and restores the name at once gets what it built,
+/// though the replica holds what the name stood for before.
+#[tokio::test]
+async fn whoever_reads_that_a_build_is_complete_restores_what_it_made() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    let small = |n: u8| Checkpoint {
+        n,
+        vcpus: 1,
+        mem_mib: 512,
+        revision: 1,
+    };
+    let restored = async || {
+        let body = json!({"source": {
+            "kind": "restore", "from": {"kind": "startup"}, "template": format!("{owner}/python")
+        }});
+        let made = cell
+            .call(
+                Method::POST,
+                "/v1/sandboxes",
+                Some(TENANT_TOKEN),
+                Some(body),
+            )
+            .await;
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+        let request = cell.placer.requests.lock().last().unwrap().clone();
+        let workload: Value = serde_json::from_slice(&request.workload).unwrap();
+        let artifact = &workload["start"]["source"]["ready"]["artifact_id"];
+        artifact.as_str().unwrap().to_owned()
+    };
+    let first = register_template(&cell.store, owner, "python", 1).await;
+    let before = prepare(&cell.store, owner, &first, small(1)).await;
+    let second = register_template(&cell.store, owner, "python", 2).await;
+    assert_eq!(restored().await, before);
+
+    let accepted = build(&cell, json!({"vcpus": 1, "mem_mib": 512}), "b-1").await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+    let operation = accepted.body["operation_id"].as_str().unwrap();
+    let made = finish_build(&cell.store, owner, &second, operation, small(2)).await;
+    let path = format!("/v1/operations/{operation}");
+    let read = cell
+        .call(Method::GET, &path, Some(TENANT_TOKEN), None)
+        .await;
+    assert_eq!(read.body["state"], "succeeded", "{}", read.body);
+    let text = read.body.to_string();
+    assert!(!text.contains("template_write"), "{text}");
+    assert_eq!(restored().await, made);
+}
+
 /// A node of the version's guests is not always the one with the most room.
 #[tokio::test]
 async fn a_build_goes_only_to_a_node_that_boots_the_guest_at_its_one_shape() {

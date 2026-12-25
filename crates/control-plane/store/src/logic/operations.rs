@@ -9,7 +9,8 @@ use agentrun_internal_api::models::{
     InternalErrorCode, InternalOperationView, MigrationFailureRequest, NodeInstanceKey, NodeStart,
     OperationChanges, OperationCreateRequest, OperationEvent, OperationEventBatch,
     OperationFailureRequest, OperationKind, OperationLease, OperationLeaseRequest, OperationPhase,
-    OperationQuery, OperationStatus, OperationUpdateRequest, SandboxProgress, ToolkitReadyRequest,
+    OperationQuery, OperationStatus, OperationUpdateRequest, SandboxProgress, StoreTemplateWrite,
+    ToolkitReadyRequest,
 };
 use serde_json::Value as Json;
 
@@ -299,6 +300,7 @@ pub fn create(tx: &mut dyn Tx, request: &OperationCreateRequest, max_open: i64) 
         deadline: Some(request.deadline),
         created_at: now,
         updated_at: now,
+        template_write: None,
     };
     let stored = Stored {
         view,
@@ -317,13 +319,28 @@ pub fn create(tx: &mut dyn Tx, request: &OperationCreateRequest, max_open: i64) 
     })
 }
 
+/// `view` as a reader is answered it: a build that is complete names the last write of its name,
+/// so nobody who hears of the end goes on from what they read of the name before it.
+fn answered(tx: &mut dyn Tx, mut view: InternalOperationView) -> Result<InternalOperationView> {
+    if let Some((owner, name)) = operation::version_made(&view)
+        && let Some(mark) = templates::mark(tx, owner, name)?
+    {
+        view.template_write = Some(StoreTemplateWrite {
+            owner: owner.to_owned(),
+            name: name.to_owned(),
+            mark: u64::try_from(mark).unwrap_or(0),
+        });
+    }
+    Ok(view)
+}
+
 /// Reads one operation.
 pub fn get(
     tx: &mut dyn Tx,
     operation_id: &agentrun_identity::Uuid,
 ) -> Result<InternalOperationView> {
     match load(tx, operation_id, Lock::None)? {
-        Some(stored) => Ok(stored.view),
+        Some(stored) => answered(tx, stored.view),
         None => refuse(Refusal::NotFound, format!("no operation {operation_id}")),
     }
 }
@@ -344,7 +361,7 @@ pub fn changed(tx: &mut dyn Tx, query: &OperationQuery) -> Result<OperationChang
             let view = stored_of(row)?.view;
             let held = known.get(&view.operation_id);
             if held.is_some_and(|held| view.revision > *held) {
-                operations.push(view);
+                operations.push(answered(tx, view)?);
             }
         }
     }

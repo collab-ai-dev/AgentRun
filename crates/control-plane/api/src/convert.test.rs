@@ -130,6 +130,7 @@ fn an_operation_maps_its_status_and_error() {
         deadline: None,
         created_at: 10,
         updated_at: 20,
+        template_write: None,
     };
     let public = operation(&view).unwrap();
     assert_eq!(public.state, public::OperationState::Failed);

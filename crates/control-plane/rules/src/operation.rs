@@ -65,6 +65,16 @@ pub fn version_result(version: &StoreTemplateRecord, startup: &str) -> HashMap<S
     HashMap::from([("template".to_owned(), template)])
 }
 
+/// The owner and the name of the version that a completed build ended with, as [`version_result`]
+/// wrote it.
+pub fn version_made(view: &InternalOperationView) -> Option<(&str, &str)> {
+    let template = match (view.status, &view.result) {
+        (OperationStatus::Completed, Some(result)) => result.get("template")?,
+        _ => return None,
+    };
+    Some((template["owner"].as_str()?, template["name"].as_str()?))
+}
+
 /// Checks that a new operation carries what its kind is carried out by, and nothing of another.
 pub fn check_create(request: &OperationCreateRequest) -> Result<()> {
     use OperationKind as Kind;
