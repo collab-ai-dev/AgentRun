@@ -242,7 +242,7 @@ want="$(guest "${id}" 'sha256sum /root/replica-file /dev/shm/replica-blob | cut 
 # The spinner records its pid, so the idle step can stop it and start it again.
 spin='nohup sh -c "while :; do :; done" > /dev/null 2>&1 & echo $! > /dev/shm/replica-spinner'
 clock_loop='max=0; prev=$(cut -d" " -f1 /proc/uptime | tr -d .); while :; do sleep 0.1; now=$(cut -d" " -f1 /proc/uptime | tr -d .); gap=$((now - prev)); if [ "$gap" -gt "$max" ]; then max=$gap; echo "$max" > /dev/shm/max-gap-cs; fi; prev=$now; done'
-guest "${id}" "${spin}; nohup sh -c '${clock_loop}' > /dev/null 2>&1 &" \
+guest "${id}" "${spin}; nohup sh -c '${clock_loop}' > /dev/null 2>&1 & echo \$! > /dev/shm/replica-clock" \
   || acc_fail "the guest's spinner and clock loop did not start"
 start_writer "${id}" || acc_fail "the guest's writer did not start"
 # The rounds every node captured before the clock loop ran.
@@ -278,12 +278,28 @@ if [[ -n "${later}" ]]; then acc_pass "a later round follows (${later})"; else a
 # The rounds captured while the guest's clock loop ran, on every node.
 captured_during=$(( $(rounds captured) - captured_before ))
 
-# An idle guest: once its spinner and its writer stopped and a period and 30 s settled the round its last busy
-# period owed (its capture and its commit), two more periods take no round of it, and its node
-# counts them idle.
+# What a round stops, as the guest sees it: the longest gap between two clock reads bounds it, with
+# the loop's own sleep of 100 ms taken off and the host's scheduling noise in it.
+gap="$(guest "${id}" 'cat /dev/shm/max-gap-cs 2>/dev/null')"
+if [[ "${gap}" =~ ^[0-9]+$ ]]; then
+  acc_note "LATENCY replica rounds: the guest clock's longest gap $(( gap * 10 > 100 ? gap * 10 - 100 : 0 )) ms beyond the loop's 100 ms (shared host)"
+  if (( captured_during > 0 )); then
+    acc_pass "the longest clock gap spans ${captured_during} captured round(s)"
+  else
+    acc_fail "no round was captured while the guest's clock loop ran"
+  fi
+else
+  acc_fail "no round's stop was measured: the guest answered '${gap}'"
+fi
+
+# An idle guest: once its spinner, its clock loop (ten times a second five processes: more than the
+# hundredth of a CPU that makes a guest busy) and its writer stopped, and a period and 30 s settled the
+# round its last busy period owed (its capture and its commit), two more periods take no round of
+# it, and its node counts them idle.
 acc_note "an idle replicated sandbox costs no round"
 owner_index="$(index_of "${owner}")" || owner_index=""
-guest "${id}" 'kill "$(cat /dev/shm/replica-spinner)"' || acc_fail "the guest's spinner could not be stopped"
+guest "${id}" 'kill "$(cat /dev/shm/replica-spinner)" "$(cat /dev/shm/replica-clock)"' \
+  || acc_fail "the guest's spinner and clock loop could not be stopped"
 signal_writer "${id}" STOP || acc_fail "the guest's writer could not be stopped"
 sleep $(( period + 30 ))
 idle_round="$(round_of "${id}")"
@@ -298,20 +314,6 @@ else
 fi
 guest "${id}" "${spin}" || acc_fail "the guest's spinner did not start again"
 signal_writer "${id}" CONT || acc_fail "the guest's writer did not go on"
-
-# What a round stops, as the guest sees it: the longest gap between two clock reads bounds it, with
-# the loop's own sleep of 100 ms taken off and the host's scheduling noise in it.
-gap="$(guest "${id}" 'cat /dev/shm/max-gap-cs 2>/dev/null')"
-if [[ "${gap}" =~ ^[0-9]+$ ]]; then
-  acc_note "LATENCY replica rounds: the guest clock's longest gap $(( gap * 10 > 100 ? gap * 10 - 100 : 0 )) ms beyond the loop's 100 ms (shared host)"
-  if (( captured_during > 0 )); then
-    acc_pass "the longest clock gap spans ${captured_during} captured round(s)"
-  else
-    acc_fail "no round was captured while the guest's clock loop ran"
-  fi
-else
-  acc_fail "no round's stop was measured: the guest answered '${gap}'"
-fi
 
 # A silent node keeps its sandbox.
 k="$(index_of "${owner}")" || acc_die "the anchor's owner ${owner:-none} is no node of the cell"
