@@ -336,6 +336,8 @@ acc_wait_port "${node_port}" node 240 \
   || acc_die "the node did not listen: $(tail -n 3 "${report_dir}/node.log" | tr '\n' ' ')"
 acc_wait_ready "${node_port}" node 240 \
   || acc_die "the node did not become ready: $(tail -n 3 "${report_dir}/node.log" | tr '\n' ' ')"
+acc_wait_templates "${report_dir}/node.log" \
+  || acc_fail "the node does not hold every template of its file"
 
 for i in "${!oci_names[@]}"; do
   (( i > 0 )) || continue

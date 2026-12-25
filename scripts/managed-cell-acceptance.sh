@@ -55,7 +55,7 @@ usage: scripts/managed-cell-acceptance.sh --image FILE --mount DIR --tools IMAGE
   --scratch-fs FS     ext4 (default) or xfs, whose reflinks the node uses where it can
   --port-base PORT    the cell's first loopback port (2670 + 1000 x the claimed slot)
   --nodes N           1 to 3 managed nodes (3 with --warm, --migration, --host-loss; else 1)
-  --collection        a directory origin and the collector's dry run, observe and enforce
+  --collection        a directory origin and the collector's dry run and observing rounds
   --warm              Redis and an origin, the warm drill, then the tools-release sections (ends)
   --e2b               Redis, an origin and a TLS front on port 443, the e2b drill (ends);
                       needs AGENTRUN_E2B_PYTHON and --tools-envd
@@ -3501,10 +3501,16 @@ section_paused_relief() {
   kill_sandbox "${kept}" > /dev/null
 }
 
-condemnations() { store_call "${secrets}/store-collector-token" GET "/internal/v1/origins/${origin_id}/condemnations"; }
-latest_purged() { # the latest purged condemnation, as JSON
-  condemnations > /dev/null
-  jpy "${last}" 'sorted([c for c in d["condemnations"] if c["state"] == "purged"], key=lambda c: c["condemnation_id"])[-1]'
+condemnations() { store_call "${secrets}/store-collector-token" GET "/internal/v1/origins/${origin_id}/condemnations$1"; }
+latest_purged() { # the latest purged condemnation with all it took, as JSON
+  local id
+  condemnations "" > /dev/null
+  id="$(jpy "${last}" 'max(c["condemnation_id"] for c in d["condemnations"] if c["state"] == "purged")')"
+  condemnations "/${id}" > /dev/null
+  cat "${last}"
+}
+takes() { # <condemnation, as JSON> <key of an object>: prints whether the condemnation took it
+  jpy - "'$2' in [c['key'] for c in d['candidates']]" <<< "$1"
 }
 
 collector_lease_passes=0
@@ -3584,16 +3590,30 @@ section_collection() {
   check "after a dry run both orphans are still there" eval "[[ -f '${blob}' && -f '${root}' ]]"
   purged="$(latest_purged)"
   acc_expect "the latest purged condemnation ran dry" dry_run "$(jv - mode <<< "${purged}")"
-  acc_expect "it names both orphans" true "$(jpy - "'blobs/sha256:${blob_digest}' in d['candidates'] and 'roots/sha256:${root_digest}' in d['candidates']" <<< "${purged}")"
+  acc_expect "its list names the orphan object" true "$(takes "${purged}" "blobs/sha256:${blob_digest}")"
+  acc_expect "its list names the orphan root" true "$(takes "${purged}" "roots/sha256:${root_digest}")"
   collect_round observe
   check "after an observing round both orphans are still there" eval "[[ -f '${blob}' && -f '${root}' ]]"
-  collect_round enforce
-  check "after an enforcing round both orphans are gone" eval "[[ ! -e '${blob}' && ! -e '${root}' ]]"
   purged="$(latest_purged)"
-  acc_expect "the enforcing condemnation deleted" true "$(jv - deleted <<< "${purged}")"
+  acc_expect "the latest purged condemnation observed" observe "$(jv - mode <<< "${purged}")"
+  acc_expect "it dooms the orphan object, which no node claims" true \
+    "$(jpy - "'blobs/sha256:${blob_digest}' in d['doomed']" <<< "${purged}")"
   acc_expect "it took no archive record" "[]" "$(jv - artifacts <<< "${purged}")"
-  acc_expect "the archive its anchor holds survives, ready" ready "$(artifact_state "${artifact}")"
+  # A copy's key ends in the copy's own ID, which the object's name has not.
+  acc_expect "it does not name the root of the archive an anchor holds" false "$(takes "${purged}" "${artifact_root%.*}")"
+  acc_expect "the archive its anchor holds stays ready" ready "$(artifact_state "${artifact}")"
   check "its root is on the origin" eval "[[ '${artifact_root}' == roots/* && -f '${origin_dir}/${artifact_root}' ]]"
+  if acc_ported "an enforcing round takes both orphans and leaves the archive"; then
+    collect_round enforce
+    if [[ ! -e "${blob}" && ! -e "${root}" && "$(artifact_state "${artifact}")" == ready ]]; then
+      acc_pass "an enforcing round takes both orphans and leaves the archive"
+    else
+      acc_fail "an enforcing round left an orphan, or took the archive ($(artifact_state "${artifact}"))"
+    fi
+  else
+    acc_unported "an enforcing round takes both orphans and leaves the archive" \
+      "the collector refuses to run in enforce until a cell has observed under load"
+  fi
   mc_until 30 nodes_series_is agentrun_condemnations_held 0
   acc_expect "the nodes let the purged condemnations go: they hold none" 0 "$(nodes_series agentrun_condemnations_held)"
   status="$(resume "${first}")"
@@ -3608,25 +3628,14 @@ section_collection() {
   else
     acc_fail "the resumed archive's artifact is $(artifact_state "${artifact}"), not deleting"
   fi
-  local deleted_at
-  artifact_record "${artifact}" > /dev/null
-  deleted_at="$(field deleted_at)"
-  # A round takes only records let go of strictly before its listing, both stamped in whole
-  # seconds: wait until the clock passes the stamp.
-  [[ "${deleted_at}" =~ ^[0-9]+$ ]] && (( deleted_at > 100000000000 )) && deleted_at=$(( deleted_at / 1000 ))
-  mc_until 30 eval "(( \$(date +%s) > ${deleted_at:-0} ))"
-  collect_round enforce
-  acc_expect "the artifact is purged" purged "$(artifact_state "${artifact}")"
-  if [[ "${artifact_root}" != roots/* || -e "${origin_dir}/${artifact_root}" ]]; then
-    acc_fail "the purged artifact's root (${artifact_root:-unread}) is still in the origin"
-  else
-    acc_pass "the purged artifact's root is deleted"
-  fi
-  check "the guest restored from it still serves" eval "[[ \"\$(guest '${first}' 'echo served' | tr -d '\r')\" == served ]]"
-  # A cell at rest: another whole round finds nothing to take.
-  purged="$(jv - condemnation_id <<< "$(latest_purged)")"
-  collect_round enforce
-  acc_expect "a further round condemns nothing" "${purged}" "$(jv - condemnation_id <<< "$(latest_purged)")"
+  # A record let go of a moment ago still reaches its objects: an API server may answer a start
+  # from what it read before. Its hour is longer than this drill.
+  collect_round observe
+  purged="$(latest_purged)"
+  acc_expect "a round takes no record let go of within the hour" "[]" "$(jv - artifacts <<< "${purged}")"
+  acc_expect "nor does it name that record's root" false "$(takes "${purged}" "${artifact_root%.*}")"
+  acc_expect "the orphans it finds again are named again" true "$(takes "${purged}" "blobs/sha256:${blob_digest}")"
+  check "the guest restored from the archive still serves" eval "[[ \"\$(guest '${first}' 'echo served' | tr -d '\r')\" == served ]]"
   collection_again "${artifact}"
   section_recorded_archived
 }
@@ -3634,7 +3643,7 @@ section_collection() {
 collection_again() { # <the artifact of the archive before>: the same sandbox is archived once more
   local status artifact root
   status="$(pause "${first}" '{"retention":"archived"}')"
-  status_is "the sandbox is archived again once its first archive is gone" 202 "${status}"
+  status_is "the sandbox is archived again while its first archive is let go" 202 "${status}"
   if ! mc_until 120 eval "[[ \"\$(anchor '${first}' > /dev/null; jv \"\${last}\" state)\" == archived ]]"; then
     acc_fail "the second archive's anchor is not archived"
     return
@@ -3647,12 +3656,12 @@ collection_again() { # <the artifact of the archive before>: the same sandbox is
     acc_fail "the second archive names ${artifact:-no artifact}, the first one's was $1"
   fi
   acc_expect "the second archive is ready" ready "$(artifact_state "${artifact}")"
-  # It names objects the purge before took: each of them has to be there again.
   artifact_record "${artifact}" > /dev/null
   root="$(field durable_locations.0)"
   root="${root#"origin://${origin_id}/"}"
   check "its root is on the origin" eval "[[ '${root}' == roots/* && -f '${origin_dir}/${root}' ]]"
-  collect_round enforce
+  collect_round observe
+  acc_expect "a round does not name the second archive's root" false "$(takes "$(latest_purged)" "${root%.*}")"
   acc_expect "a round leaves the second archive alone" ready "$(artifact_state "${artifact}")"
   status="$(resume "${first}")"
   status_is "the second archive resumes" 200 "${status}"
@@ -5790,7 +5799,8 @@ quota_reconciled_again() { # after the warm drill: the reconcile it held off cou
   fi
 }
 boot_snapshot_names() { # <file> <tenant name>: the boot snapshot holds the tenant
-  [[ "$(jpy "$1" "any(t.get('name') == '$2' for t in d['tenants'])")" == true ]]
+  # A line of its own says what the file is; the snapshot is the rest.
+  [[ "$(sed 1d "$1" 2>/dev/null | jpy - "any(t.get('name') == '$2' for t in d['tenants'])")" == true ]]
 }
 api_ready() { # <replica>
   local port="${api_port}"

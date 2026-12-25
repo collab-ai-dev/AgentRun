@@ -442,6 +442,7 @@ start_node() {
     "${bin}/agentrund" --config "${node_config}"
   acc_wait_port "${node_port}" node 240 || return 1
   acc_wait_ready "${node_port}" node 120 || return 1
+  acc_wait_templates "${report_dir}/node.log" || return 1
 }
 last_lines() { # <log> [count]
   tail -"${2:-3}" "$1" 2>/dev/null | tr '\n' ' '

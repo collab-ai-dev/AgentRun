@@ -626,15 +626,34 @@ reg_ab_runtime() {
 }
 (( ab )) && reg_ab_runtime
 
+# The tree's sentry for the drive: what a node ships with carries one, and the sentry drills and
+# the AIO's sentry mode boot it. Its revision is the one its kernels' switcher must have. There is
+# none for another architecture, nor in an older tree.
+reg_sentry_args() { # fills tool_args; status 1 where the sentry does not build
+  local musl="$(uname -m)-unknown-linux-musl" built stripped revision
+  [[ "$(uname -m)" == x86_64 && -f "${tree}/crates/sentry/sentry/Cargo.toml" ]] || return 0
+  acc_note "building ${tree}'s sentry"
+  (cd "${tree}" && CARGO_TARGET_DIR="${target_dir}" cargo build --locked --profile release-sentry \
+    --target "${musl}" -p agentrun-sentry) > "${report_dir}/sentry-build.log" 2>&1 || return 1
+  built="${target_dir}/${musl}/release-sentry/agentrun-sentry"
+  stripped="${scratch_dir}/tools/agentrun-sentry"
+  mkdir -p "${scratch_dir}/tools"
+  objcopy --strip-debug "${built}" "${stripped}" 2>> "${report_dir}/sentry-build.log" || return 1
+  revision="$(sed -n 's/^pub const REVISION: u32 = \([0-9]*\);$/\1/p' "${tree}/crates/sentry/aspace-sys/src/request.rs")"
+  [[ -n "${revision}" ]] || { echo "the tree names no switcher revision" >> "${report_dir}/sentry-build.log"; return 1; }
+  tool_args+=(--sentry "${stripped}" --sentry-revision "${revision}")
+}
+
 # The tools drive every drill boots: with --busybox, built from the tree under test (its own guest
-# agent, the busybox and bwrap given), so the agent tested is the tree's; --tools is used only
-# without --busybox.
+# agent and sentry, the busybox and bwrap given), so the agent tested is the tree's; --tools is
+# used only without --busybox.
 tool_args=()
 if [[ -n "${busybox}" ]]; then
   tool_args=(--busybox "$(readlink -f "${busybox}")")
   [[ -n "${bwrap}" ]] && tool_args+=(--bwrap "$(readlink -f "${bwrap}")")
   [[ -f "${tree}/scripts/guest/build-tools-drive.sh" ]] || acc_die "${tree} has no scripts/guest/build-tools-drive.sh to build its tools drive with"
   (( ! tools_given )) || acc_note "NOTE --tools ${tools} is not used: the tools drive is built from ${tree} with --busybox"
+  reg_sentry_args || acc_die "the sentry did not build: $(tail -1 "${report_dir}/sentry-build.log")"
   tools="${scratch_dir}/tools/tools.erofs"
   mkdir -p "$(dirname "${tools}")"
   acc_note "building ${tree}'s tools drive into ${tools}"
@@ -851,6 +870,15 @@ reg_missing() {
   if [[ "${name}" == *e2b* ]]; then
     [[ -n "${e2b_missing}" ]] && { echo "FAIL missing: ${e2b_missing}"; return 0; }
     [[ -n "${e2b_skip}" ]] && { echo "SKIP ${e2b_skip}"; return 0; }
+    # The SDK dials a sandbox's name on 443 and on no other port.
+    if [[ -n "$(ss -Hltn 'sport = :443')" ]]; then
+      echo "SKIP another program of this host listens on port 443, which the drill's TLS front takes"
+      return 0
+    fi
+  fi
+  if [[ "${name}" == paged-*-cloudhv ]] && (( $(wc -l < /proc/swaps) > 1 )); then
+    echo "SKIP this host has active swap (/proc/swaps), and a capture that scans anonymous pages is refused beside any"
+    return 0
   fi
   case "${name}" in
     cell-postgres | cell-store)

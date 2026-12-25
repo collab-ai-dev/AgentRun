@@ -25,6 +25,7 @@ guest-health-acceptance	a resumed guest goes on supervising	0092
 linux-kvm-acceptance	the sandboxed-exec level	0099
 linux-kvm-acceptance	the guest * bench	0262
 linux-kvm-acceptance	the address-space switcher's self-tests	0262
+managed-cell-acceptance	an enforcing round takes both orphans and leaves the archive	0270
 managed-cell-acceptance	its new node read the policy from the checkpoint's closure	0266
 managed-cell-acceptance	* read no inline policy from the control plane	0266
 managed-cell-acceptance	the take and snapshot populations with a toolkit mount and an export path	0263

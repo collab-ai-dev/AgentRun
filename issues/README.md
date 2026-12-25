@@ -358,3 +358,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0267](feature/0267-a-template-version-does-not-record-its-layers.md) | feature | A template version's record does not name its layers | open | p3 | none |
 | [0268](bug/0268-the-published-environment-is-not-in-the-tenant-s-run.md) | bug | The published environment file is not in the tenant's /run | open | p3 | none |
 | [0269](feature/0269-drill-steps-wait-for-something-the-node-does-not-say.md) | feature | Drill steps wait for something the node does not say | closed | p2 | none |
+| [0270](feature/0270-the-collector-does-not-delete-yet.md) | feature | The collector's configuration refuses to delete until a cell has observed under load | open | p1 | none |

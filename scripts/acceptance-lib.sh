@@ -1707,6 +1707,31 @@ acc_wait_ready() {
   done
 }
 
+# acc_wait_templates <log> [secs]: a node serves before it holds the templates its file names, and
+# refuses a start of one until then. Waits (300 s) for the last start of the node with this log to
+# have registered them all; status 1 with why one did not.
+acc_wait_templates() {
+  local log="$1" secs="${2:-300}" deadline line
+  deadline=$(( $(acc_now_ms) + secs * 1000 ))
+  while :; do
+    line="$(acc_log_plain "${log}" | awk '
+      /logging initialized/ { line = "" }
+      /the node file.s templates are registered/ { line = $0 }
+      END { print line }')"
+    if [[ "${line}" =~ held=([0-9]+)\ configured=([0-9]+) ]]; then
+      (( BASH_REMATCH[1] == BASH_REMATCH[2] )) && return 0
+      echo "the node holds ${BASH_REMATCH[1]} of the ${BASH_REMATCH[2]} templates its file names: $(acc_log_plain "${log}" \
+        | grep 'a configured template' | tail -1 | cut -c1-400)" >&2
+      return 1
+    fi
+    if (( $(acc_now_ms) >= deadline )); then
+      echo "the node registered no template of its file within ${secs} s: $(tail -1 "${log}" | cut -c1-300)" >&2
+      return 1
+    fi
+    sleep 0.2
+  done
+}
+
 # acc_wait_remote <run-dir> <name> [secs]: the remote process serves and has reopened what an
 # earlier one held: its channel answers "serving".
 acc_wait_remote() {

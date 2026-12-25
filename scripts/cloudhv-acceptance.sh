@@ -340,6 +340,8 @@ acc_wait_port "${node_port}" node 240 \
 # Listening is not serving: the first step creates at once.
 acc_wait_ready "${node_port}" node 240 \
   || acc_die "the node is not ready: $(chv_tail "${report_dir}/node.log" 3)"
+acc_wait_templates "${report_dir}/node.log" \
+  || acc_die "the node does not hold its template"
 
 cli() { # <token-file> <arguments...>
   local token="$1"; shift

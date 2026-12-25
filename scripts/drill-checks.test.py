@@ -283,19 +283,61 @@ anchor() { printf '{"state":"archived","artifact_id":"%s"}' "${archived_as}" > "
 artifact_record() { printf '{"durable_locations":["origin://origin/roots/second"]}' > "${last}"; }
 artifact_state() { cat "${T}/artifact" 2>/dev/null || echo ready; }
 collect_round() { :; }
+condemned='{"candidates":[{"key":"blobs/sha256:orphan","copies":["c"]}],"doomed":["blobs/sha256:orphan"],"artifacts":[]}'
+latest_purged() { echo "${condemned}"; }
 wait_state() { :; }
 state_of() { echo running; }
 """
 
     def again(self, broken=""):
-        return self.verdicts(CELL, ["collection_again"], self.AGAIN + broken, "collection_again first")
+        return self.verdicts(CELL, ["takes", "collection_again"], self.AGAIN + broken, "collection_again first")
 
-    def test_a_second_archive_needs_what_the_first_one_s_purge_took(self):
+    def test_a_second_archive_beside_the_first_ones_objects(self):
         self.sound(self.again())
         self.broken(self.again("archived_as=first"), "the second archive names first")
         self.broken(self.again('rm "${origin_dir}/roots/second"'), "its root is on the origin")
         self.broken(self.again('collect_round() { echo purged > "${T}/artifact"; }'), "a round leaves the second archive alone")
         self.broken(self.again("wait_state() { false; }"), "after the second archive's resume")
+        named = "condemned='{\"candidates\":[{\"key\":\"roots/second\",\"copies\":[\"c\"]}]}'"
+        self.broken(self.again(named), "a round does not name the second archive's root")
+
+    # -- what a collector's rounds took
+
+    def test_the_list_of_a_condemnation_is_read_by_its_number(self):
+        # The list route answers a purged condemnation without what it took.
+        stubs = r"""
+origin_id=origin
+store_call() {
+  case "$3" in
+    */condemnations) echo '{"condemnations":[{"condemnation_id":2,"state":"purged","candidates":[]},{"condemnation_id":3,"state":"recorded","candidates":[]}]}' ;;
+    */condemnations/2) echo '{"condemnation_id":2,"candidates":[{"key":"blobs/a","copies":["c"]}]}' ;;
+    *) echo '{}' ;;
+  esac > "${last}"
+}
+"""
+        body = 'c="$(latest_purged)"; echo "PASS $(takes "${c}" blobs/a) $(takes "${c}" blobs/b)"'
+        lines = self.verdicts(CELL, ["condemnations", "latest_purged", "takes"], stubs, body)
+        self.assertEqual(lines, ["PASS true false"])
+
+    def test_a_boot_snapshot_is_read_after_its_first_line(self):
+        self.write("boot.json", '{"format":2,"body_sha256":"x"}\n{"tenants":[{"name":"one"}]}')
+        body = """for t in one two; do boot_snapshot_names "${T}/boot.json" "$t" && echo "PASS $t"; done"""
+        self.assertEqual(self.verdicts(CELL, ["boot_snapshot_names"], "", body), ["PASS one"])
+
+    # -- a node that serves before it holds its templates
+
+    def test_a_node_is_waited_for_until_it_holds_its_templates(self):
+        start, held = "logging initialized", "the node file's templates are registered held={} configured=2"
+        body = 'if acc_wait_templates "${T}/node.log" 0 2> "${T}/why"; then echo "PASS held"; else echo "FAIL $(cat "${T}/why")"; fi'
+        for lines, verdict in [
+            ([start, held.format(2)], "PASS held"),
+            ([start, held.format(2), start], "FAIL the node registered no template of its file"),
+            ([start, "a configured template does not register: no root", held.format(1)], "FAIL the node holds 1 of the 2"),
+            ([start, held.format(1), start, held.format(2)], "PASS held"),
+        ]:
+            self.write("node.log", "\n".join(lines) + "\n")
+            came = self.verdicts("acceptance-lib.sh", ["acc_wait_templates"], "", body)
+            self.assertTrue(came[0].startswith(verdict), came)
 
     # -- what a guest wrote to a live mount
 
