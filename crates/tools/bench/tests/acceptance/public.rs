@@ -30,12 +30,12 @@ const NEXT_SEED: &str = "HxwdGhsYGRYXFBUSExAREg8MDQoLCAkGBwQFAgMAASA";
 const NEXT_FORWARDING_KEY: &str = "IB8eHRwbGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgE";
 /// The guest's port, its HTTP service on it.
 const PORT: u16 = 18_080;
-/// The workers and what each asks for in a second: 500 requests a second.
-const WORKERS: u32 = 50;
-const EACH_PER_SEC: u32 = 10;
-/// The sockets held open over the whole change. A guest forwards 256 connections at once, the
-/// requests' among them.
-const SOCKETS: usize = 100;
+/// The workers and what each asks for in a second: 500 requests a second. A guest forwards 256
+/// connections at once, so the workers and the sockets together stay below that.
+const WORKERS: u32 = 20;
+const EACH_PER_SEC: u32 = 25;
+/// The sockets held open over the whole change.
+const SOCKETS: usize = 200;
 /// How long the load runs under each state of the keys.
 const UNDER_LOAD: Duration = Duration::from_secs(3);
 
@@ -367,8 +367,10 @@ fn key_change() -> Outcome {
         });
         Ok::<_, String>(tasks)
     })?;
+    let since = std::time::Instant::now();
     let changed = change(&mut cell, &ingress, &load, &next, &both, metrics);
     load.stop.store(true, Ordering::Relaxed);
+    let under_load = since.elapsed();
     let ended = cell
         .block_on(async { tokio::time::timeout(Duration::from_secs(60), tasks.join_all()).await });
     changed?;
@@ -381,9 +383,10 @@ fn key_change() -> Outcome {
         "a ticket of the removed key is answered {}",
         refused.lines().next().unwrap_or_default()
     );
+    let served = load.served.load(Ordering::Relaxed);
     println!(
-        "  {} requests and {} echoes over {SOCKETS} sockets, none refused or cut",
-        load.served.load(Ordering::Relaxed),
+        "  {served} requests, {:.0} a second, and {} echoes over {SOCKETS} sockets, none refused or cut",
+        served as f64 / under_load.as_secs_f64(),
         load.echoed.load(Ordering::Relaxed)
     );
     Ok(())
