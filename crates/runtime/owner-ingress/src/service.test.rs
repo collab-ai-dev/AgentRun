@@ -143,6 +143,11 @@ async fn guest_side(mut stream: DuplexStream, port: u32, refuse: Option<&'static
                 let flood = path == "/flood";
                 return Ok(Response::new(endless(flood)));
             }
+            "/http10" => {
+                let mut response = Response::new(whole(Full::new(Bytes::from("of 1.0"))));
+                *response.version_mut() = http::Version::HTTP_10;
+                return Ok(response);
+            }
             _ => {}
         }
         let mut seen = String::new();
@@ -717,6 +722,22 @@ async fn a_desktop_route_without_a_display_is_unsupported_and_a_paused_one_unava
         0,
         "a desktop route wakes nothing"
     );
+}
+
+#[tokio::test]
+async fn a_guest_of_http_1_0_is_answered_for_in_the_version_of_this_hop() {
+    let h = harness();
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let response = Arc::clone(&h.ingress)
+        .handle(forwarded_request(&token, 8080, "/http10", Method::GET))
+        .await;
+    assert_eq!(
+        (response.status(), response.version()),
+        (StatusCode::OK, http::Version::HTTP_11)
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body, "of 1.0");
 }
 
 #[tokio::test]

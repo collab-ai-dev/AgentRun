@@ -710,11 +710,16 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         let body = DataOnly(body).boxed();
         let outbound = Request::from_parts(head, body);
         let mut upstream = state.lock().await;
-        if upstream
-            .sender
-            .as_ref()
-            .is_none_or(|sender| sender.is_closed())
-        {
+        // A connection that its upstream ends after an answer may not be known to be closed yet:
+        // it says so once it is asked to take a request.
+        let ready = match upstream.sender.as_mut() {
+            Some(sender) => tokio::time::timeout(self.settings.connect_timeout(), sender.ready())
+                .await
+                .is_ok_and(|ready| ready.is_ok()),
+            None => false,
+        };
+        if !ready {
+            upstream.sender = None;
             let stream = match upstream.stream.take() {
                 Some(stream) => stream,
                 None => {
@@ -741,6 +746,9 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         match sender.send_request(outbound).await {
             Ok(response) => {
                 let (mut head, body) = response.into_parts();
+                // The version is this hop's: an upstream's HTTP/1.0 would end the guest's
+                // connection.
+                head.version = http::Version::HTTP_11;
                 http1::response_headers(&mut head.headers);
                 Response::from_parts(head, body.boxed())
             }

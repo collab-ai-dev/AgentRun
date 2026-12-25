@@ -24,6 +24,8 @@ enum Behavior {
     Echo,
     SpeaksFirst,
     Http,
+    /// Answers one request in HTTP/1.0 and ends the connection.
+    Http10,
     /// Answers no connect.
     Silent,
 }
@@ -96,6 +98,16 @@ impl Upstream for FakeUpstream {
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(theirs), service)
                         .await;
+                }
+                Behavior::Http10 => {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(theirs.read_u8().await.unwrap());
+                    }
+                    theirs
+                        .write_all(b"HTTP/1.0 200 OK\r\nserver: old\r\n\r\nof 1.0")
+                        .await
+                        .unwrap();
                 }
                 Behavior::Silent => {}
             }
@@ -296,6 +308,33 @@ async fn http_requests_are_checked_one_by_one() {
         b"GET / HTTP/1.1\r\nHost: allowed.test\r\nUpgrade: h2c\r\nConnection: close\r\n\r\n";
     let (_, received) = run(malformed, request).await;
     assert!(String::from_utf8_lossy(&received).starts_with("HTTP/1.1 400"));
+}
+
+/// The version and the end of the upstream's connection are that hop's: the guest's connection
+/// takes the next request, which goes to a connection of its own.
+#[tokio::test]
+async fn an_upstream_of_http_1_0_does_not_end_the_guests_connection() {
+    let context = flow_context(policy(POLICY), Behavior::Http10, "192.0.2.10:80", 8);
+    let upstream = Arc::clone(&context.upstream);
+    let (client, mut guest) = duplex(4096);
+    let flow = tokio::spawn(context.serve_tcp(client, None));
+    for turn in 0..20 {
+        guest
+            .write_all(b"GET / HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"0\r\n\r\n") {
+            answer.push(guest.read_u8().await.unwrap());
+        }
+        let answer = String::from_utf8_lossy(&answer).to_ascii_lowercase();
+        assert!(answer.starts_with("http/1.1 200 "), "{turn}: {answer}");
+        assert!(answer.contains("of 1.0"), "{turn}: {answer}");
+        assert!(!answer.contains("connection: close"), "{turn}: {answer}");
+        assert_eq!(upstream.connects.lock().len(), turn + 1);
+    }
+    drop(guest);
+    assert_eq!(flow.await.unwrap(), FlowEnd::Http);
 }
 
 #[tokio::test]

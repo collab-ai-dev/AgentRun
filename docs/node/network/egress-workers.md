@@ -76,7 +76,8 @@ client sends anything is opaque (a server-first protocol). A flow that is not ad
 authorities, userinfo, invalid ports, `CONNECT`, `Upgrade` and unsupported versions are refused; one
 normalized `Host` is regenerated and an origin-form target forwarded; `Connection` cannot nominate `Host`,
 framing fields or `Upgrade`; hop-by-hop headers go in both directions; request trailers are discarded;
-conflicting `Content-Length` values are refused.
+conflicting `Content-Length` values are refused. The version and the end of the upstream's connection are
+that hop's own: the guest's connection takes the next request, on a new upstream connection where the first ended.
 
 **TLS and ECH.** An inspecting binding gives its guest no ECH configuration: the DNS proxy answers with the
 header and question alone where an answer holds an `SVCB` or `HTTPS` record with an `ech` parameter. A guest

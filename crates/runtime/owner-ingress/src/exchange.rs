@@ -231,7 +231,10 @@ where
             *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
         }
     }
-    let (head, body) = response.into_parts();
+    let (mut head, body) = response.into_parts();
+    // The version is this hop's. An answer that kept a guest's HTTP/1.0 would end the caller's
+    // connection with it, and a body of no stated length would end as a cut one does.
+    head.version = Version::HTTP_11;
     Ok(Response::from_parts(
         head,
         body.map_err(BodyError::from).boxed(),

@@ -382,6 +382,25 @@ async fn a_stopping_replica_says_so_and_serves_on_for_a_moment() {
     assert_eq!(stopping.await.unwrap().left, 0);
 }
 
+/// Many a small server of a guest speaks HTTP/1.0: that is its own hop's, and the client's
+/// connection serves the next request.
+#[tokio::test]
+async fn an_owner_of_http_1_0_does_not_end_the_clients_connection() {
+    let h = cell(Behavior::Http10, 10_000, 10_000, None).await;
+    let mut client = TcpStream::connect(h.address).await.unwrap();
+    for turn in 0..3 {
+        client.write_all(head("").as_bytes()).await.unwrap();
+        let answer = read_head(&mut client).await.to_ascii_lowercase();
+        assert!(answer.starts_with("http/1.1 200 "), "{turn}: {answer}");
+        assert!(!answer.contains("connection: close"), "{turn}: {answer}");
+        let mut body = Vec::new();
+        while !body.ends_with(b"0\r\n\r\n") {
+            body.push(client.read_u8().await.unwrap());
+        }
+        assert_eq!(body.iter().filter(|byte| **byte == b'x').count(), 3);
+    }
+}
+
 /// Some balancers probe with HTTP/1.0 and no header at all.
 #[tokio::test]
 async fn a_probe_needs_no_host() {

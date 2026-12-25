@@ -842,6 +842,8 @@ impl<C: ControlPlane> PublicIngress<C> {
         }
         METRICS.forwards_total.with(ForwardOutcome::Answered).inc();
         let (mut parts, body) = response.into_parts();
+        // The version is this hop's: an owner's HTTP/1.0 would end the client's connection.
+        parts.version = http::Version::HTTP_11;
         strip_hop_by_hop(&mut parts.headers);
         parts.headers.remove(NOT_HERE_HEADER);
         parts.headers.remove(NOT_SWITCHED_HEADER);

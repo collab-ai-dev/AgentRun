@@ -125,6 +125,8 @@ pub enum Behavior {
     Flood,
     /// Answers 200 and this many bytes, one after each wait.
     Drip(usize, Duration),
+    /// Answers 200 in HTTP/1.0, whose body of no stated length ends with the connection.
+    Http10,
 }
 
 /// The body of a fake owner's answer.
@@ -357,6 +359,11 @@ async fn owner_answer(
                 }
                 Behavior::Drip(count, wait) => {
                     Ok(respond(200, "").map(|_| pieces(count, 1, wait, true)))
+                }
+                Behavior::Http10 => {
+                    let mut response = respond(200, "").map(|_| pieces(3, 1, Duration::ZERO, true));
+                    *response.version_mut() = hyper::Version::HTTP_10;
+                    Ok(response)
                 }
                 Behavior::Held(release) => {
                     release.notified().await;
