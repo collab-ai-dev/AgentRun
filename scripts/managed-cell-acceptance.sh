@@ -352,6 +352,8 @@ acc_args_checked
 acc_slot_claim "${nodes}"
 (( e2b )) && acc_slot_hold port-443
 [[ -n "${port_base}" ]] || port_base="$(acc_slot_port 2670)"
+# Two runs may follow each other on one database at the same ports.
+store_schema="acc_cell_${port_base}_${EPOCHSECONDS}"
 for required in image mount_dir tools rootfs; do
   [[ -n "${!required}" ]] || refuse "--${required//_dir/} is required"
 done
@@ -401,6 +403,14 @@ peer_imports() { # <index>: the closures the node's remote process logged import
   acc_log_plain "${log}" | grep -cF "a closure was imported from a peer"
 }
 node_toml() { echo "${config_dir}/$(node_stem "$1").toml"; }
+node_system_dir() { # <index>
+  acc_toml_get "$(node_toml "$1")" node system_dir "$(node_link "$1")"
+}
+node_data_dir() { # <index>: the node's first data directory
+  local dirs
+  dirs="$(acc_toml_get "$(node_toml "$1")" node data_dirs '[]')"
+  python3 -c 'import json, sys; d = json.loads(sys.argv[1]); print(d[0] if d else sys.argv[2])' "${dirs}" "$(node_link "$1")"
+}
 node_run() { echo "${mount_dir}/$(node_stem "$1")/run"; }
 node_url() { echo "${node_scheme}://127.0.0.1:$(node_api_port "$1")"; }
 node_ingress_url() { echo "${ingress_scheme}://127.0.0.1:$(node_ingress_port "$1")"; }
@@ -1742,7 +1752,7 @@ store_args() { # <port>
   fi
   if [[ -n "${store_postgres}" ]]; then
     args+=(--backend postgres --postgres-url-file "${store_postgres}"
-      --postgres-transport loopback-cleartext --postgres-schema "acc_cell_${port_base}")
+      --postgres-transport loopback-cleartext --postgres-schema "${store_schema}")
     if (( store_replicas )); then args+=(--replicas 2); else args+=(--replicas 1); fi
   else
     args+=(--backend sqlite --sqlite-path "${mount_dir}/store/store.sqlite")
@@ -3117,15 +3127,6 @@ section_lifecycle() {
 
 # ---------------------------------------------------------------------------------------------
 # Resizes: the guest's VMM, its leaf and what the guest sees.
-
-node_system_dir() { # <index>
-  acc_toml_get "$(node_toml "$1")" node system_dir "$(node_link "$1")"
-}
-node_data_dir() { # <index>: the node's first data directory
-  local dirs
-  dirs="$(acc_toml_get "$(node_toml "$1")" node data_dirs '[]')"
-  python3 -c 'import json, sys; d = json.loads(sys.argv[1]); print(d[0] if d else sys.argv[2])' "${dirs}" "$(node_link "$1")"
-}
 
 owner_manifest() { # <id>: the owner manifest a driver published for the sandbox's VMM
   local k file

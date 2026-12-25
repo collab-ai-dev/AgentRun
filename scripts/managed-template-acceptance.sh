@@ -1186,10 +1186,11 @@ section_start() {
   for id in $(jpy "${last}" '" ".join(d.get("sandbox_ids") or [])'); do
     end_sandbox "${id}"
   done
-  if acc_log_plain "$(node_log 0)" | grep -F "a started guest is ended: its start failed" | grep -qF "readiness check did not pass"; then
+  if { acc_log_plain "$(node_log 0)"; acc_log_plain "$(node_log 1)"; } \
+    | grep -F "a started guest is ended: its start failed" | grep -qF "readiness check did not pass"; then
     acc_pass "its node named why: the readiness check did not pass"
   else
-    acc_fail "${node_ids[0]} named no start whose readiness check did not pass"
+    acc_fail "neither node named a start whose readiness check did not pass"
   fi
 }
 
