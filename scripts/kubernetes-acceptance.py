@@ -43,40 +43,54 @@ DESKTOP = "desktop.example.net"
 ANSWER = "agentrun-answer"
 LOAD = (TREE / "scripts/steady-load.py").read_text(encoding="utf-8")
 
-# A node as the control plane knows it: it registers as itself, with its own certificate, and
-# answers what the ingress forwards.
+# A node as the control plane knows it: it registers as itself, with its own certificate, and answers
+# every request the ingress forwards. The ingress speaks HTTP/2 to it with no word of that in the TLS
+# handshake, as to every node, and keeps the client's Host: no common server takes both, so the few
+# frames are written here. The header blocks go unread, since every answer is the same.
 STAND_IN = r"""
-import http.client, http.server, json, ssl, threading, time
+import http.client, json, socketserver, ssl, struct, threading, time
 node = json.load(open("/drill/node.json"))
-class Answer(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    def do_GET(self):
-        body = node["answer"].encode()
-        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers()
-        self.wfile.write(body)
-    def log_message(self, *args): pass
-def register():
-    context = ssl.create_default_context(cafile="/drill/ca.crt")
-    context.load_cert_chain("/drill/tls.crt", "/drill/tls.key")
-    while True:
-        try:
-            api = http.client.HTTPSConnection(node["api"], 8443, context=context, timeout=5)
-            now = int(time.time() * 1000)
-            node["registration"]["sent_at"] = now
-            node["registration"]["network"].update(observed_at=now, valid_until=now + 600_000)
-            api.request("POST", "/internal/v1/nodes/register", json.dumps(node["registration"]),
-                        {"Authorization": "Bearer " + node["token"], "Content-Type": "application/json"})
-            answer = api.getresponse()
-            print(answer.status, answer.read()[:300], flush=True)
-        except OSError as error:
-            print(error, flush=True)
-        time.sleep(5)
-threading.Thread(target=register, daemon=True).start()
-server = http.server.ThreadingHTTPServer(("", 8443), Answer)
-context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context = ssl.create_default_context(cafile="/drill/ca.crt")
 context.load_cert_chain("/drill/tls.crt", "/drill/tls.key")
-server.socket = context.wrap_socket(server.socket, server_side=True)
-server.serve_forever()
+served = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+served.load_cert_chain("/drill/tls.crt", "/drill/tls.key")
+DATA, HEADERS, SETTINGS, PING, END, ACK = 0, 1, 4, 6, 1, 1
+def frame(kind, flags, stream, payload=b""):
+    return struct.pack(">I", len(payload))[1:] + bytes([kind, flags]) + struct.pack(">I", stream) + payload
+class Owner(socketserver.StreamRequestHandler):
+    def setup(self):
+        self.request = served.wrap_socket(self.request, server_side=True)
+        super().setup()
+    def handle(self):
+        self.rfile.read(24)
+        self.wfile.write(frame(SETTINGS, 0, 0))
+        while len(head := self.rfile.read(9)) == 9:
+            payload = self.rfile.read(int.from_bytes(head[:3], "big"))
+            kind, flags, stream = head[3], head[4], int.from_bytes(head[5:], "big")
+            if kind in (SETTINGS, PING) and not flags & ACK:
+                self.wfile.write(frame(kind, ACK, 0, payload if kind == PING else b""))
+            elif kind in (DATA, HEADERS) and flags & END:
+                # 0x88 is ":status: 200"; its header block ends with it (0x4).
+                self.wfile.write(frame(HEADERS, 4, stream, b"\x88")
+                                 + frame(DATA, END, stream, node["answer"].encode()))
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = daemon_threads = True
+    def handle_error(self, request, address):
+        pass
+threading.Thread(target=Server(("", 8443), Owner).serve_forever, daemon=True).start()
+while True:
+    try:
+        api = http.client.HTTPSConnection(node["api"], 8443, context=context, timeout=5)
+        now = int(time.time() * 1000)
+        node["registration"]["sent_at"] = now
+        node["registration"]["network"].update(observed_at=now, valid_until=now + 600_000)
+        api.request("POST", "/internal/v1/nodes/register", json.dumps(node["registration"]),
+                    {"Authorization": "Bearer " + node["token"], "Content-Type": "application/json"})
+        answer = api.getresponse()
+        print(answer.status, answer.read()[:300], flush=True)
+    except OSError as error:
+        print(error, flush=True)
+    time.sleep(5)
 """
 
 # Which of the addresses take a connection.
@@ -102,7 +116,7 @@ def ask(head):
     with context.wrap_socket(raw, server_hostname=name) as stream:
         stream.sendall(head.replace("\n", "\r\n").encode())
         answer = b""
-        while b"\r\n\r\n" not in answer or (b" 101 " not in answer.split(b"\r\n")[0] and b"</html>" not in answer):
+        while b"\r\n\r\n" not in answer or (answer.startswith(b"HTTP/1.1 200 ") and b"</html>" not in answer):
             part = stream.recv(65536)
             if not part: break
             answer += part
@@ -205,11 +219,14 @@ class Drill:
             time.sleep(1)
         # The cluster's own images come from this host, which may have them and reaches a registry.
         shipped = self.inside("sh", "-c", "cat /var/lib/rancher/k3s/server/manifests/*.yaml")
-        own = set(re.findall(r'image:\s*"?([^\s"]+)', shipped)) | {"rancher/mirrored-pause:3.6"}
-        own = {name.removeprefix("docker.io/") for name in own if "{" not in name and "%" not in name}
+        own = set(re.findall(r'image:\s*"?([\w.-]+/[\w./-]+:[\w.-]+)"?\s', shipped)) | {"rancher/mirrored-pause:3.6"}
+        own = {name.removeprefix("docker.io/") for name in own}
         for name in sorted(own):
             self.host_image(name)
             self.load_image(name, [f"docker.io/{name if '/' in name else 'library/' + name}"])
+        # A pod of the cluster that began before its images were there waits for a registry.
+        self.kubectl("delete", "pods", "-n", "kube-system", "--all", "--force", "--grace-period=0")
+        self.kubectl("rollout", "status", "-n", "kube-system", "deployment/coredns", "--timeout=120s")
         return f"{self.options.k3s}, with {', '.join(sorted(own))}"
 
     def host_image(self, name):
@@ -306,7 +323,7 @@ class Drill:
                 "migrator.token": token("migrator"), "toolkit-seal.key": seal, **self.tls("agentrun-admin")},
             "collector": {
                 "store.token": token("store-collector"), "nodes.tokens": as_node,
-                "origin-credentials": "[default]\naws_access_key_id = drill\naws_secret_access_key = drill-secret\n",
+                "origin-credentials": json.dumps({"Version": 1, "AccessKeyId": "drill", "SecretAccessKey": "drill-secret"}),
                 **self.tls("agentrun-collector")},
             "operator": {"tenant.token": token("tenant"), "ca.crt": (kit / "ca.crt").read_bytes()},
             "ingress": {
@@ -352,7 +369,8 @@ class Drill:
             "capabilities": [], "allocatable": {},
             "network": {"egress_connect_v4": False, "egress_connect_v6": False, "nat64": False,
                         "native_guest_families": [], "dns": False, "mtu": 1500, "probe_generation": 1},
-            "cpu": {"vendor": "drill", "family": "0", "model": "0", "qualified_templates": []},
+            "cpu": {"vendor": "drill", "family": "0", "model": "0", "current_template": "drill",
+                    "qualified_templates": []},
             "restore_format": None, "remote_memory": [], "rootfs": []}
         node = {"answer": ANSWER, "api": f"agentrun-api-server.{NAMESPACE}.svc", "token": self.tokens["identity"],
                 "registration": registration}
@@ -394,15 +412,28 @@ class Drill:
         self.kubectl("apply", "--server-side", "-k", "/drill/cell")
         waits, late = {}, []
         for name, replicas in DEPLOYMENTS.items():
-            left = max(1, int(60 - (time.monotonic() - began)))
-            self.kubectl("rollout", "status", "-n", NAMESPACE, f"deployment/{name}", f"--timeout={left}s", check=False)
-            waits[name] = round(time.monotonic() - began, 1)
-            ready = self.get("deployment", name, "-n", NAMESPACE)["status"].get("readyReplicas", 0)
+            while True:
+                ready = self.get("deployment", name, "-n", NAMESPACE)["status"].get("readyReplicas", 0)
+                waits[name] = round(time.monotonic() - began, 1)
+                if ready == replicas or waits[name] > 60:
+                    break
+                time.sleep(0.5)
             if ready != replicas:
                 late.append(f"{name}: {ready} of {replicas} ({self.why(name)})")
         if late:
             raise Failed("not ready within 60 s: " + "; ".join(late))
         return waits
+
+    def registered(self):
+        """The first node of the cell: the replicas it registers with never had a live one."""
+        deadline = time.monotonic() + 30
+        while True:
+            said = self.kubectl("logs", "-n", "nodes", NODE, "--tail=1", check=False).strip()
+            if said.startswith("200 "):
+                return "with no node live before it"
+            if time.monotonic() > deadline:
+                raise Failed(f"the node is refused: {said[:400]}")
+            time.sleep(1)
 
     def why(self, name):
         """The last words of a Deployment's pods that are not ready."""
@@ -575,6 +606,7 @@ def main():
                 ("every replica is ready within 60 s", drill.apply),
             ])
             if up:
+                drill.step("a node registers through the Service", drill.registered)
                 for name in ("agentrun-ingress", "agentrun-api-server", "agentrun-store"):
                     drill.step(f"a rollout of {name} under load", lambda name=name: drill.rollout(name))
                 drill.step("the policies are enforced", drill.policies)
