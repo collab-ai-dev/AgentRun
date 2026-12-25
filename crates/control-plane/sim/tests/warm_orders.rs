@@ -704,8 +704,9 @@ impl<'a> Cell<'a> {
     }
 }
 
-/// Runs `start` through every merge of the actors' steps; answers how many there were.
-fn walk(start: Start, actors: &[(Step, usize)], seen: &mut Seen) -> usize {
+/// Runs `start` through every merge of the actors' steps, of which there are `orders`: another
+/// count is another walk than the one that is meant.
+fn walk(start: Start, actors: &[(Step, usize)], orders: usize, seen: &mut Seen) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .start_paused(true)
@@ -728,20 +729,20 @@ fn walk(start: Start, actors: &[(Step, usize)], seen: &mut Seen) -> usize {
         }
     });
     let runs = runs.expect("the walk is small enough to be whole");
+    assert_eq!(runs, orders, "{start:?}");
     seen.runs += runs;
-    runs
 }
 
 #[test]
 fn stock_that_is_taken_during_a_round_is_made_again_once() {
     let mut seen = Seen::default();
     let actors = [(Step::Oldest, 7), (Step::Report, 2), (Step::Take, 2)];
-    walk(Start::new(2, 2), &actors, &mut seen);
+    walk(Start::new(2, 2), &actors, 1_980, &mut seen);
     let actors = [(Step::Oldest, 6), (Step::Newest, 3), (Step::Take, 1)];
-    walk(Start::new(3, 0), &actors, &mut seen);
+    walk(Start::new(3, 0), &actors, 840, &mut seen);
     // More creates are due than calls may run at once.
     let actors = [(Step::Oldest, 12), (Step::Newest, 2)];
-    walk(Start::new(12, 0), &actors, &mut seen);
+    walk(Start::new(12, 0), &actors, 91, &mut seen);
     eprintln!("{seen:?}");
     assert_eq!(seen.most_calls, Settings::default().warm.max_in_flight);
 }
@@ -755,7 +756,7 @@ fn a_worker_that_dies_amid_a_round_leaves_its_calls_to_the_next() {
         (Step::Die, 1),
         (Step::Late, 1),
     ];
-    walk(Start::new(2, 1), &actors, &mut seen);
+    walk(Start::new(2, 1), &actors, 720, &mut seen);
     eprintln!("{seen:?}");
     assert!(seen.deaths_amid_calls > 0, "{seen:?}");
     assert!(seen.landed_late > 0, "{seen:?}");
@@ -771,7 +772,7 @@ fn a_lost_node_s_stock_is_made_elsewhere() {
         (Step::Lose, 1),
         (Step::Mute, 1),
     ];
-    walk(Start::new(2, 2), &actors, &mut seen);
+    walk(Start::new(2, 2), &actors, 990, &mut seen);
     eprintln!("{seen:?}");
     assert!(seen.nodes_lost > 0, "{seen:?}");
 }
@@ -785,7 +786,7 @@ fn a_node_that_returns_with_its_stock_leaves_the_count() {
         (Step::Return, 1),
         (Step::Take, 1),
     ];
-    walk(Start::new(2, 2), &actors, &mut seen);
+    walk(Start::new(2, 2), &actors, 720, &mut seen);
     eprintln!("{seen:?}");
     assert!(seen.returned_with_stock > 0 && seen.killed > 0, "{seen:?}");
 }
@@ -799,7 +800,7 @@ fn a_tenant_at_its_quota_gets_its_stock_when_it_has_room() {
         ..Start::new(2, 0)
     };
     let actors = [(Step::Oldest, 9), (Step::Report, 1), (Step::End, 2)];
-    walk(start, &actors, &mut seen);
+    walk(start, &actors, 660, &mut seen);
     eprintln!("{seen:?}");
     assert!(seen.refused_by_quota > 0, "{seen:?}");
 }
@@ -812,9 +813,9 @@ fn old_stock_is_renewed_and_never_missed() {
         ..Start::new(2, 2)
     };
     let actors = [(Step::Oldest, 9), (Step::Take, 1), (Step::Mute, 1)];
-    walk(start, &actors, &mut seen);
+    walk(start, &actors, 110, &mut seen);
     let actors = [(Step::Oldest, 9), (Step::Report, 1), (Step::Take, 1)];
-    walk(start, &actors, &mut seen);
+    walk(start, &actors, 110, &mut seen);
     eprintln!("{seen:?}");
     assert!(seen.renewed > 0 && seen.killed > 0, "{seen:?}");
     assert!(seen.kills_that_came_late > 0, "{seen:?}");
@@ -829,7 +830,7 @@ fn a_create_whose_answer_is_lost_makes_one_sandbox() {
         (Step::Delay, 1),
         (Step::Late, 1),
     ];
-    walk(Start::new(2, 0), &actors, &mut seen);
+    walk(Start::new(2, 0), &actors, 720, &mut seen);
     eprintln!("{seen:?}");
     assert!(seen.answers_lost > 0, "{seen:?}");
     assert!(seen.replayed > 0, "{seen:?}");
