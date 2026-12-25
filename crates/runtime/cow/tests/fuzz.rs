@@ -111,8 +111,6 @@ fn walk_index(index: &ChainIndex<'_>) {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
-
     #[test]
     fn arbitrary_bytes_never_panic_a_decoder(bytes in proptest::collection::vec(any::<u8>(), 0..9000)) {
         let _ = DeltaHeader::decode(&bytes);

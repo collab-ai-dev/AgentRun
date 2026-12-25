@@ -73,10 +73,12 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: The crates that test properties
         run: |
-          crates=$(grep -l '^proptest' crates/*/*/Cargo.toml | xargs sed -n 's/^name = "\(.*\)"/-p \1/p' | tr '\n' ' ')
-          [[ -n "$crates" ]]
+          # The first name of a manifest is the package's; a binary's comes later.
+          crates=$(grep -l '^proptest' crates/*/*/Cargo.toml | xargs grep -hm1 '^name = ' | sed 's/^name = "\(.*\)"/-p \1/' | tr '\n' ' ')
+          targets=$(grep -l '^proptest!' crates/*/*/tests/*.rs | sed 's|.*/\(.*\)\.rs$|--test \1|' | sort -u | tr '\n' ' ')
+          [[ -n "$crates" && -n "$targets" ]]
           # shellcheck disable=SC2086
-          cargo test --locked $crates --lib --no-fail-fast
+          cargo test --locked $crates --lib $targets --no-fail-fast
         shell: bash
 
   store:
