@@ -17,12 +17,14 @@ use agentrun_internal_api::models::{
     SealedArtifactDescriptor, StoreTemplateStartupRecord, TemplateStartup, TemplateStartupProducer,
 };
 
+use agentrun_cp_rules::operation::version_result;
+
 use crate::context::{Context, Ports};
 use crate::error::{MalformedSnafu, Result};
 use crate::nodes::NodeApi;
 use crate::reconcile::publication::{self, Published};
 use crate::reconcile::{
-    Lease, Outcome, call, fail_with, internal_error, milestone, told, untold_error, version_result,
+    Lease, Outcome, call, fail_with, internal_error, milestone, told, untold_error,
 };
 use crate::registry::Registry;
 use crate::store::StoreApi;

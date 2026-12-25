@@ -222,6 +222,7 @@ The store checks each write of an operation itself, whoever asks: a coordinator 
 | An operation completes only when its work is there: an artifact that it says is ready is `ready` in the registry, and every child has ended, or its outcome is unknown and its cancel is owed to its node. A fork that publishes completes by its children also where the publication failed; a snapshot does not | `409 lifecycle_conflict` |
 | A failure says why | `400` |
 | An operation that fails leaves no staged artifact: the record is released, but for a toolkit's, which stays in its tenant's list with the error. The call that makes a toolkit ready completes its operation, so the two never disagree | |
+| A `template_prepare` or a `template_publish` that is ended as failed (its worker died, its node left, an answer was lost, its deadline passed) while its version starts from its checkpoint ends as completed, with that version as its result: a caller told of a failure would make the version again beside it. One that fails without its version lets go of its checkpoint also where that is `ready`, so a worker that goes on too late registers nothing | A late registration or record: `409 lifecycle_conflict` |
 
 ### Anchors and lifecycle records
 

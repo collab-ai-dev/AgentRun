@@ -71,8 +71,8 @@ the round is the last resort a minute later. The end of a fork owes the cancel o
 | Kind | Driver | What a pass does |
 |---|---|---|
 | `fork` | Coordinator | [The fork coordinator](#fork-coordinator) |
-| `template_prepare` | Coordinator | Asks the node to build a startup checkpoint, then seals, publishes, readies and records it. A coordinator-driven publication runs so: the API server staged the artifact with the operation; the worker asks the node `PUT /internal/v1/artifacts/{id}/publication {operation_id, fence}` and reads its status until the node answers its manifest, chains, object digests and durable location; it then seals and readies the artifact on the store itself. A version that was deleted meanwhile, or does not fit the checkpoint, fails the build |
-| `template_publish` | Coordinator | Has the node publish the version, readies its startup checkpoint, checks that the node's answer is one whole version, and registers it. What the node or the store refuses for good ends the operation at once with that refusal; a busy one is asked again |
+| `template_prepare` | Coordinator | Asks the node to build a startup checkpoint, then seals, publishes, readies and records it. A coordinator-driven publication runs so: the API server staged the artifact with the operation; the worker asks the node `PUT /internal/v1/artifacts/{id}/publication {operation_id, fence}` and reads its status until the node answers its manifest, chains, object digests and durable location; it then seals and readies the artifact on the store itself. A version that was deleted meanwhile, or does not fit the checkpoint, fails the build. A build whose checkpoint is recorded has completed, [whatever ends its operation](store.md#operations) |
+| `template_publish` | Coordinator | Has the node publish the version, readies its startup checkpoint, checks that the node's answer is one whole version, and registers it. What the node or the store refuses for good ends the operation at once with that refusal; a busy one is asked again. A publication whose version is registered has completed, [whatever ends its operation](store.md#operations) |
 | `toolkit_build` | Coordinator | Reads the build's result from the node its plan names and settles the toolkit and its operation in **one** store write: `ready` completes the operation under its lease, and an operation that fails fails its toolkit. A node that keeps no result of a build whose source the plan keeps sealed under a key the worker holds is sent the build again, until the build's deadline; otherwise a node that keeps no result 30 s past the start fails it |
 | `pause` | Node | None |
 | `migrate` | Node | None; the store refuses to fail one whose handoff has committed; the handoff round steps it |
@@ -96,7 +96,9 @@ The API server that accepts a fork asks the parent's node for the capture as soo
 the same capture under the same operation, which is what stands when the API server's call was lost.
 
 The pass that asks the parent's node for the capture looks again for its seal for about two seconds. It then sends the children still owed, at most `fork_child_concurrency` (32) at once and
-at most 8 of them to one node, and the next one as soon as one ends. The first ones are named in the store in one write before any is sent; after that one write runs at a time and
+at most 8 of them to one node, and the next one as soon as one ends. **No child is sent before the store names it at that node**: one write names every child that a node can be asked for, before the
+first is sent, and a child that goes on to its next node waits for the write that names it there. A worker that takes the fork over so asks the node that may run the child, and not the one that
+refused it, which remembers nothing of it and may have room by now. One write runs at a time and
 takes along what settled while the last one ran, so the writes of a fork follow its duration and not its children. A store that does not answer is asked again, and no running call is dropped for it.
 
 A child carries the nodes the placement owner ranked for it, best first; candidates that left the cell are dropped before it is sent. The parent's

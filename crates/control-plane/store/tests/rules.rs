@@ -15,8 +15,9 @@ use agentrun_cp_store::{Refusal, StoreError, logic};
 use agentrun_identity::ArtifactPurpose;
 use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::{
-    AnchorCommand, AnchorPruneRequest, EvacuationProgress, NodeInstanceKey, NodeNoticeKind,
-    NodeNoticeRequest, OperationCreateRequest, OperationKind, RequestedCompletion, ResumeMode,
+    AnchorCommand, AnchorPruneRequest, EvacuationProgress, NodeBootRegistered, NodeInstanceKey,
+    NodeNoticeKind, NodeNoticeRequest, NodePublishStartup, NodeStart, NodeTemplatePrepareRequest,
+    OperationCreateRequest, OperationKind, PublishedStartupPlan, RequestedCompletion, ResumeMode,
     TemplatePublishPlan,
 };
 use serde_json::{Value, json};
@@ -705,48 +706,105 @@ async fn made_by_a_publication(h: &Harness, owner: &str, n: u128) -> String {
     create.kind = OperationKind::TemplatePublish;
     create.requested_completion = RequestedCompletion::TemplateRegistered;
     let plan = create.coordinator_plan.as_mut().unwrap();
+    let id = create.artifact_stage.as_ref().unwrap().artifact_id.clone();
     let mut publish = TemplatePublishPlan::default();
     publish.request.mutation = plan.fork_source_request.take().unwrap().mutation;
     publish.request.sandbox_id = create.sandbox_id.clone().unwrap();
-    publish.artifact_id = create.artifact_stage.as_ref().unwrap().artifact_id.clone();
+    publish.artifact_id = version_of(owner, n);
     publish.request.source.artifact_id = template_artifact(owner, 1);
+    publish.startup = Some(PublishedStartupPlan {
+        snapshot_artifact_id: id.clone(),
+        ..PublishedStartupPlan::default()
+    });
+    publish.request.startup = Some(NodePublishStartup {
+        snapshot_artifact_id: id.clone(),
+        version_artifact_id: version_of(owner, n),
+        ..NodePublishStartup::default()
+    });
     plan.template_publish = Some(publish);
     h.write(|tx| operations::create(tx, &create, 100)).unwrap();
-    let id = create.artifact_stage.unwrap().artifact_id;
+    finish_checkpoint(h, &id, n).await;
+    id
+}
+
+/// The version that publication `n` of `owner` is to register.
+fn version_of(owner: &str, n: u128) -> String {
+    template_artifact(owner, 1_000 + n)
+}
+
+/// The checkpoint a startup build of the version `template` staged, sealed and made ready.
+async fn made_by_a_build(h: &Harness, owner: &str, template: &str, n: u128) -> String {
+    let create = operation_of("fork", op(n), owner, &format!("build-{n}"), "a");
+    let mut create: OperationCreateRequest = boundary::from_value(create).unwrap();
+    create.kind = OperationKind::TemplatePrepare;
+    create.requested_completion = RequestedCompletion::ArtifactReady;
+    create.sandbox_id = None;
+    let id = create.artifact_stage.as_ref().unwrap().artifact_id.clone();
+    let plan = create.coordinator_plan.as_mut().unwrap();
+    plan.target_node = plan.source_node.take();
+    let mut request = NodeTemplatePrepareRequest {
+        mutation: plan.fork_source_request.take().unwrap().mutation,
+        artifact_id: id.clone(),
+        ..NodeTemplatePrepareRequest::default()
+    };
+    let mut boot = NodeBootRegistered::default();
+    boot.registered.artifact_id = template.to_owned();
+    request.workload.start = NodeStart::NodeBootRegistered(boot);
+    plan.template_prepare_request = Some(request);
+    h.write(|tx| operations::create(tx, &create, 100)).unwrap();
+    finish_checkpoint(h, &id, n).await;
+    id
+}
+
+async fn finish_checkpoint(h: &Harness, id: &str, n: u128) {
     for (verb, body) in [
         ("seal", seal(op(n), &node("node-a", 1))),
-        ("ready", ready(&id, op(n), &format!("publish-{n}"))),
+        ("ready", ready(id, op(n), &format!("publish-{n}"))),
     ] {
         h.post(&format!("/internal/v1/artifacts/{id}:{verb}"), ADMIN, body)
             .await
             .expect(200);
     }
-    id
+}
+
+/// Ends operation `n` as failed, as the round does past its deadline; answers how it ended.
+async fn fail(h: &Harness, n: u128) -> Value {
+    let failure = json!({"error": {
+        "code": "artifact_unavailable", "message": "its node left", "retryable": true,
+        "request_id": op(9).to_string()
+    }});
+    let path = format!("{OPERATIONS}/{}/failure", op(n));
+    h.post(&path, ADMIN, failure).await.expect(200).clone()
+}
+
+/// A tenant with one version of a template; answers both.
+async fn with_version(h: &Harness) -> (String, String) {
+    let t = tenant(h, "acme").await;
+    let template = template_artifact(&t, 1);
+    let version = registration(&t, "base", &template, "o1");
+    h.post("/internal/v1/templates", API, version)
+        .await
+        .expect(201);
+    (t, template)
+}
+
+fn state_of(h: &Harness, id: &str) -> (String, u64) {
+    let artifact = h.read(|tx| artifacts::load(tx, id, Lock::None, false));
+    let artifact = artifact.unwrap().unwrap();
+    (artifact.state, artifact.record.refcount)
 }
 
 #[tokio::test]
 async fn a_checkpoint_that_a_rebuild_replaced_is_let_go() {
     let h = Harness::new();
-    let t = tenant(&h, "acme").await;
-    let template = template_artifact(&t, 1);
-    h.post(
-        "/internal/v1/templates",
-        API,
-        registration(&t, "base", &template, "o1"),
-    )
-    .await
-    .expect(201);
+    let (t, template) = with_version(&h).await;
     let record = async |checkpoint: &str| {
         let body = startup_record(&t, &template, checkpoint);
         h.post("/internal/v1/templates:startup", ADMIN, body)
             .await
             .expect(200);
     };
-    let state = |id: &str| -> (String, u64) {
-        let artifact = h.read(|tx| artifacts::load(tx, id, Lock::None, false));
-        let artifact = artifact.unwrap().unwrap();
-        (artifact.state, artifact.record.refcount)
-    };
+    let state = |id: &str| state_of(&h, id);
     // One the owner made for itself is its owner's, whatever is recorded after it.
     let own = ready_startup(&h, &t, 100).await;
     record(&own).await;
@@ -761,6 +819,72 @@ async fn a_checkpoint_that_a_rebuild_replaced_is_let_go() {
         assert_eq!(state(&last), (expected.to_owned(), 0));
         last = next;
     }
+}
+
+/// The coordinator recorded the checkpoint, or registered the version with it, and could not end
+/// its operation any more.
+#[tokio::test]
+async fn a_build_that_has_its_version_completes_whatever_ends_it() {
+    let h = Harness::new();
+    let (t, template) = with_version(&h).await;
+    let built = made_by_a_build(&h, &t, &template, 1).await;
+    let body = startup_record(&t, &template, &built);
+    h.post("/internal/v1/templates:startup", ADMIN, body)
+        .await
+        .expect(200);
+    let published = made_by_a_publication(&h, &t, 2).await;
+    let made = version_of(&t, 2);
+    let mut body = registration(&t, "next", &made, "o1");
+    body["startup"] = startup_record(&t, &made, &published)["startup"].clone();
+    body["startup"]["tools_drive_digest"] = json!(digest(TOOLS));
+    h.post("/internal/v1/templates", ADMIN, body)
+        .await
+        .expect(201);
+    for (n, name, version, checkpoint) in [
+        (1, "base", &template, &built),
+        (2, "next", &made, &published),
+    ] {
+        let ended = fail(&h, n).await;
+        assert_eq!(ended["status"], "completed", "{ended}");
+        assert_eq!(ended["error"], Value::Null);
+        assert_eq!(ended["artifact_progress"]["state"], "ready");
+        let told = json!({"template": {
+            "owner": t, "name": name, "version": 1, "artifact_id": version,
+            "startup_artifact_id": checkpoint
+        }});
+        assert_eq!(ended["result"], told);
+        assert_eq!(state_of(&h, checkpoint), ("ready".to_owned(), 1));
+        assert_eq!(fail(&h, n).await, ended, "it ends once");
+    }
+}
+
+/// A coordinator that goes on after its operation ended comes too late: the checkpoint is let go,
+/// and no version starts from it.
+#[tokio::test]
+async fn a_build_that_fails_lets_go_of_a_ready_checkpoint_and_gives_no_version_after() {
+    let h = Harness::new();
+    let (t, template) = with_version(&h).await;
+    let built = made_by_a_build(&h, &t, &template, 1).await;
+    let published = made_by_a_publication(&h, &t, 2).await;
+    for (n, checkpoint) in [(1, &built), (2, &published)] {
+        let ended = fail(&h, n).await;
+        assert_eq!(ended["status"], "failed", "{ended}");
+        assert_eq!(ended["error"]["message"], "its node left");
+        assert_eq!(state_of(&h, checkpoint), ("deleting".to_owned(), 0));
+    }
+    let body = startup_record(&t, &template, &built);
+    h.post("/internal/v1/templates:startup", ADMIN, body)
+        .await
+        .refused(409, "lifecycle_conflict");
+    let made = version_of(&t, 2);
+    let mut body = registration(&t, "next", &made, "o1");
+    body["startup"] = startup_record(&t, &made, &published)["startup"].clone();
+    body["startup"]["tools_drive_digest"] = json!(digest(TOOLS));
+    h.post("/internal/v1/templates", ADMIN, body)
+        .await
+        .refused(409, "lifecycle_conflict");
+    let read = h.read(|tx| artifacts::load(tx, &made, Lock::None, false));
+    assert!(read.unwrap().is_none());
 }
 
 // ---- rows and repeats

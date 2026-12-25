@@ -15,8 +15,8 @@ use agentrun_identity::{ArtifactId, ContentDigest, CopyId, ObjectDigest};
 use agentrun_internal_api::models::{
     ArtifactKind, ArtifactManifest, ArtifactQueryRequest, ArtifactReadyRequest,
     ArtifactSealRequest, ArtifactStageRequest, ArtifactState, InternalArtifactListResponse,
-    InternalArtifactRecord, MemoryChainRef, NodeInstanceKey, ObjectCopyRef, OperationKind,
-    RootfsChainRef, StoreToolkitBody, StoreToolkitState,
+    InternalArtifactRecord, MemoryChainRef, NodeInstanceKey, ObjectCopyRef, RootfsChainRef,
+    StoreToolkitBody, StoreToolkitState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -416,20 +416,28 @@ pub fn purge(tx: &mut dyn Tx, origin: &str, ids: &[String]) -> Result<()> {
     .map(drop)
 }
 
-/// Settles what `operation` staged and did not finish, when it fails: a toolkit's build fails with
-/// it, and any other record is released, for nobody goes on with it.
+/// Settles what `operation` staged, when it fails: a toolkit's build fails with it, and any other
+/// record it did not finish is released, for nobody goes on with it. So is a checkpoint `for_starts`
+/// that is ready and that no version starts from: it is no snapshot that its owner asked for.
 pub fn abandon(
     tx: &mut dyn Tx,
     artifact_id: &str,
     operation: &agentrun_identity::Uuid,
+    for_starts: bool,
     why: &str,
 ) -> Result<()> {
     let Some(mut artifact) = load(tx, artifact_id, Lock::Update, false)? else {
         return Ok(());
     };
-    if artifact.record.operation_id != Some(*operation)
-        || !matches!(artifact.state.as_str(), "staging" | "sealed")
-    {
+    let unfinished = match artifact.state.as_str() {
+        "staging" | "sealed" => true,
+        // Whoever has a version start from it holds the record until that is written.
+        "ready" if for_starts && artifact.record.refcount == 0 => {
+            !templates::starts_one(tx, artifact_id)?
+        }
+        _ => false,
+    };
+    if artifact.record.operation_id != Some(*operation) || !unfinished {
         return Ok(());
     }
     if artifact.toolkit_state == Some(StoreToolkitState::Building) {
@@ -451,12 +459,8 @@ pub fn release_replaced(tx: &mut dyn Tx, artifact_id: &str) -> Result<()> {
     let Some(operation) = artifact.record.operation_id else {
         return Ok(());
     };
-    let made_for_it = operations::load(tx, &operation, Lock::None)?.is_some_and(|made| {
-        matches!(
-            made.view.kind,
-            OperationKind::TemplatePrepare | OperationKind::TemplatePublish
-        )
-    });
+    let made_for_it = operations::load(tx, &operation, Lock::None)?
+        .is_some_and(|made| operations::makes_startup(made.view.kind));
     if made_for_it {
         release_if_unreferenced(tx, artifact_id)?;
     }

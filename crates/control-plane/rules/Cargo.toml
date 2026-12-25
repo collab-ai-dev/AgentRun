@@ -11,10 +11,8 @@ publish.workspace = true
 agentrun-error.workspace = true
 agentrun-identity.workspace = true
 agentrun-internal-api.workspace = true
-snafu.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
+snafu.workspace = true
 
 [lints]
 workspace = true

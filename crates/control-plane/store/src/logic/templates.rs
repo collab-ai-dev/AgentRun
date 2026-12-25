@@ -156,6 +156,34 @@ fn started_from(tx: &mut dyn Tx, checkpoint: &str) -> Result<BTreeSet<(String, S
     .collect()
 }
 
+/// Whether a version starts from `checkpoint`.
+pub fn starts_one(tx: &mut dyn Tx, checkpoint: &str) -> Result<bool> {
+    Ok(!started_from(tx, checkpoint)?.is_empty())
+}
+
+/// The version `artifact`, where it starts from `checkpoint`.
+pub fn starting_from(
+    tx: &mut dyn Tx,
+    artifact: &str,
+    checkpoint: &str,
+) -> Result<Option<StoreTemplateRecord>> {
+    let starts = [
+        Cond::Eq("artifact_id", Value::text(checkpoint)),
+        Cond::Eq("template", Value::text(artifact)),
+    ];
+    if tx.count(Table::TemplateStartups, &starts)? == 0 {
+        return Ok(None);
+    }
+    let Some(version) = live(tx, artifact)? else {
+        return Ok(None);
+    };
+    let of = &version.body.record;
+    match Name::load(tx, &of.owner, &of.name, Lock::None)? {
+        Some(name) => record_of(tx, &name, &version).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Takes the names that start from `checkpoint`, for a write that may let it go: a name's row
 /// comes before the artifact's in every transaction.
 pub fn lock_names_started_from(tx: &mut dyn Tx, checkpoint: &str) -> Result<()> {

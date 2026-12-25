@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use agentrun_cp_rules::operation;
 use agentrun_internal_api::models::{
     ArtifactProgress, ArtifactProgressState, ExpiredOperationPage, HandoffOutcome, InternalError,
-    InternalErrorCode, InternalOperationView, MigrationFailureRequest, NodeInstanceKey,
+    InternalErrorCode, InternalOperationView, MigrationFailureRequest, NodeInstanceKey, NodeStart,
     OperationChanges, OperationCreateRequest, OperationEvent, OperationEventBatch,
     OperationFailureRequest, OperationKind, OperationLease, OperationLeaseRequest, OperationPhase,
     OperationQuery, OperationStatus, OperationUpdateRequest, SandboxProgress, ToolkitReadyRequest,
@@ -110,10 +110,57 @@ pub fn load(
     .transpose()
 }
 
+/// Whether an operation of `kind` makes the checkpoint that a template version starts from.
+pub(super) fn makes_startup(kind: OperationKind) -> bool {
+    matches!(
+        kind,
+        OperationKind::TemplatePrepare | OperationKind::TemplatePublish
+    )
+}
+
+/// Ends a build as completed that is to end as failed, where its version starts from its
+/// checkpoint: its coordinator made both and could not say so any more (its answer was lost, it
+/// died, its node left or the deadline passed), and whoever asked for the version would make it
+/// again beside this one. What the build still stages is locked first, as a write that has a
+/// version start from it does.
+fn complete_made(tx: &mut dyn Tx, view: &mut InternalOperationView) -> Result<()> {
+    let (Some(plan), Some(stage)) = (&view.coordinator_plan, &view.artifact_stage) else {
+        return Ok(());
+    };
+    let publication = plan.template_publish.as_ref().map(|p| &p.artifact_id);
+    let started = || match &plan.template_prepare_request.as_ref()?.workload.start {
+        NodeStart::NodeBootRegistered(boot) => Some(&boot.registered.artifact_id),
+        _ => None,
+    };
+    let Some(version) = publication.or_else(started) else {
+        return Ok(());
+    };
+    let checkpoint = &stage.artifact_id;
+    let Some(made) = artifacts::load(tx, checkpoint, Lock::Update, false)? else {
+        return Ok(());
+    };
+    let Some(version) = templates::starting_from(tx, version, checkpoint)? else {
+        return Ok(());
+    };
+    view.result = Some(operation::version_result(&version, checkpoint));
+    view.artifact_progress = Some(ArtifactProgress {
+        state: ArtifactProgressState::Ready,
+        manifest_digest: made.record.manifest_digest,
+        ready_revision: made.record.ready_revision,
+        error: None,
+    });
+    view.status = OperationStatus::Completed;
+    view.error = None;
+    Ok(())
+}
+
 /// Writes a change of an operation: moves its revision and its stamp, and ends it when its status
-/// is terminal. An operation that ends keeps no sealed source of a toolkit build, and one that
-/// fails leaves nothing staged.
+/// is terminal. An operation that ends keeps no sealed source of a toolkit build, one that fails
+/// leaves nothing staged, and a build that has its version never fails.
 pub fn save_change(tx: &mut dyn Tx, stored: &mut Stored) -> Result<()> {
+    if stored.view.status == OperationStatus::Failed && makes_startup(stored.view.kind) {
+        complete_made(tx, &mut stored.view)?;
+    }
     let now = tx.now_ms()?;
     stored.view.revision = stored.view.revision.saturating_add(1);
     stored.view.updated_at = now;
@@ -129,7 +176,8 @@ pub fn save_change(tx: &mut dyn Tx, stored: &mut Stored) -> Result<()> {
     {
         let why = view.error.as_ref();
         let why = why.map_or("the build's operation failed", |e| e.message.as_str());
-        artifacts::abandon(tx, &stage.artifact_id, &view.operation_id, why)?;
+        let for_starts = makes_startup(view.kind);
+        artifacts::abandon(tx, &stage.artifact_id, &view.operation_id, for_starts, why)?;
     }
     Ok(())
 }

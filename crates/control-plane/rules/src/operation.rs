@@ -3,15 +3,16 @@
 //! worker can go on from: one that cannot be carried out is refused when it is made, and none ever
 //! goes back.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use agentrun_error::PublicCode;
 use agentrun_internal_api::models::{
     ArtifactKind, ArtifactProgress, ArtifactProgressState, ArtifactStageRequest, CoordinatorPlan,
     InternalErrorCode, InternalOperationChild, InternalOperationView, OperationChildState,
     OperationCreateRequest, OperationKind, OperationPhase, OperationStatus, OperationUpdateRequest,
-    RequestedCompletion, TemplatePublishPlan,
+    RequestedCompletion, StoreTemplateRecord, TemplatePublishPlan,
 };
+use serde_json::Value;
 
 use crate::error::{RefusedSnafu, Result};
 
@@ -48,6 +49,20 @@ fn carried(plan: &CoordinatorPlan) -> Vec<OperationKind> {
     .into_iter()
     .filter_map(|(there, kind)| there.then_some(kind))
     .collect()
+}
+
+/// The result of an operation that ends with a template version: which one it made, or gave its
+/// startup checkpoint `startup`. A caller starts from it without a look at the versions of the
+/// name, the newest of which may be another build's.
+pub fn version_result(version: &StoreTemplateRecord, startup: &str) -> HashMap<String, Value> {
+    let template = serde_json::json!({
+        "owner": version.owner,
+        "name": version.name,
+        "version": version.version,
+        "artifact_id": version.artifact_id,
+        "startup_artifact_id": startup,
+    });
+    HashMap::from([("template".to_owned(), template)])
 }
 
 /// Checks that a new operation carries what its kind is carried out by, and nothing of another.

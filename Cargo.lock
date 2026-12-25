@@ -541,6 +541,7 @@ name = "agentrun-cp-sim"
 version = "0.1.0"
 dependencies = [
  "agentrun-allocator",
+ "agentrun-artifact-format",
  "agentrun-cp-admin",
  "agentrun-cp-derived",
  "agentrun-cp-placement",
