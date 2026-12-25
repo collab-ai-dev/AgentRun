@@ -1124,7 +1124,7 @@ async fn an_endpoint_prefix_is_kept() {
 
 #[tokio::test]
 async fn metrics_come_as_the_process_served_them() {
-    let text = "# TYPE agentrun_events_total counter\nagentrun_events_total 3\n";
+    let text = "agentrun_events_total 3\nagentrun_events_total{kind=\"left\"} 1\n";
     let mock = mock(Reply::Typed {
         status: 200,
         content_type: "text/plain; version=0.0.4",
