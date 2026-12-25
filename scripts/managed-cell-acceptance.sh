@@ -39,7 +39,7 @@ usage: scripts/managed-cell-acceptance.sh --image FILE --mount DIR --tools IMAGE
          [--memory-burst N] [--fault] [--burst [--placement K=V]...] [--replicas] [--host-loss]
          [--store-postgres FILE [--store-replicas]]
          [--store-drill --postgres-stop CMD --postgres-start CMD [--postgres-failover CMD]]
-         [--lifecycle-drills] [--tls] [--cloud-hv BIN --cloud-hv-kernel VMLINUX]
+         [--lifecycle-drills] [--tls [--renewals SECS]] [--cloud-hv BIN --cloud-hv-kernel VMLINUX]
          [--tools-envd DRIVE]
 
   --image FILE        the scratch filesystem's backing file (made here, removed at the end)
@@ -83,6 +83,8 @@ usage: scripts/managed-cell-acceptance.sh --image FILE --mount DIR --tools IMAGE
   --store-drill       database failures (ends); needs --store-replicas and the commands
   --lifecycle-drills  races across two replicas and two nodes (ends)
   --tls               every internal hop mutual TLS
+  --renewals SECS     under a load of SECS, every certificate of the cell ends after 10 minutes and
+                      is renewed each 4 minutes (with --tls; ends)
   --cloud-hv BIN, --cloud-hv-kernel VMLINUX
                       every node on Cloud Hypervisor
   --tools-envd DRIVE  a tools drive carrying envd (its manifest names envd_version=)
@@ -141,6 +143,7 @@ pg_start=""
 pg_failover=""
 lifecycle=0
 tls=0
+renewals=0
 cloud_hv=""
 cloud_hv_kernel=""
 tools_envd=""
@@ -196,6 +199,7 @@ while (( $# > 0 )); do
     --postgres-failover) need "$1" $#; pg_failover="$2"; shift 2 ;;
     --lifecycle-drills) lifecycle=1; shift ;;
     --tls) tls=1; shift ;;
+    --renewals) need "$1" $#; renewals="$2"; shift 2 ;;
     --cloud-hv) need "$1" $#; cloud_hv="$2"; shift 2 ;;
     --cloud-hv-kernel) need "$1" $#; cloud_hv_kernel="$2"; shift 2 ;;
     --tools-envd) need "$1" $#; tools_envd="$2"; shift 2 ;;
@@ -307,6 +311,13 @@ if (( store_drill )); then
   [[ -n "${pg_stop}" && -n "${pg_start}" ]] || refuse "--store-drill needs --postgres-stop and --postgres-start"
 else
   [[ -z "${pg_stop}${pg_start}${pg_failover}" ]] || refuse "the --postgres-* commands are only for --store-drill"
+fi
+[[ "${renewals}" =~ ^[0-9]+$ ]] || refuse "--renewals takes a count of seconds"
+if (( renewals )); then
+  (( tls )) || refuse "--renewals needs --tls: without it the hops hold no certificate"
+  (( renewals >= 900 )) || refuse "--renewals takes at least 900 s: a certificate has to end under the load"
+  (( warm || e2b || migration || collection || paused_relief || fault || burst || replicas_drill \
+     || host_loss || store_drill || lifecycle )) && refuse "--renewals ends the run and shares the cell with no other drill"
 fi
 if (( lifecycle )); then
   (( nodes < 2 )) && refuse "--lifecycle-drills needs at least two nodes"
@@ -820,7 +831,7 @@ mint_connect() { # <id>: a connect ticket the API server signs (ConnectTicket.ti
 mint_ingress() { # <id> [port]: an ingress ticket's URL (IngressTicket.url)
   local out="${work}/ingress.$$.$RANDOM.json" status
   status="$(mc_http "${out}" POST "${api_url}/v1/sandboxes/$1/ingress" "${secrets}/tenant-token" \
-    "{\"port\":${2:-8080},\"ttl_secs\":1800}")"
+    "{\"port\":${2:-8080},\"ttl_secs\":${MC_INGRESS_TTL:-1800}}")"
   if [[ "${status}" == 200 || "${status}" == 201 ]]; then jv "${out}" url; fi
   rm -f "${out}"
 }
@@ -1301,16 +1312,21 @@ write_node_control_tokens() { # a "<node id>=<token>" line for each node, for th
   chmod 0600 "${secrets}/node-control-tokens"
 }
 
+certificate_names() { # the names of the cell's certificates, one a line
+  local k
+  printf '%s\n' api-server admin
+  for (( k = 0; k < nodes; k++ )); do node_stem "$k"; done
+  (( tls )) || return 0
+  printf '%s\n' store proxy collector drill
+  for (( k = 0; k < nodes; k++ )); do printf '%s-net\n' "$(node_stem "$k")"; done
+}
+
 make_certificates() {
   # The placement channel has no cleartext form: the API server dials each node's fact listener
   # over mutual TLS and the admin worker reads the fact streams over it, so these hold an identity
   # whether or not --tls is given.
-  local names=(api-server admin) k
-  for (( k = 0; k < nodes; k++ )); do names+=("$(node_stem "$k")"); done
-  if (( tls )); then
-    names+=(store proxy collector drill)
-    for (( k = 0; k < nodes; k++ )); do names+=("$(node_stem "$k")-net"); done
-  fi
+  local names
+  mapfile -t names < <(certificate_names)
   scripts/tls-certs.sh "${certs}" "${names[@]}" > "${report_dir}/tls-certs.log" 2>&1 \
     || acc_die "scripts/tls-certs.sh failed: $(tail -3 "${report_dir}/tls-certs.log" | tr '\n' ' ')"
   acc_require_file "the cell's CA" "${certs}/ca.crt"
@@ -3903,6 +3919,90 @@ section_metrics() {
   cli_metrics_check "the store" "${store_url}" store-scraper-token agentrun_http_requests_total
 }
 
+certificate_figures() { # a line for each process: its name, the end of its certificate, how often it took a new one
+  local k file="${work}/certificates.prom"
+  figures() { # <name> <status>
+    [[ "$2" == 200 ]] || { printf '%s\tunread\t%s\n' "$1" "$2"; return; }
+    printf '%s\t%s\t%s\n' "$1" "$(series_in "${file}" agentrun_tls_certificate_not_after_timestamp_seconds)" \
+      "$(series_in "${file}" 'agentrun_tls_renewals_total{result="renewed"}')"
+  }
+  figures "the API server" "$(mc_http "${file}" GET "${api_url}/internal/v1/metrics" "${secrets}/metrics-scraper-token")"
+  figures "the store" "$(mc_http "${file}" GET "${store_url}/internal/v1/metrics" "${secrets}/store-scraper-token")"
+  figures "the admin worker" "$(mc_http "${file}" GET "http://127.0.0.1:${admin_metrics_port}/metrics" -)"
+  figures "the public ingress" "$(mc_http "${file}" GET "http://127.0.0.1:${proxy_metrics_port}/metrics" -)"
+  for (( k = 0; k < nodes; k++ )); do
+    figures "$(node_stem "$k")" "$(node_metrics "$k" "${file}")"
+    figures "$(node_stem "$k")'s network process" \
+      "$(mc_http "${file}" GET "$(acc_metrics_url "$(node_toml "$k")" network)/metrics" -)"
+  done
+}
+
+# Certificates of 10 minutes, renewed each 4, under requests that cross every hop: client to ingress
+# to a node's network process, client to API server to store, and creates, which the API server and
+# the node's control process carry out. No process is told: each finds its new files by itself. The
+# drill's own certificate stays, for a client reads its two files at each request.
+section_renewals() {
+  acc_note "certificates that end after 10 minutes, for ${renewals} s"
+  local names life=10 every=240 stop="${work}/renewals.stop" result="${report_dir}/renewals-load.json"
+  local url load calls began next now status id made=0 refused=0 rounds=0 name ends renewed
+  mapfile -t names < <(certificate_names | grep -vx drill)
+  serve_http "${first}"
+  url="$(MC_INGRESS_TTL=$(( renewals + 1800 )) mint_ingress "${first}")"
+  [[ -n "${url}" ]] || acc_die "no ingress ticket for the load"
+  calls="$(python3 -I - "${url}" "${api_url}" "${secrets}/tenant-token" "${certs}" <<'PY'
+import json, sys
+url, api, token, certs = sys.argv[1:]
+bearer = {"Authorization": "Bearer " + open(token).read().strip()}
+files = {"ca": f"{certs}/ca.crt", "cert": f"{certs}/drill.crt", "key": f"{certs}/drill.key"}
+print(json.dumps([
+    {"name": "ingress", "url": url, "rate": 50, "holds": "guest"},
+    {"name": "api", "url": api + "/v1/snapshots", "rate": 20, "holds": "{", "headers": bearer, **files},
+]))
+PY
+)"
+  rm -f "${stop}"
+  python3 scripts/steady-load.py "${calls}" "${stop}" > "${result}" 2> "${report_dir}/renewals-load.log" &
+  load=$!
+  began="$(date +%s)"
+  next="${began}"
+  while now="$(date +%s)"; (( now < began + renewals )); do
+    if (( now >= next )); then
+      scripts/tls-certs.sh --minutes "${life}" "${certs}" "${names[@]}" >> "${report_dir}/tls-certs.log" 2>&1 \
+        || { acc_fail "the certificates were not renewed: $(tail -2 "${report_dir}/tls-certs.log" | tr '\n' ' ')"; break; }
+      rounds=$(( rounds + 1 ))
+      next=$(( next + every ))
+    fi
+    status="$(create "$(boot_body)")"
+    made=$(( made + 1 ))
+    id=""
+    if [[ "${status}" == 201 ]]; then
+      id="$(jv "${last}" sandbox_id)"
+      status="$(kill_sandbox "${id}")"
+    fi
+    if [[ -z "${id}" || "${status}" != 200 ]]; then
+      refused=$(( refused + 1 ))
+      (( refused <= 5 )) && acc_note "$(date +%T): create ${made} or its kill answered ${status}: $(head -c 300 "${last}")"
+    fi
+    sleep 1
+  done
+  touch "${stop}"
+  wait "${load}" || acc_fail "the load ended with an error: $(tail -1 "${report_dir}/renewals-load.log")"
+  acc_note "LATENCY renewals: ${rounds} rounds of certificates in ${renewals} s; ${made} creates; $(cat "${result}")"
+  acc_expect "creates and kills that failed while the certificates changed" 0 "${refused}"
+  acc_expect "requests of the load that failed while the certificates changed" 0 \
+    "$(jpy "${result}" 'sum(c["failed"] for c in d.values())')"
+  check "both loads were served" [ "$(jpy "${result}" 'all(c["served"] > 0 for c in d.values())')" == true ]
+  # The certificates of the start have ended, unless a process holds one of 10 years still.
+  while IFS=$'\t' read -r name ends renewed; do
+    ends="$(awk -v v="${ends}" 'BEGIN { printf "%d", v }')"
+    if (( ends > now && ends <= now + life * 60 + 60 && ${renewed:-0} >= rounds - 1 )); then
+      acc_pass "${name} took ${renewed} certificates, the last of which ends in $(( ends - now )) s"
+    else
+      acc_fail "${name} took ${renewed:-no} certificates in ${rounds} rounds, the last of which ends in $(( ends - now )) s"
+    fi
+  done < <(certificate_figures)
+}
+
 section_kill() {
   acc_note "the kill"
   local k url ticket status errors
@@ -6325,7 +6425,7 @@ done
 
 # A mode runs from the cell as it stands now and ends the run; the teardown (on EXIT) records
 # the result.
-if (( migration || warm || e2b || fault || burst || host_loss || replicas_drill || store_drill || lifecycle )); then
+if (( migration || warm || e2b || fault || burst || host_loss || replicas_drill || store_drill || lifecycle || renewals )); then
   export_cell
   if (( migration )); then
     section_migration
@@ -6353,6 +6453,8 @@ if (( migration || warm || e2b || fault || burst || host_loss || replicas_drill 
     section_store_drill
   elif (( lifecycle )); then
     section_lifecycle_races
+  elif (( renewals )); then
+    section_renewals
   fi
   exit 0
 fi

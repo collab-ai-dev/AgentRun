@@ -53,6 +53,11 @@ and no line gives a reason for. The two drills over PostgreSQL need `--store-pos
 `--changed COMMIT` runs only the drills that the changed files can break, by a table in the script, and every drill for a file the table does not
 name: it serves while one works on a part. Before a branch lands, and before a release, the whole list runs.
 
+`scripts/kubernetes-acceptance.py` runs what is shipped for Kubernetes: it builds every image from the container file, starts a cluster of its own in a container, applies the
+manifests with their placeholders filled in, and asks for what they promise: every replica ready within 60 s, no failed request while the ingress, the API servers and the store are
+rolled out, the listeners that a policy closes, a replica that stands still out of its Service within 30 s, the desktop's page and socket through its proxy, and the store's nightly copy.
+A stand-in registers as the cell's node, so it needs Docker and no KVM; it is not in the runner's list.
+
 `.github/workflows/night.yml` runs each night what a change has no time for: a thousand seeds of each simulated workload with
 `scripts/seed-sweep.py`, the property tests at twenty times their depth, and the store's tests on PostgreSQL 14 and 17, since
 only 17 and later bound a transaction by themselves. The seeds move each night, since a fixed range finds nothing after its first pass. A seed that breaks an invariant turns the

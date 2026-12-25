@@ -14,6 +14,7 @@ const EXAMPLE: &str = include_str!("../../../../deploy/desktop-gateway.example.t
 const MANIFEST: &str =
     include_str!("../../../../deploy/kubernetes/data-plane/desktop-gateway.yaml");
 const UNIT: &str = include_str!("../../../../deploy/systemd/agentrun-desktop-gateway.service");
+const CONTAINERFILE: &str = include_str!("../../../../deploy/container/Containerfile");
 const SHIPPED: &str = "/etc/agentrun-desktop-gateway/gateway.toml";
 
 fn settings(text: &str) -> Result<Settings, String> {
@@ -132,6 +133,13 @@ fn the_manifest_is_refused_for_its_placeholders_alone() {
         settings.owner_ca_file.as_ref().unwrap()
     ));
     assert!(is_mounted(gateway, Path::new(SHIPPED)));
+    // The page is in the image: nothing mounts it.
+    let (_, stage) = CONTAINERFILE
+        .split_once("AS agentrun-desktop-gateway\n")
+        .unwrap();
+    let page = settings.assets_dir.to_str().unwrap();
+    assert!(!is_mounted(gateway, &settings.assets_dir));
+    assert!(stage.contains(&format!("COPY agentrun-desktop {page}/\n")));
     let proxy = container(&pod, "proxy");
     let nginx = config["data"]["nginx.conf"].as_str().unwrap();
     for line in nginx

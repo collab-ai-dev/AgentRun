@@ -1,11 +1,14 @@
-# The images that the Kubernetes manifests run: one stage for each, a static binary and nothing
-# else. There is no shell and no package to keep up to date, and the process is no root.
+# The images that the Kubernetes manifests run: one stage for each, a static binary and what it
+# reads, and nothing else. There is no shell and no package to keep up to date, and the process is
+# no root.
 #
 # The build context is a directory with the static binaries and, for the two processes that call
-# servers of the public web's certificate authorities, the CA certificates of the build host:
+# servers of the public web's certificate authorities, the CA certificates of the build host, and for
+# the desktop gateway the page that it serves:
 #
 #   cargo build --locked --release --target x86_64-unknown-linux-musl --bin agentrun-store ...
 #   cp /etc/ssl/certs/ca-certificates.crt target/x86_64-unknown-linux-musl/release/
+#   node crates/tools/desktop-web/page/build.mjs --out target/x86_64-unknown-linux-musl/release/agentrun-desktop
 #   docker build -f deploy/container/Containerfile --target agentrun-store \
 #     -t <registry>/agentrun-store target/x86_64-unknown-linux-musl/release
 #
@@ -45,5 +48,6 @@ COPY agentrun-ingress /usr/bin/
 ENTRYPOINT ["agentrun-ingress"]
 
 FROM process AS agentrun-desktop-gateway
+COPY agentrun-desktop /usr/share/agentrun-desktop/
 COPY agentrun-desktop-gateway /usr/bin/
 ENTRYPOINT ["agentrun-desktop-gateway"]

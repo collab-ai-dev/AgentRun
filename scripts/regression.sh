@@ -137,12 +137,12 @@ REG_DRILLS=(
   cell-cloudhv cell-e2b-cloudhv cell-migration-cloudhv
   linux-kvm-cloudhv paged-device-cloudhv paged-flat-cloudhv sentry-cloudhv
   aio cell-host-loss cell-lifecycle cell-fault cell-replicas cell-postgres cell-store cell-burst
+  cell-renewals
 )
 # The options of the cell drill that no entry above uses, each with the reason.
 # --live-mounts --rclone: needs a prepared rclone; the mounts have a privileged suite
 # --join-cold --toolkit-measure --memory-burst --placement: measurements, no verdict
 # --paused-relief: disk-pressure covers the relief on one node
-# --tls: every hop's TLS has its tests against real listeners
 # --postgres-failover: needs a second database host
 # --keep --size --scratch-fs --port-base: how a run is set up
 # The OCI layouts the template drills read, each saved once per host from the host's docker.
@@ -155,7 +155,7 @@ drill_planes() {
   case "$1" in
     cell-warm | cell-join | cell-migration | cell-migration-s3 | cell-migration-held | cell-migration-cloudhv) echo 3 ;;
     cell-host-loss) echo 3 ;;
-    managed-template | cell-lifecycle | cell-fault | cell-postgres | cell-store) echo 2 ;;
+    managed-template | cell-lifecycle | cell-fault | cell-postgres | cell-store | cell-renewals) echo 2 ;;
     cloudhv-driver) echo 0 ;;
     *) echo 1 ;;
   esac
@@ -180,7 +180,7 @@ reg_tag() {
     cell-e2b) echo ce ;; cell-cloudhv) echo cch ;; cell-e2b-cloudhv) echo cec ;;
     cell-migration-cloudhv) echo cmc ;;
     cell-host-loss) echo chl ;; cell-lifecycle) echo clc ;; cell-fault) echo cft ;; cell-replicas) echo crp ;;
-    cell-postgres) echo cpg ;; cell-store) echo cst ;; cell-burst) echo cbu ;;
+    cell-postgres) echo cpg ;; cell-store) echo cst ;; cell-burst) echo cbu ;; cell-renewals) echo crn ;;
     *) echo "$1" ;;
   esac
 }
@@ -821,6 +821,7 @@ reg_argv() {
     cell-fault) REG_ARGV+=("${base[@]}" --nodes 2 --fault) ;;
     cell-replicas) REG_ARGV+=("${base[@]}" --replicas) ;;
     cell-burst) REG_ARGV+=("${base[@]}" --burst) ;;
+    cell-renewals) REG_ARGV+=("${base[@]}" --nodes 2 --tls --renewals 900) ;;
     cell-postgres) REG_ARGV+=("${base[@]}" --nodes 2 --store-postgres "${store_postgres}" --store-replicas) ;;
     cell-store)
       REG_ARGV+=("${base[@]}" --nodes 2 --store-postgres "${store_postgres}" --store-replicas --store-drill
