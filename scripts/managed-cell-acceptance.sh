@@ -4026,6 +4026,8 @@ PY
   touch "${stop}"
   wait "${load}" || acc_fail "the load ended with an error: $(tail -1 "${report_dir}/renewals-load.log")"
   acc_note "LATENCY renewals: ${rounds} rounds of certificates in ${renewals} s; ${made} creates; $(cat "${result}")"
+  # A server that stood still loses connections, whatever the certificates did.
+  acc_note "renewals: the guest's kernel dropped $(guest "${first}" "awk '/^TcpExt:/ { if (!n++) split(\$0, name); else for (i = 2; i <= NF; i++) if (name[i] == \"ListenOverflows\") print \$i }' /proc/net/netstat" | tr -d '\r\n') connections at a full queue"
   acc_expect "creates and kills that failed while the certificates changed" 0 "${refused}"
   acc_expect "requests of the load that failed while the certificates changed" 0 \
     "$(jpy "${result}" 'sum(c["failed"] for c in d.values())')"

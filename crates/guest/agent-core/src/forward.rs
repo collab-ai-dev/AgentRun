@@ -3,7 +3,7 @@
 //! `OK\n` or `ERR <code>\n`, and copies bytes both ways with half-close. Bytes after the
 //! prelude's newline are forwarded.
 //!
-//! The agent dials `127.0.0.1` first, then `::1`, a second each, with `TCP_NODELAY`. The refusal
+//! The agent dials `127.0.0.1` first, then `::1`, 2.2 s each, with `TCP_NODELAY`. The refusal
 //! is `guest_port_timeout` if either dial timed out, else `guest_port_unreachable` if either was
 //! unreachable, else `guest_port_refused` only if both were refused, else
 //! `guest_port_unavailable`. With a wait, a port that refuses is tried again every 2 ms until the

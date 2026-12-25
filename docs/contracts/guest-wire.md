@@ -78,7 +78,7 @@ address; hold the gateway as a permanent neighbour under the gateway MAC; add th
 |---|---|
 | Guest CID | 3, fixed: every VM has its own VMM and its own vsock space |
 | Agent port | 1024 |
-| Forward port | 1025. A forward's prelude is one line of at most 64 bytes naming the guest port; bytes after its newline are forwarded. The agent dials `127.0.0.1` first, then `::1`, 1 s each, with `TCP_NODELAY`; the refusal code is `guest_port_timeout` if either dial timed out, else `guest_port_unreachable` if either was unreachable, else `guest_port_refused` only if both were refused, else unavailable. At its connection bound the agent waits 1 s for the prelude, then answers `forward_exhausted` |
+| Forward port | 1025. A forward's prelude is one line of at most 64 bytes naming the guest port; bytes after its newline are forwarded. The agent dials `127.0.0.1` first, then `::1`, 2.2 s each, with `TCP_NODELAY` (a listener whose queue is full has the first packet of a connection dropped, and Linux sends it again after 1 s, so a dial of 1 s would always lose it; both dials stay under the 5 s that the network process gives a forward); the refusal code is `guest_port_timeout` if either dial timed out, else `guest_port_unreachable` if either was unreachable, else `guest_port_refused` only if both were refused, else unavailable. At its connection bound the agent waits 1 s for the prelude, then answers `forward_exhausted` |
 | Management port | 1026, for an agent service (Windows, macOS): only the node reaches it; the public relay never selects it |
 | Host side | The VMM's Unix socket `vms/<id>/vsock.sock`: a host client writes `CONNECT <port>\n` and reads `OK ...\n` |
 | Peer check | The agent closes every connection whose peer CID is not 2 |
@@ -90,7 +90,7 @@ process from reaching the agent through the vsock loopback transport; the worklo
 
 ### Port forwarding
 
-On port 1025 the host sends `FORWARD <port>\n`; the agent connects to `127.0.0.1` or `::1` within 1 s and answers
+On port 1025 the host sends `FORWARD <port>\n`; the agent connects to `127.0.0.1` or `::1`, 2.2 s each, and answers
 `OK\n` or `ERR <code>\n` (`invalid_prelude`, `forward_exhausted`, `guest_port_refused`, `guest_port_timeout`, `guest_port_unreachable`,
 `guest_port_unavailable`), then copies bytes both ways with half-close. `FORWARD <port> <wait_ms>\n` waits up to
 `wait_ms` (at most 60,000) for a port that refuses, trying every 2 ms inside the guest.

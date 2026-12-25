@@ -16,7 +16,7 @@ fn a_forward_s_bound_leaves_room_for_its_wait() {
     });
     assert_eq!(
         forward.default_timeout(Duration::from_secs(5)),
-        Duration::from_secs(67)
+        Duration::from_millis(69_400)
     );
     assert_eq!(forward.prelude().port, 80);
 }
