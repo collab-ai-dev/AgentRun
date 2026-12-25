@@ -71,3 +71,13 @@ fn a_leaf_that_is_gone_or_does_not_read_has_no_usage() {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{cpu}{memory}");
     }
 }
+
+#[test]
+fn a_field_is_read_by_its_whole_name() {
+    assert_eq!(stat_value(CPU, "usage_usec"), Some(84_213_377));
+    assert_eq!(stat_value(CPU, "usage"), None);
+    let events = "low 0\nhigh 0\nmax 3\noom 1\noom_kill 2\n";
+    assert_eq!(stat_value(events, "oom"), Some(1));
+    assert_eq!(stat_value(events, "oom_kill"), Some(2));
+    assert_eq!(stat_value("oom_kill many\n", "oom_kill"), None);
+}
