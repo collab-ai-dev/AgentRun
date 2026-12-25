@@ -134,9 +134,10 @@ most 24 hours ahead. An accept error sleeps 50 ms and goes on; a peer that fails
 The control process dials `<run_dir>/net/net.sock` for ingress, and one private socket per egress worker group. A newer connection
 replaces the older one; messages buffered on the older one are dropped. **Routes never wait behind egress**: the network
 process applies `Route`, `Unroute`, `Usage` and `Resumed` as it reads them; every other message (admissions, retirements,
-policy changes) goes into one ordered queue per connection, at most 4,096 deep, because an admission can wait seconds for a
-predecessor in its jail and a route held behind it would answer an exec of a started sandbox as not here. A later `Admit` on
-the same slot first retires its predecessor and waits up to 5 s for it to release its sockets.
+policy changes) goes into one ordered queue per connection, at most 4,096 deep, because an admission enters
+the hub to bind its sockets, and a route held behind it would answer an exec of a started sandbox as not here. A retirement
+shuts the admission's listeners down before it is answered, so the slot's next `Admit` binds the same addresses at once: a bind
+that is refused would leave its guest without a network.
 
 | Direction | Message | Meaning |
 |---|---|---|
