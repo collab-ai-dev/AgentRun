@@ -401,8 +401,15 @@ latency starts neutral at 1 ms, and the bytes in flight keep two readers of one 
 every pool shares. A failed read cools the provider down for 1 s, doubling to 30 s. A provider that
 answers busy is passed over for 100 ms and counts as no failure; a busy answer to a background read
 passes it over for background reads only. A node has at most the reads in flight to one provider that
-the provider last granted it, and `remote_block.range_provider.concurrency_limit` (8) before the first
+the provider last granted it, and 8 before the first
 answer; a read past it is answered busy by the node itself, with no round trip.
+
+A background read that leads with a peer (`remote_read.background_peer_first`) is not answered busy: it waits for its place
+there, over a busy pass too, and goes to the origin once the provider served no read for 250 ms, or after 1 s in all. A restore names a whole memory at once, and
+without the wait all but its first eight reads would go to the origin. Once the provider answered a background read busy, these
+reads hold no more in flight than it had admitted then, and one more for each read it served since. A guest who comes to
+wait for such a read does not wait for the place: the read asks the origin at once. A provider that failed is not waited for. A
+fork's second node read 85 to 99 % of its 284 MB from the first so, and 9 % without the wait ([M-375](../provenance.md)).
 
 ### Holders a restore is told
 

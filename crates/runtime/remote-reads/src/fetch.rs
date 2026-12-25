@@ -141,10 +141,11 @@ async fn fetch(job: &FetchJob) -> Result<Option<Permit>, String> {
             .into_iter()
             .filter(|&i| !excluded[i])
             .filter(|&i| {
-                slots[i]
-                    .provider
-                    .as_ref()
-                    .is_none_or(|p| p.available(!demand, Instant::now()))
+                let now = Instant::now();
+                // The peer that a background read leads with may be busy: the read waits for it.
+                slots[i].provider.as_ref().is_none_or(|p| {
+                    p.available(!demand, now) || (!demand && i == plan.primary && !p.cooled(now))
+                })
             })
             .collect();
         if order.is_empty() && excluded.iter().all(|e| *e) {
@@ -176,7 +177,8 @@ async fn fetch(job: &FetchJob) -> Result<Option<Permit>, String> {
                 }
                 let index = order[next];
                 next += 1;
-                start_attempt(job, &mut attempts, &slots, index, deadline, demand);
+                let wait = !demand && index == plan.primary;
+                start_attempt(job, &mut attempts, &slots, index, deadline, demand, wait);
                 started += 1;
                 last_progress = Instant::now();
             }
@@ -215,7 +217,7 @@ async fn fetch(job: &FetchJob) -> Result<Option<Permit>, String> {
                     {
                         hedged = true;
                         broker.stats.count(Read::Hedges, 1);
-                        start_attempt(job, &mut attempts, &slots, index, deadline, demand);
+                        start_attempt(job, &mut attempts, &slots, index, deadline, demand, false);
                         started += 1;
                     } else {
                         hedged = true;
@@ -339,6 +341,7 @@ fn start_attempt(
     index: usize,
     deadline: Instant,
     demand: bool,
+    wait: bool,
 ) {
     job.broker.stats.count(Read::SourceAttempts, 1);
     let slot = slots[index].clone();
@@ -348,22 +351,41 @@ fn start_attempt(
     let stats = Arc::clone(&job.broker);
     attempts.running.push(index);
     attempts.set.spawn(async move {
-        let result = attempt(&slot, &flight, object, attempt_end, demand, &stats).await;
+        let result = attempt(&slot, &flight, object, attempt_end, demand, wait, &stats).await;
         (index, result)
     });
 }
 
-/// One request to one source, its bytes delivered into the flight as they arrive.
+/// One request to one source, its bytes delivered into the flight as they arrive. With `wait` a
+/// provider with no place left is waited for, and not answered busy at once.
 async fn attempt(
     slot: &SourceSlot,
     flight: &Arc<Flight>,
     object: ObjectRef,
     attempt_end: Instant,
     demand: bool,
+    wait: bool,
     broker: &BrokerInner,
 ) -> Result<(), SourceFailure> {
-    let from = flight.resume_offset();
     let end = flight.start() + flight.len();
+    let in_flight = match &slot.provider {
+        Some(provider) => {
+            let (now, bytes) = (Instant::now(), end.saturating_sub(flight.resume_offset()));
+            let place = if wait {
+                provider.start_waiting(bytes, attempt_end).await
+            } else {
+                provider.start(bytes, now)
+            };
+            match place {
+                Some(read) => Some(read),
+                // Past what the provider granted: busy, answered by this node itself.
+                None => return Err(SourceFailure::new(SourceFault::Busy, "no read permit left")),
+            }
+        }
+        None => None,
+    };
+    // Another source may have brought bytes while this one was waited for.
+    let from = flight.resume_offset();
     if from >= end {
         return Ok(());
     }
@@ -377,14 +399,6 @@ async fn attempt(
         } else {
             Priority::Background
         },
-    };
-    let in_flight = match &slot.provider {
-        Some(provider) => match provider.start(request.length, Instant::now()) {
-            Some(read) => Some(read),
-            // Past what the provider granted: busy, answered by this node itself.
-            None => return Err(SourceFailure::new(SourceFault::Busy, "no read permit left")),
-        },
-        None => None,
     };
     if slot.seeded {
         crate::metrics::METRICS.seeded_read();

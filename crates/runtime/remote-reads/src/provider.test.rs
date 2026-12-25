@@ -166,3 +166,123 @@ fn bytes_in_flight_spread_two_readers_over_equal_providers() {
     let order = second.order(&candidates, false, now);
     assert_eq!(order, vec![1 - pick, pick]);
 }
+
+/// An end that no wait of these tests reaches.
+fn far() -> Instant {
+    Instant::now() + Duration::from_secs(60)
+}
+
+const SERVED: ProviderOutcome = ProviderOutcome::Served {
+    granted: INITIAL_CONCURRENCY,
+};
+
+#[tokio::test(start_paused = true)]
+async fn a_background_read_waits_for_a_place_at_the_provider_it_leads_with() {
+    let record = Arc::new(ProviderRecord::new(key(1), 1));
+    let asked = Instant::now();
+    let mut held: Vec<_> = (0..INITIAL_CONCURRENCY)
+        .map(|_| record.start(1, asked).unwrap())
+        .collect();
+    assert!(record.start(1, asked).is_none());
+
+    let waiting = tokio::spawn({
+        let record = Arc::clone(&record);
+        async move { record.start_waiting(1, far()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiting.is_finished());
+    record.finish(held.pop().unwrap(), SERVED, Instant::now());
+    let read = waiting.await.unwrap();
+    assert!(read.is_some());
+    assert_eq!(asked.elapsed(), Duration::from_millis(20));
+
+    // A read that is dropped gives its place back too.
+    drop(read);
+    assert!(record.start_waiting(1, Instant::now()).await.is_some());
+
+    // A provider that failed is not waited for.
+    record.finish(held.pop().unwrap(), ProviderOutcome::Failed, Instant::now());
+    let asked = Instant::now();
+    assert!(record.start_waiting(1, far()).await.is_none());
+    assert_eq!(asked.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_lasts_while_the_provider_serves_and_a_second_at_most() {
+    let record = Arc::new(ProviderRecord::new(key(1), 1));
+    let wait = |record: &Arc<ProviderRecord>, end: Instant| {
+        let record = Arc::clone(record);
+        async move {
+            let asked = Instant::now();
+            assert!(record.start_waiting(1, end).await.is_none());
+            asked.elapsed()
+        }
+    };
+    // Each place that comes free is taken at once by a read that waits on nothing.
+    let mut held: Vec<_> = (0..INITIAL_CONCURRENCY)
+        .map(|_| record.start(1, Instant::now()).unwrap())
+        .collect();
+    assert_eq!(wait(&record, far()).await, PLACE_WAIT);
+    let soon = Duration::from_millis(30);
+    assert_eq!(wait(&record, Instant::now() + soon).await, soon);
+
+    let mut serve = |record: &Arc<ProviderRecord>| {
+        record.finish(held.remove(0), SERVED, Instant::now());
+        held.push(record.start(1, Instant::now()).unwrap());
+    };
+    let waiting = tokio::spawn(wait(&record, far()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    serve(&record);
+    assert_eq!(
+        waiting.await.unwrap(),
+        Duration::from_millis(200) + PLACE_WAIT
+    );
+    let waiting = tokio::spawn(wait(&record, far()));
+    for _ in 0..9 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        serve(&record);
+    }
+    assert_eq!(waiting.await.unwrap(), MAX_PLACE_WAIT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_reads_hold_no_more_than_a_busy_provider_admitted() {
+    let record = Arc::new(ProviderRecord::new(key(1), 1));
+    let mut held: Vec<_> = (0..4)
+        .map(|_| record.start(1, Instant::now()).unwrap())
+        .collect();
+    let busy = ProviderOutcome::Busy {
+        background: true,
+        granted: 32,
+    };
+    // Two of the four were too many: two are what it took.
+    record.finish(held.pop().unwrap(), busy, Instant::now());
+    record.finish(held.pop().unwrap(), busy, Instant::now());
+    let asked = Instant::now();
+    assert!(record.start_waiting(1, far()).await.is_none());
+    assert_eq!(asked.elapsed(), PLACE_WAIT);
+    // A read something waits on is not held to it.
+    drop(record.start(1, Instant::now()).unwrap());
+
+    // One read served makes room for its successor and one more.
+    let served = ProviderOutcome::Served { granted: 32 };
+    record.finish(held.pop().unwrap(), served, Instant::now());
+    let first = record.start_waiting(1, far()).await;
+    let second = record.start_waiting(1, far()).await;
+    assert!(first.is_some() && second.is_some());
+    assert!(record.start_waiting(1, far()).await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_read_starts_once_the_busy_pass_is_over() {
+    let record = Arc::new(ProviderRecord::new(key(1), 1));
+    let read = record.start(1, Instant::now()).unwrap();
+    let busy = ProviderOutcome::Busy {
+        background: true,
+        granted: 32,
+    };
+    record.finish(read, busy, Instant::now());
+    let asked = Instant::now();
+    assert!(record.start_waiting(1, far()).await.is_some());
+    assert_eq!(asked.elapsed(), BUSY_PASS);
+}

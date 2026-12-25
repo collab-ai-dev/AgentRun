@@ -15,7 +15,9 @@
 //! A second fork of the same source follows once the first one's children ended. Each wave's
 //! times are reported, and so is when the discovery's records named the source: the first node's
 //! inventory, the second node's interests, its hints and its members, read every 0.5 s. A fork
-//! names the parent's node to a child's restore, so the hints may come late or never.
+//! names the parent's node to a child's restore, so the hints may come late or never: a memory of
+//! this size is read ahead whole in about a second, before any hint. That read is a background one,
+//! which leads with a peer only where the node file says so, as it does here.
 //!
 //! The simulated backend's guests hold no memory of their own, and its nodes share one process's
 //! counters: there the blocks are left out, and what is checked is where the children run and
@@ -481,7 +483,7 @@ fn run(arm: Arm) -> Result<([Wave; 2], f64), String> {
     store.first_byte_ms.store(LINK_MS, Ordering::SeqCst);
     let shared = if real {
         format!(
-            "{}\n[capacity.memory]\novercommit = 16\n{}",
+            "{}\n[capacity.memory]\novercommit = 16\n\n[remote_read]\nbackground_peer_first = true\n{}",
             crate::real::own_node_lines(CHILDREN as u64),
             origin_lines(&store)
         )
