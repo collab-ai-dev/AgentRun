@@ -179,3 +179,15 @@ fn a_kept_answer_is_read_back_for_its_key_only() {
     assert!(kept_answer(&file, &replaced).is_none());
     assert!(host_answer_key(&[&dir.path().join("missing")]).is_err());
 }
+
+#[test]
+fn one_pmem_guest_that_fails_fails_the_proof() {
+    let dir = std::path::Path::new("proof");
+    let held = every_pmem_guest(dir, |dir| Ok(format!("ran in {}", dir.display()))).unwrap();
+    assert_eq!(held, "each of 4 guests at once: ran in proof/0");
+    let failed = every_pmem_guest(dir, |dir| match dir.ends_with("2") {
+        true => Err("the VMM ended".to_owned()),
+        false => Ok("ran".to_owned()),
+    });
+    assert_eq!(failed.unwrap_err(), "the VMM ended");
+}

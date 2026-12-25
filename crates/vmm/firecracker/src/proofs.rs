@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use agentrun_vmm_driver::proofs::every_pmem_guest;
+
 use crate::api::model::{
     BootSource, Drive, DriveEngine, HotplugMemory, HotplugMemoryStatus, HotplugMemoryUpdate,
     HugePages, InstanceInfo, MachineConfig, MemBackend, MemBackendType, MemoryReadAdvice,
@@ -501,13 +503,13 @@ const PMEM_PROOF_BOOT_ARGS: &str = "console=off panic=1 reboot=k root=/dev/pmem0
      rootfstype=erofs rootflags=dax=always init=/agentrun/bin/sh -- -c \
      \"/agentrun/bin/cat /agentrun/bin/busybox >/dev/null\"";
 
-/// The pmem device proof (optional): a guest boots on `kernel` from the tools drive `tools`,
-/// attached as a read-only pmem device over a loop device (which the VMM sizes with
-/// `BLKGETSIZE64`) and mounted with DAX, runs programs from it and ends, and the VMM exits
+/// The pmem device proof (optional): several guests at once each boot on `kernel` from the tools
+/// drive `tools`, attached as a read-only pmem device over a loop device (which the VMM sizes with
+/// `BLKGETSIZE64`) and mounted with DAX, run programs from it and end, and each VMM exits
 /// cleanly. A host whose KVM cannot serve a read-only pmem device's DAX mapping to the guest (an
-/// access it cannot emulate) ends the VMM with an error instead. Without a tools drive no guest
+/// access it cannot emulate) ends a VMM with an error instead. Without a tools drive no guest
 /// can run from the device and the proof does not run. Answers what it found, or why it fails.
-/// The VMM and the loop device are gone before it answers.
+/// The VMMs and their loop devices are gone before it answers.
 pub fn pmem_device(
     binary: &Path,
     kernel: &Path,
@@ -517,6 +519,16 @@ pub fn pmem_device(
     let tools = tools.ok_or(
         "no proof ran: vmm.tools_drive names no tools drive for a guest to run from a pmem device",
     )?;
+    every_pmem_guest(dir, |dir| pmem_guest(binary, kernel, tools, dir))
+}
+
+/// One guest of the pmem device proof, in `dir`.
+fn pmem_guest(
+    binary: &Path,
+    kernel: &Path,
+    tools: &Path,
+    dir: &Path,
+) -> std::result::Result<String, String> {
     fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let device = LoopDevice::attach(tools)?;
     // The VMM ends before the loop device is detached.

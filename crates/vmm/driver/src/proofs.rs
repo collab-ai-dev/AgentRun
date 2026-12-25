@@ -141,6 +141,39 @@ pub fn host_answer_key(files: &[&std::path::Path]) -> std::io::Result<String> {
     Ok(key)
 }
 
+/// How many guests a pmem (DAX) proof runs at once. A host whose KVM fails a guest's access to a
+/// DAX mapping fails it at some runs only (a nested host let one guest in nine through), and an
+/// answer that held is kept, so one guest's luck would have the node lose tenants' guests later.
+const PMEM_PROOF_GUESTS: usize = 4;
+
+/// Runs `guest` for each guest of a pmem (DAX) proof at once, each with a directory of its own
+/// under `dir`, and answers what the first found where every one held, else why one failed.
+pub fn every_pmem_guest(
+    dir: &std::path::Path,
+    guest: impl Fn(&std::path::Path) -> Result<String, String> + Sync,
+) -> Result<String, String> {
+    let answers = std::thread::scope(|scope| {
+        let running: Vec<_> = (0..PMEM_PROOF_GUESTS)
+            .map(|number| {
+                let (dir, guest) = (dir.join(number.to_string()), &guest);
+                scope.spawn(move || guest(&dir))
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|_| Err("a proof guest's thread failed".to_owned()))
+            })
+            .collect::<Result<Vec<String>, String>>()
+    })?;
+    let first = answers.into_iter().next().unwrap_or_default();
+    Ok(format!(
+        "each of {PMEM_PROOF_GUESTS} guests at once: {first}"
+    ))
+}
+
 #[cfg(test)]
 #[path = "proofs.test.rs"]
 mod tests;

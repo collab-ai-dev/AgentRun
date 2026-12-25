@@ -131,7 +131,7 @@ The node gives the first NIC's queue at descriptor 3, then one per NIC.
 | Item | Specification |
 |---|---|
 | Behavior | A pmem backing file is sized by [Block device size](#block-device-size): `BLKGETSIZE64` for a block device, `lseek(SEEK_END)` for a regular file; an error fails the device, never panics |
-| Proof | Boot a guest from the tools drive attached as a read-only pmem device over a loop device and mounted with DAX; the guest runs programs from it and ends, and the VMM exits cleanly (capabilities `firecracker_pmem_device` and `lower_dax`). A host whose KVM cannot serve a read-only pmem device's DAX mapping ends the VMM with an error, and the proof fails |
+| Proof | Boot four guests at once, each from the tools drive attached as a read-only pmem device over a loop device and mounted with DAX; each guest runs programs from it and ends, and each VMM exits cleanly (capabilities `firecracker_pmem_device` and `lower_dax`). A host whose KVM cannot serve a read-only pmem device's DAX mapping ends a VMM with an error, and the proof fails. One guest is not enough: a nested aarch64 host let one in nine through, and the kept answer would then have the node lose tenants' guests |
 
 ## vCPU threads in a prepared cgroup
 

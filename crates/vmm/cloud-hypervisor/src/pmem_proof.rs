@@ -19,7 +19,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use agentrun_capability::{HostCapability, ProbeOutcome};
-use agentrun_vmm_driver::proofs::{KeptProof, host_answer_key, keep_answer, kept_answer};
+use agentrun_vmm_driver::proofs::{
+    KeptProof, every_pmem_guest, host_answer_key, keep_answer, kept_answer,
+};
 
 /// The capabilities Cloud Hypervisor proves before its driver is composed.
 pub const START_PROOFS: [HostCapability; 1] = [HostCapability::LowerDax];
@@ -108,15 +110,21 @@ pub fn prove(inputs: &PmemInputs<'_>) -> ProbeOutcome {
     }
 }
 
-/// The proof itself: a VMM of `binary` boots `kernel` from the tools drive `tools` as a
-/// read-only pmem device mounted with DAX, in `dir`, and its guest prints its mark within
-/// [`PMEM_PROOF_RUN`]. Answers what it found, or why it fails; the VMM is gone before it answers.
+/// The proof itself: several VMMs of `binary` at once, each in a directory of its own under
+/// `dir`, boot `kernel` from the tools drive `tools` as a read-only pmem device mounted with DAX,
+/// and each guest prints its mark within [`PMEM_PROOF_RUN`]. Answers what it found, or why it
+/// fails; the VMMs are gone before it answers.
 pub fn pmem_device(
     binary: &Path,
     kernel: &Path,
     tools: &Path,
     dir: &Path,
 ) -> Result<String, String> {
+    every_pmem_guest(dir, |dir| pmem_guest(binary, kernel, tools, dir))
+}
+
+/// One guest of the proof, in `dir`.
+fn pmem_guest(binary: &Path, kernel: &Path, tools: &Path, dir: &Path) -> Result<String, String> {
     fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let serial = dir.join("serial.log");
     let log = dir.join("vmm.log");
