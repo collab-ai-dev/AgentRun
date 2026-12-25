@@ -3,10 +3,10 @@
 //!
 //! - Registration (`nodes/register`): the node's identity, addresses, tag, catalog, what it
 //!   sells and its capabilities, nothing that changes per beat ([`NodeApi::registration`]). An
-//!   accepted answer is adopted in order: the node marks its tag accepted, clears a tag
-//!   conflict, then holds every condemnation the answer carries that is not purged: a decided one
-//!   claims nothing, and the copies it dooms are read no more ([`NodeApi::adopt_registration`]). A tag bound
-//!   to another node is drawn again before acceptance ([`NodeApi::redraw_tag`]); a node ID
+//!   accepted answer is adopted in order: the node marks its tag accepted, holds every
+//!   condemnation the answer carries that is not purged (a decided one claims nothing, and the
+//!   copies it dooms are read no more), then clears a tag conflict
+//!   ([`NodeApi::adopt_registration`]). A tag bound to another node is drawn again before acceptance ([`NodeApi::redraw_tag`]); a node ID
 //!   bound to another tag closes the admission fence ([`NodeApi::tag_conflict`]).
 //! - Archives (`archives:commit`, `archives:abandon`, `archives:fail`): from the paused row, the
 //!   checkpoint's record as its seal wrote it, and its publication's status.
@@ -298,10 +298,11 @@ impl<D: Driver + 'static> NodeApi<D> {
         })
     }
 
-    /// Adopts an accepted registration, in order: the tag is accepted (never drawn again), a tag
-    /// conflict clears, then every condemnation the answer carries that is not purged is held,
-    /// a decided one by the copies it dooms. Answers the condemnations held. A failure leaves
-    /// the node unregistered, and the registration is sent again.
+    /// Adopts an accepted registration, in order: the tag is accepted (never drawn again), every
+    /// condemnation the answer carries that is not purged is held, a decided one by the copies it
+    /// dooms, then a tag conflict clears, so that nothing admitted after it reads a doomed copy.
+    /// Answers the condemnations held. A failure leaves the node unregistered and its fence as it
+    /// was, and the registration is sent again.
     pub async fn adopt_registration(
         &self,
         answer: &internal::NodeRegistrationAccepted,
@@ -317,11 +318,11 @@ impl<D: Driver + 'static> NodeApi<D> {
         self.shared()
             .run(LaneKind::Mutations, move |engine| {
                 engine.identity().accept_tag(engine.store())?;
-                engine.fence().clear(FenceReason::TagConflict);
                 let held = condemnations.len();
                 for condemnation in condemnations {
                     condemnation.hold(engine)?;
                 }
+                engine.fence().clear(FenceReason::TagConflict);
                 Ok(held)
             })
             .await

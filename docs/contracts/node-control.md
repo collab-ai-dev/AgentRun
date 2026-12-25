@@ -156,7 +156,7 @@ images and kernels are replaced only when the set advances. Each entry may be re
 ### Registration
 
 A registration's answer carries `{view_epoch, condemnations}`: every decided condemnation not yet purged. The node adopts them
-before it counts itself registered (it marks itself registered, clears a tag conflict, then adopts), since an incarnation
+before it counts itself registered (its tag is accepted, it adopts them, then it clears a tag conflict), since an incarnation
 admitted after a decision never hears it from the collector ([artifacts/collection.md](../artifacts/collection.md#on-the-node)).
 
 ## Node-to-cell calls

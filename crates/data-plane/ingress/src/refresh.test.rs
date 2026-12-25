@@ -279,12 +279,13 @@ async fn a_replica_without_a_table_asks_again_within_a_second() {
     tokio::time::sleep(Duration::from_millis(1_501)).await;
     assert!(lookup.ready());
 
-    // With a table, a failure waits for the period like a success.
+    // With a table, a failure waits for the period like a success. The table came within the last
+    // 1.5 s, and the period is 30 to 33 s.
     servers.serve(0, None);
     let asked = servers.asked.lock().len();
-    tokio::time::sleep(Duration::from_secs(29)).await;
+    tokio::time::sleep(Duration::from_secs(28)).await;
     assert_eq!(servers.asked.lock().len(), asked);
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(servers.asked.lock().len(), asked + 1);
     tokio::time::sleep(Duration::from_secs(20)).await;
     assert_eq!(servers.asked.lock().len(), asked + 1);

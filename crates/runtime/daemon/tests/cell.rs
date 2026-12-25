@@ -192,11 +192,12 @@ fn a_managed_node_registers_through_a_tag_conflict_and_a_taken_tag_and_adopts_th
         })
         .await;
         until("three registrations", || seen.lock().len() >= 3).await;
-        until("the answer is adopted", || engine.identity().tag_accepted()).await;
-        assert!(
-            !engine.fence().has(FenceReason::TagConflict),
-            "an accepted registration clears the conflict"
-        );
+        // The last step of the adoption.
+        until("an accepted registration clears the conflict", || {
+            !engine.fence().has(FenceReason::TagConflict)
+        })
+        .await;
+        assert!(engine.identity().tag_accepted());
         let seen = seen.lock().clone();
         assert_eq!(seen.len(), 3, "a registered node registers no more");
         assert!(
