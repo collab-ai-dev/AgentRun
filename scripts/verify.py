@@ -19,6 +19,7 @@ import importlib.util
 import json
 import os
 import re
+import resource
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,8 @@ import tomllib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKIPPABLE = ("cargo-deny", "e2b-conformance", "doc-commands", "store-postgres")
 ENV = dict(os.environ, LC_ALL="C")
+# What the test programs may hold open, where the system lets them.
+OPEN_FILES = 65536
 
 
 class GateFailure(Exception):
@@ -1924,8 +1927,21 @@ def test_failures(out):
     return "\n".join([section[-8000:] for section in sections] + [out[-4000:]])
 
 
+def room_for_open_files():
+    """The tests of one program run side by side, each with stores of its own: together they hold
+    more files open than the 1,024 a Linux shell starts with. The processes under test raise their
+    own bound; a test program does not."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = OPEN_FILES if hard == resource.RLIM_INFINITY else min(OPEN_FILES, hard)
+    if soft != resource.RLIM_INFINITY and soft < wanted:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+        soft = wanted
+    return f"open files: {'unlimited' if soft == resource.RLIM_INFINITY else soft}"
+
+
 def gate_tests():
     print(f"  {scratch_filesystem()}", flush=True)
+    print(f"  {room_for_open_files()}", flush=True)
     # The acceptance scenario of the pinned E2B SDK runs the environment the conformance gate
     # runs: built once, and named to the tests.
     python = e2b_sdk_python()

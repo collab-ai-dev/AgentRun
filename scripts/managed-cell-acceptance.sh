@@ -4608,13 +4608,11 @@ section_pushed_template() {
   section_pushed_at_head
   status="$(api PUT "/v1/templates/${tenant_id}/pushed/distribution" '{"level":"full"}')"
   status_is "the template goes to full" 200 "${status}"
-  local decoded=0
-  for (( k = 0; k < nodes; k++ )); do
-    mc_until 300 pushed_ready "$k" "${artifact:-none}" Full || continue
-    [[ -n "$(node_lines "$k" "a flat memory image is built" "artifact=${artifact:-none}" | grep -F 'pushed=true')" ]] \
-      && decoded=$(( decoded + 1 ))
-  done
-  # The build's node may hold the image its own build decoded.
+  # The build's node links the image of its own build and has nothing left to lay out, so nobody
+  # waits for it. The others are ready before their image is built.
+  mc_until 300 pushed_decoded "${artifact:-none}"
+  local decoded
+  decoded="$(pushed_decoders "${artifact:-none}")"
   if (( decoded >= nodes - 1 && decoded > 0 )); then
     acc_pass "each node that holds the startup snapshot whole and did not build it decodes it into a flat image (${decoded} of ${nodes})"
   else
@@ -4650,6 +4648,22 @@ section_pushed_template() {
 
 pushed_ready() { # <index> <artifact> <level>: the node holds the pushed checkpoint, laid out at that level
   [[ -n "$(node_lines "$1" "a pushed startup checkpoint is ready" "artifact=$2 level=$3")" ]]
+}
+
+pushed_decoders() { # <artifact>: how many nodes hold it whole and decoded it into a flat image
+  local k count=0
+  for (( k = 0; k < nodes; k++ )); do
+    pushed_ready "$k" "$1" Full || continue
+    [[ -n "$(node_lines "$k" "a flat memory image is built" "artifact=$1" | grep -F 'pushed=true')" ]] \
+      && count=$(( count + 1 ))
+  done
+  echo "${count}"
+}
+
+pushed_decoded() { # <artifact>: each node but the build's did
+  local count
+  count="$(pushed_decoders "$1")"
+  (( count > 0 && count >= nodes - 1 ))
 }
 
 remote_metric() { # <index> <family>: its value on the node's remote process, 0 where it has none
