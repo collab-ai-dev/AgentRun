@@ -152,6 +152,12 @@ class Order(unittest.TestCase):
         self.assertEqual(alone, ["linux-kvm", "linux-kvm-cloudhv", "cell-burst"])
 
 
+class Scratch(unittest.TestCase):
+    def test_a_run_reads_no_verdict_of_an_earlier_one_in_its_directory(self):
+        made = TEXT.index('mkdir -p "${run}/pids" "${run}/rows"')
+        self.assertIn('\nrm -rf "${run}"\n', TEXT[TEXT.index('\nrun="${scratch_dir}/run"\n'):made])
+
+
 class Profile(unittest.TestCase):
     """What prepare-agentrun-runtime.sh prints, each value with printf %q, reads back as it was."""
 

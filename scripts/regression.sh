@@ -486,6 +486,8 @@ if [[ -n "${ci_tmpdir}" ]]; then
   ci_tmpdir="$(cd "${ci_tmpdir}" && pwd)"
 fi
 run="${scratch_dir}/run"
+# The verdicts that an earlier run left in this directory are not this run's.
+rm -rf "${run}"
 mkdir -p "${run}/pids" "${run}/rows" || acc_die "cannot make ${run}"
 mkdir -p -m 0711 "${mount_root}" || acc_die "cannot make the mount root ${mount_root}"
 chmod 0711 "${mount_root}"
