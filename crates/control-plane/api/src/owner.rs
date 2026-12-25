@@ -7,7 +7,8 @@
 //! 3. The node the ID's tag names, a guess, bounded by `tag_question_timeout_ms`; a run it holds
 //!    is the owner and is published to the directory. A node this replica may not call is
 //!    unavailable, never "not held".
-//! 4. The anchor.
+//! 4. The anchor. Where there is none, only the node of step 3 can hold the run: an answer that it
+//!    still owes is waited for, up to [`OWNER_PATIENCE`].
 //!
 //! Steps 3 and 4 take the word of the node that step 2 tried. They run once per sandbox and such
 //! node per replica at a time (singleflight).
@@ -598,36 +599,47 @@ impl OwnerResolution {
             return Ok(Found::Absent(None));
         }
         let tried_at = |node: &NodeEntry| tried.filter(|tried| tried.instance() == node.instance);
-        let birth = match self.registry.tag_node(&sandbox).await {
+        let mut owed = None;
+        let mut birth = match self.registry.tag_node(&sandbox).await {
             TagNode::Node(node) => match tried_at(&node) {
                 Some(Tried::Disowned(_)) => Birth::Disowned(node),
                 Some(Tried::Unreached(_)) => Birth::Doubt(Doubt::BirthNodeSilent),
-                None => match ask(&self.client, &node, &sandbox, self.tag_timeout).await {
-                    Asked::Holds(record) => {
-                        self.publish(&node, &record);
-                        API_METRICS
-                            .owner_resolutions_total
-                            .with(ResolutionStep::TagNode)
-                            .inc();
-                        return Ok(Found::Held { node, record });
+                None => {
+                    let asked = Arc::clone(&node);
+                    let patience = self.tag_timeout.max(OWNER_PATIENCE);
+                    let mut question =
+                        Box::pin(
+                            async move { ask(&self.client, &asked, &sandbox, patience).await },
+                        );
+                    match tokio::time::timeout(self.tag_timeout, &mut question).await {
+                        Ok(answer) => match self.heard(sandbox, node, answer) {
+                            Ok(found) => return Ok(found),
+                            Err(birth) => birth,
+                        },
+                        Err(_) => {
+                            owed = Some((node, question));
+                            Birth::Doubt(Doubt::BirthNodeSilent)
+                        }
                     }
-                    Asked::Ended(record) => return Ok(Found::Ended { node, record }),
-                    Asked::NotHeld => Birth::Disowned(node),
-                    Asked::Behind => Birth::Doubt(Doubt::TableBehind),
-                    Asked::Unavailable(why) => {
-                        tracing::debug!(%sandbox, reason = %why, "a tag node did not answer");
-                        Birth::Doubt(Doubt::BirthNodeSilent)
-                    }
-                },
+                }
             },
             TagNode::NotCallable(_) => Birth::Doubt(Doubt::NotAdmitted),
             TagNode::Unknown => Birth::NoNode,
             TagNode::Behind => return Err(Unresolved::OwnerUnavailable(Doubt::TableBehind)),
         };
-        let anchor = self.store.anchor(&sandbox).await.map_err(|error| {
-            tracing::info!(%sandbox, %error, "an anchor was not read");
-            Unresolved::OwnerUnavailable(Doubt::AnchorUnread)
-        })?;
+        let mut anchor = self.anchor_of(sandbox).await?;
+        if anchor.is_none()
+            && let Some((node, question)) = owed
+        {
+            birth = match self.heard(sandbox, node, question.await) {
+                Ok(found) => return Ok(found),
+                Err(birth) => birth,
+            };
+            // A run is anchored before it leaves its node, which it may have done since.
+            if matches!(birth, Birth::Disowned(_)) {
+                anchor = self.anchor_of(sandbox).await?;
+            }
+        }
         match (anchor, birth) {
             (Some(anchor), _) => Ok(Found::Anchored(Arc::new(anchor))),
             (None, Birth::Disowned(node)) => Ok(Found::Absent(Some(node))),
@@ -637,6 +649,42 @@ impl OwnerResolution {
             }
             (None, Birth::Doubt(doubt)) => Err(Unresolved::OwnerUnavailable(doubt)),
         }
+    }
+
+    /// What `answer` of `node`, which the tag of `sandbox` names, settles; else what it leaves open.
+    fn heard(
+        &self,
+        sandbox: SandboxId,
+        node: Arc<NodeEntry>,
+        answer: Asked,
+    ) -> std::result::Result<Found, Birth> {
+        match answer {
+            Asked::Holds(record) => {
+                self.publish(&node, &record);
+                API_METRICS
+                    .owner_resolutions_total
+                    .with(ResolutionStep::TagNode)
+                    .inc();
+                Ok(Found::Held { node, record })
+            }
+            Asked::Ended(record) => Ok(Found::Ended { node, record }),
+            Asked::NotHeld => Err(Birth::Disowned(node)),
+            Asked::Behind => Err(Birth::Doubt(Doubt::TableBehind)),
+            Asked::Unavailable(why) => {
+                tracing::debug!(%sandbox, reason = %why, "a tag node did not answer");
+                Err(Birth::Doubt(Doubt::BirthNodeSilent))
+            }
+        }
+    }
+
+    async fn anchor_of(
+        &self,
+        sandbox: SandboxId,
+    ) -> std::result::Result<Option<SandboxAnchor>, Unresolved> {
+        self.store.anchor(&sandbox).await.map_err(|error| {
+            tracing::info!(%sandbox, %error, "an anchor was not read");
+            Unresolved::OwnerUnavailable(Doubt::AnchorUnread)
+        })
     }
 
     /// Where `anchor` says that its sandbox is.

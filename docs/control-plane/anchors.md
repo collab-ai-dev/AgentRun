@@ -217,7 +217,9 @@ for the whole replica, and is answered `503` where the table is still older than
 no time hint is older than a table that was read in the last 10 s, and younger than any other. A
 sandbox found absent this way is remembered for 1 s (4,096 of them).
 
-5. Read the anchor.
+5. Read the anchor. Where there is none, only the node of step 4 can hold the run, so its answer is no
+guess any more: one that it still owes is waited for, up to 1 s from the question. Where that late
+answer disowns the run, the anchor is read once more, since a run is anchored before it leaves its node.
 
 Steps 4 and 5 run once at a time per replica, per sandbox and node tried before them (singleflight).
 

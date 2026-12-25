@@ -734,15 +734,75 @@ async fn a_404_that_is_not_a_node_s_answer_proves_nothing() {
     }
 }
 
+/// An anchor settles where the run is, so nobody waits past the guess's bound for it; without one
+/// only the node that made the sandbox can say.
 #[tokio::test(start_paused = true)]
 async fn a_tag_node_that_hangs_is_waited_for_within_its_own_bound() {
-    let f = fixture(true);
-    f.scripted.slow(A, Duration::from_secs(3_600));
-    no_anchor(&f, &sandbox());
-    let began = tokio::time::Instant::now();
-    let error = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
-    assert_eq!(code(error.unwrap_err()), PublicCode::OwnerUnavailable);
-    assert_eq!(began.elapsed(), Duration::from_millis(200));
+    for (anchored, waited_ms) in [(true, 200), (false, 1_000)] {
+        let f = fixture(true);
+        f.scripted.slow(A, Duration::from_secs(3_600));
+        no_anchor(&f, &sandbox());
+        if anchored {
+            let anchor = active(false);
+            f.scripted.answer(STORE, "GET", &anchor_path(), 200, anchor);
+            holds_moved(&f);
+        }
+        let began = tokio::time::Instant::now();
+        let found = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+        match found {
+            Ok(found) => assert!(anchored && matches!(found, Resolved::Node { .. })),
+            Err(error) => {
+                assert_eq!(code(error), PublicCode::OwnerUnavailable);
+                assert!(!anchored);
+            }
+        }
+        assert_eq!(began.elapsed(), Duration::from_millis(waited_ms));
+        assert_eq!(f.scripted.count(A, "GET", &read_path()), 1);
+    }
+}
+
+/// A node may take longer to answer than a guess is waited for. Of a sandbox with no anchor its word
+/// still settles all, and it is asked once.
+#[tokio::test(start_paused = true)]
+async fn the_late_word_of_the_node_that_made_a_sandbox_counts() {
+    let late = || {
+        let f = fixture(true);
+        f.scripted.slow(A, Duration::from_millis(600));
+        no_anchor(&f, &sandbox());
+        f
+    };
+    let f = late();
+    holds(&f, A, "nodea", 1);
+    let found = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+    assert!(matches!(found.unwrap(), Resolved::Node { .. }));
+
+    for (status, says, told, reads) in [
+        (410, "gone", PublicCode::Gone, 1),
+        // The run may have left the node after the anchor was read: it is read again.
+        (404, "not_found", PublicCode::NotFound, 2),
+    ] {
+        let f = late();
+        f.scripted
+            .answer(A, "GET", &read_path(), status, error_body(says));
+        let error = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+        assert_eq!(code(error.unwrap_err()), told);
+        assert_eq!(f.scripted.count(A, "GET", &read_path()), 1);
+        assert_eq!(f.scripted.count(STORE, "GET", &anchor_path()), reads);
+    }
+
+    let f = late();
+    f.scripted
+        .answer(A, "GET", &read_path(), 404, error_body("not_found"));
+    f.scripted
+        .answer(STORE, "GET", &anchor_path(), 200, active(false));
+    f.scripted
+        .answer_once(STORE, "GET", &anchor_path(), 404, error_body("not_found"));
+    holds_moved(&f);
+    let found = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+    let Resolved::Node { node, .. } = found.unwrap() else {
+        panic!("not a node");
+    };
+    assert_eq!(node.node_id.as_str(), "nodeb");
 }
 
 /// The row of node B at the tenancy that the anchor gave it.
