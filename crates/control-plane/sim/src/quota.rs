@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use agentrun_cp_admin::quota::QuotaSink;
-use agentrun_cp_derived::{MemoryBackend, QuotaCounter};
+use agentrun_cp_derived::{DerivedBackend, QuotaCounter};
 use parking_lot::Mutex;
 
+use crate::derived::SimDerived;
 use crate::time::SimClock;
 
 /// One reconcile the reap master sent.
@@ -59,15 +60,15 @@ impl QuotaLog {
 
 /// The quota sink of an admin process in a run.
 #[derive(Debug)]
-pub struct SimQuotaSink {
-    counter: QuotaCounter<MemoryBackend>,
+pub struct SimQuotaSink<B: DerivedBackend = SimDerived> {
+    counter: QuotaCounter<B>,
     log: QuotaLog,
     clock: SimClock,
 }
 
-impl SimQuotaSink {
+impl<B: DerivedBackend> SimQuotaSink<B> {
     /// The sink over `counter`, recording into `log`.
-    pub fn new(counter: QuotaCounter<MemoryBackend>, log: QuotaLog, clock: SimClock) -> Self {
+    pub fn new(counter: QuotaCounter<B>, log: QuotaLog, clock: SimClock) -> Self {
         SimQuotaSink {
             counter,
             log,
@@ -76,7 +77,7 @@ impl SimQuotaSink {
     }
 }
 
-impl QuotaSink for SimQuotaSink {
+impl<B: DerivedBackend> QuotaSink for SimQuotaSink<B> {
     async fn reconcile(
         &self,
         counts: &BTreeMap<String, u64>,

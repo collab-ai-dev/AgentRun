@@ -1,5 +1,5 @@
 //! The control store of a run: the production store's logic layer on an in-memory SQLite
-//! database whose clock is the run's, called in process with the admin worker's routes
+//! database, or on a schema of a PostgreSQL, whose clock is the run's, called in process with the admin worker's routes
 //! ([`StoreApi`]). Each call is one transaction of the route the admin worker would have called,
 //! with the same answer, and a refusal is the error body the route would have answered.
 //!
@@ -9,10 +9,15 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use agentrun_cp_admin::CallError;
 use agentrun_cp_admin::CallResult;
 use agentrun_cp_admin::store::{PolicyRead, StoreApi};
+use agentrun_cp_store::backend::postgres::{
+    PostgresDatabase, PostgresSettings, SCRATCH_PREFIX, Transport,
+};
 use agentrun_cp_store::backend::sqlite::SqliteDatabase;
 use agentrun_cp_store::backend::{Access, Database, Lock, Row, Tx, Value};
 use agentrun_cp_store::logic::{
@@ -96,6 +101,19 @@ struct Inner {
     clock: SimClock,
     faults: Mutex<(StoreFaults, SimRng)>,
     log: Mutex<StoreLog>,
+    /// The PostgreSQL schema the run made, which goes with it.
+    scratch: Option<PostgresSettings>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(settings) = self.scratch.take() {
+            let schema = settings.schema.clone();
+            if let Err(error) = PostgresDatabase::drop_scratch(settings) {
+                eprintln!("the schema {schema} is left in the database: {error}");
+            }
+        }
+    }
 }
 
 /// The control store of a run. Cloning shares it.
@@ -110,6 +128,18 @@ impl std::fmt::Debug for SimStore {
             .field("faults", &self.inner.faults.lock().0)
             .finish_non_exhaustive()
     }
+}
+
+/// A name no other run on any machine that shares a server is likely to have: this process, the
+/// moment, and how many names it drew before.
+pub(crate) fn run_name(between: &str) -> String {
+    static DRAWN: AtomicU64 = AtomicU64::new(0);
+    let moment = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let process = std::process::id();
+    let drawn = DRAWN.fetch_add(1, Ordering::Relaxed);
+    format!("{process}{between}{moment}{between}{drawn}")
 }
 
 /// The error body a route answers for a store error.
@@ -128,14 +158,39 @@ impl SimStore {
         let db = SqliteDatabase::open_in_memory(Arc::new(clock.clone())).context(StoreSnafu {
             what: "an in-memory database",
         })?;
-        Ok(SimStore {
+        Ok(Self::over(Database::Sqlite(db), None, clock, rng))
+    }
+
+    /// An empty store in a schema of its own in the PostgreSQL database at `url`, read by `clock`
+    /// too. The schema is dropped with the store.
+    pub fn open_on(url: &str, clock: SimClock, rng: SimRng) -> Result<Self> {
+        let bounds = CallBounds::default();
+        let settings = PostgresSettings {
+            url: url.to_owned(),
+            transport: Transport::TrustedProxy,
+            schema: format!("{SCRATCH_PREFIX}{}", run_name("_")),
+            call_threads: bounds.call_threads,
+            replicas: 1,
+            reserve_connections: 0,
+        };
+        let db = PostgresDatabase::open(settings.clone()).context(StoreSnafu {
+            what: "a PostgreSQL database",
+        })?;
+        let db = db.with_clock(Arc::new(clock.clone()));
+        let db = Database::Postgres(Box::new(db));
+        Ok(Self::over(db, Some(settings), clock, rng))
+    }
+
+    fn over(db: Database, scratch: Option<PostgresSettings>, clock: SimClock, rng: SimRng) -> Self {
+        SimStore {
             inner: Arc::new(Inner {
-                store: Store::new(Database::Sqlite(db), CallBounds::default()),
+                store: Store::new(db, CallBounds::default()),
                 clock,
                 faults: Mutex::new((StoreFaults::default(), rng)),
                 log: Mutex::new(StoreLog::default()),
+                scratch,
             }),
-        })
+        }
     }
 
     /// Sets the faults calls meet from now.

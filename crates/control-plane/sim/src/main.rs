@@ -9,9 +9,12 @@
 //! agentrun-sim --workload archived-resume,fork-across-nodes --seed 3
 //! agentrun-sim --workload churn-workload --seed 7 --reduce /tmp/reduced
 //! agentrun-sim --run /tmp/reduced/churn-workload-7.json --trace
+//! agentrun-sim --workload quota-dst --seeds 0..20 --redis-url redis://127.0.0.1:6379
+//! agentrun-sim --workload store-workload --store-url 'host=127.0.0.1 user=me dbname=test'
 //! ```
 //!
-//! The run is deterministic: the same flags print the same digest. The exit status is 0 when
+//! The run is deterministic: the same flags print the same digest, and so do they with a store of
+//! `--store-url` and a Redis of `--redis-url`. The exit status is 0 when
 //! every invariant held, 1 when one broke, 2 when a run could not be set up.
 
 #![forbid(unsafe_code)]
@@ -25,7 +28,7 @@ use agentrun_cp_sim::cell::{CELL_ROUNDS, CELL_SCENARIOS, CELL_WORKLOAD};
 use agentrun_cp_sim::mobility::{MOBILITY_SANDBOXES, MOBILITY_WORKLOAD};
 use agentrun_cp_sim::reduce::{first_violation, reduce, trace};
 use agentrun_cp_sim::restore::{RESTORE_SANDBOXES, RESTORE_WORKLOAD};
-use agentrun_cp_sim::workload::{Reports, ServiceTime};
+use agentrun_cp_sim::workload::{Reports, Servers, ServiceTime};
 use agentrun_cp_sim::{SimConfig, Simulation, Workload};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -102,9 +105,25 @@ struct Flags {
     /// lines of its trace that name the violation's sandbox, node and tenant into this directory.
     #[arg(long)]
     reduce: Option<PathBuf>,
+    /// Keeps the control store in this PostgreSQL database (a connection string over loopback or
+    /// another trusted path) instead of in SQLite, in a schema that each run makes and drops.
+    #[arg(long, env = "AGENTRUN_SIM_STORE_URL", hide_env_values = true)]
+    store_url: Option<String>,
+    /// Asks this Redis too for everything a run asks of its quota counters and deadlines: one that
+    /// answers otherwise than the memory backend breaks an invariant. Each run writes under a
+    /// prefix of its own and deletes that; nothing else in the database is touched.
+    #[arg(long, env = "AGENTRUN_SIM_REDIS_URL", hide_env_values = true)]
+    redis_url: Option<String>,
     /// Prints every event, call, effect and answer of the run, in order, to standard error.
     #[arg(long)]
     trace: bool,
+}
+
+fn servers(flags: &Flags) -> Servers {
+    Servers {
+        store_url: flags.store_url.clone(),
+        redis_url: flags.redis_url.clone(),
+    }
 }
 
 fn seeds(flags: &Flags) -> Result<Vec<u64>> {
@@ -203,19 +222,19 @@ fn run_one(flags: &Flags, choice: Choice, seed: u64) -> Result<bool> {
         }
         Choice::Mobility => {
             let sandboxes = flags.sandboxes.unwrap_or(MOBILITY_SANDBOXES);
-            let report = agentrun_cp_sim::mobility::run(seed, sandboxes)
+            let report = agentrun_cp_sim::mobility::run(seed, sandboxes, &servers(flags))
                 .with_context(|| format!("run {MOBILITY_WORKLOAD} with seed {seed}"))?;
             tell(flags, &report, report.passed())
         }
         Choice::Restore => {
             let sandboxes = flags.sandboxes.unwrap_or(RESTORE_SANDBOXES);
-            let report = agentrun_cp_sim::restore::run(seed, sandboxes)
+            let report = agentrun_cp_sim::restore::run(seed, sandboxes, &servers(flags))
                 .with_context(|| format!("run {RESTORE_WORKLOAD} with seed {seed}"))?;
             tell(flags, &report, report.passed())
         }
         Choice::Cell(scenario) => {
             let rounds = flags.rounds.unwrap_or(CELL_ROUNDS);
-            let report = agentrun_cp_sim::cell::run(scenario, seed, rounds)
+            let report = agentrun_cp_sim::cell::run(scenario, seed, rounds, &servers(flags))
                 .with_context(|| format!("run {scenario} with seed {seed}"))?;
             tell(flags, &report, report.passed())
         }
@@ -274,9 +293,12 @@ fn size(run: &SimConfig) -> String {
 fn config(flags: &Flags, workload: Workload, seed: u64) -> Result<SimConfig> {
     if let Some(file) = &flags.run {
         let text = std::fs::read_to_string(file).context("read --run")?;
-        return serde_json::from_str(&text).context("--run is no run file");
+        let mut run: SimConfig = serde_json::from_str(&text).context("--run is no run file")?;
+        run.servers = servers(flags);
+        return Ok(run);
     }
     let mut config = SimConfig::of(workload, seed);
+    config.servers = servers(flags);
     if let Some(secs) = flags.load_secs {
         config.load = Duration::from_secs(secs);
     }

@@ -4,7 +4,8 @@
 //! A run is a cell: simulated nodes; scheduler replicas each running the production placement
 //! engine (with its fairness, fault board and in-flight account); admin workers running the
 //! production worker (tenure, reconciliation, master round, warm controller); the production
-//! store's logic on in-memory SQLite; the derived state's memory backend. One seeded
+//! store's logic on in-memory SQLite, or on a PostgreSQL; the derived state's memory backend, alone
+//! or beside a Redis that must answer the same. One seeded
 //! [`Interleaving`] is the only scheduler and the only clock: no thread, no sleep, no wall clock,
 //! so one seed is one run, to the digest of everything it did.
 //!
@@ -17,7 +18,7 @@
 //! - [`replica`], [`turns`], [`net`], [`client`]: a scheduler replica ([`SimActor::Replica`]),
 //!   its turns, the worker's part around the engine (channels, dispatches, offer collection),
 //!   and the API server's create boundary (take first, quota, placement, the caller's answer).
-//! - [`admin`], [`admin_io`], [`store`], [`quota`], [`exec`]: the admin worker
+//! - [`admin`], [`admin_io`], [`store`], [`quota`], [`derived`], [`exec`]: the admin worker
 //!   ([`SimActor::Admin`]), its in-process ports, and the deterministic polling of its futures.
 //! - [`workload`]: the [`Workload`]s and the faults each meets.
 //! - [`mobility`] and [`cell`]: the workloads over the production store's transactions alone:
@@ -38,6 +39,7 @@ pub mod admin;
 pub mod admin_io;
 pub mod cell;
 pub mod client;
+pub mod derived;
 pub mod error;
 pub mod event;
 pub mod exec;

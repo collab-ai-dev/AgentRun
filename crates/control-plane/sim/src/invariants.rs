@@ -62,6 +62,8 @@ pub enum ViolationKind {
     WarmStock,
     /// A production state machine refused what it was handed.
     Engine,
+    /// The Redis beside the memory backend answered or held something else.
+    Derived,
 }
 
 impl ViolationKind {
@@ -78,6 +80,7 @@ impl ViolationKind {
             ViolationKind::Tombstone => "tombstone",
             ViolationKind::WarmStock => "warm-stock",
             ViolationKind::Engine => "engine",
+            ViolationKind::Derived => "derived",
         }
     }
 }
@@ -171,6 +174,9 @@ impl Simulation {
 
     /// Every check of one step.
     pub(crate) fn check_step(&mut self) {
+        for difference in self.derived.take_differences() {
+            self.violate(ViolationKind::Derived, difference);
+        }
         self.check_tenure();
         self.check_reconciles();
         self.check_tombstones();
@@ -437,7 +443,7 @@ impl Simulation {
                 continue;
             }
             let key = self.quota.key(tenant.id.as_str());
-            let used = self.derived.quota(&key).map_or(0, |counter| counter.used);
+            let used = self.derived.quota_used(&key);
             self.stats.quota_counters_checked += 1;
             let most = held.get(&tenant.id).copied().unwrap_or(0);
             if used > most {

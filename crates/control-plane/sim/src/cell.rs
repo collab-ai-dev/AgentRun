@@ -45,6 +45,7 @@ use crate::mobility::{
 use crate::rng::SimRng;
 use crate::store::SimStore;
 use crate::time::SimClock;
+use crate::workload::Servers;
 
 /// The name the command line gives every cell scenario at once.
 pub const CELL_WORKLOAD: &str = "cell-workload";
@@ -139,11 +140,11 @@ struct Cell {
 }
 
 impl Cell {
-    fn open(scenario: &str, seed: u64) -> Result<Self> {
+    fn open(scenario: &str, seed: u64, servers: &Servers) -> Result<Self> {
         let clock = SimClock::new();
         clock.advance_to(UnixMs(START_MS));
         let mut rng = SimRng::new(seed);
-        let store = SimStore::open(clock.clone(), rng.fork(1))?;
+        let store = servers.store(&clock, rng.fork(1))?;
         let tenant = TenantId::parse(TENANT).map_err(config)?;
         store.register_tenant("tenant-cell", tenant)?;
         let policy: TenantPolicy = decode(json!({
@@ -1618,9 +1619,10 @@ fn template_publication(cell: &mut Cell, rounds: usize) -> Result<()> {
     Ok(())
 }
 
-/// Runs the cell scenario `scenario` for `rounds` rounds under `seed`.
-pub fn run(scenario: &str, seed: u64, rounds: usize) -> Result<CellReport> {
-    let mut cell = Cell::open(scenario, seed)?;
+/// Runs the cell scenario `scenario` for `rounds` rounds under `seed`, its store on the one of
+/// `servers`.
+pub fn run(scenario: &str, seed: u64, rounds: usize, servers: &Servers) -> Result<CellReport> {
+    let mut cell = Cell::open(scenario, seed, servers)?;
     match scenario {
         "archived-resume" => archived_resume(&mut cell, rounds)?,
         "fork-across-nodes" => fork_across_nodes(&mut cell, rounds)?,

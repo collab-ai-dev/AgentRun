@@ -343,7 +343,7 @@ fn fence_and_rows(hash: &AHashMap<String, String>) -> (u64, u64) {
 }
 
 /// The derived state in one process's memory, for tests: the same rules as the Redis scripts, and
-/// a clock that only [`MemoryBackend::advance`] moves.
+/// a clock that only [`MemoryBackend::advance`] and [`MemoryBackend::set_now`] move.
 #[derive(Clone, Debug)]
 pub struct MemoryBackend {
     stored: Arc<Mutex<Stored>>,
@@ -372,6 +372,11 @@ impl MemoryBackend {
     /// Moves the store's clock forward.
     pub fn advance(&self, ms: i64) {
         self.clock.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    /// Sets the store's clock.
+    pub fn set_now(&self, now_ms: i64) {
+        self.clock.store(now_ms, Ordering::SeqCst);
     }
 
     /// Makes the next `n` calls fail as unavailable.
@@ -427,6 +432,16 @@ impl MemoryBackend {
             .get(key)
             .filter(|counter| counter.expires_at_ms > now)
             .map(|counter| counter.record)
+    }
+
+    /// Until when the count of the quota counter under `key` is believed.
+    pub fn trusted_until(&self, key: &str) -> Option<i64> {
+        let now = self.clock.load(Ordering::SeqCst);
+        let stored = self.stored.lock();
+        let counter = stored.quotas.get(key);
+        counter
+            .filter(|counter| counter.expires_at_ms > now)
+            .map(|counter| counter.trusted_until_ms)
     }
 
     fn gate(&self) -> Result<()> {

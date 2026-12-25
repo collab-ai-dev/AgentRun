@@ -19,8 +19,8 @@ use std::time::Duration;
 use agentrun_cp_admin::config::Settings;
 use agentrun_cp_admin::facts::{Drain, FactView, NodeIdentity, WarmHolding};
 use agentrun_cp_admin::{CallError, CallResult};
-use agentrun_cp_derived::MemoryBackend;
 use agentrun_cp_sim::admin::{AdminLoop, AdminParts, AdminProcess, AdminRequest, StreamFrame};
+use agentrun_cp_sim::derived::SimDerived;
 use agentrun_cp_sim::quota::QuotaLog;
 use agentrun_cp_sim::rng::SimRng;
 use agentrun_cp_sim::schedules::every_order;
@@ -333,7 +333,7 @@ impl<'a> Cell<'a> {
         let parts = AdminParts {
             settings,
             store: self.store.clone(),
-            derived: Arc::new(MemoryBackend::new(self.clock.now_i64())),
+            derived: Arc::new(SimDerived::new(self.clock.clone())),
             clock: self.clock.clone(),
             warm: true,
             quota_log: QuotaLog::default(),

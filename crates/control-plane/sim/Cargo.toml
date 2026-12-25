@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 agentrun-allocator.workspace = true
 agentrun-cp-admin.workspace = true
-agentrun-cp-derived.workspace = true
+agentrun-cp-derived = { workspace = true, features = ["redis"] }
 agentrun-cp-placement.workspace = true
 agentrun-cp-rules.workspace = true
 agentrun-cp-store.workspace = true
@@ -30,8 +30,9 @@ agentrun-placement-actor.workspace = true
 agentrun-placement-wire.workspace = true
 agentrun-scheduling.workspace = true
 anyhow.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 parking_lot.workspace = true
+redis.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true

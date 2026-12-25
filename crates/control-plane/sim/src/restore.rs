@@ -43,6 +43,7 @@ use crate::mobility::{
 use crate::rng::SimRng;
 use crate::store::SimStore;
 use crate::time::SimClock;
+use crate::workload::Servers;
 
 /// The name the command line gives the restore workload.
 pub const RESTORE_WORKLOAD: &str = "restore-workload";
@@ -882,17 +883,23 @@ impl Run {
     }
 }
 
-/// Runs the restore workload of `sandboxes` sandboxes under `seed`.
-pub fn run(seed: u64, sandboxes: usize) -> Result<RestoreReport> {
-    run_with(seed, sandboxes, Planted::Nothing)
+/// Runs the restore workload of `sandboxes` sandboxes under `seed`, its store on the one of
+/// `servers`.
+pub fn run(seed: u64, sandboxes: usize, servers: &Servers) -> Result<RestoreReport> {
+    run_with(seed, sandboxes, servers, Planted::Nothing)
 }
 
 /// [`run`], with a defect planted in the nodes.
-pub(crate) fn run_with(seed: u64, sandboxes: usize, planted: Planted) -> Result<RestoreReport> {
+pub(crate) fn run_with(
+    seed: u64,
+    sandboxes: usize,
+    servers: &Servers,
+    planted: Planted,
+) -> Result<RestoreReport> {
     let clock = SimClock::new();
     clock.advance_to(UnixMs(START_MS));
     let mut rng = SimRng::new(seed);
-    let store = SimStore::open(clock.clone(), rng.fork(1))?;
+    let store = servers.store(&clock, rng.fork(1))?;
     let tenant = TenantId::parse(TENANT).map_err(config)?;
     store.register_tenant("tenant-restore", tenant)?;
     let policy: TenantPolicy = decode(json!({

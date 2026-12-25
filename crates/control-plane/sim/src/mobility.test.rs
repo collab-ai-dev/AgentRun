@@ -7,7 +7,7 @@ use crate::schedules::every_order;
 fn every_seed_keeps_one_decision_one_owner_and_positive_evidence() {
     let mut total = MobilityReport::default();
     for seed in 0..48 {
-        let report = run(seed, 12).unwrap();
+        let report = run(seed, 12, &Servers::default()).unwrap();
         assert!(
             report.violations.is_empty(),
             "seed {seed}: {:?}",
@@ -40,7 +40,10 @@ fn every_seed_keeps_one_decision_one_owner_and_positive_evidence() {
 
 #[test]
 fn a_seed_is_one_run() {
-    assert_eq!(run(7, 8).unwrap(), run(7, 8).unwrap());
+    assert_eq!(
+        run(7, 8, &Servers::default()).unwrap(),
+        run(7, 8, &Servers::default()).unwrap()
+    );
 }
 
 /// Who steps in one handoff, each through its own steps in order.
@@ -235,7 +238,7 @@ impl Handoff {
 /// Every order of one handoff, and how often it ended on each node or stayed open. The first
 /// broken rule ends the walk.
 fn every_handoff(aborts: bool, asks_first: bool) -> std::result::Result<[usize; 4], String> {
-    let mut run = open(1).unwrap();
+    let mut run = open(1, &Servers::default()).unwrap();
     let mut ends = [0; 4];
     let mut broken = None;
     let orders = every_order(&STEPS, ORDERS, |order| {

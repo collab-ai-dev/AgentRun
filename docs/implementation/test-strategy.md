@@ -163,6 +163,22 @@ agentrun-sim --workload churn-workload --seed 7 --reduce /tmp/reduced
 agentrun-sim --run /tmp/reduced/churn-workload-7.json --trace
 ```
 
+A run keeps its store in SQLite and its derived state in memory. Two flags put servers there, and the same seed must then do the same, to the digest:
+
+| Flag | What it does | What it finds |
+|---|---|---|
+| `--store-url URL` | The control store is a PostgreSQL, in a schema that the run makes and drops | A statement that PostgreSQL answers otherwise than SQLite |
+| `--redis-url URL` | Every quota and deadline call goes to that Redis too, through the production scripts | An answer or a counter that differs from the backend in memory: the invariant `derived` |
+
+The run still does one call at a time, so transactions that meet each other are the subject of the store's own tests on PostgreSQL. Redis reads its own
+clock: before each quota call the end of a counter's trust is set as far from it as the simulated clock says. A run deletes only the keys under its own
+prefix and never flushes a database. The night runs a hundred seeds of each workload this way.
+
+```sh
+agentrun-sim --workload quota-dst --seeds 0..20 --redis-url redis://127.0.0.1:6379
+agentrun-sim --workload store-workload --seeds 0..20 --store-url 'host=127.0.0.1 user=me dbname=test'
+```
+
 The admin worker's coordinators run over the same store in two tests of the simulator's package. In `tests/forks.rs` it is the fork coordinator: the production reconciler, and
 the nodes it calls are a model. Requests are lost, or arrive minutes after their sender gave up; nodes refuse, fail and fall silent; workers die between
 any two steps. Every fork ends; a child recorded as ready has exactly the one sandbox that the fork names, a rejected child has none, and the store

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_cp_admin::config::Settings;
-use agentrun_cp_derived::{DerivedConfig, MemoryBackend, QuotaCounter};
+use agentrun_cp_derived::{DerivedConfig, QuotaCounter};
 use agentrun_identity::{
     InstanceId, NodeId, NodeTag, OperationId, ProcessEpoch, SandboxId, SchedulerInstanceId,
     TenantId, Uuid,
@@ -22,8 +22,9 @@ use agentrun_scheduling::{
 };
 use snafu::ResultExt;
 
-use crate::admin::{AdminLoop, AdminParts, AdminProcess, KEY_PREFIX};
+use crate::admin::{AdminLoop, AdminParts, AdminProcess};
 use crate::client::CreateRecord;
+use crate::derived::SimDerived;
 use crate::error::{
     DerivedSnafu, EncodeSnafu, IdentitySnafu, Result, RuntimeSnafu, SchedulingSnafu, config,
 };
@@ -158,9 +159,8 @@ pub struct Simulation {
     pub(crate) clock: SimClock,
     pub(crate) runtime: tokio::runtime::Runtime,
     pub(crate) store: SimStore,
-    pub(crate) derived: Arc<MemoryBackend>,
-    derived_at: UnixMs,
-    pub(crate) quota: QuotaCounter<MemoryBackend>,
+    pub(crate) derived: Arc<SimDerived>,
+    pub(crate) quota: QuotaCounter<SimDerived>,
     pub(crate) catalog: WireCatalog,
     pub(crate) placement: PlacementSettings,
     pub(crate) admin_settings: Settings,
@@ -304,12 +304,15 @@ impl Simulation {
             .enable_time()
             .build()
             .context(RuntimeSnafu)?;
-        let store = SimStore::open(clock.clone(), q.rng().fork(1))?;
-        let derived = Arc::new(MemoryBackend::new(clock.now_i64()));
-        let quota = QuotaCounter::new(Arc::clone(&derived), DerivedConfig::api_server(KEY_PREFIX))
-            .context(DerivedSnafu {
-                what: "the API servers' quota counter",
-            })?;
+        let store = config.servers.store(&clock, q.rng().fork(1))?;
+        let derived = Arc::new(config.servers.derived(&clock)?);
+        let quota = QuotaCounter::new(
+            Arc::clone(&derived),
+            DerivedConfig::api_server(derived.prefix()),
+        )
+        .context(DerivedSnafu {
+            what: "the API servers' quota counter",
+        })?;
         let catalog = WireCatalog::standard()?;
         let placement = config.placement;
         let admin_settings = admin_settings(config.workload);
@@ -329,7 +332,6 @@ impl Simulation {
             runtime,
             store,
             derived,
-            derived_at: now,
             quota,
             catalog,
             placement,
@@ -700,12 +702,6 @@ impl Simulation {
 
     fn advance(&mut self, at: UnixMs) {
         self.clock.advance_to(at);
-        let delta = at.since(self.derived_at);
-        if delta > 0 {
-            self.derived
-                .advance(i64::try_from(delta).unwrap_or(i64::MAX));
-            self.derived_at = at;
-        }
     }
 
     /// Prints the order of the run's events, the calls it sends, the effects its engines answer
@@ -1035,7 +1031,7 @@ impl Simulation {
                 self.store.set_faults(faults);
             }
             Fault::DerivedOutage | Fault::DerivedLoss => {
-                self.derived.fail_next(usize::MAX / 2);
+                self.derived.set_outage(true);
             }
         }
     }
@@ -1061,10 +1057,10 @@ impl Simulation {
                 faults.outage = false;
                 self.store.set_faults(faults);
             }
-            Fault::DerivedOutage => self.derived.fail_next(0),
+            Fault::DerivedOutage => self.derived.set_outage(false),
             Fault::DerivedLoss => {
-                self.derived.flush();
-                self.derived.fail_next(0);
+                self.derived.lose();
+                self.derived.set_outage(false);
             }
         }
         Ok(())

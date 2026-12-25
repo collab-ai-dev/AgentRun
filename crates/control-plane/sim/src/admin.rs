@@ -22,7 +22,7 @@ use agentrun_cp_admin::nodes::{EncodedPush, NodeApi, NodeTarget};
 use agentrun_cp_admin::registry::RegistryFeed;
 use agentrun_cp_admin::tenure::{Held, Tenure};
 use agentrun_cp_admin::worker::Worker;
-use agentrun_cp_derived::{DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCounter};
+use agentrun_cp_derived::{DeadlineMirror, DerivedConfig, QuotaCounter};
 use agentrun_identity::ProcessEpoch;
 use agentrun_internal_api::models::{
     InternalErrorCode, MigrationRequest, MigrationView, NodeArtifactReleaseRequest,
@@ -37,14 +37,12 @@ use agentrun_internal_api::models::{
 use parking_lot::Mutex;
 use snafu::ResultExt;
 
+use crate::derived::SimDerived;
 use crate::error::{DerivedSnafu, Result};
 use crate::exec::{Executor, Slot};
 use crate::quota::{QuotaLog, SimQuotaSink};
 use crate::store::SimStore;
 use crate::time::SimClock;
-
-/// The key prefix of every derived key in a run.
-pub const KEY_PREFIX: &str = "sim";
 
 /// A call the admin worker made that the simulation answers.
 #[derive(Debug)]
@@ -550,7 +548,7 @@ impl Ports for SimPorts {
     type Migrator = SimMigrator;
     type Facts = SimFacts;
     type Quota = SimQuotaSink;
-    type Derived = MemoryBackend;
+    type Derived = SimDerived;
 }
 
 /// A loop of the worker.
@@ -639,7 +637,7 @@ pub struct AdminParts {
     /// The control store.
     pub store: SimStore,
     /// The derived state every process shares.
-    pub derived: Arc<MemoryBackend>,
+    pub derived: Arc<SimDerived>,
     /// The run's clock.
     pub clock: SimClock,
     /// Whether the warm controller has an API server to call.
@@ -658,7 +656,7 @@ impl AdminProcess {
     ) -> Result<Self> {
         let io = AdminIo::default();
         let facts = SimFacts::new(io.clone());
-        let config = DerivedConfig::admin_worker(KEY_PREFIX);
+        let config = DerivedConfig::admin_worker(parts.derived.prefix());
         let quota = QuotaCounter::new(Arc::clone(&parts.derived), config.clone()).context(
             DerivedSnafu {
                 what: "the quota counter",

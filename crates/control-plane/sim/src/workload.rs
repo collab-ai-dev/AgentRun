@@ -9,9 +9,12 @@ use std::time::Duration;
 use agentrun_scheduling::{PlacementSettings, UnixMs};
 use serde::{Deserialize, Serialize};
 
+use crate::derived::SimDerived;
 use crate::error::{Result, config};
 pub use crate::event::Fault;
 use crate::rng::SimRng;
+use crate::store::SimStore;
+use crate::time::SimClock;
 
 /// A workload of the simulator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -384,6 +387,45 @@ impl TenantPlan {
     }
 }
 
+/// The servers a run keeps its stores on, instead of in its own memory. What the run does stays
+/// the same; a server's own time and the threads of its calls are no part of it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Servers {
+    /// A PostgreSQL for the control store, in a schema the run makes and drops: a connection
+    /// string, over loopback or another trusted path.
+    pub store_url: Option<String>,
+    /// A Redis beside the derived state's memory backend, under a prefix of the run's own.
+    pub redis_url: Option<String>,
+}
+
+impl Servers {
+    /// The control store of a run, read by `clock`; its faults draw from `rng`.
+    pub fn store(&self, clock: &SimClock, rng: SimRng) -> Result<SimStore> {
+        match &self.store_url {
+            Some(url) => SimStore::open_on(url, clock.clone(), rng),
+            None => SimStore::open(clock.clone(), rng),
+        }
+    }
+
+    /// The derived state of a run, read by `clock`.
+    pub fn derived(&self, clock: &SimClock) -> Result<SimDerived> {
+        match &self.redis_url {
+            Some(url) => SimDerived::beside(clock.clone(), url),
+            None => Ok(SimDerived::new(clock.clone())),
+        }
+    }
+}
+
+// A connection string may hold a password.
+impl fmt::Debug for Servers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Servers")
+            .field("store_url", &self.store_url.is_some())
+            .field("redis_url", &self.redis_url.is_some())
+            .finish()
+    }
+}
+
 /// A run's configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -437,6 +479,9 @@ pub struct SimConfig {
     pub reports: Reports,
     /// How long a replica's engine takes.
     pub service: ServiceTime,
+    /// The servers the run's stores are on; a run file names none.
+    #[serde(skip)]
+    pub servers: Servers,
 }
 
 impl SimConfig {
@@ -466,6 +511,7 @@ impl SimConfig {
             check_every_step: true,
             reports: Reports::OnChange,
             service: ServiceTime::default(),
+            servers: Servers::default(),
         };
         match workload {
             Workload::Deadline => SimConfig {

@@ -38,6 +38,7 @@ use crate::error::{Result, SimError};
 use crate::rng::SimRng;
 use crate::store::SimStore;
 use crate::time::SimClock;
+use crate::workload::Servers;
 use agentrun_scheduling::UnixMs;
 
 /// The tenant of every sandbox of a run.
@@ -878,11 +879,11 @@ impl Run {
 }
 
 /// A cell of three nodes and one tenant, with no sandbox.
-fn open(seed: u64) -> Result<Run> {
+fn open(seed: u64, servers: &Servers) -> Result<Run> {
     let clock = SimClock::new();
     clock.advance_to(UnixMs(START_MS));
     let mut rng = SimRng::new(seed);
-    let store = SimStore::open(clock.clone(), rng.fork(1))?;
+    let store = servers.store(&clock, rng.fork(1))?;
     let tenant = TenantId::parse(TENANT).map_err(|error| SimError::Config {
         reason: error.to_string(),
         location: snafu::location!(),
@@ -933,9 +934,10 @@ fn open(seed: u64) -> Result<Run> {
     })
 }
 
-/// Runs the mobility workload of `sandboxes` sandboxes under `seed`.
-pub fn run(seed: u64, sandboxes: usize) -> Result<MobilityReport> {
-    let mut run = open(seed)?;
+/// Runs the mobility workload of `sandboxes` sandboxes under `seed`, its store on the one of
+/// `servers`.
+pub fn run(seed: u64, sandboxes: usize, servers: &Servers) -> Result<MobilityReport> {
+    let mut run = open(seed, servers)?;
     let mut protected: Vec<(String, u64, usize)> = Vec::new();
     for s in 0..sandboxes {
         let source = s % 3;

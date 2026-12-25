@@ -16,8 +16,9 @@ use agentrun_cp_admin::nodes::NodeApi;
 use agentrun_cp_admin::reconcile::{Reconciler, terminal};
 use agentrun_cp_admin::registry::RegistryFeed;
 use agentrun_cp_admin::tenure::Tenure;
-use agentrun_cp_derived::{DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCounter};
-use agentrun_cp_sim::admin::{AdminIo, KEY_PREFIX, SimFacts, SimMigrator, SimWarm};
+use agentrun_cp_derived::{DeadlineMirror, DerivedConfig, QuotaCounter};
+use agentrun_cp_sim::admin::{AdminIo, SimFacts, SimMigrator, SimWarm};
+use agentrun_cp_sim::derived::SimDerived;
 use agentrun_cp_sim::quota::{QuotaLog, SimQuotaSink};
 use agentrun_cp_sim::store::SimStore;
 use agentrun_cp_sim::time::SimClock;
@@ -80,7 +81,7 @@ impl<N: NodeApi + Clone + Send + Sync + 'static> Ports for CellPorts<N> {
     type Migrator = SimMigrator;
     type Facts = SimFacts;
     type Quota = SimQuotaSink;
-    type Derived = MemoryBackend;
+    type Derived = SimDerived;
 }
 
 /// A run's cell, which outlives its workers. Its operations are those of `uuid(1..=operations)`.
@@ -107,8 +108,8 @@ impl<N: NodeApi + Clone + Send + Sync + 'static> Cell<N> {
     }
 
     fn context(&self) -> Arc<Context<CellPorts<N>>> {
-        let derived = Arc::new(MemoryBackend::new(self.clock.now_i64()));
-        let config = DerivedConfig::admin_worker(KEY_PREFIX);
+        let derived = Arc::new(SimDerived::new(self.clock.clone()));
+        let config = DerivedConfig::admin_worker(derived.prefix());
         let quota = QuotaCounter::new(Arc::clone(&derived), config.clone()).unwrap();
         let settings = Settings::default();
         let clock: Arc<dyn agentrun_cp_admin::clock::Clock> = Arc::new(self.clock.clone());

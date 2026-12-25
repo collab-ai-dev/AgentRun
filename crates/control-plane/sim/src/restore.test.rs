@@ -1,12 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use super::{Planted, RestoreReport, run, run_with};
+use super::{Planted, RestoreReport, Servers, run, run_with};
 
 #[test]
 fn a_lost_confirm_never_leaves_two_owners() {
     let mut total = RestoreReport::default();
     for seed in 0..64 {
-        let report = run(seed, 4).unwrap();
+        let report = run(seed, 4, &Servers::default()).unwrap();
         assert!(report.passed(), "{report}");
         total.confirms_lost += report.confirms_lost;
         total.refused += report.refused;
@@ -51,7 +51,7 @@ fn a_node_that_forgets_is_found() {
         (Planted::ForgetsRefusals, "after its anchor was turned back"),
     ] {
         let found = (0..256).find_map(|seed| {
-            let report = run_with(seed, 4, planted).unwrap();
+            let report = run_with(seed, 4, &Servers::default(), planted).unwrap();
             report.violations.first().map(|what| (seed, what.clone()))
         });
         let (seed, what) = found.unwrap_or_else(|| panic!("{planted:?} was not found"));
@@ -61,5 +61,8 @@ fn a_node_that_forgets_is_found() {
 
 #[test]
 fn a_seed_is_one_run() {
-    assert_eq!(run(7, 4).unwrap(), run(7, 4).unwrap());
+    assert_eq!(
+        run(7, 4, &Servers::default()).unwrap(),
+        run(7, 4, &Servers::default()).unwrap()
+    );
 }

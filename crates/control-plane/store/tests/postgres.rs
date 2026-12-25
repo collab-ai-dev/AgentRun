@@ -10,8 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agentrun_cp_store::backend::postgres::{PostgresDatabase, PostgresSettings, Transport};
-use agentrun_cp_store::backend::{Access, Database, Lock, Row, Tx, Value};
+use agentrun_cp_store::backend::postgres::{
+    PostgresDatabase, PostgresSettings, SCRATCH_PREFIX, Transport,
+};
+use agentrun_cp_store::backend::{Access, Database, Lock, Purpose, Row, Tx, Value};
 use agentrun_cp_store::logic::{anchors, archives, nodes, operations};
 use agentrun_cp_store::schema::{LAYOUT, Table};
 use agentrun_cp_store::watch::{FeedLag, waiting};
@@ -33,6 +35,42 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64
+}
+
+fn scratch(url: &str, schema: String) -> PostgresSettings {
+    PostgresSettings {
+        url: url.to_owned(),
+        transport: Transport::TrustedProxy,
+        schema,
+        call_threads: 2,
+        replicas: 1,
+        reserve_connections: 0,
+    }
+}
+
+#[test]
+fn only_a_test_runs_own_schema_is_dropped() {
+    // Refused by its name, before the database is asked.
+    for schema in ["agentrun", "public", "agentrun_t_1", "scratch"] {
+        let settings = scratch("host=127.0.0.1 port=1 user=nobody", schema.to_owned());
+        let refused = PostgresDatabase::drop_scratch(settings).unwrap_err();
+        assert!(matches!(refused, StoreError::WrongDatabase { .. }));
+    }
+    let Ok(url) = std::env::var(URL_VARIABLE) else {
+        eprintln!(
+            "only_a_test_runs_own_schema_is_dropped: not run: {URL_VARIABLE} names no PostgreSQL database"
+        );
+        return;
+    };
+    let schema = format!("{SCRATCH_PREFIX}{}_{}", std::process::id(), now_ms());
+    let settings = scratch(&url, schema);
+    let open = PostgresDatabase::open(settings.clone()).unwrap();
+    assert!(PostgresDatabase::open_for(settings.clone(), Purpose::Read).is_ok());
+    // The store that used it may still hold its connections.
+    PostgresDatabase::drop_scratch(settings.clone()).unwrap();
+    drop(open);
+    assert!(PostgresDatabase::open_for(settings.clone(), Purpose::Read).is_err());
+    PostgresDatabase::drop_scratch(settings).unwrap();
 }
 
 /// A store on a schema of its own, or `None` where no database is named.

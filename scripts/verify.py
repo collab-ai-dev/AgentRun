@@ -2066,6 +2066,12 @@ def gate_store_postgres():
                     capture=True,
                     env=dict(ENV, **variables),
                 )
+                # A simulated run must do on PostgreSQL what it does on SQLite.
+                out += run(
+                    ["cargo", "test", "--locked", "-p", "agentrun-cp-sim", "--lib", "on_postgresql", "--", *arguments],
+                    capture=True,
+                    env=dict(ENV, **variables),
+                )
                 # The bench of the store's calls starts a server of its own, which refuses to run as
                 # the superuser: the two databases must accept and refuse the same calls.
                 run(

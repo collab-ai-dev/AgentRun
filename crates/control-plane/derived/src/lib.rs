@@ -32,8 +32,8 @@ pub mod writer;
 
 pub use any::AnyBackend;
 pub use backend::{
-    DeadlineAnswer, DerivedBackend, MemoryBackend, NoBackend, QuotaAnswer, QuotaAsk, QuotaRecord,
-    QuotaRound,
+    DeadlineAnswer, DeadlineWrite, DerivedBackend, MemoryBackend, NoBackend, QuotaAnswer, QuotaAsk,
+    QuotaRecord, QuotaRound,
 };
 pub use config::DerivedConfig;
 pub use deadlines::{DeadlineEntry, DeadlineMirror, DeadlineView};

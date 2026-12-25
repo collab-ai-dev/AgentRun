@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use agentrun_cp_derived::DerivedConfig;
+use agentrun_cp_derived::{DerivedConfig, MemoryBackend};
 
 use super::*;
 use crate::exec::poll_once;

@@ -69,6 +69,9 @@ pub enum Transport {
     TrustedProxy,
 }
 
+/// How the name of a schema starts that a test run makes and drops: no other schema is ever dropped.
+pub const SCRATCH_PREFIX: &str = "agentrun_scratch_";
+
 /// What a PostgreSQL database is opened with.
 #[derive(Clone)]
 pub struct PostgresSettings {
@@ -674,6 +677,18 @@ impl PostgresDatabase {
         let mut tx = conn.client.transaction().map_err(classify)?;
         declare_in(&mut tx, &self.settings.schema)?;
         tx.commit().map_err(classify)
+    }
+
+    /// Drops the schema of `settings` with all it holds. Only one whose name starts with
+    /// [`SCRATCH_PREFIX`]: a schema that a test run made for itself.
+    pub fn drop_scratch(settings: PostgresSettings) -> Result<()> {
+        if !settings.schema.starts_with(SCRATCH_PREFIX) {
+            let what = format!("the schema {} is no test run's own", settings.schema);
+            return WrongDatabaseSnafu { what }.fail();
+        }
+        let db = Self::reach(settings, Purpose::Repair)?;
+        let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", db.settings.schema);
+        db.dial()?.client.batch_execute(&sql).map_err(during(&sql))
     }
 
     /// Reads each transaction's time from `clock` instead of the database server's clock, as the

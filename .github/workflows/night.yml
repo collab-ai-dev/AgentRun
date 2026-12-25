@@ -60,6 +60,45 @@ jobs:
           path: ${{ runner.temp }}/seeds
           if-no-files-found: ignore
 
+  servers:
+    name: seeds on a PostgreSQL and beside a Redis
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Servers of the runner's own
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql redis-server
+          sudo systemctl stop postgresql redis-server || true
+          bin=$(echo /usr/lib/postgresql/*/bin | tr ' ' '\n' | sort -V | tail -1)
+          "$bin/initdb" -D "$RUNNER_TEMP/pg" -A trust -U sim --no-sync > /dev/null
+          "$bin/pg_ctl" -D "$RUNNER_TEMP/pg" -l "$RUNNER_TEMP/pg.log" -w start \
+            -o "-p 55432 -k '' -c listen_addresses=127.0.0.1 -c fsync=off -c synchronous_commit=off"
+          redis-server --port 6390 --bind 127.0.0.1 --save "" --appendonly no --daemonize yes
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: The simulator
+        run: cargo build --locked --release -p agentrun-cp-sim
+      - name: A hundred seeds of each workload
+        run: |
+          status=0
+          # As flags, so that the command that replays a seed names them.
+          servers=(--store-url postgres://sim@127.0.0.1:55432/postgres --redis-url redis://127.0.0.1:6390)
+          python3 scripts/seed-sweep.py --sim target/release/agentrun-sim --report "$RUNNER_TEMP/seeds" \
+            --count 100 --jobs 4 --budget-secs 5400 -- --sparse-checks "${servers[@]}" \
+            | tee "$RUNNER_TEMP/sweep.txt" || status=${PIPESTATUS[0]}
+          { echo '```'; cat "$RUNNER_TEMP/sweep.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          [[ "$status" -eq 3 ]] && exit 0
+          exit "$status"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: seeds-on-servers
+          path: ${{ runner.temp }}/seeds
+          if-no-files-found: ignore
+
   models:
     name: property tests, twenty times as deep
     runs-on: ubuntu-latest

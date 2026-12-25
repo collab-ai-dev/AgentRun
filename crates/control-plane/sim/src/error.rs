@@ -47,6 +47,16 @@ pub enum SimError {
         location: Location,
     },
 
+    /// The Redis of the run refused a setup.
+    #[snafu(display("the Redis of the run refused {what}"))]
+    Redis {
+        what: &'static str,
+        #[snafu(source)]
+        error: redis::RedisError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// The placement engine refused a setup.
     #[snafu(display("the placement engine refused {what}"))]
     Placement {
@@ -128,7 +138,7 @@ impl ErrorExt for SimError {
     fn status_code(&self) -> StatusCode {
         match self {
             SimError::Config { .. } => StatusCode::Public(PublicCode::InvalidRequest.answer()),
-            SimError::Runtime { .. } | SimError::Encode { .. } => {
+            SimError::Runtime { .. } | SimError::Redis { .. } | SimError::Encode { .. } => {
                 StatusCode::Public(PublicCode::Internal.answer())
             }
             SimError::Store { source, .. } => source.status_code(),

@@ -145,6 +145,9 @@ run_derived_redis() {
     if [ "${status}" -eq 0 ]; then
         (cd "${tree}" && AGENTRUN_TEST_REDIS_URL="redis://127.0.0.1:${port}" \
             cargo test --locked -p agentrun-cp-derived --all-features -- --nocapture) > "${log}" 2>&1 || status=$?
+        # A simulated run asks the same of a Redis as of the backend in memory.
+        (cd "${tree}" && AGENTRUN_TEST_REDIS_URL="redis://127.0.0.1:${port}" \
+            cargo test --locked -p agentrun-cp-sim --lib derived:: -- --nocapture) >> "${log}" 2>&1 || status=$?
         cat "${log}"
         if grep -F "not run:" "${log}"; then
             echo "a test of the derived state did not run against the server"
