@@ -189,6 +189,9 @@ pub struct NodeView {
     pub verified: bool,
     /// The stream delivered its inventory, a full report and a roster reset.
     pub open: bool,
+    /// Which of this process's streams this is. A node whose control process started again is
+    /// heard on another one, and holds nothing that it was told before.
+    pub stream: u64,
     /// When this process last received a frame (its wall clock).
     pub last_frame_ms: Option<i64>,
     /// When the last state report arrived (its wall clock).

@@ -1,7 +1,8 @@
 //! Template targets: read the store's template generation; read the distributed set again when it
 //! moved and at least every 30 s; read the pushed toolkits every round; push the set, the toolkits
 //! and the tools images and kernels to each admitted node whose accepted set differs and whose
-//! fact stream speaks. A node that joins or comes back is told in the round after its first frame.
+//! fact stream speaks. A node that joins or comes back is told in the round after its first frame,
+//! and so is one whose control process started again: it is heard on a new stream.
 //!
 //! A push carries the tenure's fence and a revision that rises whenever the set changes; a node
 //! accepts a higher fence, or the same fence with a higher revision, and answers a push it holds
@@ -70,6 +71,16 @@ pub fn tools_of(releases: &ToolsReleases) -> (Vec<ToolsImage>, Vec<ToolsKernel>)
     (images, kernels)
 }
 
+/// What a node answered to its last push.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Acked {
+    fence: u64,
+    revision: u64,
+    /// The stream that the node was heard on when it was told. A control process keeps the set in
+    /// its memory, so one that is heard on another stream may have to be told again.
+    stream: u64,
+}
+
 /// What the step remembers between rounds.
 #[derive(Debug, Default)]
 pub struct TargetsMemory {
@@ -80,7 +91,7 @@ pub struct TargetsMemory {
     kernels: Vec<ToolsKernel>,
     set: Option<TargetSet>,
     revision: u64,
-    acked: BTreeMap<NodeIdentity, (u64, u64)>,
+    acked: BTreeMap<NodeIdentity, Acked>,
     /// The nodes that did not take the last push: how often in a row, and when they are asked
     /// again.
     waiting: BTreeMap<NodeIdentity, (u32, Duration)>,
@@ -130,12 +141,24 @@ impl TargetsMemory {
         Ok(Some(encoded))
     }
 
-    /// Takes a node's answer to a push, or that it gave none, at `now`.
-    fn answered(&mut self, node: NodeIdentity, accepted: Option<(u64, u64)>, now: Duration) {
+    /// Takes the fence and revision that a node heard on `stream` accepted, or that it gave no
+    /// answer, at `now`.
+    fn answered(
+        &mut self,
+        node: NodeIdentity,
+        stream: u64,
+        accepted: Option<(u64, u64)>,
+        now: Duration,
+    ) {
         match accepted {
-            Some(accepted) => {
+            Some((fence, revision)) => {
                 self.waiting.remove(&node);
-                self.acked.insert(node.clone(), accepted);
+                let acked = Acked {
+                    fence,
+                    revision,
+                    stream,
+                };
+                self.acked.insert(node.clone(), acked);
             }
             None => {
                 let (failures, at) = self.waiting.entry(node.clone()).or_default();
@@ -146,9 +169,13 @@ impl TargetsMemory {
         self.after = Some(node);
     }
 
-    /// Whether `node` holds the current set at `fence`.
-    pub fn current(&self, node: &NodeIdentity, fence: u64) -> bool {
-        self.acked.get(node) == Some(&(fence, self.revision))
+    /// Whether `node`, heard on `stream`, holds the current set at `fence`. Of a node that is not
+    /// heard, what it answered last stands.
+    pub fn current(&self, node: &NodeIdentity, stream: Option<u64>, fence: u64) -> bool {
+        self.acked.get(node).is_some_and(|acked| {
+            (acked.fence, acked.revision) == (fence, self.revision)
+                && stream.is_none_or(|stream| stream == acked.stream)
+        })
     }
 }
 
@@ -226,19 +253,22 @@ pub async fn run<P: Ports>(
     memory.acked.retain(|node, _| is_admitted(node));
     memory.waiting.retain(|node, _| is_admitted(node));
     let now_ms = ctx.now_ms();
-    let mut owed: Vec<(NodeIdentity, NodeTarget)> = Vec::new();
+    let mut owed: Vec<(NodeIdentity, u64, NodeTarget)> = Vec::new();
     let mut without = 0i64;
     for record in registry.records().filter(|record| record.admitted) {
         let node = NodeIdentity::of(record);
-        if memory.current(&node, held.fence) {
+        // A node that does not speak costs a connection attempt each round, and takes nothing.
+        let speaking = facts.view(&node).filter(|view| view.live(now_ms));
+        let stream = speaking.map(|view| view.stream);
+        if memory.current(&node, stream, held.fence) {
             continue;
         }
         without += 1;
-        // A node that does not speak costs a connection attempt each round, and takes nothing.
-        let speaks = facts.view(&node).is_some_and(|view| view.live(now_ms));
         let waits = memory.waiting.get(&node).is_some_and(|(_, at)| *at > now);
-        if speaks && !waits {
-            owed.push((node, NodeTarget::of(record)));
+        if let Some(stream) = stream
+            && !waits
+        {
+            owed.push((node, stream, NodeTarget::of(record)));
         }
     }
     ctx.metrics.nodes_without_targets.set(without);
@@ -249,21 +279,21 @@ pub async fn run<P: Ports>(
         return Ok(());
     };
     if let Some(last) = &memory.after {
-        let behind = owed.partition_point(|(node, _)| node <= last);
+        let behind = owed.partition_point(|(node, ..)| node <= last);
         owed.rotate_left(behind);
     }
     let mut calls = Vec::with_capacity(owed.len());
-    for (node, target) in &owed {
+    for (node, stream, target) in &owed {
         let push = &push;
         calls.push(async move {
             if !ctx.tenure.holds_fence(held.fence) {
                 return None;
             }
-            Some((node, ctx.nodes.push_targets(target, push).await))
+            Some((node, *stream, ctx.nodes.push_targets(target, push).await))
         });
     }
     each(calls, PUSHES, |answer| {
-        let Some((node, answer)) = answer else {
+        let Some((node, stream, answer)) = answer else {
             return;
         };
         let accepted = match answer {
@@ -280,7 +310,7 @@ pub async fn run<P: Ports>(
                 None
             }
         };
-        memory.answered(node.clone(), accepted, ctx.clock.monotonic());
+        memory.answered(node.clone(), stream, accepted, ctx.clock.monotonic());
     })
     .await;
     Ok(())

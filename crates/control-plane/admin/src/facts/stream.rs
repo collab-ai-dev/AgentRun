@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentrun_fact_wire::follow::{Ask, FactSink, Outbound, StreamEnd, follow};
@@ -50,6 +51,8 @@ struct Shared {
     stock: Option<Arc<Vec<WarmHolding>>>,
     outbound: Option<Outbound>,
     last_sequence: u64,
+    /// The number of the stream that is followed now.
+    number: u64,
     frames: u64,
     last_frame_ms: Option<i64>,
     report_ms: Option<i64>,
@@ -407,6 +410,7 @@ fn view_of(node: &NodeIdentity, beat_ms: i64, s: &mut Shared) -> NodeView {
         node: node.clone(),
         verified: s.facts.inventory.is_some(),
         open: s.facts.is_open() && s.roster.is_some(),
+        stream: s.number,
         last_frame_ms: s.last_frame_ms,
         report_ms: s.report_ms,
         beat_ms,
@@ -461,7 +465,10 @@ impl Dial {
 }
 
 async fn run(dial: Dial, shared: Arc<Mutex<Shared>>, notify: Arc<Notify>) {
+    // One count for all nodes: a node that is dialled at another address begins with a new entry.
+    static STREAMS: AtomicU64 = AtomicU64::new(0);
     loop {
+        shared.lock().number = STREAMS.fetch_add(1, Ordering::Relaxed) + 1;
         let mut sink = Sink {
             shared: &shared,
             notify: &notify,

@@ -167,6 +167,8 @@ struct Followed {
 #[derive(Debug, Default)]
 struct FactsInner {
     watched: BTreeMap<NodeIdentity, Followed>,
+    /// The streams that spoke, in all.
+    streams: u64,
 }
 
 /// An admin process's fact streams: one per watched incarnation, fed by the simulation.
@@ -193,7 +195,12 @@ impl SimFacts {
     /// A frame of `node`'s stream arrived; dropped when the stream is not held.
     pub fn deliver(&self, node: &NodeIdentity, frame: StreamFrame) {
         let mut inner = self.inner.lock();
+        let inner = &mut *inner;
         if let Some(Followed { view, .. }) = inner.watched.get_mut(node) {
+            if !view.open {
+                inner.streams += 1;
+                view.stream = inner.streams;
+            }
             view.verified = true;
             view.open = true;
             view.last_frame_ms = Some(frame.at_ms);
@@ -224,6 +231,7 @@ fn unheard(node: &NodeIdentity, beat_ms: i64) -> NodeView {
         node: node.clone(),
         verified: false,
         open: false,
+        stream: 0,
         last_frame_ms: None,
         report_ms: None,
         beat_ms,

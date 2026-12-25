@@ -286,7 +286,8 @@ stands in this order: the latest version of each name, by owner and name, then t
 loses its latest version to another, and `agentrun_admin_templates_not_pushed` counts the older ones without room. Beyond its level, a request may ask settled forms of the startup checkpoints: `flat_disk` (at `disk`
 and `full`, asked there by default) and `flat_memory` (at `full`). A form asked at another level is refused (`invalid_request`): that
 level holds no whole disk, or no whole memory, to settle it from. The admin worker pushes the set to every node whose last accepted set
-differs, when the template generation moves and at least every 30 s. `GET .../distribution` answers the owner alone how many nodes the
+differs, when the template generation moves and at least every 30 s. A node keeps the set in the memory of its control process, which may start
+again within one incarnation: a node that is heard on a new fact stream is told again, and answers a set that it still holds as it did the first time. `GET .../distribution` answers the owner alone how many nodes the
 distribution asks and how many hold each level and form, from the holdings they last reported; it names no node. **A start never waits for distribution.**
 
 A version's reference, in a push and in a start alike, says what the version's start makes of its VM (`start_vm`: the sentry and its options, the

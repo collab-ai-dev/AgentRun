@@ -278,6 +278,7 @@ impl Followed {
 async fn a_connection_that_breaks_within_a_frame_is_dialled_again_and_leaves_no_fact() {
     let f = Followed::open().await;
     let heard = f.facts.heard_at(&f.identity);
+    let first = f.view().stream;
     f.wire.send(Wire::Cut).unwrap();
     f.node
         .put(Payload::State(full_report(2, 1, &[], &[])))
@@ -296,6 +297,7 @@ async fn a_connection_that_breaks_within_a_frame_is_dialled_again_and_leaves_no_
     until("another stream", || f.node.streams() == 2).await;
     assert!(!f.view().open, "what the last stream said is no part of it");
     f.says_all().await;
+    assert!(f.view().stream > first);
 }
 
 /// The node behind the address is another incarnation, as after a restart whose new row the worker

@@ -151,6 +151,32 @@ async fn a_node_that_started_again_is_told_and_one_that_left_is_forgotten() {
     assert_eq!(round(Vec::new()).await, (2, Vec::new()));
 }
 
+/// A control process that starts again keeps its incarnation, and holds no set until it is told.
+#[tokio::test]
+async fn a_node_that_is_heard_on_another_stream_is_told_again() {
+    let rig = Rig::new();
+    let (policies, mut memory) = (Policies::default(), TargetsMemory::default());
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let mut round = async |stream: Option<u64>| {
+        let mut facts = speaking(&rig, &registry);
+        match stream {
+            Some(stream) => facts.views[0].stream = stream,
+            None => facts.views[0].open = false,
+        }
+        let held = rig.hold().await;
+        let round = run(&rig.ctx, &registry, &facts, &policies, &mut memory, held);
+        round.await.unwrap();
+        let pushes = rig.nodes.state.lock().pushes.len();
+        (pushes, rig.ctx.metrics.nodes_without_targets.get(()))
+    };
+    assert_eq!(round(Some(1)).await, (1, 1));
+    assert_eq!(round(Some(1)).await, (1, 0));
+    // While it is silent it may still hold the set.
+    assert_eq!(round(None).await, (1, 0));
+    assert_eq!(round(Some(2)).await, (2, 1));
+    assert_eq!(round(Some(2)).await, (2, 0));
+}
+
 /// The version's image is the same in all of them.
 #[tokio::test]
 async fn each_change_of_an_entry_and_each_release_that_comes_or_goes_is_pushed() {
@@ -226,11 +252,19 @@ fn an_answer_to_an_older_push_is_not_the_current_set() {
         toolkits: vec![PushedToolkit::default()],
         ..TargetSet::default()
     });
-    memory.answered(node.clone(), Some((3, pushed)), Duration::ZERO);
-    assert!(!memory.current(&node, 3), "it is pushed again");
-    memory.answered(node.clone(), Some((3, memory.revision())), Duration::ZERO);
-    assert!(memory.current(&node, 3));
-    assert!(!memory.current(&node, 4), "the next tenure tells it again");
+    memory.answered(node.clone(), 1, Some((3, pushed)), Duration::ZERO);
+    assert!(!memory.current(&node, Some(1), 3), "it is pushed again");
+    memory.answered(
+        node.clone(),
+        1,
+        Some((3, memory.revision())),
+        Duration::ZERO,
+    );
+    assert!(memory.current(&node, Some(1), 3));
+    assert!(
+        !memory.current(&node, Some(1), 4),
+        "the next tenure tells it again"
+    );
 }
 
 #[tokio::test]

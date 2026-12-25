@@ -138,6 +138,7 @@ pub fn view(node_id: &str, instance: u128, now_ms: i64) -> NodeView {
         node: identity(node_id, instance),
         verified: true,
         open: true,
+        stream: 1,
         last_frame_ms: Some(now_ms),
         report_ms: Some(now_ms),
         beat_ms: 5_000,
