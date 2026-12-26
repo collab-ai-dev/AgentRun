@@ -2,8 +2,9 @@
 the facade over the simulated backend, which answers in seconds and has no guest.
 
     E2B_COMPAT_CAPABILITIES                    what the target can do beside the facade, by the names of
-                                               CAPABILITIES, with commas; unset is a cell's, `guest`. A case
-                                               names what it needs and is skipped, with the reason, without it
+                                               CAPABILITIES, with commas; unset is `guest`. A case names what it
+                                               needs and is skipped without it, which is the one way to skip a case.
+                                               A capability without its variables is refused, and the other way round
     AGENTRUN_E2B_SIM_URL                       the simulator's routes (`clock`, `native`, `rate`, `refusals`)
     AGENTRUN_E2B_OTHER_KEY, AGENTRUN_E2B_REVOKED_KEY   keys of another and of a revoked tenant (`tenants`)
 
@@ -11,21 +12,24 @@ the facade over the simulated backend, which answers in seconds and has no guest
                                                SDK domain (`<port>-<sandbox>.<domain>` reaches a guest port)
     E2B_COMPAT_TEMPLATE                        a template whose start runs the SDK daemon (envd)
     E2B_COMPAT_PLAIN_TEMPLATE                  a template that runs no daemon
-    E2B_COMPAT_SNAPSHOT_TEMPLATE               a template with a startup snapshot (optional)
-    E2B_COMPAT_REACH_V4, E2B_COMPAT_REACH_V6   `<addr>:80` a guest reaches, per family the guests have;
-                                               what listens there answers no 403, the node's own refusal
-    E2B_COMPAT_VOLUME, E2B_COMPAT_VOLUME_QUERY a provider volume `<provider>://<volume>[/<subpath>]` and its
-                                               options (`secret=…&access=…&cache=…`)
+    E2B_COMPAT_SNAPSHOT_TEMPLATE               a template with a startup snapshot (`snapshot`)
+    E2B_COMPAT_REACH_V4, E2B_COMPAT_REACH_V6   `<addr>:80` a guest reaches, per family the guests have (`ipv4`,
+                                               `ipv6`); what listens there answers no 403, the node's own refusal
+    E2B_COMPAT_VOLUME, E2B_COMPAT_VOLUME_QUERY a provider volume `<provider>://<volume>[/<subpath>]` (`volume`, and
+                                               `volume-write` where it takes writes) and its options
+                                               (`secret=…&access=…&cache=…`)
     E2B_COMPAT_USER                            the guest user commands run as; unset is the SDK's default
     E2B_COMPAT_RUN                             a label value every sandbox of the run carries
-    AGENTRUN_API_URL, AGENTRUN_TENANT_TOKEN_FILE  the native API, for what the facade does not mint: a ticket
-                                               for a guest port other than the daemon's
+    AGENTRUN_API_URL, AGENTRUN_TENANT_TOKEN_FILE  the native API, for what the facade does not offer: a ticket
+                                               for any guest port and time, how a create was served, an archived
+                                               pause (`native-api`, and `archive` where the tenant has an archive)
     SSL_CERT_FILE                              the CA of the TLS front of `*.<E2B_DOMAIN>`
 """
 
 import datetime
 import json
 import os
+import secrets
 import ssl
 import time
 import urllib.error
@@ -54,6 +58,22 @@ CAPABILITIES = {
     "tenants": "the run holds the keys of another tenant and of a revoked one",
     "rate": "the run sets the verdict of the tenant's rate limit",
     "refusals": "the run has the native side refuse a call",
+    "snapshot": "the run has a template with a startup snapshot",
+    "ipv4": "the guests reach an IPv4 address that the run names",
+    "ipv6": "the guests reach an IPv6 address that the run names",
+    "volume": "the cell serves a provider volume",
+    "volume-write": "the provider volume takes writes",
+    "native-api": "the run may call the native API as the tenant",
+    "archive": "the tenant has an archive for its paused sandboxes",
+}
+# The variables that say where a capability is.
+WHERE = {
+    "snapshot": ("E2B_COMPAT_SNAPSHOT_TEMPLATE",),
+    "ipv4": ("E2B_COMPAT_REACH_V4",),
+    "ipv6": ("E2B_COMPAT_REACH_V6",),
+    "volume": ("E2B_COMPAT_VOLUME",),
+    "native-api": ("AGENTRUN_API_URL", "AGENTRUN_TENANT_TOKEN_FILE"),
+    "tenants": ("AGENTRUN_E2B_OTHER_KEY", "AGENTRUN_E2B_REVOKED_KEY"),
 }
 HAS = frozenset((env("E2B_COMPAT_CAPABILITIES") or "guest").split(","))
 
@@ -70,36 +90,41 @@ known(HAS)
 
 
 def needs(*capabilities):
-    """Marks a case that runs only where the target has every one of `capabilities`."""
+    """Marks a case that runs only where the target has every one of `capabilities`, beside those it is marked with."""
 
     def mark(case):
-        case.needs = known(capabilities)
+        case.needs = tuple(dict.fromkeys(known(capabilities) + getattr(case, "needs", ())))
         return case
 
     return mark
 
 
 def lacks(case):
-    """Why the target cannot serve `case`; None where it can."""
-    absent = [name for name in getattr(case, "needs", ()) if name not in HAS]
-    return "; ".join(f"needs `{name}`: {CAPABILITIES[name]}" for name in absent) or None
+    """The capabilities `case` needs and the target does not have."""
+    return [name for name in getattr(case, "needs", ()) if name not in HAS]
 
 
 def missing():
+    """What the environment lacks, and what it names with no capability that uses it: cases of it would be skipped
+    with nobody the wiser."""
     required = list(REQUIRED)
     if HAS & {"clock", "native", "rate", "refusals"}:
         required.append("AGENTRUN_E2B_SIM_URL")
-    if "tenants" in HAS:
-        required += ["AGENTRUN_E2B_OTHER_KEY", "AGENTRUN_E2B_REVOKED_KEY"]
-    return [name for name in required if not env(name)]
+    for name, variables in WHERE.items():
+        required += variables if name in HAS else ()
+    problems = [f"{name} is unset" for name in required if not env(name)]
+    problems += [
+        f"{variable} is set and the target does not claim `{name}`"
+        for name, variables in WHERE.items()
+        for variable in variables
+        if name not in HAS and env(variable)
+    ]
+    return problems
 
 
 def reach(family):
-    """`(host, port)` a guest of the family should reach, or None where the run names none."""
-    text = env(f"E2B_COMPAT_REACH_{family}")
-    if not text:
-        return None
-    host, _, port = text.rpartition(":")
+    """`(host, port)` a guest of the family (`V4`, `V6`) should reach."""
+    host, _, port = env(f"E2B_COMPAT_REACH_{family}").rpartition(":")
     return host.strip("[]"), int(port)
 
 
@@ -108,16 +133,6 @@ def reach(family):
 
 class Failed(Exception):
     pass
-
-
-class Skip(Exception):
-    """A case the target cannot serve, with the reason."""
-
-
-def unported(what):
-    """A case whose feature the cell does not have yet fails, naming the located cause: a skip would count
-    it as not run, and the gap would pass unseen."""
-    raise Failed(f"not yet ported: {what}")
 
 
 def check(condition, message):
@@ -245,16 +260,13 @@ def facade(method, path, key=None, body=None):
     return http(method, API_URL + path, headers, body)
 
 
-def native_configured():
-    return bool(env("AGENTRUN_API_URL") and env("AGENTRUN_TENANT_TOKEN_FILE"))
-
-
 def native(method, path, body=None):
     """A call of the native API as the tenant; answers `(status, JSON or None)`."""
     with open(os.environ["AGENTRUN_TENANT_TOKEN_FILE"], encoding="utf-8") as handle:
         token = handle.read().strip()
     url = os.environ["AGENTRUN_API_URL"].rstrip("/") + path
-    status, text = http(method, url, {"Authorization": f"Bearer {token}"}, body)
+    headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": f"conformance-{secrets.token_hex(8)}"}
+    status, text = http(method, url, headers, body)
     try:
         return status, json.loads(text) if text else None
     except ValueError:

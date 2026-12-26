@@ -16,8 +16,10 @@ variable is missing, and when the installed SDK is not the qualified release unl
 AGENTRUN_E2B_SDK_CANDIDATE=1.
 
 One line a case, then `e2b conformance: P of T cases passed`, T counting the cases that ran (a skipped case
-did not); the exit status is non-zero unless every case that ran passed and at least one ran. A case the
-target cannot serve is a skip with its reason, never a pass; a case that needs a capability nobody knows ends the run.
+did not); the exit status is non-zero unless every case that ran passed and at least one ran. A case is
+skipped only for a capability that the target does not claim, and the run says how many each one cost. The number of
+cases is recorded here: a case that is lost, or written and not registered, ends the run before its first one. The last
+line of a run with --only is `partial run`, which no qualification takes.
 """
 
 import argparse
@@ -29,7 +31,8 @@ import time
 import traceback
 
 QUALIFIED = "2.26.0"
-SUITES = ("control_plane", "translation", "data_plane", "volumes")
+SUITES = ("control_plane", "translation", "data_plane", "daemon", "volumes")
+TOTAL = 97  # the cases of every suite; change it with a case
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -52,16 +55,22 @@ sys.path.insert(0, HERE)
 import target  # noqa: E402
 
 if target.missing():
-    refuse("the target is not named: " + ", ".join(target.missing()) + " unset")
+    refuse("the target is not named: " + "; ".join(target.missing()))
 
 
-def cases(only):
+def registered():
+    """Every case of every suite by its name, in the order of the suites."""
+    every = []
     for suite in SUITES:
         module = importlib.import_module(f"test_{suite}")
-        for case in module.CASES:
-            name = f"{suite}.{case.__name__[len('case_'):]}"
-            if only is None or only in name:
-                yield name, case
+        written = {name for name in vars(module) if name.startswith("case_")}
+        unregistered = written - {case.__name__ for case in module.CASES}
+        if unregistered:
+            refuse(f"test_{suite}.py does not register {', '.join(sorted(unregistered))}")
+        every += [(f"{suite}.{case.__name__.removeprefix('case_')}", case) for case in module.CASES]
+    if len(every) != TOTAL or len({name for name, _ in every}) != TOTAL:
+        refuse(f"the suites hold {len(every)} cases and {TOTAL} are recorded: change TOTAL with a case")
+    return every
 
 
 def one_line(text):
@@ -73,13 +82,7 @@ def run_case(case, verbose):
     started = time.monotonic()
     verdict, detail = "ok", ""
     try:
-        lacking = target.lacks(case)
-        if lacking:
-            raise target.Skip(lacking)
-        note = case()
-        detail = note or ""
-    except target.Skip as skip:
-        verdict, detail = "skip", str(skip)
+        detail = case() or ""
     except target.Failed as failed:
         verdict, detail = "FAIL", str(failed)
     except Exception as error:  # noqa: BLE001
@@ -110,12 +113,18 @@ def main():
     parser.add_argument("--only", metavar="TEXT")
     args = parser.parse_args()
 
+    every = registered()
+    chosen = [(name, case) for name, case in every if (args.only or "") in name]
     print(f"e2b conformance: e2b=={INSTALLED} against {target.API_URL}, domain {target.DOMAIN}", flush=True)
     results = open(args.results, "w", encoding="utf-8") if args.results else None
     counts = {"ok": 0, "skip": 0, "FAIL": 0}
+    absent = {}
     try:
-        for name, case in cases(args.only):
-            verdict, detail = run_case(case, args.verbose)
+        for name, case in chosen:
+            lacking = target.lacks(case)
+            for capability in lacking:
+                absent[capability] = absent.get(capability, 0) + 1
+            verdict, detail = ("skip", "needs " + ", ".join(lacking)) if lacking else run_case(case, args.verbose)
             counts[verdict] += 1
             print(f"{verdict:<4} {name}" + (f": {detail}" if detail else ""), flush=True)
             if results:
@@ -124,8 +133,12 @@ def main():
     finally:
         if results:
             results.close()
+    for capability, skipped in sorted(absent.items()):
+        print(f"not claimed: `{capability}` ({target.CAPABILITIES[capability]}): {skipped} cases", flush=True)
     ran = counts["ok"] + counts["FAIL"]
     print(f"e2b conformance: {counts['ok']} of {ran} cases passed ({counts['skip']} skipped; e2b=={INSTALLED})", flush=True)
+    if args.only:
+        print("partial run", flush=True)
     return 0 if ran > 0 and counts["FAIL"] == 0 else 1
 
 
