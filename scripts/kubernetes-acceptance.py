@@ -106,6 +106,25 @@ def takes(address):
 print(json.dumps({name: takes(address) for name, address in json.loads(sys.argv[1]).items()}))
 """
 
+# How long each address takes to answer a path with a text, in seconds; none after half a minute.
+FORWARDS = r"""
+import http.client, json, sys, time
+path, text, began, took = sys.argv[1], sys.argv[2], time.monotonic(), {}
+for address in sys.argv[3:]:
+    while address not in took and time.monotonic() - began < 30:
+        try:
+            asked = http.client.HTTPConnection(address, timeout=5)
+            asked.request("GET", path)
+            answer = asked.getresponse()
+            if answer.status == 200 and text in answer.read().decode(errors="replace"):
+                took[address] = round(time.monotonic() - began, 1)
+                break
+        except OSError:
+            pass
+        time.sleep(0.2)
+print(json.dumps(took))
+"""
+
 # What a scrape of an address answers, without a token and with the one given.
 SCRAPE = r"""
 import http.client, json, sys
@@ -438,13 +457,19 @@ class Drill:
     def registered(self):
         """The first node of the cell: the replicas it registers with never had a live one."""
         deadline = time.monotonic() + 30
-        while True:
-            said = self.kubectl("logs", "-n", "nodes", NODE, "--tail=1", check=False).strip()
-            if said.startswith("200 "):
-                return "with no node live before it"
+        while not (said := self.kubectl("logs", "-n", "nodes", NODE, "--tail=1", check=False).strip()).startswith("200 "):
             if time.monotonic() > deadline:
                 raise Failed(f"the node is refused: {said[:400]}")
             time.sleep(1)
+        # A public ingress whose node table is older asks an API server for the owner, and that one asks
+        # the node. A real node answers it. The stand-in does not, so a load that starts at once would
+        # count the requests that came before the ingress read its table again.
+        sandbox, ticket = self.ticket()
+        addresses = [f"{pod['status']['podIP']}:8080" for pod in self.pods("agentrun-ingress")]
+        took = json.loads(self.python("clients", FORWARDS, f"/sandbox/{sandbox}/8080/?cap={ticket}", ANSWER, *addresses))
+        if len(took) != len(addresses):
+            raise Failed(f"{len(addresses) - len(took)} of {len(addresses)} ingress replicas do not forward to it within 30 s")
+        return f"with no node live before it; {len(took)} ingress replicas forward to it within {max(took.values())} s"
 
     def why(self, name):
         """The last words of a Deployment's pods that are not ready."""
