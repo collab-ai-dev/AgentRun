@@ -88,7 +88,7 @@ def case_a_create_with_no_template_boots_the_default():
     equal(source_of(last_create()), ("boot", "tenant01/base@2"), "the native source")
 
 
-@needs("native")
+@needs("native", "snapshot")
 def case_a_create_restores_a_ready_startup_snapshot():
     target.create(target.SNAPSHOT_TEMPLATE)
     equal(source_of(last_create()), ("restore", "tenant01/snap@2"), "the native source")

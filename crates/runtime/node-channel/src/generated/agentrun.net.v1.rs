@@ -316,6 +316,7 @@ pub struct DesktopDevices {
     pub mouse: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct SdkRoute {
     #[prost(uint32, tag = "1")]
     pub port: u32,
@@ -380,7 +381,10 @@ pub struct ResumeRefused {
 pub struct FromNet {
     #[prost(message, optional, tag = "1")]
     pub version: ::core::option::Option<Version>,
-    #[prost(oneof = "from_net::Message", tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12")]
+    #[prost(
+        oneof = "from_net::Message",
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13"
+    )]
     pub message: ::core::option::Option<from_net::Message>,
 }
 /// Nested message and enum types in `FromNet`.
@@ -418,8 +422,14 @@ pub mod from_net {
         /// The answer to an ExportAdd.
         #[prost(message, tag = "12")]
         ExportAdded(super::ExportAdded),
+        /// A process that took over the listeners serves from here on: dial it. This
+        /// connection stays until this process drained, for its wakes and its beats.
+        #[prost(message, tag = "13")]
+        HandedOver(super::HandedOver),
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HandedOver {}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ExportAdded {
     #[prost(uint64, tag = "1")]

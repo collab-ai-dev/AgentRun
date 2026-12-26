@@ -211,6 +211,7 @@ fn drive(path: &Path, bytes: &[u8]) -> agentrun_vmm_ir::ToolsDrive {
             size_bytes: bytes.len() as u64,
         },
         agent_wire: agentrun_artifact_format::AgentVersion { major: 1, minor: 3 },
+        envd: None,
     }
 }
 

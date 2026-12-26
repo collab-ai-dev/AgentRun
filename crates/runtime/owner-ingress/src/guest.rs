@@ -3,15 +3,16 @@
 //!
 //! A host client of the socket writes `CONNECT <port>\n` and reads `OK ...\n`. On the
 //! forwarder's port it then writes `FORWARD <port>\n` and reads `OK\n` or `ERR <code>\n`.
+//! An HTTP request waits for neither: it goes out in one write with both lines.
 
 use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use agentrun_agent_link::VsockTarget;
+use agentrun_agent_link::{EarlyForward, VsockTarget};
 pub use agentrun_guest_wire::transport::{AGENT_PORT, FORWARD_PORT};
-use agentrun_guest_wire::{ForwardPrelude, ForwardReply};
+use agentrun_guest_wire::{ForwardPrelude, ForwardRefusal, ForwardReply};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
@@ -34,6 +35,27 @@ pub trait GuestDial: Send + Sync + 'static {
         vsock: &Path,
         port: u32,
     ) -> impl Future<Output = io::Result<Self::Stream>> + Send;
+
+    /// A forward to TCP port `port` of the guest behind `vsock`, whose dial goes out with the
+    /// first bytes written to it.
+    fn forward(
+        &self,
+        vsock: &Path,
+        port: u16,
+    ) -> impl Future<Output = io::Result<EarlyForward<Self::Stream>>> + Send {
+        async move {
+            let agent = self.dial(vsock, FORWARD_PORT).await?;
+            Ok(EarlyForward::from_agent(agent, prelude(port)))
+        }
+    }
+}
+
+/// The prelude of a forward that does not wait for its port.
+fn prelude(port: u16) -> ForwardPrelude {
+    ForwardPrelude {
+        port,
+        wait_ms: None,
+    }
 }
 
 /// The production dial: the agent link's dial of the VMM's hybrid vsock socket.
@@ -55,6 +77,16 @@ impl GuestDial for VsockDial {
             .await
             .map_err(|error| io::Error::new(io::ErrorKind::ConnectionRefused, error.to_string()))
     }
+
+    async fn forward(&self, vsock: &Path, port: u16) -> io::Result<EarlyForward<UnixStream>> {
+        let target = VsockTarget::Hybrid {
+            socket: vsock.to_path_buf(),
+        };
+        target
+            .forward_early(prelude(port), self.timeout)
+            .await
+            .map_err(|error| io::Error::new(io::ErrorKind::ConnectionRefused, error.to_string()))
+    }
 }
 
 /// What the forwarder answered a prelude.
@@ -63,7 +95,7 @@ pub enum Forwarded {
     /// `OK`: bytes after it are the guest port's.
     Ok,
     /// `ERR <code>`.
-    Refused(String),
+    Refused(ForwardRefusal),
 }
 
 /// Sends the forward prelude for guest `port` and reads the forwarder's answer.
@@ -71,15 +103,11 @@ pub async fn forward<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     port: u16,
 ) -> io::Result<Forwarded> {
-    let prelude = ForwardPrelude {
-        port,
-        wait_ms: None,
-    };
-    stream.write_all(prelude.line().as_bytes()).await?;
+    stream.write_all(prelude(port).line().as_bytes()).await?;
     let line = read_line(stream).await?;
     match ForwardReply::parse(format!("{line}\n").as_bytes()) {
         Ok(ForwardReply::Ok) => Ok(Forwarded::Ok),
-        Ok(ForwardReply::Refused(refusal)) => Ok(Forwarded::Refused(refusal.as_str().to_owned())),
+        Ok(ForwardReply::Refused(refusal)) => Ok(Forwarded::Refused(refusal)),
         Err(_) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "the forwarder answered neither OK nor ERR",

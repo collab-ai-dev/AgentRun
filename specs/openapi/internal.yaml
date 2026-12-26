@@ -4494,7 +4494,8 @@ components:
           items: {type: string}
         agent_applied: {type: boolean}
         file_applied: {type: boolean}
-        envd_applied: {type: boolean}
+        envd_applied: {type: boolean, description: Whether the SDK daemon holds the revision; absent where the sandbox runs none or it is pending.}
+        envd_pending: {type: boolean, description: Set while the SDK daemon starts or is replaced; it takes the whole map before its route opens.}
         operation_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
         failure: {type: string, maxLength: 4096}
         reader_gid: {type: integer, format: int64, minimum: 0, maximum: 4294967294}
@@ -8975,6 +8976,7 @@ components:
         tools_version: {type: string, pattern: "^(0|[1-9][0-9]{0,4})[.](0|[1-9][0-9]{0,4})[.](0|[1-9][0-9]{0,4})$"}
         agent_wire: {$ref: "#/components/schemas/AgentWire"}
         envd_version: {$ref: "#/components/schemas/EnvdVersion"}
+        envd_commit: {type: string, pattern: "^[0-9a-f]{40}$", description: "The upstream commit the image's SDK daemon was built of. A node fetches and boots an image only where its daemon's version and commit are of the releases it was tested with."}
         sentry_revision: {type: integer, format: int32, minimum: 1}
         copy: {type: string, pattern: "^[0-9a-f]{32}$", description: "The physical copy the release's upload wrote at the cell's durable origin (`objects/<digest>.<copy>`): a node that does not hold the image fetches it there. Absent, a node boots the image only from its own pool."}
     ToolsKernel:

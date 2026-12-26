@@ -31,6 +31,9 @@ const FORWARDING_KEY: [u8; 32] = [5; 32];
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FakeGuest {
     pub(crate) refuse: Option<&'static str>,
+    /// The agent takes the forward and the head of the request, and answers this in place of
+    /// `OK`; an empty text closes the stream, and `...` answers nothing for ever.
+    pub(crate) after_the_head: Option<&'static str>,
     pub(crate) unreachable: bool,
     pub(crate) dials: Arc<AtomicUsize>,
     /// Holds every dial back until it has a permit.
@@ -55,6 +58,7 @@ impl GuestDial for FakeGuest {
             guest,
             port,
             self.refuse,
+            self.after_the_head,
             Arc::clone(&self.reached),
         ));
         Ok(host)
@@ -88,6 +92,7 @@ async fn guest_side(
     mut stream: DuplexStream,
     port: u32,
     refuse: Option<&'static str>,
+    after_the_head: Option<&'static str>,
     reached: Arc<parking_lot::Mutex<Vec<(String, String)>>>,
 ) {
     if port == AGENT_PORT {
@@ -105,6 +110,17 @@ async fn guest_side(
     assert!(line.starts_with("FORWARD "), "{line}");
     if let Some(code) = refuse {
         let _ = stream.write_all(format!("ERR {code}\n").as_bytes()).await;
+        return;
+    }
+    if let Some(answer) = after_the_head {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        if answer == "..." {
+            std::future::pending::<()>().await;
+        }
+        let _ = stream.write_all(answer.as_bytes()).await;
         return;
     }
     if line == "FORWARD 7000" {
@@ -721,6 +737,44 @@ async fn a_guest_port_that_refuses_answers_503() {
     assert_eq!(headers["x-agentrun-refused"], "owner_unavailable");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_request_leaves_with_its_dial_and_an_answer_that_is_lost_is_not_called_unsent() {
+    let ask = |answer, method: Method| async move {
+        let h = harness_with(
+            IngressConfig::default(),
+            FakeGuest {
+                after_the_head: Some(answer),
+                ..FakeGuest::default()
+            },
+        );
+        state(&h, vec![running(sandbox(1), run(1, 1))]);
+        let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+        let request = forwarded_request(&token, 8080, "/", method);
+        Arc::clone(&h.ingress).handle(request).await
+    };
+    // The agent answers only once it holds the request: nobody waits for it.
+    let answered = ask("OK\nHTTP/1.1 204 No Content\r\n\r\n", Method::GET).await;
+    assert_eq!(answered.status(), StatusCode::NO_CONTENT);
+    // It refused the port: the port got nothing, and the request may go again.
+    let (status, code, headers) =
+        code_of(ask("ERR guest_port_refused\n", Method::POST).await).await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("owner_unavailable"))
+    );
+    assert_eq!(headers["x-agentrun-refused"], "port_closed");
+    // It said nothing, or closed: the port may have the request.
+    for answer in ["", "..."] {
+        let (status, code, headers) = code_of(ask(answer, Method::POST).await).await;
+        assert_eq!(
+            (status, code.as_deref()),
+            (StatusCode::GATEWAY_TIMEOUT, Some("outcome_unknown")),
+            "{answer:?}"
+        );
+        assert!(headers.get("retry-after").is_none(), "{answer:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_desktop_route_without_a_display_is_unsupported_and_a_paused_one_unavailable() {
     let h = harness();
@@ -970,8 +1024,8 @@ async fn a_request_that_reached_the_guest_and_got_no_answer_has_an_unknown_outco
 #[tokio::test]
 async fn an_upload_longer_than_the_head_bound_gets_the_guests_answer() {
     let config = IngressConfig {
-        response_header_timeout: Duration::from_millis(300),
-        stream_idle_timeout: Duration::from_secs(1),
+        response_header_timeout: Duration::from_millis(800),
+        stream_idle_timeout: Duration::from_millis(1_200),
         ..IngressConfig::default()
     };
     let h = harness_with(config, FakeGuest::default());
@@ -982,7 +1036,7 @@ async fn an_upload_longer_than_the_head_bound_gets_the_guests_answer() {
         let (mut sender, body) = http_body_util::Channel::<Bytes, BodyError>::new(1);
         tokio::spawn(async move {
             for _ in 0..frames {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 if sender
                     .send_data(Bytes::from_static(b"piece "))
                     .await
@@ -1009,7 +1063,7 @@ async fn an_upload_longer_than_the_head_bound_gets_the_guests_answer() {
     let (status, code, _) = code_of(Arc::clone(&h.ingress).handle(upload(1)).await).await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(code.as_deref(), Some("outcome_unknown"));
-    assert!(started.elapsed() >= Duration::from_millis(1_200));
+    assert!(started.elapsed() >= Duration::from_millis(1_450));
 }
 
 /// The caller of a port stream names its bound, within the node's most; without a word of it the

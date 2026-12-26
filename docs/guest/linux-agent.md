@@ -62,15 +62,17 @@ state lives in guest memory, so a snapshot carries it to every restored guest. M
 6. Turn on the memory controller of the root, make the workload cgroup `user`, write its `memory.max` (`MemTotal` less an
 eighth, at most 128 MiB, rounded down to a page), start the memory guard, run one look of it, and move the agent into
 `user`. **Every child is born in its parent's cgroup**, so every process the agent starts runs in `user` and no exec pays
-a move. A guest that cannot make the cgroup does not start. A sentry guest also writes `memory.high`, the soft limit
+a move. Inside `user` it makes `sdk` for the SDK daemon, with no controller of its own. **The agent is the only writer of memory limits in the
+guest.** A guest that cannot make the cgroup does not start. A sentry guest also writes `memory.high`, the soft limit
 `limit - limit / 16` of the base limit (a rescue's raise does not move it), at this start and at each resize: the
 kernel's OOM killer sees the sentry as one process and would end every tenant process with it, so the soft limit holds an
 allocator back while the sentry's memory watch ends one of its processes
 ([sentry/integration.md](../sentry/integration.md#the-memory-soft-limit)). The guard of a sentry guest ends no process
 ([Memory guard](#memory-guard)). Between the guard's start and the move into `user`, a sentry guest reads the loaded
 segments of the sentry binary ahead (`posix_fadvise(WILLNEED)`): their page cache pages are then charged to the root, so
-the workload's reclaim at its limit cannot take the code of the sentry's memory watch, which must act there. A read-ahead
-that fails is logged, and the start goes on.
+the workload's reclaim at its limit cannot take the code of the sentry's memory watch, which must act there. A guest whose tools drive holds
+the SDK daemon reads that program ahead at the same place: on a boot it is needed soon. The advice is given for each 128 KiB, since the kernel
+cuts a longer one to its read-ahead window. A read-ahead that fails is logged, and the start goes on.
 
 7. In a sentry guest, start the sentry after the move into `user`, so the sentry and every tenant page count to the workload
 and no tenant code runs before it ([sentry/integration.md](../sentry/integration.md#start)). With
@@ -207,7 +209,7 @@ one guest file; the public API is [contracts/api/sandboxes.md](../contracts/api/
 | Grammar | The line `# agentrun-environment-v1`, then `# epoch=<32 lowercase hex>` and `# revision=<u64>`, then one `NAME="value"` line per entry, sorted by name. A name is 1 to 256 bytes of ASCII letters, digits and `_`, not starting with a digit. A reader refuses a file above 2 × 131,072 + 128 × 4 + 256 bytes before it parses it, and refuses a missing or other header, epoch or revision |
 | Characters | UTF-8, no NUL; backslash, double quote, dollar and backtick escaped; multiline values keep literal newlines |
 | Bounds | 128 entries; names at most 256 bytes; values at most 32,768 bytes; at most 131,072 bytes in all |
-| Publication | Present even when empty; atomic rename in the same directory, no sync |
+| Publication | Present even when empty; atomic rename in the same directory, no sync. One update at a time, from the map it starts from to the map it leaves, so none undoes another; a request that changes nothing answers the held map and writes no file |
 | Permissions | Root-owned directory 0700, file 0600; a configured reader group gets 0750 and 0640 |
 | Restore | Memory keeps the map and revision; a reseed republishes under a new epoch; a disk-only boot applies the boot record again |
 
@@ -427,30 +429,91 @@ marks.
 ## The SDK daemon
 
 A template whose start sets `envd: true` runs the pinned upstream E2B daemon ([contracts/e2b-facade.md](../contracts/e2b-facade.md)),
-version 0.5.28, at `/run/agentrun-tools/bin/envd`, port 49983. A node starts only a daemon whose upstream version and commit are in
-its qualified list, and refuses an image with any other before any byte is fetched.
+version 0.8.0, at `/run/agentrun-tools/bin/envd`, port 49983.
+
+**Which daemon.** A node keeps the list of the releases it was tested with, by version and upstream commit, beside the code that speaks to
+the daemon. A tools release names both for an image that holds the daemon, and the node checks them before it fetches a byte of the image;
+its own SDK drive it checks at its start. The list holds 0.8.0 and 0.5.28, the release before it: 0.5.28 keeps about 5 KiB of memory for each command
+a sandbox ever ran, adds the variables of an update to the ones it has instead of replacing them, and needs more of an image, so a new tools release
+names 0.8.0. The upstream releases after it wake an idle guest three times as often (0.14.0). A new release goes into the list first, then the nodes with that list are rolled out, then a
+tools release names it. An old one stays in the list as long as a checkpoint may name it.
+
+**Admission.** A start that asks for the daemon is refused before any work of its guest:
+
+| What the node finds | Answer |
+|---|---|
+| The tools image the guest boots (for a checkpoint: the one it was booted from) holds no daemon | `node_infeasible`: another node's drive may hold one, so placement goes on |
+| The daemon of that image is not in the list | `unsupported_combination`, naming what was found and what the node runs |
+| The node file gives the node no network process (`network.ingress.listen`), which alone serves the SDK's calls | `unsupported_combination`; a network process that is down at the moment refuses nothing |
 
 1. The node gives the agent the metadata document (`ServeMetadata`) on the connection of each start of the daemon. The agent answers
 `PUT /latest/api/token` and `GET /` for `169.254.169.254:80` (`instanceID`, `envID`, empty `address`, `accessTokenHash`: the SHA-512
 of the credential) from a port of the guest's loopback the kernel picks; a `cgroup/connect4` program on the root of the guest's
 hierarchy rewrites a connect to the address into a connect to that port, so the agent holds no socket on port 80 (which would refuse a
-tenant's wildcard bind) and the guest needs no NIC to reach it.
+tenant's wildcard bind) and the guest needs no NIC to reach it. Any process of the guest may connect there: the agent holds at most 8
+connections, ends the oldest for a ninth, and gives each 2 s from its accept to the end of its answer.
 
-2. The node starts the daemon by name as `/run/agentrun-tools/bin/sh -c "exec /run/agentrun-tools/bin/envd -port 49983 >/dev/null"` with `PATH` set to the base path (the daemon's fallback for SDK processes), `oom_score_adj` −900, supervised with a liveness (`GET /health` on port 49983, which answers 204 without a credential; every 10 s, timeout 2 s, the first after 10 s, ending it after 3 failures) and no restart;
+2. The node starts the daemon by name as `/run/agentrun-tools/bin/sh -c "{ echo $$ >/sys/fs/cgroup/user/sdk/cgroup.procs; } 2>/dev/null; exec /run/agentrun-tools/bin/envd -port 49983 -cgroup-root /run/agentrun-tools >/dev/null"`. The shell moves itself into the daemon's cgroup before it becomes the daemon, so SDK commands and terminals are born there and count to `user`. The cgroup root names a directory that is no cgroup file system, so the daemon manages none: by its own rules it writes `memory.max` and `memory.high` into `user` from the memory it finds at its start, which a later resize leaves behind, and runs terminals in a group outside `user`. It starts with `PATH` set to the base path (the daemon's fallback for SDK processes), `oom_score_adj` −900, supervised with a liveness (`GET /health` on port 49983, which answers 204 without a credential; every 10 s, timeout 2 s, the first after 10 s, ending it after 3 failures) and no restart;
 the name finds a daemon a restored guest already runs.
 
 3. The node posts `/init` through the agent's forward (waiting for the port inside the guest) for up to 10 s, with the credential (32
 random bytes per sandbox, kept in the node's row across resumes and rollbacks, never in a wire record), the template user and directory,
-and the current defaults; no timestamp.
+and **the sandbox's whole map of variables**: the one this start delivered, else the one the agent holds, which the node reads first. A
+daemon whose variables the node does not know gets no open route. The request carries no timestamp. A session that breaks before the
+daemon answered is made once more with the same launch key, so the agent answers the daemon it started already.
 
 4. A `204` opens the sandbox's SDK route at its next epoch ([node/network/ingress.md](../node/network/ingress.md#the-sdk-route)).
 
-5. A watch holds an agent connection attached to the daemon's execution in the epoll set that watches every VMM's exit; no thread is held
-per daemon. On an exit (its own or its liveness's), the node closes the route, waits for it to drain, starts exactly one daemon,
-initializes it with the same credential, and opens the route again; a failure, or a daemon that exits within 10 s, is retried after 1 s
-to 30 s, route closed, while the sandbox runs.
+5. The session that started the daemon goes on as its watch: an agent connection attached to the daemon's execution, in the epoll set that
+watches every VMM's exit; no thread is held per daemon. After a restart of the node every running sandbox's daemon is watched again.
 
-A create whose daemon does not come up fails; a restore keeps its sandbox and leaves the route closed until a replacement is ready.
+**What a checkpoint says of the daemon.** A guest's memory holds the daemon as a running program, with its credential, its variables and its
+metadata document. The record of a checkpoint with memory states, from the row at the capture and under the sandbox's lock, the daemon's
+phase, its execution and whether the guest held variables that the daemon had not taken. A daemon that was ready and lacked nothing is
+*complete*. A published root does not carry this, so a restore from the origin brings the daemon up again.
+
+| Start | What the node does with the daemon |
+|---|---|
+| Boot, or a resume from a disk pause | All steps above |
+| Create or fork child from a checkpoint, with variables of its own | All steps; the start by name finds the daemon that runs. The sandbox has a credential of its own, so `/init` is owed in any case |
+| Create from a checkpoint without variables of its own | The same, but where the daemon is complete the node does not read the variables, and `/init` carries none: the daemon keeps what it has |
+| Resume or rollback in the same tenancy, daemon complete | Nothing before the answer: the row that commits the run opens the route at its next epoch, and the watch attaches afterwards. A daemon that is gone after all is replaced |
+| Resume or rollback where the daemon is not complete | All steps |
+
+**Beside the application.** Where a boot, or a resume from a disk pause, starts both the template's application and the daemon, the two start at the
+same time, the daemon on a thread of its own; the start waits for both. The application's failure is told first and does not wait for the daemon's bound.
+
+**Rest.** The daemon looks at the guest's ports every second, for a feature nothing here uses, and its runtime has timers of its own: natively it wakes
+18 to 23 times a second while it does nothing. Every call from outside the guest reaches it through the agent's forward, so the agent stops it with
+the cgroup freezer of `user/sdk` 5 s after the last forward to its port ended, and lets it go on before the next one dials.
+
+| Rule | Reason |
+|---|---|
+| At a forward: count it, write `0` to `cgroup.freeze`, then dial | The kernel takes a connection for a stopped listener: a dial that came first would succeed and then wait |
+| It rests only as the one process of its cgroup and with no directory watch (`inotify` in its `/proc/<pid>/fdinfo`) | A command, a terminal and what a command left behind run on beside it; a stopped daemon's watch would lose events. Where one keeps it awake it is looked at again after 5 s |
+| No liveness check while it rests, and no rest during a check | A stopped daemon answers nothing, and that is no failure |
+| `0` again at every end of the daemon, before every start and before a signal a client asks for | It can be killed while it rests, and the cgroup stays stopped: the next daemon would stop in its first shell |
+| A capture takes it as it is | The agent's record of it is in the same memory. The first call of a restored guest wakes it |
+
+A program of the guest that connects to port 49983 itself waits until the next call from outside. A process stopped this way looks like a sleeping one
+(state `S`); `cgroup.events` of the group says `frozen 1`. A guest whose kernel refuses the freezer runs its daemon through.
+
+**Replacement.** A daemon that ended (its own exit, or its liveness's) is replaced a step at a time, each a due of the sandbox in one table
+that 4 workers take from:
+
+| Step | Rule |
+|---|---|
+| Close the route | In one commit of the row; from then on a request waits or is refused at the owner |
+| Wait for the owner's word that nothing is left on it (`SdkClosed`) | A due of its own, not a worker's wait. Without the word no daemon starts: a new one takes any caller until it is initialized. The close is stated again every 5 s |
+| Start exactly one daemon, give it the same credential and the whole map, and watch it | Up to 3 starts of a daemon that ends at once; a failure, or a daemon that ends within 10 s, comes back after 1 s to 30 s |
+| Open the route at the next epoch | In one commit under the sandbox's lock, which checks that the run, the daemon and the variables are the ones the replacement worked with. Where only the variables moved on, the daemon is given them again |
+
+A sandbox that is busy, or inside an operation that may end in the same run (a snapshot, a pause that a hook aborts, a resize), keeps what is due of
+it for a moment later. A due of a later run stands over an earlier run's. At most half of the workers serve sandboxes whose last step took more than
+2 s, so a guest that hangs holds up no other daemon.
+
+A create whose daemon does not come up fails; a restore keeps its sandbox and leaves the route closed until a replacement is ready. Meanwhile the
+environment's status says `envd_pending`: the daemon takes the whole map before its route opens, so an update need not wait for it.
 
 ## Android mode
 

@@ -12,9 +12,12 @@
 //! 7. The session is bound to its run and the guest dialled.
 //! 8. Bytes are relayed.
 
+use std::future::Future;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_agent_link::EarlyForward;
 use agentrun_error::DataPlaneCode;
 use agentrun_guest_wire::ForwardRefusal;
 use agentrun_identity::SandboxId;
@@ -324,7 +327,7 @@ impl<D: GuestDial> Ingress<D> {
                 let guest = tokio::select! {
                     biased;
                     () = ended(closed.as_ref()) => return Err(sdk::route_closed()),
-                    guest = self.dial_forward(&route, port) => guest?,
+                    guest = self.dial_request(&route, port) => guest?,
                 };
                 crate::exchange::exchange(
                     self,
@@ -435,12 +438,21 @@ impl<D: GuestDial> Ingress<D> {
     }
 
     async fn dial_port(&self, route: &Route, port: u32) -> Result<D::Stream, Refusal> {
-        let vsock = route
-            .vsock
-            .as_deref()
-            .ok_or_else(|| Refusal::unavailable(RefusalReason::Guest, "no VMM serves the guest"))?;
-        match tokio::time::timeout(self.config.handshake_timeout, self.dial.dial(vsock, port)).await
-        {
+        self.within(self.dial.dial(vsock_of(route)?, port)).await
+    }
+
+    /// The stream of one request to guest `port`, whose dial goes out with the request.
+    async fn dial_request(
+        &self,
+        route: &Route,
+        port: u16,
+    ) -> Result<EarlyForward<D::Stream>, Refusal> {
+        self.within(self.dial.forward(vsock_of(route)?, port)).await
+    }
+
+    /// What a dial answers within the handshake's bound.
+    async fn within<S>(&self, dial: impl Future<Output = io::Result<S>>) -> Result<S, Refusal> {
+        match tokio::time::timeout(self.config.handshake_timeout, dial).await {
             Ok(Ok(stream)) => Ok(stream),
             Ok(Err(_)) | Err(_) => Err(Refusal::unavailable(
                 RefusalReason::Guest,
@@ -460,19 +472,30 @@ impl<D: GuestDial> Ingress<D> {
             tokio::time::timeout(self.config.handshake_timeout, forward(&mut stream, port)).await;
         match answer {
             Ok(Ok(Forwarded::Ok)) => Ok(stream),
-            Ok(Ok(Forwarded::Refused(code))) => {
-                let message = format!("the guest port refused the forward: {code}");
-                Err(if code == ForwardRefusal::GuestPortRefused.as_str() {
-                    Refusal::port_closed(message)
-                } else {
-                    Refusal::unavailable(RefusalReason::Guest, message)
-                })
-            }
+            Ok(Ok(Forwarded::Refused(refusal))) => Err(forward_refused(refusal)),
             Ok(Err(_)) | Err(_) => Err(Refusal::unavailable(
                 RefusalReason::Guest,
                 "the guest's forwarder did not answer",
             )),
         }
+    }
+}
+
+/// The VMM's socket of the guest behind `route`.
+fn vsock_of(route: &Route) -> Result<&std::path::Path, Refusal> {
+    route
+        .vsock
+        .as_deref()
+        .ok_or_else(|| Refusal::unavailable(RefusalReason::Guest, "no VMM serves the guest"))
+}
+
+/// The refusal of a forward that the guest's agent refused: its port got nothing.
+pub(crate) fn forward_refused(refusal: ForwardRefusal) -> Refusal {
+    let message = format!("the guest port refused the forward: {}", refusal.as_str());
+    if refusal == ForwardRefusal::GuestPortRefused {
+        Refusal::port_closed(message)
+    } else {
+        Refusal::unavailable(RefusalReason::Guest, message)
     }
 }
 

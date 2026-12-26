@@ -37,7 +37,7 @@ use agentrun_node_channel::{ContractVersion, FRAME_HEADER_BYTES, encode_frame, f
 use agentrun_node_store::{NodeState, RowChange, RowObserver, SandboxEntry};
 use agentrun_vmm_driver::jail::run_dir::RunDir;
 use ahash::{AHashMap, AHashSet};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use prost::Message;
 
 use crate::subsystems::{
@@ -193,6 +193,12 @@ fn to_net(message: wire::to_net::Message) -> wire::ToNet {
     }
 }
 
+/// The Unix time in milliseconds.
+fn unix_ms() -> i64 {
+    use crate::clock::Clock as _;
+    crate::clock::SystemClock.now_ms()
+}
+
 /// The lifecycle a route names for a row's state; none for a row that is not routed.
 fn lifecycle(state: NodeState) -> Option<wire::Lifecycle> {
     use wire::Lifecycle as L;
@@ -274,8 +280,31 @@ enum Sessions {
     IdleSince(i64),
 }
 
-#[derive(Debug, Default)]
+impl Sessions {
+    /// The same sessions once the process that relayed them is gone, at `now_ms`.
+    fn ended(self, now_ms: i64) -> Self {
+        match self {
+            Sessions::Busy => Sessions::IdleSince(now_ms),
+            idle => idle,
+        }
+    }
+}
+
+/// A network process that handed over to the next one: it relays the sessions it has to their
+/// end, so its routes still change and its sessions still count.
+struct Leaving {
+    connection: u64,
+    link: Arc<dyn NetLink>,
+    sessions: AHashMap<SandboxId, Sessions>,
+}
+
 struct PlaneState {
+    /// The connection routes go to, and its number.
+    link: Arc<dyn NetLink>,
+    connection: u64,
+    /// Whether its process said that it handed over: the next connection leaves it in place.
+    handed_over: bool,
+    leaving: Option<Leaving>,
     routes: BTreeMap<SandboxId, wire::Route>,
     rows: AHashMap<SandboxId, Arc<SandboxEntry>>,
     held: AHashSet<SandboxId>,
@@ -283,9 +312,65 @@ struct PlaneState {
     admissions: BTreeMap<AdmissionKey, EgressAdmission>,
     retiring: BTreeSet<AdmissionKey>,
     slots: AHashMap<SandboxId, SlotFacts>,
+    /// The highest epoch of each sandbox's SDK route the owner acknowledged drained.
+    drained: AHashMap<SandboxId, u64>,
 }
 
 impl PlaneState {
+    fn over(link: Arc<dyn NetLink>) -> Self {
+        PlaneState {
+            link,
+            connection: 0,
+            handed_over: false,
+            leaving: None,
+            routes: BTreeMap::new(),
+            rows: AHashMap::new(),
+            held: AHashSet::new(),
+            sessions: AHashMap::new(),
+            admissions: BTreeMap::new(),
+            retiring: BTreeSet::new(),
+            slots: AHashMap::new(),
+            drained: AHashMap::new(),
+        }
+    }
+
+    /// Everything the node routes.
+    fn stated(&self) -> wire::ToNet {
+        to_net(wire::to_net::Message::State(wire::State {
+            routes: self.routes.values().cloned().collect(),
+            admissions: self.admissions.keys().copied().map(wire_key).collect(),
+            retiring: self.retiring.iter().copied().map(wire_key).collect(),
+        }))
+    }
+
+    /// Sends a route's change to the network process, and to one that is leaving.
+    fn send_route(&self, message: wire::to_net::Message) {
+        if let Some(leaving) = &self.leaving {
+            leaving.link.send(to_net(message.clone()));
+        }
+        self.link.send(to_net(message));
+    }
+
+    /// The network process that was leaving is gone, and the sessions it relayed with it.
+    fn left(&mut self) {
+        let Some(leaving) = self.leaving.take() else {
+            return;
+        };
+        let now = unix_ms();
+        for (sandbox, sessions) in leaving.sessions {
+            let Sessions::IdleSince(closed) = sessions.ended(now) else {
+                continue;
+            };
+            let held = self
+                .sessions
+                .entry(sandbox)
+                .or_insert(Sessions::IdleSince(closed));
+            if let Sessions::IdleSince(since) = held {
+                *since = (*since).max(closed);
+            }
+        }
+    }
+
     fn admits(&self) -> Vec<wire::ToNet> {
         self.admissions
             .values()
@@ -299,17 +384,20 @@ impl PlaneState {
     }
 }
 
+/// Told of each acknowledgement that a sandbox's SDK route, closed at an epoch, is drained.
+pub type DrainedHook = Box<dyn Fn(SandboxId, u64) + Send + Sync>;
+
 /// The network plane over the network channel.
+///
+/// Its routes change and are sent under one lock, so a connection hears each route's changes in
+/// the order they were made, and nothing between its first statement and the changes after it.
 pub struct NetPlane {
     system_dir: PathBuf,
-    link: Mutex<Arc<dyn NetLink>>,
     /// Where admissions go where they are not the network process's: the egress workers'
     /// feeds.
     admissions_to: Mutex<Option<Arc<dyn NetLink>>>,
     state: Mutex<PlaneState>,
-    /// The highest epoch of each sandbox's SDK route the owner acknowledged drained.
-    sdk_drained: Mutex<AHashMap<SandboxId, u64>>,
-    sdk_acknowledged: Condvar,
+    sdk_drained: std::sync::RwLock<Option<DrainedHook>>,
     /// The network process's last proof that it serves. None on a node that watches no network
     /// process.
     served: Mutex<Option<Served>>,
@@ -338,29 +426,65 @@ impl NetPlane {
     pub fn new(system_dir: impl Into<PathBuf>, link: Arc<dyn NetLink>) -> Self {
         NetPlane {
             system_dir: system_dir.into(),
-            link: Mutex::new(link),
             admissions_to: Mutex::new(None),
-            state: Mutex::new(PlaneState::default()),
-            sdk_drained: Mutex::new(AHashMap::new()),
-            sdk_acknowledged: Condvar::new(),
+            state: Mutex::new(PlaneState::over(link)),
+            sdk_drained: std::sync::RwLock::new(None),
             served: Mutex::new(None),
         }
     }
 
     /// Sends on `link` from now on; a new connection states everything first, then each
-    /// admission it permits, where admissions are its own.
-    pub fn relink(&self, link: Arc<dyn NetLink>) {
-        let state = self.state();
-        let admits = if self.admissions_to.lock().is_some() {
-            Vec::new()
-        } else {
-            self.state.lock().admits()
-        };
-        link.send(state);
-        for admit in admits {
-            link.send(admit);
+    /// admission it permits, where admissions are its own. Answers the connection's number,
+    /// which what it hears names. The connection before it goes, unless its process said that it
+    /// handed over: that one hears each route until its connection ends.
+    pub fn relink(&self, link: Arc<dyn NetLink>) -> u64 {
+        let own_admissions = self.admissions_to.lock().is_none();
+        let mut state = self.state.lock();
+        link.send(state.stated());
+        if own_admissions {
+            for admit in state.admits() {
+                link.send(admit);
+            }
         }
-        *self.link.lock() = link;
+        let before = std::mem::replace(&mut state.link, link);
+        let connection = state.connection;
+        state.connection += 1;
+        if std::mem::take(&mut state.handed_over) {
+            state.left();
+            state.leaving = Some(Leaving {
+                connection,
+                link: before,
+                sessions: std::mem::take(&mut state.sessions),
+            });
+        } else {
+            // A process that still has them says so with its next beat.
+            let now = unix_ms();
+            for sessions in state.sessions.values_mut() {
+                *sessions = sessions.ended(now);
+            }
+        }
+        state.connection
+    }
+
+    /// The process of `connection` handed over: its successor accepts the next connection, and
+    /// it only relays what it has to the end.
+    pub fn handed_over(&self, connection: u64) {
+        let mut state = self.state.lock();
+        if state.connection == connection {
+            state.handed_over = true;
+        }
+    }
+
+    /// `connection` ended.
+    pub fn ended(&self, connection: u64) {
+        let mut state = self.state.lock();
+        if state
+            .leaving
+            .as_ref()
+            .is_some_and(|leaving| leaving.connection == connection)
+        {
+            state.left();
+        }
     }
 
     /// Sends every `Admit` and `Retire` on `link` from now on (the egress workers' feeds),
@@ -453,7 +577,7 @@ impl NetPlane {
                 .collect()
         };
         for admit in admits {
-            self.send(wire::to_net::Message::Admit(admit));
+            self.send_admission(wire::to_net::Message::Admit(admit));
         }
     }
 
@@ -472,12 +596,7 @@ impl NetPlane {
 
     /// Everything the node routes now: the first message of a management connection.
     pub fn state(&self) -> wire::ToNet {
-        let state = self.state.lock();
-        to_net(wire::to_net::Message::State(wire::State {
-            routes: state.routes.values().cloned().collect(),
-            admissions: state.admissions.keys().copied().map(wire_key).collect(),
-            retiring: state.retiring.iter().copied().map(wire_key).collect(),
-        }))
+        self.state.lock().stated()
     }
 
     /// The route of a sandbox, as the table holds it.
@@ -485,83 +604,92 @@ impl NetPlane {
         self.state.lock().routes.get(sandbox).cloned()
     }
 
-    fn send(&self, message: wire::to_net::Message) {
-        let admission = matches!(
-            message,
-            wire::to_net::Message::Admit(_) | wire::to_net::Message::Retire(_)
-        );
+    /// Sends a change of an admission where admissions go. The workers' feeds read the plane
+    /// themselves, so its lock is not held.
+    fn send_admission(&self, message: wire::to_net::Message) {
         let link = match &*self.admissions_to.lock() {
-            Some(link) if admission => Arc::clone(link),
-            _ => Arc::clone(&*self.link.lock()),
+            Some(link) => Arc::clone(link),
+            None => Arc::clone(&self.state.lock().link),
         };
         link.send(to_net(message));
     }
 
     /// Projects the row again and sends its route where it changed.
-    fn reroute(&self, sandbox: SandboxId, entry: Option<Arc<SandboxEntry>>) {
-        let message = {
-            let mut state = self.state.lock();
-            let held = state.held.contains(&sandbox);
-            let route = entry
-                .as_ref()
-                .and_then(|entry| route_of(&self.system_dir, entry, held));
-            match (route, entry) {
-                (Some(route), Some(entry)) => {
-                    state.rows.insert(sandbox, entry);
-                    if state.routes.get(&sandbox) == Some(&route) {
-                        return;
-                    }
-                    state.routes.insert(sandbox, route.clone());
-                    wire::to_net::Message::Route(wire::RouteChange { route: Some(route) })
+    fn reroute(
+        &self,
+        state: &mut PlaneState,
+        sandbox: SandboxId,
+        entry: Option<Arc<SandboxEntry>>,
+    ) {
+        let held = state.held.contains(&sandbox);
+        let route = entry
+            .as_ref()
+            .and_then(|entry| route_of(&self.system_dir, entry, held));
+        let message = match (route, entry) {
+            (Some(route), Some(entry)) => {
+                state.rows.insert(sandbox, entry);
+                if state.routes.get(&sandbox) == Some(&route) {
+                    return;
                 }
-                _ => {
-                    state.rows.remove(&sandbox);
-                    state.held.remove(&sandbox);
-                    state.sessions.remove(&sandbox);
-                    self.sdk_drained.lock().remove(&sandbox);
-                    if state.routes.remove(&sandbox).is_none() {
-                        return;
-                    }
-                    wire::to_net::Message::Unroute(wire::Unroute {
-                        sandbox_id: sandbox.to_string(),
-                    })
+                state.routes.insert(sandbox, route.clone());
+                wire::to_net::Message::Route(wire::RouteChange { route: Some(route) })
+            }
+            _ => {
+                state.rows.remove(&sandbox);
+                state.held.remove(&sandbox);
+                state.sessions.remove(&sandbox);
+                state.drained.remove(&sandbox);
+                if let Some(leaving) = &mut state.leaving {
+                    leaving.sessions.remove(&sandbox);
                 }
+                if state.routes.remove(&sandbox).is_none() {
+                    return;
+                }
+                wire::to_net::Message::Unroute(wire::Unroute {
+                    sandbox_id: sandbox.to_string(),
+                })
             }
         };
-        self.send(message);
+        state.send_route(message);
     }
 
     fn set_held(&self, sandbox: SandboxId, held: bool) {
-        let entry = {
-            let mut state = self.state.lock();
-            if held {
-                state.held.insert(sandbox);
-            } else {
-                state.held.remove(&sandbox);
-            }
-            state.rows.get(&sandbox).cloned()
-        };
-        if entry.is_some() {
-            self.reroute(sandbox, entry);
+        let mut state = self.state.lock();
+        if held {
+            state.held.insert(sandbox);
+        } else {
+            state.held.remove(&sandbox);
+        }
+        if let Some(entry) = state.rows.get(&sandbox).cloned() {
+            self.reroute(&mut state, sandbox, Some(entry));
         }
     }
 
-    /// The owner says a sandbox's SDK route, closed at an epoch, has nothing in flight. Of a
-    /// sandbox whose row is gone it says nothing: nobody waits, and nobody would forget it.
-    pub fn sdk_closed(&self, closed: &wire::SdkClosed) {
+    /// The owner says on `connection` that a sandbox's SDK route, closed at an epoch, has nothing
+    /// in flight. Of a sandbox whose row is gone it says nothing: nobody waits, and nobody would
+    /// forget it. A process that handed over knows nothing of its successor's calls.
+    pub fn sdk_closed(&self, connection: u64, closed: &wire::SdkClosed) {
         let Ok(sandbox) = SandboxId::parse(&closed.sandbox_id) else {
             return;
         };
-        // The rows' lock is held over the note, as where a row goes with its note.
-        let state = self.state.lock();
-        if !state.rows.contains_key(&sandbox) {
-            return;
+        {
+            let mut state = self.state.lock();
+            if state.connection != connection
+                || state.handed_over
+                || !state.rows.contains_key(&sandbox)
+            {
+                return;
+            }
+            let epoch = state.drained.entry(sandbox).or_insert(closed.epoch);
+            *epoch = (*epoch).max(closed.epoch);
         }
-        let mut drained = self.sdk_drained.lock();
-        let epoch = drained.entry(sandbox).or_insert(closed.epoch);
-        *epoch = (*epoch).max(closed.epoch);
-        drop(drained);
-        self.sdk_acknowledged.notify_all();
+        let hook = self
+            .sdk_drained
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hook) = &*hook {
+            hook(sandbox, closed.epoch);
+        }
     }
 
     /// Starts the watch for the network process's beats: from now the plane is unserved once
@@ -588,32 +716,43 @@ impl NetPlane {
         })
     }
 
-    /// Takes a beat: the network process serves, and each sandbox's session activity.
-    pub fn beat(&self, beat: &wire::Beat) {
-        *self.served.lock() = Some(Served {
-            at: std::time::Instant::now(),
-            beaten: true,
-        });
+    /// Takes a beat of `connection`: its network process serves, and each sandbox's session
+    /// activity. The beat of a process that handed over says only the latter.
+    pub fn beat(&self, connection: u64, beat: &wire::Beat) {
         let mut state = self.state.lock();
+        let state = &mut *state;
+        let sessions = if state.connection == connection {
+            *self.served.lock() = Some(Served {
+                at: std::time::Instant::now(),
+                beaten: true,
+            });
+            &mut state.sessions
+        } else {
+            match &mut state.leaving {
+                Some(leaving) if leaving.connection == connection => &mut leaving.sessions,
+                _ => return,
+            }
+        };
         for activity in &beat.activity {
             let Ok(sandbox) = SandboxId::parse(&activity.sandbox_id) else {
                 continue;
             };
-            let sessions = match activity.idle {
+            let now = match activity.idle {
                 Some(wire::activity::Idle::Busy(_)) => Sessions::Busy,
                 Some(wire::activity::Idle::Since(since)) => {
                     Sessions::IdleSince(since.saturating_mul(1_000))
                 }
                 None => continue,
             };
-            state.sessions.insert(sandbox, sessions);
+            sessions.insert(sandbox, now);
         }
     }
 }
 
 impl RowObserver for NetPlane {
     fn committed(&self, change: &RowChange) {
-        self.reroute(change.sandbox_id, change.after.clone());
+        let mut state = self.state.lock();
+        self.reroute(&mut state, change.sandbox_id, change.after.clone());
     }
 }
 
@@ -637,6 +776,9 @@ impl NetworkPlane for NetPlane {
         let mut state = self.state.lock();
         state.held.remove(&sandbox);
         state.sessions.remove(&sandbox);
+        if let Some(leaving) = &mut state.leaving {
+            leaving.sessions.remove(&sandbox);
+        }
         state.slots.remove(&sandbox);
         Ok(())
     }
@@ -649,7 +791,7 @@ impl NetworkPlane for NetPlane {
             state.admissions.insert(key, admission.clone());
             admit_message(admission, state.slots.get(&admission.sandbox))
         };
-        self.send(wire::to_net::Message::Admit(message));
+        self.send_admission(wire::to_net::Message::Admit(message));
         Ok(())
     }
 
@@ -659,7 +801,7 @@ impl NetworkPlane for NetPlane {
             state.admissions.remove(&(epoch, mark));
             state.retiring.insert((epoch, mark));
         }
-        self.send(wire::to_net::Message::Retire(wire::Retire {
+        self.send_admission(wire::to_net::Message::Retire(wire::Retire {
             key: Some(wire_key((epoch, mark))),
         }));
         Ok(())
@@ -676,34 +818,48 @@ impl SessionActivity for NetPlane {
     }
 
     fn has_open_session(&self, sandbox: SandboxId) -> bool {
-        self.state.lock().sessions.get(&sandbox) == Some(&Sessions::Busy)
+        let state = self.state.lock();
+        let leaving = state.leaving.as_ref().map(|leaving| &leaving.sessions);
+        [Some(&state.sessions), leaving]
+            .into_iter()
+            .flatten()
+            .any(|sessions| sessions.get(&sandbox) == Some(&Sessions::Busy))
     }
 
     fn last_session_close_ms(&self, sandbox: SandboxId) -> Option<i64> {
-        match self.state.lock().sessions.get(&sandbox) {
-            Some(Sessions::IdleSince(ms)) => Some(*ms),
-            _ => None,
-        }
+        let state = self.state.lock();
+        let leaving = state.leaving.as_ref().map(|leaving| &leaving.sessions);
+        [Some(&state.sessions), leaving]
+            .into_iter()
+            .flatten()
+            .filter_map(|sessions| match sessions.get(&sandbox) {
+                Some(Sessions::IdleSince(ms)) => Some(*ms),
+                _ => None,
+            })
+            .max()
     }
 
-    fn sdk_drained(&self, sandbox: SandboxId, epoch: u64, deadline: std::time::Instant) -> bool {
-        let mut drained = self.sdk_drained.lock();
-        loop {
-            if drained
-                .get(&sandbox)
-                .is_some_and(|acknowledged| *acknowledged >= epoch)
-            {
-                return true;
-            }
-            if self
-                .sdk_acknowledged
-                .wait_until(&mut drained, deadline)
-                .timed_out()
-            {
-                return drained
-                    .get(&sandbox)
-                    .is_some_and(|acknowledged| *acknowledged >= epoch);
-            }
+    fn sdk_drained(&self, sandbox: SandboxId, epoch: u64) -> bool {
+        self.state
+            .lock()
+            .drained
+            .get(&sandbox)
+            .is_some_and(|acknowledged| *acknowledged >= epoch)
+    }
+
+    fn on_sdk_drained(&self, hook: DrainedHook) {
+        *self
+            .sdk_drained
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    fn state_again(&self, sandbox: SandboxId) {
+        let state = self.state.lock();
+        if let Some(route) = state.routes.get(&sandbox).cloned() {
+            state.send_route(wire::to_net::Message::Route(wire::RouteChange {
+                route: Some(route),
+            }));
         }
     }
 }
@@ -715,6 +871,7 @@ pub type ResumeAnswer = Box<dyn Fn(&wire::Resume) -> wire::resumed::Outcome + Se
 pub struct NetConnection {
     frames: mpsc::Sender<Vec<u8>>,
     ended: Arc<std::sync::atomic::AtomicBool>,
+    handed_over: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for NetConnection {
@@ -744,6 +901,12 @@ impl NetConnection {
         self.ended.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Whether its process handed over to a successor, which accepts the next connection. This
+    /// one goes on beside that until its process is gone.
+    pub fn handed_over(&self) -> bool {
+        self.handed_over.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Dials the network process at `socket`, states `plane`'s routes first and links the plane
     /// to the connection; beats go to the plane and resume asks to `resume`, each answered from
     /// a thread of its own so a resume never holds the beats behind it.
@@ -760,8 +923,9 @@ impl NetConnection {
         let connection = Arc::new(NetConnection {
             frames,
             ended: Arc::clone(&ended),
+            handed_over: std::sync::atomic::AtomicBool::new(false),
         });
-        plane.relink(Arc::clone(&connection) as Arc<dyn NetLink>);
+        let number = plane.relink(Arc::clone(&connection) as Arc<dyn NetLink>);
         let writer_ended = Arc::clone(&ended);
         std::thread::Builder::new()
             .name("net-writer".to_owned())
@@ -781,7 +945,11 @@ impl NetConnection {
         std::thread::Builder::new()
             .name("net-reader".to_owned())
             .spawn(move || {
-                let _ended = EndOnDrop(ended);
+                let _ended = EndOnDrop {
+                    ended,
+                    plane: weak_plane.clone(),
+                    number,
+                };
                 loop {
                     let mut header = [0u8; FRAME_HEADER_BYTES];
                     if reader.read_exact(&mut header).is_err() {
@@ -800,7 +968,7 @@ impl NetConnection {
                     match message.message {
                         Some(wire::from_net::Message::Beat(beat)) => {
                             if let Some(plane) = weak_plane.upgrade() {
-                                plane.beat(&beat);
+                                plane.beat(number, &beat);
                             }
                         }
                         Some(wire::from_net::Message::Resume(ask)) => {
@@ -830,7 +998,17 @@ impl NetConnection {
                         }
                         Some(wire::from_net::Message::SdkClosed(closed)) => {
                             if let Some(plane) = weak_plane.upgrade() {
-                                plane.sdk_closed(&closed);
+                                plane.sdk_closed(number, &closed);
+                            }
+                        }
+                        Some(wire::from_net::Message::HandedOver(_)) => {
+                            if let (Some(plane), Some(connection)) =
+                                (weak_plane.upgrade(), answers.upgrade())
+                            {
+                                plane.handed_over(number);
+                                connection
+                                    .handed_over
+                                    .store(true, std::sync::atomic::Ordering::Release);
                             }
                         }
                         Some(wire::from_net::Message::Refused(refused)) => {
@@ -846,11 +1024,18 @@ impl NetConnection {
 }
 
 /// Marks a connection ended when its reader goes, whatever way it goes.
-struct EndOnDrop(Arc<std::sync::atomic::AtomicBool>);
+struct EndOnDrop {
+    ended: Arc<std::sync::atomic::AtomicBool>,
+    plane: std::sync::Weak<NetPlane>,
+    number: u64,
+}
 
 impl Drop for EndOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+        self.ended.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(plane) = self.plane.upgrade() {
+            plane.ended(self.number);
+        }
     }
 }
 

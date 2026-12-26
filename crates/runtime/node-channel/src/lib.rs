@@ -27,6 +27,7 @@ pub mod remote {
 
 /// The network channel: a node's control process to its network process and egress workers.
 pub mod net {
+    mod hidden;
     pub mod session;
 
     /// The network channel's messages, major 1.

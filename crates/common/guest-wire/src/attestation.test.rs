@@ -56,13 +56,13 @@ fn an_sdk_drive_and_a_sentry_drive_carry_their_parts() {
             "/run/agentrun-tools/bin/envd",
         ),
         "envd_version",
-        "0.5.28",
+        "0.8.0",
     );
     let sdk = with(&sdk, "envd_commit", "abc123");
     let ToolsAttestation::Drive(drive) = ToolsAttestation::parse(&sdk).unwrap() else {
         panic!("a drive");
     };
-    assert_eq!(drive.envd.unwrap().version, "0.5.28");
+    assert_eq!(drive.envd.unwrap().version, "0.8.0");
     // The SDK daemon needs 2.3.
     assert!(ToolsAttestation::parse(&with(&sdk, "tools_version", "2.2.9")).is_err());
     assert!(ToolsAttestation::parse(&with(&sdk, "guest_envd", "/bin/envd")).is_err());

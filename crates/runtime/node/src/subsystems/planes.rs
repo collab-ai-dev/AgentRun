@@ -672,12 +672,18 @@ pub trait SessionActivity: Send + Sync {
     /// When the sandbox's last data-plane session closed, in Unix milliseconds.
     fn last_session_close_ms(&self, sandbox: SandboxId) -> Option<i64>;
 
-    /// Waits until the owner acknowledged that the sandbox's SDK route, closed at `epoch`, has
-    /// nothing in flight, or `deadline` passes; answers whether it did. A plane with no data
-    /// plane has nothing in flight.
-    fn sdk_drained(&self, _sandbox: SandboxId, _epoch: u64, _deadline: std::time::Instant) -> bool {
+    /// Whether the owner acknowledged that the sandbox's SDK route, closed at `epoch`, has
+    /// nothing in flight. A plane with no data plane has nothing in flight.
+    fn sdk_drained(&self, _sandbox: SandboxId, _epoch: u64) -> bool {
         true
     }
+
+    /// Tells `hook` of each such acknowledgement from now on. A plane whose answer never changes
+    /// tells it nothing.
+    fn on_sdk_drained(&self, _hook: super::DrainedHook) {}
+
+    /// States the sandbox's route to its owner again: the owner acknowledges a closed one anew.
+    fn state_again(&self, _sandbox: SandboxId) {}
 
     /// Whether the network process serves now, by its beats. Never on a node that runs none.
     fn up(&self) -> bool {

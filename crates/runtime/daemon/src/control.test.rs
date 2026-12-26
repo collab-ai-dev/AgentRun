@@ -509,6 +509,14 @@ fn the_guest_kit_reads_the_tools_drive_its_attestation_names() {
     assert_eq!(kit.tools.image.size_bytes, 4096);
     assert_eq!(kit.tools.agent_wire.major, 1);
     assert!(kit.serves_sentry().is_err(), "the drive carries no sentry");
+    assert!(kit.sdk.is_none());
+    // The same drive in the place of the SDK one holds no daemon: the node does not start.
+    configuration.vmm.tools_drive_envd = Some(drive.clone());
+    let error = super::guest_kit(&configuration, crate::backend::BackendKind::Simulated)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("vmm.tools_drive_envd"), "{error}");
+    configuration.vmm.tools_drive_envd = None;
     // A drive whose bytes are not its attestation's fails the start.
     std::fs::write(&drive, b"other bytes").unwrap();
     assert!(super::guest_kit(&configuration, crate::backend::BackendKind::Simulated).is_err());

@@ -16,6 +16,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use crate::hooks::Hooks;
 use crate::platform::GuestPlatform;
 use crate::process::{Budgets, Process};
+use crate::rest::Rest;
 use crate::supervise::{SupervisionTimings, Supervisor};
 use crate::transfer::{Upload, UploadEnd};
 
@@ -79,6 +80,7 @@ pub(crate) struct Shared<P> {
     pub(crate) seeds: Mutex<SeedLedger>,
     pub(crate) hooks: Arc<Hooks>,
     pub(crate) supervisor: Supervisor,
+    pub(crate) rest: Arc<Rest>,
 }
 
 /// The agent core over one platform. Clones share the agent.
@@ -114,8 +116,10 @@ impl<P: GuestPlatform> Agent<P> {
             input: ByteBudget::new(bounds.all_input_bytes),
             process_input: bounds.process_input_bytes,
         };
+        let rest = Arc::new(Rest::new(platform.daemon_group()));
         Agent {
             shared: Arc::new(Shared {
+                rest,
                 platform,
                 bounds,
                 keepalive_after_ms: AtomicU64::new(KEEPALIVE_AFTER.as_millis() as u64),
@@ -181,6 +185,16 @@ impl<P: GuestPlatform> Agent<P> {
     /// delay again.
     pub fn restores(&self) -> tokio::sync::watch::Receiver<u64> {
         self.shared.supervisor.subscribe_restores()
+    }
+
+    /// The rest of the guest's SDK daemon, which the forwards to its port end.
+    pub fn rest(&self) -> &Arc<Rest> {
+        &self.shared.rest
+    }
+
+    /// Lets the SDK daemon rest whenever nobody talks to it, for as long as the agent runs.
+    pub async fn keep_rest(&self) {
+        Arc::clone(&self.shared.rest).keep().await;
     }
 
     /// The platform.

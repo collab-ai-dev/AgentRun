@@ -15,6 +15,7 @@
 //! The VM is the node's guest kit: its runtime, its tools drive, its kernel and base command
 //! line, its default size; the template contributes its root and its overlay stack.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -51,6 +52,9 @@ pub struct GuestKit {
     pub runtime: GuestRuntime,
     /// The tools drive: the image a Linux guest boots from, and its agent's wire.
     pub tools: ToolsDrive,
+    /// The drive of a start with the SDK daemon, where the node has one: [`GuestKit::for_start`]
+    /// puts it in the place of `tools`.
+    pub sdk: Option<ConfiguredDrive>,
     /// The guest kernel of a kernel-booted guest.
     pub kernel: Option<HostPath>,
     /// The node's base command line.
@@ -83,6 +87,26 @@ impl GuestKit {
         self.sentry_revision = sentry_revision;
         self.switcher_revision = switcher_revision;
         self
+    }
+
+    /// The kit with `sdk`, the drive of its starts with the SDK daemon.
+    pub fn with_sdk(mut self, sdk: Option<ConfiguredDrive>) -> GuestKit {
+        self.sdk = sdk;
+        self
+    }
+
+    /// The kit as a start boots it: with its SDK drive where the start asks for the SDK daemon
+    /// (`envd`), and its plain one otherwise; none where the node has no SDK drive.
+    pub fn for_start(&self, envd: bool) -> Option<Cow<'_, GuestKit>> {
+        if !envd {
+            return Some(Cow::Borrowed(self));
+        }
+        let sdk = self.sdk.as_ref()?;
+        Some(Cow::Owned(GuestKit {
+            tools: sdk.tools.clone(),
+            sentry_revision: sdk.sentry_revision.clone(),
+            ..self.clone()
+        }))
     }
 
     /// Whether the kit serves a sentry guest: a drive that carries a sentry, an attested
@@ -265,6 +289,7 @@ impl GuestBase {
         GuestKit {
             runtime: self.runtime,
             tools,
+            sdk: None,
             kernel: self.kernel,
             boot_args: self.boot_args,
             kernel_features: self.kernel_features,
@@ -555,6 +580,35 @@ pub struct ConfiguredDrive {
     pub sentry_revision: Option<String>,
 }
 
+impl ConfiguredDrive {
+    /// Refuses this drive as the node's plain one (`vmm.tools_drive`) where it holds the SDK
+    /// daemon.
+    pub fn check_plain(&self) -> Result<()> {
+        match &self.tools.envd {
+            None => Ok(()),
+            Some(release) => Err(invalid(format!(
+                "{} holds the SDK daemon {}: vmm.tools_drive_envd names such a drive, and \
+                 vmm.tools_drive one without it",
+                self.tools.image.path.as_path().display(),
+                release.version
+            ))),
+        }
+    }
+
+    /// Refuses this drive as the node's SDK one (`vmm.tools_drive_envd`) where it holds no
+    /// daemon, or one that the node was not tested with.
+    pub fn check_sdk(&self) -> Result<()> {
+        let path = self.tools.image.path.as_path().display();
+        match &self.tools.envd {
+            None => Err(invalid(format!(
+                "{path} holds no SDK daemon: vmm.tools_drive names such a drive, and \
+                 vmm.tools_drive_envd one with it"
+            ))),
+            Some(release) => crate::envd::check_release(release, &path.to_string()),
+        }
+    }
+}
+
 /// The SHA-256 of a file's bytes, in lowercase hexadecimal, and its length.
 fn file_sha256(path: &Path) -> Result<([u8; 32], u64)> {
     use sha2::Digest as _;
@@ -647,6 +701,13 @@ pub fn read_tools_drive(path: &Path, runtime: &GuestRuntime) -> Result<Configure
                 major: drive.agent_wire_version.major,
                 minor: drive.agent_wire_version.minor,
             },
+            envd: drive
+                .envd
+                .as_ref()
+                .map(|envd| agentrun_vmm_ir::EnvdRelease {
+                    version: envd.version.clone(),
+                    commit: envd.commit.clone(),
+                }),
         },
         sentry_revision,
     })
@@ -687,6 +748,7 @@ fn read_agent_disk(
                 major: disk.agent_wire_version.major,
                 minor: disk.agent_wire_version.minor,
             },
+            envd: None,
         },
         sentry_revision: None,
     })
@@ -1267,6 +1329,12 @@ impl<D: Driver + 'static> Engine<D> {
             .guest
             .as_ref()
             .ok_or_else(|| unsupported("a template registration: the node has no guest kit"))?;
+        let envd = crate::envd::asked(registration.start.as_ref());
+        let kit = &*kit.for_start(envd).ok_or_else(|| {
+            infeasible(
+                "a start with the SDK daemon: the node has no drive for it (vmm.tools_drive_envd)",
+            )
+        })?;
         // A sentry start needs a backend that runs the switcher and the kit's tools pairing.
         let boot_args = match &sentry {
             None => kit.boot_args.clone(),
@@ -1295,11 +1363,14 @@ impl<D: Driver + 'static> Engine<D> {
                     held: saved.identity,
                 });
             }
-            // A held template whose images are gone (a decoded store emptied) is decoded again.
+            // A held template whose images are gone (a decoded store emptied) is decoded again,
+            // and so is one whose tools drive is no longer the node's for its start.
             let whole = core
                 .assembly
                 .resolve_template(&registration.name)
-                .is_ok_and(|template| images_present(&template.spec));
+                .is_ok_and(|template| {
+                    template.spec.tools == kit.tools && images_present(&template.spec)
+                });
             if whole {
                 return Ok(RegisterOutcome::Held(identity));
             }

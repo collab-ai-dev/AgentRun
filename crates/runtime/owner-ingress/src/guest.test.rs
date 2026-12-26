@@ -60,7 +60,7 @@ async fn the_forward_prelude_reads_ok_or_err() {
     assert_eq!(forward(&mut host, 8080).await.unwrap(), Forwarded::Ok);
     assert_eq!(
         forward(&mut host, 8080).await.unwrap(),
-        Forwarded::Refused("guest_port_refused".into())
+        Forwarded::Refused(ForwardRefusal::GuestPortRefused)
     );
     assert!(forward(&mut host, 8080).await.is_err());
 }

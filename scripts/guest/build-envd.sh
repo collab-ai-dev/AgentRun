@@ -21,11 +21,11 @@ set -euo pipefail
 export LC_ALL=C
 
 ENVD_REPOSITORY=https://github.com/e2b-dev/infra.git
-ENVD_TAG=2026.21
-ENVD_COMMIT=fe7bd8d15ecf67775096ee18a1f85340d635e7af
-ENVD_VERSION=0.5.28
+ENVD_TAG=2026.30
+ENVD_COMMIT=f32ee8a2a50052f32e3632ceb451111a98dd5104
+ENVD_VERSION=0.8.0
 # The version the tag's packages/envd/go.mod requires.
-GO_VERSION=go1.26.3
+GO_VERSION=go1.26.6
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=common.sh

@@ -5,11 +5,14 @@
 //! address into a connect to the port, so the agent holds no socket on port 80 (which would
 //! refuse a tenant's wildcard bind) and the guest needs no NIC to reach it.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::AbortHandle;
 
 /// The metadata address, as a connect names it.
 pub const METADATA_ADDRESS: [u8; 4] = [169, 254, 169, 254];
@@ -17,6 +20,13 @@ pub const METADATA_ADDRESS: [u8; 4] = [169, 254, 169, 254];
 pub const METADATA_PORT: u16 = 80;
 /// The longest request head the server reads.
 const HEAD_MAX: usize = 8 * 1024;
+/// The most connections the server holds. Any process of the guest may connect: one more ends
+/// the oldest, so that connections that say nothing never keep the daemon's own out.
+const CONNECTIONS_MAX: usize = 8;
+/// How long a connection has, from its accept to the end of its answer.
+const CONNECTION_TIME: Duration = Duration::from_secs(2);
+/// The pause after an accept that failed: a guest with no descriptor left fails each at once.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
 /// One answer of the metadata server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,13 +104,22 @@ impl MetadataServer {
         let document = Arc::new(Mutex::new(document));
         let served = Arc::clone(&document);
         tokio::spawn(async move {
+            let mut held: VecDeque<AbortHandle> = VecDeque::with_capacity(CONNECTIONS_MAX);
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
+                    tokio::time::sleep(ACCEPT_PAUSE).await;
                     continue;
                 };
+                held.retain(|connection| !connection.is_finished());
+                if held.len() >= CONNECTIONS_MAX
+                    && let Some(oldest) = held.pop_front()
+                {
+                    oldest.abort();
+                }
                 let document = served.lock().clone();
-                let token = token.clone();
-                tokio::spawn(serve_one(stream, document, token));
+                let serving = serve_one(stream, document, token.clone());
+                let served = tokio::spawn(tokio::time::timeout(CONNECTION_TIME, serving));
+                held.push_back(served.abort_handle());
             }
         });
         Ok(MetadataServer { port, document })

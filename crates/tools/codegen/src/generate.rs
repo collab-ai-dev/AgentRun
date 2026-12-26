@@ -61,6 +61,8 @@ pub struct GeneratedCrate {
     pub bytes: &'static [&'static str],
     /// Whether the crate's descriptor set is written beside its code.
     pub descriptor_set: bool,
+    /// Messages that hold a secret: the crate writes their `Debug` itself.
+    pub hidden: &'static [&'static str],
 }
 
 /// Every generated crate. The fact plane's packages are generated once, in the fact wire, and
@@ -74,6 +76,7 @@ pub const CRATES: [GeneratedCrate; 4] = [
         extern_paths: &[],
         bytes: &[],
         descriptor_set: true,
+        hidden: &[],
     },
     GeneratedCrate {
         dir: "crates/common/placement-wire",
@@ -86,6 +89,7 @@ pub const CRATES: [GeneratedCrate; 4] = [
         ],
         bytes: &[],
         descriptor_set: true,
+        hidden: &[],
     },
     GeneratedCrate {
         dir: "crates/runtime/node-channel",
@@ -95,6 +99,7 @@ pub const CRATES: [GeneratedCrate; 4] = [
         extern_paths: &[],
         bytes: &[],
         descriptor_set: true,
+        hidden: &[".agentrun.net.v1.SdkRoute"],
     },
     GeneratedCrate {
         dir: "crates/common/guest-wire",
@@ -113,6 +118,7 @@ pub const CRATES: [GeneratedCrate; 4] = [
             ".agentrun.agent.v1.FileOutput.data",
         ],
         descriptor_set: false,
+        hidden: &[],
     },
 ];
 
@@ -193,6 +199,9 @@ fn generate_crate(
         config.btree_map(["."]);
     }
     config.bytes(spec.bytes);
+    if !spec.hidden.is_empty() {
+        config.skip_debug(spec.hidden);
+    }
     for (proto, rust) in spec.extern_paths {
         config.extern_path(*proto, *rust);
     }

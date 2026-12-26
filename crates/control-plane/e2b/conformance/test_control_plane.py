@@ -16,7 +16,7 @@ from e2b import (
 from packaging.version import Version
 
 import target
-from target import Skip, check, equal, eventually, left, near, raises, settles
+from target import check, equal, eventually, left, near, needs, raises, settles
 
 RUNNING, PAUSED = SandboxState.RUNNING, SandboxState.PAUSED
 
@@ -84,11 +84,16 @@ def case_create_with_the_default_template():
     return f"the SDK's default template {Sandbox.default_template!r}"
 
 
+@needs("snapshot")
 def case_create_from_the_snapshot_template():
-    if not target.SNAPSHOT_TEMPLATE:
-        raise Skip("E2B_COMPAT_SNAPSHOT_TEMPLATE names no template with a startup snapshot")
-    sbx = target.create(target.SNAPSHOT_TEMPLATE)
-    equal(sbx.get_info().state, RUNNING, "the state")
+    run = tag()
+    sbx = target.create(target.SNAPSHOT_TEMPLATE, metadata={"suite": run})
+    # A restored guest is described as a booted one is: by its detail, a list and the answer of a connect.
+    info = sbx.get_info()
+    equal(info.state, RUNNING, "the state")
+    check(info.envd_version, "the detail names no daemon release")
+    settles(lambda: ids(SandboxQuery(metadata={"suite": run})), [sbx.sandbox_id], "the sandboxes listed")
+    equal(Sandbox.connect(sbx.sandbox_id, timeout=120).sandbox_id, sbx.sandbox_id, "the connected sandbox")
     if "guest" in target.HAS:
         equal(sbx.commands.run("echo ready", user=target.USER).stdout, "ready\n", "a command's output")
 
@@ -197,6 +202,23 @@ def case_pause_and_connect_resumes():
     equal(resumed.get_info().state, RUNNING, "the state after a connect of a paused sandbox")
 
 
+@needs("native-api", "archive")
+def case_an_archived_sandbox_is_paused():
+    run = tag()
+    sbx = target.create(metadata={"suite": run})
+    if "guest" in target.HAS:
+        sbx.files.write("/tmp/archived", run)
+    status, answer = target.native("POST", f"/v1/sandboxes/{sbx.sandbox_id}:pause", {"retention": "archived"})
+    check(status in (200, 202), f"the archived pause answered {status}: {answer}")
+    query = SandboxQuery(metadata={"suite": run}, state=[PAUSED])
+    settles(lambda: ids(query), [sbx.sandbox_id], "the paused sandboxes listed, the archived one once", 90)
+    equal(sbx.get_info().state, PAUSED, "the state")
+    same = Sandbox.connect(sbx.sandbox_id, timeout=120)
+    equal(same.get_info().state, RUNNING, "the state after a connect")
+    if "guest" in target.HAS:
+        equal(same.files.read("/tmp/archived"), run, "the file after the archive")
+
+
 def case_a_second_pause():
     sbx = target.create()
     sbx.pause()
@@ -285,6 +307,13 @@ def case_refusal_a_template_without_the_daemon():
 def case_refusal_an_unserved_field():
     error = raises(SandboxException, lambda: target.create(network={"mask_request_host": "x.example"}), "400:")
     check("mask" in str(error), f"the refusal does not name the field: {error}")
+    # What an SDK sends for `network.rules` and `mcp`: the first would open less than was asked, the second nothing.
+    for name, body in (
+        ("rules", {"network": {"rules": {"api.example.com": [{"transform": {"headers": {"X-A": "b"}}}]}}}),
+        ("mcp", {"mcp": {"browserbase": {"apiKey": "x"}}}),
+    ):
+        status, text = target.facade("POST", "/sandboxes", key(), {"templateID": target.TEMPLATE, **body})
+        check(status == 400 and name in text.decode(), f"a create with {name} answered {status}: {text[:200]!r}")
 
 
 def case_refusal_a_domain_without_a_deny_all():
@@ -338,6 +367,7 @@ CASES = [
     case_list_by_state,
     case_list_by_page,
     case_pause_and_connect_resumes,
+    case_an_archived_sandbox_is_paused,
     case_a_second_pause,
     case_a_paused_sandbox_takes_no_timeout,
     case_metrics,

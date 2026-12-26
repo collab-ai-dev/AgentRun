@@ -199,7 +199,10 @@ mod linux {
             ready_uptime_us: AtomicU64::new(0),
             births,
             launcher,
-            environment: parking_lot::Mutex::new(crate::application::Environment::new(epoch)),
+            environment: crate::application::HeldEnvironment::new(
+                crate::application::Environment::new(epoch),
+                crate::env_file::ENVIRONMENT_FILE.into(),
+            ),
             storage: crate::storage::Storage::new(
                 places.clone(),
                 sentry
@@ -213,7 +216,6 @@ mod linux {
                 boot.sentry.is_some(),
                 boot.dev_shm_mib.is_some(),
             ),
-            environment_file: crate::env_file::ENVIRONMENT_FILE.into(),
             application,
             seed: SeedTaker {
                 machine_id_file: MACHINE_ID_FILE.into(),
@@ -277,6 +279,14 @@ mod linux {
             if let Some(binary) = &sentry_binary {
                 crate::sentry::system::read_ahead(binary);
             }
+            // Neither are the SDK daemon's pages, which a boot of its template needs soon: read one
+            // fault at a time they cost several times as long.
+            let envd = std::path::Path::new(agentrun_guest_wire::boot::ENVD_PATH);
+            if envd.exists()
+                && let Err(error) = agentrun_sentry_memory::read_ahead(envd)
+            {
+                log::line(&format!("cannot read the SDK daemon ahead: {error}"));
+            }
             cgroup::enter()?;
             // Before the orphan collector, which would reap the mode's process first.
             if boot.android {
@@ -305,7 +315,12 @@ mod linux {
                 }
             }
         });
-        let forwarder = Forwarder::new(AgentBounds::DEFAULT.forwards, ForwardTimings::default());
+        let forwarder = Forwarder::new(AgentBounds::DEFAULT.forwards, ForwardTimings::default())
+            .waking(Arc::clone(agent.rest()));
+        tokio::spawn({
+            let agent = agent.clone();
+            async move { agent.keep_rest().await }
+        });
         let forward_loop = supervise(FORWARD_PORT, forwards, move |stream: FdStream| {
             let forwarder = forwarder.clone();
             async move { forwarder.serve(stream).await }

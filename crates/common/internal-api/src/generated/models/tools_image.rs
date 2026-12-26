@@ -23,6 +23,9 @@ pub struct ToolsImage {
     pub agent_wire: String,
     #[serde(rename = "envd_version", skip_serializing_if = "Option::is_none")]
     pub envd_version: Option<String>,
+    /// The upstream commit the image's SDK daemon was built of. A node fetches and boots an image only where its daemon's version and commit are of the releases it was tested with.
+    #[serde(rename = "envd_commit", skip_serializing_if = "Option::is_none")]
+    pub envd_commit: Option<String>,
     #[serde(rename = "sentry_revision", skip_serializing_if = "Option::is_none")]
     pub sentry_revision: Option<u32>,
     /// The physical copy the release's upload wrote at the cell's durable origin (`objects/<digest>.<copy>`): a node that does not hold the image fetches it there. Absent, a node boots the image only from its own pool.
@@ -50,6 +53,7 @@ impl ToolsImage {
             tools_version: None,
             agent_wire,
             envd_version: None,
+            envd_commit: None,
             sentry_revision: None,
             copy: None,
         }

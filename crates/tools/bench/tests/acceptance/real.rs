@@ -30,7 +30,8 @@
 //! - `AGENTRUN_ACCEPTANCE_AGENTRUND`: the daemon's binary (default: `agentrund` beside the test
 //!   binary's directory);
 //! - `AGENTRUN_ACCEPTANCE_VMM`, `AGENTRUN_ACCEPTANCE_KERNEL`: the VMM binary and guest kernel;
-//! - `AGENTRUN_ACCEPTANCE_TOOLS_DRIVE`: the tools drive (its attestation beside it);
+//! - `AGENTRUN_ACCEPTANCE_TOOLS_DRIVE`: the tools drive with the SDK daemon, and
+//!   `AGENTRUN_ACCEPTANCE_PLAIN_TOOLS_DRIVE`: the one without it (each its attestation beside it);
 //! - `AGENTRUN_ACCEPTANCE_ROOT_MANIFEST`: the template root's manifest, as `agentrun-remote-image
 //!   encode-overlay` writes it;
 //! - `AGENTRUN_ACCEPTANCE_SDK_ROOT_MANIFEST`: the manifest of a root that the E2B SDK's commands run
@@ -196,7 +197,10 @@ pub struct Kit {
     pub agentrund: PathBuf,
     pub vmm: PathBuf,
     pub kernel: PathBuf,
+    /// The tools drive with the SDK daemon.
     pub tools: PathBuf,
+    /// The tools drive without it.
+    pub plain_tools: PathBuf,
     pub root_manifest: PathBuf,
     pub sdk_root_manifest: PathBuf,
     pub boot_args: Option<String>,
@@ -261,6 +265,7 @@ fn read_kit() -> Result<Kit, String> {
         vmm: path_var("AGENTRUN_ACCEPTANCE_VMM")?,
         kernel: path_var("AGENTRUN_ACCEPTANCE_KERNEL")?,
         tools: path_var("AGENTRUN_ACCEPTANCE_TOOLS_DRIVE")?,
+        plain_tools: path_var("AGENTRUN_ACCEPTANCE_PLAIN_TOOLS_DRIVE")?,
         root_manifest: path_var("AGENTRUN_ACCEPTANCE_ROOT_MANIFEST")?,
         sdk_root_manifest: match std::env::var_os("AGENTRUN_ACCEPTANCE_SDK_ROOT_MANIFEST") {
             Some(_) => path_var("AGENTRUN_ACCEPTANCE_SDK_ROOT_MANIFEST")?,
@@ -324,7 +329,8 @@ pub fn node_file_sections(template: &str, root: &Path, node: &str) -> Result<Str
         r#"
 [vmm]
 backend = "{backend}"
-tools_drive = "{tools}"
+tools_drive = "{plain}"
+tools_drive_envd = "{tools}"
 
 [vmm.{section}]
 binary = "{binary}"
@@ -371,6 +377,7 @@ backend = "{backend}"
 remote_rootfs = {{ manifest_path = "{manifest}" }}
 "#,
         backend = backend.node_file_name(),
+        plain = kit.plain_tools.display(),
         tools = kit.tools.display(),
         binary = kit.vmm.display(),
         kernel = kit.kernel.display(),

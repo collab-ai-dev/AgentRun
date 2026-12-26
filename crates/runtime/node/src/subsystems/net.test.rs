@@ -379,24 +379,102 @@ fn a_closed_sdk_route_is_drained_once_the_owner_acknowledges_its_epoch() {
         .store()
         .observe(Arc::clone(&plane) as Arc<dyn RowObserver>);
     let id = node.create();
-    let deadline = || Instant::now() + Duration::from_millis(50);
-    assert!(!plane.sdk_drained(id, 2, deadline()));
+    let heard = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let hears = Arc::clone(&heard);
+    plane.on_sdk_drained(Box::new(move |sandbox, epoch| {
+        hears.lock().push((sandbox, epoch))
+    }));
+    assert!(!plane.sdk_drained(id, 2));
     let closed = wire::SdkClosed {
         sandbox_id: id.to_string(),
         epoch: 2,
     };
-    plane.sdk_closed(&closed);
-    assert!(plane.sdk_drained(id, 2, deadline()));
-    assert!(
-        plane.sdk_drained(id, 1, deadline()),
-        "an earlier epoch drained before"
-    );
-    assert!(!plane.sdk_drained(id, 3, deadline()));
+    plane.sdk_closed(0, &closed);
+    assert_eq!(*heard.lock(), [(id, 2)], "who waits is told");
+    assert!(plane.sdk_drained(id, 2));
+    assert!(plane.sdk_drained(id, 1), "an earlier epoch drained before");
+    assert!(!plane.sdk_drained(id, 3));
 
     // The sandbox goes while its route drains: what the owner says after that is not kept.
     node.engine().kill(id, crate::testing::mutation()).unwrap();
-    plane.sdk_closed(&closed);
-    assert!(plane.sdk_drained.lock().is_empty());
+    plane.sdk_closed(0, &closed);
+    assert!(plane.state.lock().drained.is_empty());
+    assert_eq!(heard.lock().len(), 1);
+}
+
+#[test]
+fn a_network_process_that_handed_over_hears_routes_and_reports_sessions_until_it_is_gone() {
+    let node = FakeNode::new();
+    let first = Arc::new(KeptLink::default());
+    let plane = Arc::new(NetPlane::new(node.dir.path(), Arc::clone(&first) as _));
+    node.engine()
+        .store()
+        .observe(Arc::clone(&plane) as Arc<dyn RowObserver>);
+    let id = node.create();
+    let beat = |idle| wire::Beat {
+        activity: vec![wire::Activity {
+            sandbox_id: id.to_string(),
+            idle: Some(idle),
+        }],
+        ..wire::Beat::default()
+    };
+    let busy = || beat(wire::activity::Idle::Busy(wire::Busy {}));
+    let closed = wire::SdkClosed {
+        sandbox_id: id.to_string(),
+        epoch: 2,
+    };
+    plane.beat(0, &busy());
+    // The successor answers the next connection. What the first process relays still counts.
+    plane.handed_over(0);
+    let second = Arc::new(KeptLink::default());
+    let connection = plane.relink(Arc::clone(&second) as _);
+    assert_eq!(connection, 1);
+    assert!(matches!(
+        second.take()[0].message,
+        Some(wire::to_net::Message::State(_))
+    ));
+    assert!(plane.has_open_session(id));
+    plane.beat(connection, &beat(wire::activity::Idle::Since(5)));
+    assert!(plane.has_open_session(id), "busy at either is busy");
+    // Its word on a route that closed says nothing of the calls its successor holds.
+    plane.sdk_closed(0, &closed);
+    assert!(!plane.sdk_drained(id, 2));
+    // Both hear each change of a route, in its order.
+    first.take();
+    plane.close_egress(id).unwrap();
+    plane.open_egress(id).unwrap();
+    for link in [&first, &second] {
+        let planes: Vec<i32> = routes(&link.take())
+            .into_iter()
+            .filter_map(|message| match message {
+                wire::to_net::Message::Route(change) => change.route.map(|route| route.data_plane),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            planes,
+            [wire::DataPlane::Held as i32, wire::DataPlane::Open as i32]
+        );
+    }
+    // Only the successor's beats prove that the node's traffic is served.
+    let proof = plane.served.lock().unwrap().at;
+    plane.beat(0, &busy());
+    assert_eq!(plane.served.lock().unwrap().at, proof);
+    // It is gone: its sessions ended with it, now.
+    plane.ended(0);
+    assert!(!plane.has_open_session(id));
+    assert!(plane.last_session_close_ms(id).unwrap() > 5_000);
+    plane.close_egress(id).unwrap();
+    assert!(first.take().is_empty());
+    plane.sdk_closed(connection, &closed);
+    assert!(plane.sdk_drained(id, 2));
+    // A connection that breaks leaves nobody beside the next; its sessions are over until the
+    // process that still has them says so.
+    plane.beat(connection, &busy());
+    let connection = plane.relink(Arc::new(KeptLink::default()));
+    assert!(!plane.has_open_session(id));
+    plane.beat(connection, &busy());
+    assert!(plane.has_open_session(id));
 }
 
 #[test]
@@ -419,7 +497,7 @@ fn a_watched_network_process_that_stops_beating_is_unserved_after_its_grace() {
     // A beat proves it serves; the grace counts from the last one.
     let watched = Instant::now();
     std::thread::sleep(Duration::from_millis(20));
-    plane.beat(&wire::Beat::default());
+    plane.beat(0, &wire::Beat::default());
     assert!(!plane.unserved());
     assert!(
         !plane.unserved_at(watched + super::NET_GRACE + Duration::from_millis(10)),

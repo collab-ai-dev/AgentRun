@@ -156,6 +156,21 @@ fn hold_pool(set: &mut PushedSet, pin: Option<PoolPin>, boots: bool) {
     }
 }
 
+/// Whether the node was tested with the SDK daemon that `image` holds, where it holds one: a
+/// start refuses any other, so its image is not fetched.
+fn runs_daemon_of(image: &internal::ToolsImage) -> bool {
+    let Some(daemon) = agentrun_node::daemon_of(image) else {
+        return true;
+    };
+    match agentrun_node::check_release(&daemon, &format!("the tools image {}", image.digest)) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "a pushed tools image is not fetched");
+            false
+        }
+    }
+}
+
 /// A pool pin of `digest`; none, with a warning, where the digest does not parse.
 fn pin_of(digest: &str, size: u64, copy: Option<&String>) -> Option<PoolPin> {
     match ObjectDigest::parse(digest) {
@@ -197,7 +212,8 @@ impl PushedFiles {
                 .filter_map(|template| template.tools.as_ref()),
         );
         for image in images {
-            let boots = architecture.is_some_and(|arch| arch.boots_image(image.architecture));
+            let boots = architecture.is_some_and(|arch| arch.boots_image(image.architecture))
+                && runs_daemon_of(image);
             hold_pool(
                 &mut set,
                 pin_of(&image.digest, image.size_bytes, image.copy.as_ref()),

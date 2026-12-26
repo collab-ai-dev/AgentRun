@@ -28,8 +28,8 @@ pub use owner::{OWNER_CLAIM_VERSION, OwnerClaim, OwnerKey};
 pub use path::{HostPath, MAX_HOST_PATH_BYTES};
 pub use restore::{KvmAbiClass, MAX_LAYOUT_TAG_BYTES, RestoreFormatKey, StateFormat};
 pub use spec::{
-    BlockSize, DataDisk, DiskAtime, FsAttachment, GuestArch, GuestBoot, GuestOs, GuestRuntime,
-    ImageFile, MAX_FS_QUEUE_SIZE, MAX_FS_TAG_BYTES, MAX_NIC_QUEUE_PAIRS, MAX_NICS,
+    BlockSize, DataDisk, DiskAtime, EnvdRelease, FsAttachment, GuestArch, GuestBoot, GuestOs,
+    GuestRuntime, ImageFile, MAX_FS_QUEUE_SIZE, MAX_FS_TAG_BYTES, MAX_NIC_QUEUE_PAIRS, MAX_NICS,
     MAX_OVERLAY_IMAGES, MacAddress, Nic, OverlayStack, OverlayTransport, Root, RootBacking,
     RootLayout, TOOLS_DRIVE_ALIGN_BYTES, ToolsDrive, VmDescription, VmSpec,
 };

@@ -268,6 +268,11 @@ pub trait GuestPlatform: Send + Sync + 'static {
         false
     }
 
+    /// The group that holds the SDK daemon, where the guest can stop one. Asked once.
+    fn daemon_group(&self) -> Option<Box<dyn crate::rest::DaemonGroup>> {
+        None
+    }
+
     /// A line for the agent's log.
     fn note(&self, _line: &str) {}
 }

@@ -22,7 +22,7 @@ const FRONT_PORT: u16 = 443;
 const BOUND: Duration = Duration::from_secs(1_500);
 
 /// The suites: each runner, what it reads beside it, and the TLS front.
-const SUITE: [(&str, &str); 8] = [
+const SUITE: [(&str, &str); 9] = [
     (
         "js/suite.mjs",
         include_str!("../../../../control-plane/e2b/conformance/js/suite.mjs"),
@@ -46,6 +46,10 @@ const SUITE: [(&str, &str); 8] = [
     (
         "test_data_plane.py",
         include_str!("../../../../control-plane/e2b/conformance/test_data_plane.py"),
+    ),
+    (
+        "test_daemon.py",
+        include_str!("../../../../control-plane/e2b/conformance/test_daemon.py"),
     ),
     (
         "test_translation.py",
@@ -183,6 +187,11 @@ fn run(cell: &Cell, mut runner: Command, suite: &Path) -> Outcome {
         .env("E2B_DOMAIN", DOMAIN)
         .env("SSL_CERT_FILE", &authority)
         .env("NODE_EXTRA_CA_CERTS", &authority)
+        // Its guests have no IPv6, and it serves no provider volume.
+        .env(
+            "E2B_COMPAT_CAPABILITIES",
+            "guest,snapshot,ipv4,native-api,archive",
+        )
         .env("E2B_COMPAT_TEMPLATE", "base")
         .env("E2B_COMPAT_PLAIN_TEMPLATE", "plain")
         .env("E2B_COMPAT_SNAPSHOT_TEMPLATE", "snap")
@@ -217,6 +226,10 @@ fn run(cell: &Cell, mut runner: Command, suite: &Path) -> Outcome {
         .lines()
         .filter(|line| line.starts_with("FAIL"))
         .collect();
+    ensure!(
+        !text.lines().any(|line| line == "partial run"),
+        "a partial run of the suite qualifies nothing"
+    );
     ensure!(
         status.success() && failed.is_empty(),
         "the suite ended with {status}: {}",
