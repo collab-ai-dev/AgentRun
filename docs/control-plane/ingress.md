@@ -157,7 +157,8 @@ For a cleartext owner the proxy picks one
 of 8 client pools by the owner's address (at most 64 idle connections to an owner, each at most 30 s); for a TLS owner one of 8 HTTP/2 clients by owner and sandbox,
 an upgrade being an extended CONNECT stream whose `200` it answers the client as `101`. A dead node under a silent stream is found by TCP
 keepalive on a cleartext connection (15 s idle, 5 s between 3 probes) and by HTTP/2 pings on a TLS one. `TCP_USER_TIMEOUT` is not set: it
-would also end an upload to a living guest that pauses.
+would also end an upload to a living guest that pauses. The kernel sends no keepalive probe while sent bytes wait for an answer, so on a cleartext
+connection a dead node under a client that goes on sending is found only by the kernel's own retransmission limit. Between hosts use `tls`, whose pings go on meanwhile.
 
 A connection to a TLS owner carries streams of many sandboxes and tenants. A stream whose client reads nothing stops only itself, and too many of
 them end ([node/network/ingress.md](../node/network/ingress.md#the-listener)). The connection's end cuts them all. The proxy counts the streams cut

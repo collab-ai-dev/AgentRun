@@ -385,11 +385,13 @@ impl<B: FacadeBackend> Facade<B> {
             }
         }
         let mut wait = Wait::new(&self.config);
-        let outcome = self
-            .backend
-            .pause(caller, id, request, mint_key()?)
-            .await
-            .map_err(|e| FacadeError::native("pause", OperationKind::Other, e));
+        // The guest's hook may take longer than the SDK waits. The node goes on with the pause, and the
+        // next call finds it under way or done.
+        let pause = self.backend.pause(caller, id, request, mint_key()?);
+        let Ok(outcome) = tokio::time::timeout_at(wait.deadline, pause).await else {
+            return Err(still(id, "pausing", &wait));
+        };
+        let outcome = outcome.map_err(|e| FacadeError::native("pause", OperationKind::Other, e));
         let paused = match outcome {
             Ok(PauseOutcome::Paused(_)) => Ok(()),
             Ok(PauseOutcome::Accepted(operation)) => {

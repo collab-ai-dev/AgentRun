@@ -1210,6 +1210,26 @@ async fn a_pause_that_meets_another_waits_for_it() {
     assert_eq!(reply.header(SHOULD_RETRY_HEADER), Some("true"));
 }
 
+/// A hook of the guest may take ten minutes. The answer comes before the SDK gives the call up.
+#[tokio::test(start_paused = true)]
+async fn a_pause_that_outlasts_the_wait_answers_503() {
+    let h = Harness::new();
+    let id = h.backend.insert(SandboxState::Running);
+    let path = format!("/sandboxes/{id}/pause");
+    h.backend.takes("pause", Duration::from_secs(49));
+    assert_eq!(h.call("POST", &path, None).await.status, 204);
+
+    let id = h.backend.insert(SandboxState::Running);
+    let path = format!("/sandboxes/{id}/pause");
+    h.backend.takes("pause", Duration::from_secs(70));
+    let began = tokio::time::Instant::now();
+    let reply = h.call("POST", &path, None).await;
+    assert_eq!(began.elapsed(), Duration::from_secs(50));
+    assert_eq!(reply.status, 503, "{reply:?}");
+    assert!(reply.error_message().contains("pausing"));
+    assert_eq!(reply.header("retry-after"), Some("15"));
+}
+
 /// The look at an archived pause's operation meets a conflict: that is no word on the sandbox either.
 #[tokio::test(start_paused = true)]
 async fn a_conflict_on_the_way_of_an_archived_pause_is_read_from_the_sandbox() {

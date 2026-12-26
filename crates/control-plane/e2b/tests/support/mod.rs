@@ -739,8 +739,11 @@ impl FacadeBackend for Memory {
         key: IdempotencyKey,
     ) -> Result<PauseOutcome, NativeError> {
         let now = self.now();
-        let mut s = self.begin("pause", Some(sandbox), Some(&key))?;
-        s.pauses.push(request.clone());
+        self.begin("pause", Some(sandbox), Some(&key))?
+            .pauses
+            .push(request.clone());
+        tokio::time::sleep(self.time_of("pause")).await;
+        let mut s = self.state.lock();
         let (state, archived) = {
             let record = find(&mut s, caller, sandbox)?;
             (record.state, record.archived)
