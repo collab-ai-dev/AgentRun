@@ -27,11 +27,11 @@ A drill allocates its own names (a sandbox ID tag, template and tenant names und
 records as it makes them), its own network planes (a hub and transit pool of its own) and its own cleanup records, and removes only what its records
 name: it never stops, deletes or reconfigures a process, table, route, mount, device or lock another run made.
 
-The regression runner runs the drills in lanes, each drill in a slot of planes it claims. In lanes every node keeps a small stock (64 jails,
-256 devices, and at most 64 VMM processes made ahead with their leaves) instead of the depths a node keeps alone on its host
-([vmm/README.md](../vmm/README.md#process-pool): 2,254 idle processes for each node), so the host's rtnl lock, its ublk devices and its
-process table serve every lane's starts; a depth a drill sets lower stays. A drill run alone keeps the shipped depths, so a figure from a lane
-is never compared with one from a run alone.
+The regression runner runs the drills in lanes, each drill in a slot of planes it claims. In a drill every node keeps a small stock (8 network
+slots, 64 devices, and at most 8 VMM processes made ahead with their leaves) instead of the depths a node keeps alone on a large host
+([vmm/README.md](../vmm/README.md#process-pool): 2,254 idle processes for each node), so a drill takes of its host what its own sandboxes need,
+alone or beside others; a depth a drill sets lower stays. `--pool-stock` names another stock, and `shipped` keeps the shipped depths, for a
+measurement on a host that runs nothing else: a figure from one stock is never compared with one from another.
 
 Every step of a drill comes to one of four things, and the drill's last line counts each: `RESULT passed: 41 passed, 0 failed, 3 unported,
 1 skipped`.

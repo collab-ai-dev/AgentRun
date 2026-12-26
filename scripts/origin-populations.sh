@@ -840,7 +840,8 @@ node_config() { # <node> <rootfs source>: the node's file, from the example by e
   acc_toml_set "${file}" network.probes ipv4_endpoint "$(op_q "${probe_v4}")"
   acc_toml_set "${file}" network.probes ipv6_endpoint "$(op_q "${probe_v6}")"
   # Its plane (addresses, transit pools, marks, account and metrics ports) and its id.
-  acc_native_plane "${file}" "${index}"
+  # The node it measures is a node as it is shipped, but for the stocks the run names.
+  ACC_POOL_STOCK="${ACC_POOL_STOCK:-shipped}" acc_native_plane "${file}" "${index}"
   acc_slot_node "${file}" "${node}"
 
   # The node's own provision identity: its bearers and its ticket key.

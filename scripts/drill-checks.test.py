@@ -753,6 +753,43 @@ acc_unported() {{ :; }}
             if not line.startswith("#"):
                 self.assertIn(f'"{line.split(chr(9))[0]}"', suites)
 
+    # -- what a drill's node keeps ready
+
+    def stock(self, asked, tables=""):
+        """The stocks of the example node file once a drill gave it its own, under ACC_POOL_STOCK=`asked`."""
+        with open(os.path.join(SCRIPTS, "..", "deploy", "agentrund.example.toml")) as handle:
+            self.write("node.toml", handle.read())
+        names = ("acc_die", "_acc_toml", "acc_toml_set", "acc_toml_get", "acc_pool_stock")
+        library = [re.search(r"^_ACC_TOML_PY='.*?^'$", source("acceptance-lib.sh"), re.M | re.S).group(0)]
+        library += [function("acceptance-lib.sh", name) for name in names]
+        asks = [] if asked is None else [f"ACC_POOL_STOCK={asked}"]
+        reads = [
+            f'acc_toml_get "$1" {table} {key}'
+            for table, key in (
+                ("pool.process", "low_watermark"),
+                ("pool.process", "high_watermark"),
+                ("pool.process", "ready_leaves"),
+                ("pool.slot", "high_watermark"),
+                ("pool.ublk", "high_watermark"),
+            )
+        ]
+        script = "\n".join(["acc_note() { :; }", *library, *asks, tables, 'acc_pool_stock "$1"', *reads])
+        ran = subprocess.run(
+            ["bash", "-c", script, "test", os.path.join(self.dir.name, "node.toml")],
+            capture_output=True, text=True, check=False,
+        )
+        return ran.returncode, ran.stdout.split()
+
+    def test_a_drill_s_node_keeps_few_idle_vmms_unless_the_shipped_depths_are_asked_for(self):
+        self.assertEqual(self.stock(None), (0, ["8", "8", "8", "8", "64"]))
+        self.assertEqual(self.stock("16,128"), (0, ["16", "16", "16", "16", "128"]))
+        none = 'acc_toml_set "$1" pool.process low_watermark 0\nacc_toml_set "$1" pool.process high_watermark 0'
+        self.assertEqual(self.stock(None, none), (0, ["0", "0", "8", "8", "64"]), "the drill's own depth stays")
+        status, shipped = self.stock("shipped")
+        self.assertEqual(status, 0)
+        self.assertGreater(int(shipped[0]), 1000)
+        self.assertNotEqual(self.stock("many")[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

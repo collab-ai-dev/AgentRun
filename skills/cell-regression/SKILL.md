@@ -79,6 +79,10 @@ sudo -E env PATH="$PATH" scripts/regression.sh --source /srv/ar/profile --envd /
 - `cell-postgres` and `cell-store` need a PostgreSQL of yours: `--store-postgres FILE --postgres-stop CMD --postgres-start CMD`. Without
   them they are `SKIP`, and the report says why.
 - `--strict` before a release: a step that AgentRun cannot take yet fails then.
+- On a small or shared host: `--lanes 1`, and nothing of yours beside it. Each node keeps 8 VMM processes ready (`--pool-stock 8,64`), so a
+  drill of three nodes has 24 idle ones; `--pool-stock shipped` gives each node over two thousand, about 5.6 GB, which only a measurement on
+  a large host needs. Watch the count while a drill runs: `pgrep -cx firecracker`. Leave out what loads the host for long:
+  `cell-burst`, `cell-renewals`, `aio` and the soaks, unless the host's owner agrees.
 - Lanes cost accuracy: `ci` takes every CPU it finds, and a drill with bounds in seconds beside it can miss one. A failure in a lane is
   read only after the drill ran alone (`--drills NAME --lanes 1`).
 - `ci` runs tests under other accounts: `--ci-tmpdir`, where given, is a directory that every account can enter.

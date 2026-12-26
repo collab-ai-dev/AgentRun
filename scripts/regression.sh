@@ -11,7 +11,8 @@
 #          [--mount-root DIR] [--oci-cache DIR] [--ci-tmpdir DIR] [--exec-samples N]
 #          [--transfer-bytes N] [--handoff-stops SPEC]
 #          [--store-postgres FILE [--postgres-stop CMD --postgres-start CMD]] [--changed COMMIT]
-#          [--strict] [--aio-latest] [--base REPORT_DIR] [--no-build] [--prepare-host]
+#          [--pool-stock SLOTS,DEVICES|shipped] [--strict] [--aio-latest] [--base REPORT_DIR]
+#          [--no-build] [--prepare-host]
 #        scripts/regression.sh --list | --changed COMMIT --list
 #
 #   --tree DIR            the checkout whose binaries and drills are tested (default this one)
@@ -68,6 +69,10 @@
 #   --transfer-bytes N    accepted and not used here: this tree builds no guest transfer bench,
 #                         which linux-kvm counts as unported
 #   --handoff-stops SPEC  cell-migration's stop table (AGENTRUN_HANDOFF_STOPS)
+#   --pool-stock S,D      what each node keeps ready: S network slots and as many idle VMM processes,
+#                         and D ublk devices (default 8,64: ACC_POOL_STOCK); `shipped` keeps the
+#                         depths of the node's own file, over two thousand idle VMM processes for
+#                         each node, for a measurement on a large host that runs nothing else
 #   --aio-latest          the newest release of the AIO image, not the pinned one
 #   --strict              a step AgentRun cannot take yet (scripts/unported-steps.tsv) fails its item
 #                         too (ACC_STRICT=1): the run before a release
@@ -94,10 +99,10 @@
 # planes, node names and loopback ports, and a drill that finds a plane taken takes the next free
 # one or stops before it touches anything. A tree whose drills claim no slot (an older one, for an
 # A/B) has its drills run one at a time on the first planes, which the runner holds for each
-# drill while it runs. In lanes each node keeps a small stock of jails, devices and VMM processes
-# (ACC_POOL_STOCK=64,256) so the host's rtnl lock and ublk devices serve every lane's starts; a
-# drill run alone keeps the shipped stocks, so a number from a lane run is not comparable with
-# one from a solo run. This is a pass/fail gate.
+# drill while it runs. Each node keeps a small stock of network slots, devices and VMM processes
+# (--pool-stock), however many lanes run, so a drill takes of its host what its own sandboxes need.
+# A number from here is therefore not comparable with one of a node with the shipped stocks. This
+# is a pass/fail gate.
 #
 # The report: summary.txt (a line per item, then the RESULT line), regression.tsv (a row per item:
 # name, status, seconds, the slot it ran in, its steps failed, unported and skipped, its result),
@@ -324,6 +329,7 @@ ci_tmpdir=""
 exec_samples=""
 transfer_bytes=""
 handoff_stops="${AGENTRUN_HANDOFF_STOPS:-}"
+pool_stock="${ACC_POOL_STOCK:-8,64}"
 kernel_source_dir=""
 source_file=""
 no_build=0
@@ -339,6 +345,7 @@ while (( $# > 0 )); do
     --envd) envd="${2:-}"; shift 2 || usage ;;
     --e2b-python) e2b_python="${2:-}"; shift 2 || usage ;;
     --suites) suites=1; shift ;;
+    --pool-stock) pool_stock="${2:-}"; shift 2 || usage ;;
     --strict) strict=1; shift ;;
     --aio-latest) aio_latest=1; shift ;;
     --base) base_report="${2:-}"; shift 2 || usage ;;
@@ -378,6 +385,8 @@ while (( $# > 0 )); do
 done
 [[ "${lanes}" =~ ^[1-9][0-9]*$ ]] || { echo "regression.sh: --lanes takes a positive number" >&2; usage; }
 [[ "${kvm_slot}" == auto || "${kvm_slot}" =~ ^[0-9]$ ]] || { echo "regression.sh: --kvm-slot takes 0 to 9 or auto" >&2; usage; }
+[[ "${pool_stock}" == shipped || "${pool_stock}" =~ ^[0-9]+,[0-9]+$ ]] \
+  || { echo "regression.sh: --pool-stock takes SLOTS,DEVICES or shipped, not ${pool_stock}" >&2; usage; }
 [[ -d "${tree}" ]] || { echo "regression.sh: --tree ${tree} is not a directory" >&2; usage; }
 tree="$(cd "${tree}" && pwd)"
 
@@ -1020,16 +1029,7 @@ reg_run_item() {
       ;;
   esac
   local -a env_args=(env)
-  # In lanes each node keeps a small stock, so the host's rtnl lock and ublk devices serve every
-  # lane's starts; a drill run alone (linux-kvm always, every drill with one lane) keeps the
-  # shipped stocks.
-  if [[ "${item}" == ci || "${item}" == suites ]]; then :
-  elif (( lanes > 1 )) && [[ "${item}" != linux-kvm* ]]; then
-    env_args+=(ACC_POOL_STOCK=64,256)
-  else
-    env_args+=(-u ACC_POOL_STOCK)
-  fi
-  # After the stock: env takes its options (-u) only before the first assignment.
+  [[ "${item}" == ci || "${item}" == suites ]] || env_args+=("ACC_POOL_STOCK=${pool_stock}")
   [[ "${slot}" != - ]] && env_args+=("ACC_SLOT=${slot}")
   [[ "${item}" == linux-kvm* ]] && env_args+=("AGENTRUN_COMMIT=${commit}")
   [[ "${item}" == linux-kvm* && -n "${exec_samples}" ]] && env_args+=("AGENTRUN_EXEC_SAMPLES=${exec_samples}")
@@ -1154,7 +1154,7 @@ if [[ ! -f "${run}/terminated" ]]; then
   fi
   queued="$(wc -l < "${run}/queue")"
   if (( queued > 0 )); then
-    acc_note "running ${queued} drill(s) in ${lanes} lane(s)$( (( lanes > 1 )) && echo ', each node with ACC_POOL_STOCK=64,256')"
+    acc_note "running ${queued} drill(s) in ${lanes} lane(s), each node with a stock of ${pool_stock}"
     for (( lane = 1; lane <= lanes; lane++ )); do
       reg_lane "${lane}" &
       workers+=($!)

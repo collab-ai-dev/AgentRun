@@ -2690,14 +2690,40 @@ acc_slot_node() {
   export ACC_OWN_NODE_IDS
 }
 
+# acc_pool_stock <config>: what a node keeps ready for the starts to come, by ACC_POOL_STOCK:
+# "<slots>,<devices>", with as many VMM processes as slots (8,64 where it is unset), or `shipped`
+# for the depths of the node's own file. Those are made for a node alone on a large host: over two
+# thousand idle VMM processes, which a drill of a few sandboxes has no use for and a small host no
+# room. A number measured with one stock is not compared with one measured with another.
+acc_pool_stock() {
+  local config="$1" stock="${ACC_POOL_STOCK:-8,64}" slots devices key depth
+  [[ "${stock}" == shipped ]] && return 0
+  [[ "${stock}" =~ ^([0-9]+),([0-9]+)$ ]] \
+    || acc_die "ACC_POOL_STOCK is <slots>,<devices> or shipped, not ${stock}"
+  slots="${BASH_REMATCH[1]}"
+  devices="${BASH_REMATCH[2]}"
+  acc_toml_set "${config}" pool.slot low_watermark "${slots}"
+  acc_toml_set "${config}" pool.slot high_watermark "${slots}"
+  acc_toml_set "${config}" pool.ublk high_watermark "${devices}"
+  acc_toml_set "${config}" pool.ublk.disk low_watermark "$(( devices / 2 ))"
+  acc_toml_set "${config}" pool.ublk.disk started_high_watermark "$(( devices / 2 ))"
+  acc_toml_set "${config}" pool.ublk.memory low_watermark "$(( devices / 2 ))"
+  # A smaller depth the drill chose (none, to count its VMMs) stays.
+  for key in low_watermark high_watermark ready_leaves; do
+    depth="$(acc_toml_get "${config}" pool.process "${key}" "")"
+    [[ "${depth}" =~ ^[0-9]+$ ]] && (( depth <= slots )) && continue
+    acc_toml_set "${config}" pool.process "${key}" "${slots}"
+  done
+}
+
 # acc_native_plane <config> [index]: gives a node its plane, the claim's first plane plus index:
 # its policy directory and guest profile, its network account, its marks, its transit pools (a
 # plane above 0), its metrics ports (19300 + 10 x plane for the remote process, the next for
 # the network process) and, where the file still names a deployment's address, its peer endpoint
 # on loopback (the port after those). Dies unless acc_slot_claim ran first: a node takes a native
-# plane only through a claim. Also applies what the environment asks of every node: ACC_POOL_STOCK
-# ("<slots>,<devices>", a lane's small stocks, with as many VMM processes as slots),
-# ACC_NODE_LANDLOCK, ACC_CAPTURE_WRITES and ACC_VMM_LANDLOCK (a step this tree cannot take).
+# plane only through a claim. Also gives the node a drill's stocks (acc_pool_stock), and applies
+# what the environment asks of every node: ACC_NODE_LANDLOCK, ACC_CAPTURE_WRITES and
+# ACC_VMM_LANDLOCK (a step this tree cannot take).
 acc_native_plane() {
   local config="$1" index="${2:-0}" plane prefix uid profile peer
   [[ "${ACC_SLOT_HELD:-0}" == 1 && "${ACC_SLOT:-}" =~ ^[0-9]+$ ]] \
@@ -2728,25 +2754,7 @@ acc_native_plane() {
     acc_toml_set "${config}" remote_block.range_provider bind_addr \
       "\"127.0.0.1:$(( 19302 + 10 * plane ))\""
   fi
-  if [[ -n "${ACC_POOL_STOCK:-}" ]]; then
-    local slots="${ACC_POOL_STOCK%%,*}" devices="${ACC_POOL_STOCK##*,}"
-    [[ "${slots}" =~ ^[0-9]+$ && "${devices}" =~ ^[0-9]+$ ]] || acc_die "ACC_POOL_STOCK is <slots>,<devices>, not ${ACC_POOL_STOCK}"
-    acc_toml_set "${config}" pool.slot low_watermark "${slots}"
-    acc_toml_set "${config}" pool.slot high_watermark "${slots}"
-    acc_toml_set "${config}" pool.ublk high_watermark "${devices}"
-    acc_toml_set "${config}" pool.ublk.disk low_watermark "$(( devices / 2 ))"
-    acc_toml_set "${config}" pool.ublk.disk started_high_watermark "$(( devices / 2 ))"
-    acc_toml_set "${config}" pool.ublk.memory low_watermark "$(( devices / 2 ))"
-    # And at most as many VMM processes made ahead as slots, with their leaves: the node's own
-    # depth, made for a node alone on its host, is thousands of processes for each node of a
-    # lane. A smaller depth the drill chose (none, to count its VMMs) stays.
-    local key depth
-    for key in low_watermark high_watermark ready_leaves; do
-      depth="$(acc_toml_get "${config}" pool.process "${key}" "${slots}")"
-      [[ "${depth}" =~ ^[0-9]+$ ]] && (( depth <= slots )) && continue
-      acc_toml_set "${config}" pool.process "${key}" "${slots}"
-    done
-  fi
+  acc_pool_stock "${config}"
   [[ -n "${ACC_NODE_LANDLOCK:-}" ]] && acc_toml_set "${config}" node landlock "\"${ACC_NODE_LANDLOCK}\""
   [[ -n "${ACC_CAPTURE_WRITES:-}" ]] && acc_toml_set "${config}" vmm capture_writes "\"${ACC_CAPTURE_WRITES}\""
   if [[ -n "${ACC_VMM_LANDLOCK:-}" ]]; then
