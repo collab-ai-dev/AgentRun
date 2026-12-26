@@ -453,7 +453,10 @@ async fn list_inner<D: Driver + 'static>(
             let mut sandboxes = Vec::with_capacity(rows.len());
             for (_, row) in rows {
                 let view = engine.get(row.sandbox_id)?;
-                sandboxes.push(sandbox_answer(engine, &view, &owner)?);
+                let mut sandbox = sandbox_answer(engine, &view, &owner)?;
+                // Only the answer of one sandbox names where its data plane is.
+                sandbox.data_plane = None;
+                sandboxes.push(sandbox);
             }
             Ok(public::SandboxList {
                 sandboxes,

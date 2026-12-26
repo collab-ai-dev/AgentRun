@@ -213,6 +213,7 @@ async fn list_and_get_answer_the_tenant_s_sandboxes_only() {
     let mut ids = [first.clone(), second.clone()];
     ids.sort();
     assert_eq!(list.body["sandboxes"][0]["sandbox_id"], ids[0].as_str());
+    assert_eq!(list.body["sandboxes"][0]["data_plane"], Value::Null);
     let cursor = list.body["next_cursor"].as_str().unwrap().to_owned();
     let rest = call(
         &router,
@@ -237,6 +238,7 @@ async fn list_and_get_answer_the_tenant_s_sandboxes_only() {
     .await;
     assert_eq!(got.status, StatusCode::OK);
     valid::<public::Sandbox>(&got.body);
+    assert_eq!(got.body["data_plane"]["mode"], "redirect");
     let foreign = call(
         &router,
         "GET",
