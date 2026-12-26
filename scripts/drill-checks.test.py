@@ -703,6 +703,11 @@ acc_unported() {{ :; }}
         for schema in ("NodeCreateRequest", "NodeWorkload"):
             self.assertEqual(unnamed(schema, create), [], schema)
 
+    def test_the_sandbox_of_the_renewals_outlives_the_load(self):
+        section = function(CELL, "section_renewals")
+        self.assertIn('\\"ttl_secs\\":$(( renewals + 1800 ))', section)
+        self.assertNotIn("${first}", section)
+
     def test_the_load_of_the_renewals_knows_the_guest_s_answer(self):
         section = function(CELL, "section_renewals")
         call = eval(re.search(r'\{"name": "ingress".*\}', section).group(), {"url": "URL"})  # the drill's own line

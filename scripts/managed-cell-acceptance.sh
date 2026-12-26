@@ -3996,10 +3996,13 @@ certificate_figures() { # a line for each process: its name, the end of its cert
 section_renewals() {
   acc_note "certificates that end after 10 minutes, for ${renewals} s"
   local names life=10 every=240 stop="${work}/renewals.stop" result="${report_dir}/renewals-load.json"
-  local url load calls began next now status id made=0 refused=0 rounds=0 name ends renewed
+  local loaded url load calls began next now status id made=0 refused=0 rounds=0 name ends renewed
   mapfile -t names < <(certificate_names | grep -vx drill)
-  serve_http "${first}"
-  url="$(MC_INGRESS_TTL=$(( renewals + 1800 )) mint_ingress "${first}")"
+  # A sandbox that names no lifetime ends after an hour, under a load that may go on for longer.
+  loaded="$(new_sandbox "$(boot_body "" "" ",\"lifecycle\":{\"ttl_secs\":$(( renewals + 1800 ))}")")" \
+    || acc_die "no sandbox for the load: $(tail -1 "${report_dir}/creates.log")"
+  serve_http "${loaded}"
+  url="$(MC_INGRESS_TTL=$(( renewals + 1800 )) mint_ingress "${loaded}")"
   [[ -n "${url}" ]] || acc_die "no ingress ticket for the load"
   calls="$(python3 -I - "${url}" "${api_url}" "${secrets}/tenant-token" "${certs}" <<'PY'
 import json, sys
@@ -4041,7 +4044,8 @@ PY
   wait "${load}" || acc_fail "the load ended with an error: $(tail -1 "${report_dir}/renewals-load.log")"
   acc_note "LATENCY renewals: ${rounds} rounds of certificates in ${renewals} s; ${made} creates; $(cat "${result}")"
   # A server that stood still loses connections, whatever the certificates did.
-  acc_note "renewals: the guest's kernel dropped $(guest "${first}" "awk '/^TcpExt:/ { if (!n++) split(\$0, name); else for (i = 2; i <= NF; i++) if (name[i] == \"ListenOverflows\") print \$i }' /proc/net/netstat" | tr -d '\r\n') connections at a full queue"
+  acc_note "renewals: the guest's kernel dropped $(guest "${loaded}" "awk '/^TcpExt:/ { if (!n++) split(\$0, name); else for (i = 2; i <= NF; i++) if (name[i] == \"ListenOverflows\") print \$i }' /proc/net/netstat" | tr -d '\r\n') connections at a full queue"
+  acc_expect "the sandbox of the load is ended" 200 "$(kill_sandbox "${loaded}")"
   acc_expect "creates and kills that failed while the certificates changed" 0 "${refused}"
   acc_expect "requests of the load that failed while the certificates changed" 0 \
     "$(jpy "${result}" 'sum(c["failed"] for c in d.values())')"
