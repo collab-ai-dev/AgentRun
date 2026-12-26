@@ -450,13 +450,9 @@ impl FacadeError {
                     answer.retryable,
                 )
             }
-            // A second create would leave a second sandbox.
-            FacadeError::LeftBehind { source, .. } => (
-                matrix::e2b_status(source.answer(OperationKind::Other)),
-                self.to_string(),
-                source.retry_after(),
-                false,
-            ),
+            // A second create would leave a second sandbox: no release of the SDK sends a call again for a 500,
+            // and some do for a 503 without a look at `Should-Retry`.
+            FacadeError::LeftBehind { .. } => (500, self.to_string(), None, false),
             // Never the 409 that the SDK reads as success. A refusal that does not pass by itself (the guest's
             // own hook said no) is the program's to look at, not the SDK's to repeat.
             FacadeError::PauseRefused { source, .. } => (

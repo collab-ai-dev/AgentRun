@@ -180,7 +180,7 @@ fn each_facade_error_has_its_status_and_says_whether_it_may_be_sent_again() {
         (transition.build(), 503, Some(15), true),
         (super::UnknownReleaseSnafu { id: "x" }.build(), 503, Some(1), true),
         (super::NoDaemonFiguresSnafu { id: "x" }.build(), 503, Some(1), true),
-        (super::LeftBehindSnafu { id: id() }.into_error(away()), 503, Some(1), false),
+        (super::LeftBehindSnafu { id: id() }.into_error(away()), 500, None, false),
         (super::PauseRefusedSnafu { id: id() }.into_error(refused()), 503, Some(1), false),
         (super::PauseRefusedSnafu { id: id() }.into_error(moving()), 503, Some(2), true),
         (archive(true, Some(Duration::from_secs(4))), 503, Some(4), true),

@@ -36,12 +36,14 @@ impl ToolsCatalog {
         if held.1.as_ref() == Some(releases) {
             return;
         }
-        let envd = releases
-            .releases
-            .iter()
-            .flat_map(|release| release.images.iter())
-            .map(|image| (image.digest.clone(), image.envd_version.clone()))
-            .collect();
+        let mut envd: AHashMap<String, Option<String>> = AHashMap::new();
+        for image in releases.releases.iter().flat_map(|r| &r.images) {
+            // One drive may be registered under two flavors, of which one alone names the daemon.
+            let known = envd.entry(image.digest.clone()).or_default();
+            if image.envd_version.is_some() {
+                known.clone_from(&image.envd_version);
+            }
+        }
         self.envd.store(Arc::new(envd));
         *held = (held.0 + 1, Some(releases.clone()));
     }

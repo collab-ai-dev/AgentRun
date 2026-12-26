@@ -20,6 +20,7 @@ mod cli;
 mod cold;
 mod dirty;
 mod epoch;
+mod facade;
 mod fixtures;
 mod forkpeer;
 mod fullmoves;
@@ -109,6 +110,7 @@ fn main() {
     catalog.extend(kills::catalog());
     catalog.extend(public::catalog());
     catalog.extend(sdksuite::catalog());
+    catalog.extend(facade::catalog());
     catalog.extend(rest::catalog());
     catalog.extend(cli::catalog());
     runner::main(catalog)

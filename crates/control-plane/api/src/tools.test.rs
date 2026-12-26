@@ -35,6 +35,22 @@ fn the_catalog_knows_each_image_s_daemon_release() {
         ImageDaemon::Release("0.4.0".to_owned())
     );
     assert_eq!(catalog.daemon_of(&b), ImageDaemon::Absent);
+    // One drive under two flavors, in either order: it holds the daemon.
+    for images in [
+        vec![image(&b, None), image(&b, Some("0.6.0"))],
+        vec![image(&b, Some("0.6.0")), image(&b, None)],
+    ] {
+        catalog.install(&ToolsReleases {
+            releases: vec![ToolsRelease {
+                images,
+                ..release.clone()
+            }],
+        });
+        assert_eq!(
+            catalog.daemon_of(&b),
+            ImageDaemon::Release("0.6.0".to_owned())
+        );
+    }
     // A release that is gone from the store is gone here.
     let c = format!("sha256:{}", "c".repeat(64));
     let later = ToolsReleases {

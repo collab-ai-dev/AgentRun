@@ -655,8 +655,9 @@ async fn a_sandbox_that_can_be_neither_reached_nor_ended_is_named_and_not_made_t
     h.backend.fail("issue_ticket", away());
     h.backend.fail("kill", away());
     let left = h.call("POST", "/sandboxes", Some(sdk_create("base"))).await;
-    assert_eq!(left.status, 503, "{left:?}");
+    assert_eq!(left.status, 500, "{left:?}");
     assert_eq!(left.header(SHOULD_RETRY_HEADER), Some("false"));
+    assert_eq!(left.header("retry-after"), None);
     let id = h.backend.calls().last().unwrap().sandbox.clone().unwrap();
     assert!(!h.backend.is_ended(&id));
     let message = left.error_message();

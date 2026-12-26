@@ -57,7 +57,7 @@ mutation it makes.
 
 | Method and path | Request | Response | Native operations | Retry behavior |
 |---|---|---|---|---|
-| `POST /sandboxes` | `NewSandbox` ([fields](#create-fields)) | `201 Sandbox` | Template lookup; `sandboxes.create` (waits for ready); `tickets.issue` for port 49983, TTL 86400 s | A retry creates another sandbox. A refusal names every `sandbox_ids` attempt it may have left. If the ticket issue fails, the facade kills the sandbox and answers the error; if the kill fails too, the answer names the sandbox and says `Should-Retry: false`. |
+| `POST /sandboxes` | `NewSandbox` ([fields](#create-fields)) | `201 Sandbox` | Template lookup; `sandboxes.create` (waits for ready); `tickets.issue` for port 49983, TTL 86400 s | A retry creates another sandbox. A refusal names every `sandbox_ids` attempt it may have left. If the ticket issue fails, the facade kills the sandbox and answers the error; if the kill fails too, the answer is a `500` that names the sandbox, which no release of the SDK sends again. |
 | `POST /v2/sandboxes` | `NewSandbox` | As `POST /sandboxes` | The same create, for a release from 2.51.0 on, which sends it here. An absent `timeout` is 300. Its `Idempotency-Key` is not read | As `POST /sandboxes` |
 | `GET /v2/sandboxes` | Query `metadata`, `state` (repeated or comma-separated: `running`, `paused`), `limit` 1 to 100 (default 100), `nextToken`; any other parameter `400` | `200 [ListedSandbox]`, header `X-Next-Token` | `sandboxes.list` with `consistent=false`, label filter, state filter | Read |
 | `GET /sandboxes/{id}` | — | `200 SandboxDetail` | `sandboxes.get`; `tickets.issue` | Read; a fresh ticket on every call |
@@ -236,9 +236,10 @@ What the 2.26.0 SDK raises (evidence: the SDK's `handle_api_exception` and its s
 | `create` with `envdVersion` below 0.1.0 | The SDK kills the sandbox and raises `TemplateException` |
 | Any other status ≥ 300 | `SandboxException("<status>: <message>")` |
 
-Later releases of the Python SDK send a refused call again by themselves, up to 3 times within the request's timeout, and wait for `Retry-After`. From
-2.60.0 on `Should-Retry` alone decides where it is present; 2.51.0 to 2.53.1 know the status alone and repeat `429`, `502`, `503` and `504`. They raise
-`ServiceBusyException` for a `503`.
+Later releases of the Python SDK send a refused call again by themselves, up to 3 times within the request's timeout, and wait for `Retry-After`. In
+2.60.0, 2.64.0 and 2.68.1 `Should-Retry` alone decides where it is present, else the statuses `429`, `502`, `503` and `504` do. Earlier ones know the
+status alone: 2.51.0 repeats a `429`, 2.52.0 and 2.53.1 also a `502` and a `503`. So a create that may have left a sandbox answers `500`, which none
+repeats. All of these raise `ServiceBusyException` for a `503`, which is no `SandboxException`.
 
 The JavaScript SDK reads the same answers, under its own class names (`AuthenticationError`, `RateLimitError`, `SandboxNotFoundError`,
 `SandboxError`) and with timeouts in milliseconds. Two of its calls tell more: `pause` answers `false` for a `409`, and an upload or a command
@@ -359,6 +360,7 @@ where the two lists differ otherwise.
 A change of the pinned daemon release or of the SDK release runs the live target before it lands. The acceptance scenario
 `r2.e2b.conformance`, or `r2.e2b.conformance-js` for the JavaScript SDK, is that target on one host: a cell whose node boots real guests, the public ingress behind a TLS front, and a
 root image with what the SDK's commands need. It mounts no provider volume and its guests have no IPv6, so it skips the cases of both.
+`r2.e2b.refused-pause` pauses, through the facade, a sandbox whose own hook refuses it, on the simulated backend and over real guests.
 
 Who installs the SDK gets its newest release, so candidates run against the simulated cell: `scripts/e2b-candidate.py [release]...`
 runs the suite with each release that is named (`js@` before one of the JavaScript SDK), else with the newest of both, and a job does that once a week. A release from 2.51.0 on sends a
@@ -366,7 +368,8 @@ create and a connect to paths of their own, and one before 2.68.1 began to requi
 
 | Release | Simulated cell | Live cell |
 |---|---|---|
-| 2.26.0, qualified | 55 of 55 cases, 2026-12-25 | 64 of 64 cases on Firecracker, aarch64, daemon 0.5.28, 2026-12-25; 22 skipped: 14 need the simulated cell, 3 IPv6, 5 a provider volume |
-| 2.38.0, 2.46.4, 2.51.0, 2.53.1, 2.60.0, 2.68.1 (the newest of that day) | 55 of 55 cases each, 2026-12-25 | not run |
-| JavaScript 2.28.0, qualified | 55 of 55 cases, 2026-12-25 | 52 of 52 cases on Firecracker, aarch64, daemon 0.5.28, Node 22.22, 2026-12-25; 14 skipped, which need the simulated cell |
-| JavaScript 2.38.3, 2.46.1, 2.51.0, 2.55.0, 2.62.2, 2.68.0 (the newest of that day) | 55 of 55 cases each, 2026-12-25 | not run |
+| 2.26.0, qualified | 56 of 56 cases, 2026-12-26 | 64 of 64 cases on Firecracker, daemon 0.5.28: x86_64 on 2026-12-26, aarch64 on 2026-12-25; 23 skipped: 15 need the simulated cell, 3 IPv6, 5 a provider volume |
+| 2.60.0, 2.68.1 (the newest of 2026-12-25) | 56 of 56 cases each, 2026-12-26 | not run |
+| 2.38.0, 2.46.4, 2.51.0, 2.53.1 | 55 of 55 cases each, 2026-12-25, before the case of a refused pause | not run |
+| JavaScript 2.28.0, qualified | 56 of 56 cases, 2026-12-26 | 52 of 52 cases on Firecracker, daemon 0.5.28: x86_64 with Node 24.18 on 2026-12-26, aarch64 with Node 22.22 on 2026-12-25; 15 skipped, which need the simulated cell |
+| JavaScript 2.38.3, 2.46.1, 2.51.0, 2.55.0, 2.62.2, 2.68.0 (the newest of that day) | 55 of 55 cases each, 2026-12-25, before the case of a refused pause | not run |

@@ -58,6 +58,7 @@ const SUITE: [(&str, &str); 8] = [
 ];
 
 pub fn catalog() -> Vec<Scenario> {
+    // Each takes the one port that the SDK dials, so neither runs beside the other.
     vec![
         Scenario::run(
             "r2.e2b.conformance",
@@ -65,14 +66,16 @@ pub fn catalog() -> Vec<Scenario> {
             "The SDK's conformance suite passes against a cell: commands, files, ports and egress of real guests",
             python,
         )
-        .within(BOUND + Duration::from_secs(300)),
+        .within(BOUND + Duration::from_secs(300))
+        .apart(),
         Scenario::run(
             "r2.e2b.conformance-js",
             "R2",
             "The JavaScript SDK does what the Python one does against a cell: commands, their streams and files of real guests",
             javascript,
         )
-        .within(BOUND + Duration::from_secs(300)),
+        .within(BOUND + Duration::from_secs(300))
+        .apart(),
     ]
 }
 
