@@ -8,7 +8,7 @@ info:
     `E2B_API_URL` at the public endpoint plus that prefix. Every request object refuses unknown fields; every answer
     object is open to added fields. Every error answers the `Error` body, whose `code` is the HTTP status. A rate-checked
     answer carries `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`; `Retry-After` is sent on 429 and 503
-    only. Every route of the 2.26.0 client that this document does not name (and every other method of a named path)
+    only, and `Should-Retry` on every error. Every route of the 2.26.0 client that this document does not name (and every other method of a named path)
     answers 501 with `{"code": 501, "message": "<METHOD> <path> is not served by this deployment"}`, after
     authentication and without spending rate budget. A sandbox ID that does not parse, and another tenant's sandbox,
     answer 404.
@@ -178,7 +178,9 @@ paths:
       summary: Pause a sandbox
       description: |
         `memory: false` takes a filesystem-only pause, whose resume boots. An archived pause is waited for up to 50 s,
-        then 503. A second pause of a sandbox its node holds paused answers 204; of an archived sandbox, 409.
+        then 503. A second pause of a sandbox its node holds paused answers 204; of an archived sandbox, 409. A 409 is
+        answered only for a sandbox that is paused, since the SDK reads it so: a refused pause of one that runs on
+        answers 503.
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
       requestBody:
@@ -209,7 +211,8 @@ paths:
       description: |
         A sandbox that is pausing or archiving is waited for up to 50 s, then 503. A paused sandbox is resumed,
         whatever its auto-resume setting. The deadline moves to now plus `timeout` only where that is later; extending
-        rewrites the sandbox's TTL, so a later resume restarts with it. Safe to repeat.
+        rewrites the sandbox's TTL, so a later resume restarts with it. A sandbox that runs no SDK daemon answers 400,
+        and is neither resumed nor extended. Safe to repeat.
       parameters:
         - {$ref: "#/components/parameters/SandboxId"}
       requestBody:
@@ -376,6 +379,11 @@ components:
     RetryAfter:
       description: Whole seconds, at least 1.
       schema: {type: integer, format: int64, minimum: 1}
+    ShouldRetry:
+      description: |
+        Whether the same call, sent again as it is, can succeed and does nothing twice. A later SDK release sends a
+        refused call again by itself, and goes by this header where it is present.
+      schema: {type: boolean}
     RateLimitLimit:
       description: The burst this replica allows.
       schema: {type: integer, format: int64, minimum: 0}
@@ -388,37 +396,50 @@ components:
   responses:
     BadRequest:
       description: A field rule, an unparsable body or query, or a field the facade does not serve.
+      headers:
+        Should-Retry: {$ref: "#/components/headers/ShouldRetry"}
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}
     Unauthenticated:
       description: No key, or a key that is not configured.
+      headers:
+        Should-Retry: {$ref: "#/components/headers/ShouldRetry"}
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}
     Forbidden:
       description: A revoked tenant or a rotated credential epoch.
+      headers:
+        Should-Retry: {$ref: "#/components/headers/ShouldRetry"}
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}
     NotFound:
       description: No such sandbox or template for this tenant, an ended sandbox, or a paused one where a running one is needed.
+      headers:
+        Should-Retry: {$ref: "#/components/headers/ShouldRetry"}
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}
     Conflict:
       description: The sandbox's state does not accept the call.
+      headers:
+        Should-Retry: {$ref: "#/components/headers/ShouldRetry"}
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}
     PayloadTooLarge:
       description: A body above 65,536 bytes.
+      headers:
+        Should-Retry: {$ref: "#/components/headers/ShouldRetry"}
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}
     TooManyRequests:
       description: The tenant's quota or rate, or its own create queue is full.
       headers:
+        Should-Retry: {$ref: "#/components/headers/ShouldRetry"}
         Retry-After: {$ref: "#/components/headers/RetryAfter"}
         RateLimit-Limit: {$ref: "#/components/headers/RateLimitLimit"}
         RateLimit-Remaining: {$ref: "#/components/headers/RateLimitRemaining"}
@@ -428,12 +449,15 @@ components:
           schema: {$ref: "#/components/schemas/Error"}
     ServerError:
       description: An outcome that cannot be proven, a guest that did not become ready, or a defect.
+      headers:
+        Should-Retry: {$ref: "#/components/headers/ShouldRetry"}
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}
     Unavailable:
       description: A retryable unavailability.
       headers:
+        Should-Retry: {$ref: "#/components/headers/ShouldRetry"}
         Retry-After: {$ref: "#/components/headers/RetryAfter"}
       content:
         application/json:
@@ -527,7 +551,7 @@ components:
         network: {$ref: "#/components/schemas/SandboxNetworkConfig"}
         metadata: {$ref: "#/components/schemas/SandboxMetadata"}
         envVars: {$ref: "#/components/schemas/EnvVars", x-agentrun-secret: true}
-        mcp: {type: object, description: Not served; refused.}
+        mcp: {type: object, description: Not served; refused unless it is empty.}
         volumeMounts:
           type: array
           maxItems: 16
@@ -623,7 +647,7 @@ components:
           items: {type: string, minLength: 1, maxLength: 255}
         allowPublicTraffic: {type: boolean, description: Accepted and ignored.}
         maskRequestHost: {type: string, description: Not served; refused.}
-        rules: {type: object, description: Not served; refused.}
+        rules: {type: object, description: Not served; refused unless it is empty.}
     SandboxOnTimeout: {type: string, enum: [kill, pause]}
     SandboxState: {type: string, enum: [running, paused]}
     SandboxTimeout:

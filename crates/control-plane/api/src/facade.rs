@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use agentrun_api::models as public;
 use agentrun_cp_e2b::{
-    Caller, E2bKey, FacadeBackend, NativeError, NativeListQuery, PauseOutcome, RateDecision,
-    RateGroup, ResolvedTemplate, Startup, create::restore,
+    Caller, E2bKey, FacadeBackend, ImageDaemon, NativeError, NativeListQuery, PauseOutcome,
+    RateDecision, RateGroup, ResolvedTemplate, Startup, create::restore,
 };
 use agentrun_domain::{IdempotencyKey, TemplatePin};
 use agentrun_error::{OperationKind, PublicCode};
@@ -96,8 +96,8 @@ impl FacadeBackend for FacadeService {
         self.clock.unix_ms()
     }
 
-    fn envd_release(&self, tools_image: &str) -> Option<String> {
-        self.tools.envd_release(tools_image)
+    fn image_daemon(&self, tools_image: &str) -> ImageDaemon {
+        self.tools.daemon_of(tools_image)
     }
 
     async fn resolve_template(
@@ -124,9 +124,7 @@ impl FacadeBackend for FacadeService {
             version,
             artifact_id: record.artifact_id.clone(),
             envd: record.start.as_ref().and_then(|s| s.envd).unwrap_or(false),
-            envd_version: image
-                .and_then(|i| i.envd_version.clone())
-                .unwrap_or_default(),
+            envd_version: image.and_then(|i| i.envd_version.clone()),
             startup: self
                 .service
                 .creator()

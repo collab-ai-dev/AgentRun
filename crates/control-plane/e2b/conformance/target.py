@@ -4,7 +4,7 @@ the facade over the simulated backend, which answers in seconds and has no guest
     E2B_COMPAT_CAPABILITIES                    what the target can do beside the facade, by the names of
                                                CAPABILITIES, with commas; unset is a cell's, `guest`. A case
                                                names what it needs and is skipped, with the reason, without it
-    AGENTRUN_E2B_SIM_URL                       the simulator's routes (`clock`, `native`, `rate`)
+    AGENTRUN_E2B_SIM_URL                       the simulator's routes (`clock`, `native`, `rate`, `refusals`)
     AGENTRUN_E2B_OTHER_KEY, AGENTRUN_E2B_REVOKED_KEY   keys of another and of a revoked tenant (`tenants`)
 
     E2B_API_URL, E2B_API_KEY, E2B_DOMAIN       the facade, a key of the tenant that owns the templates, the
@@ -53,6 +53,7 @@ CAPABILITIES = {
     "native": "the run reads the native creates and records behind the facade",
     "tenants": "the run holds the keys of another tenant and of a revoked one",
     "rate": "the run sets the verdict of the tenant's rate limit",
+    "refusals": "the run has the native side refuse a call",
 }
 HAS = frozenset((env("E2B_COMPAT_CAPABILITIES") or "guest").split(","))
 
@@ -86,7 +87,7 @@ def lacks(case):
 
 def missing():
     required = list(REQUIRED)
-    if HAS & {"clock", "native", "rate"}:
+    if HAS & {"clock", "native", "rate", "refusals"}:
         required.append("AGENTRUN_E2B_SIM_URL")
     if "tenants" in HAS:
         required += ["AGENTRUN_E2B_OTHER_KEY", "AGENTRUN_E2B_REVOKED_KEY"]

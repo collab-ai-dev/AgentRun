@@ -42,11 +42,11 @@ pub const QUALIFIED_SDK: &str = "2.26.0";
 
 pub use auth::{E2bKey, KEY_HEADER, KEYS_PER_TENANT_MAX};
 pub use backend::{
-    Caller, FacadeBackend, NativeListQuery, PauseOutcome, RateDecision, RateGroup, RateHeaders,
-    RateVerdict, ResolvedTemplate, Startup,
+    Caller, FacadeBackend, ImageDaemon, NativeListQuery, PauseOutcome, RateDecision, RateGroup,
+    RateHeaders, RateVerdict, ResolvedTemplate, Startup,
 };
 pub use config::{FacadeConfig, PathPrefix, SdkDomain, WaitPolicy};
 pub use error::{E2bAnswer, FacadeError, NativeError, Result};
 pub use ops::mint_key;
 pub use route::E2bRoute;
-pub use router::{NEXT_TOKEN_HEADER, router};
+pub use router::{NEXT_TOKEN_HEADER, SHOULD_RETRY_HEADER, router};

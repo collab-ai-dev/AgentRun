@@ -15,16 +15,18 @@ use snafu::IntoError;
 use tokio::time::Instant;
 
 use crate::auth;
-use crate::backend::{Caller, FacadeBackend, NativeListQuery, PauseOutcome};
+use crate::backend::{Caller, FacadeBackend, ImageDaemon, NativeListQuery, PauseOutcome};
 use crate::config::{ENVD_PORT, ENVD_TICKET_TTL_SECS, FacadeConfig};
 use crate::create::{self, CreatePlan};
 use crate::egress::{self, Egress};
 use crate::error::{
-    ArchiveFailedSnafu, DeriveSnafu, FacadeError, NoDaemonFiguresSnafu, NoEnvdSnafu, Result,
+    ArchiveFailedSnafu, DeriveSnafu, FacadeError, LeftBehindSnafu, NativeError,
+    NoDaemonFiguresSnafu, NoEnvdSnafu, NoReleaseSnafu, PauseRefusedSnafu, Result, RunsNoEnvdSnafu,
     SandboxNotFoundSnafu, SandboxPausedSnafu, StillTransitioningSnafu, UnauthenticatedSnafu,
     UnknownReleaseSnafu, invalid,
 };
 use crate::list::{ListRequest, encode_next_token};
+use crate::matrix;
 use crate::state::{self, Shown};
 use crate::time::{NEVER, rfc3339_millis, rfc3339_seconds};
 use crate::wire::models::{
@@ -32,8 +34,18 @@ use crate::wire::models::{
     SandboxMetric, SandboxOnTimeout, SandboxState, SandboxTimeout,
 };
 
-/// The release a list gives for a sandbox whose own is not known, or that runs no SDK daemon.
+/// The release a read and a list give for a sandbox whose own is not known, or that runs no SDK daemon.
 const NO_RELEASE: &str = "0.0.0";
+
+/// How often a call that a change of the sandbox's state overtook is made again, where the native refusal does not
+/// say that it passes by itself.
+const OVERTAKEN_MAX: u32 = 3;
+
+/// The status of a sandbox that is no more.
+const NOT_FOUND: u16 = 404;
+
+/// The status the SDK reads on a pause as "it is paused already".
+const CONFLICT: u16 = 409;
 
 /// The most bytes of a sandbox ID an answer echoes.
 const ECHOED_ID_MAX_BYTES: usize = 64;
@@ -102,6 +114,13 @@ impl<B: FacadeBackend> Facade<B> {
             }
             .fail();
         }
+        // The SDK reads the release from the answer, when the sandbox runs already.
+        let Some(envd_version) = template.envd_version.clone().filter(|v| !v.is_empty()) else {
+            return NoReleaseSnafu {
+                template: template.version.to_string(),
+            }
+            .fail();
+        };
         self.backend.starts_from(template.startup);
         let default = self
             .backend
@@ -126,21 +145,21 @@ impl<B: FacadeBackend> Facade<B> {
             }
             .into_error(BoxError::new(e))
         })?;
-        let token = match self.ticket(caller, id).await {
+        let token = match self.issue(caller, id).await {
             Ok(token) => token,
             Err(error) => {
                 // The SDK never learns of a sandbox it cannot reach: kill it, then answer the issue's error.
-                match mint_key() {
-                    Ok(key) => {
-                        if let Err(kill) = self.backend.kill(caller, id, key).await {
-                            tracing::warn!(sandbox = %id, error = ?kill, "cannot kill a sandbox whose ticket was not issued");
-                        }
+                return Err(match self.kill_sandbox(caller, id).await {
+                    Ok(()) => FacadeError::native("ticket issue", OperationKind::Other, error),
+                    // It has ended by itself.
+                    Err(kill) if kill.answer().status == NOT_FOUND => {
+                        FacadeError::native("ticket issue", OperationKind::Other, error)
                     }
-                    Err(mint) => {
-                        tracing::warn!(sandbox = %id, error = ?mint, "cannot kill a sandbox whose ticket was not issued");
+                    Err(kill) => {
+                        tracing::warn!(sandbox = %id, error = ?kill, "cannot kill a sandbox whose ticket was not issued");
+                        LeftBehindSnafu { id }.into_error(error)
                     }
-                }
-                return Err(error);
+                });
             }
         };
         Ok(Sandbox {
@@ -148,7 +167,7 @@ impl<B: FacadeBackend> Facade<B> {
             sandbox_id: record.sandbox_id,
             alias: Some(alias),
             client_id: String::new(),
-            envd_version: template.envd_version,
+            envd_version,
             envd_access_token: token,
             domain: self.config.sdk_domain.as_str().to_owned(),
         })
@@ -181,9 +200,7 @@ impl<B: FacadeBackend> Facade<B> {
                 continue;
             }
             // One sandbox whose release is not known hides no other of the page.
-            let envd_version = self
-                .envd_version(&record)
-                .unwrap_or_else(|_| NO_RELEASE.to_owned());
+            let envd_version = self.shown_release(&record);
             listed.push(ListedSandbox::new(
                 template_id(&record.template),
                 record.sandbox_id.clone(),
@@ -211,7 +228,7 @@ impl<B: FacadeBackend> Facade<B> {
         let Some(state) = Shown::of_record(&record).read() else {
             return SandboxNotFoundSnafu { id: echoed(raw) }.fail();
         };
-        let envd_version = self.envd_version(&record)?;
+        let envd_version = self.shown_release(&record);
         let token = self.ticket(caller, id).await?;
         let lifecycle = SandboxLifecycle::new(
             record.effective_lifecycle.auto_resume.unwrap_or(true),
@@ -243,15 +260,19 @@ impl<B: FacadeBackend> Facade<B> {
     /// `DELETE /sandboxes/{sandboxID}`: a second kill finds the sandbox ended and answers `404`.
     pub(crate) async fn kill(&self, caller: &Caller, raw: &str) -> Result<()> {
         let id = self.sandbox_id(caller, raw)?;
+        self.kill_sandbox(caller, id).await
+    }
+
+    async fn kill_sandbox(&self, caller: &Caller, id: SandboxId) -> Result<()> {
         self.backend
             .kill(caller, id, mint_key()?)
             .await
-            .map_err(|e| FacadeError::native("kill", OperationKind::Other, e))?;
-        Ok(())
+            .map(|_| ())
+            .map_err(|e| FacadeError::native("kill", OperationKind::Other, e))
     }
 
     /// `POST /sandboxes/{sandboxID}/pause`. `memory: false` takes a filesystem-only pause. An archived pause
-    /// is waited for.
+    /// is waited for. The SDK reads a `409` as "it is paused", so a conflict answers one only where that is so.
     pub(crate) async fn pause(
         &self,
         caller: &Caller,
@@ -263,14 +284,67 @@ impl<B: FacadeBackend> Facade<B> {
         if body.and_then(|b| b.memory) == Some(false) {
             request.kind = Some(PauseKind::FilesystemOnly);
         }
+        let mut wait = Wait::new(&self.config);
         let outcome = self
             .backend
             .pause(caller, id, request, mint_key()?)
             .await
-            .map_err(|e| FacadeError::native("pause", OperationKind::Other, e))?;
-        match outcome {
-            PauseOutcome::Paused(_) => Ok(()),
-            PauseOutcome::Accepted(operation) => self.await_archive(caller, id, *operation).await,
+            .map_err(|e| FacadeError::native("pause", OperationKind::Other, e));
+        let paused = match outcome {
+            Ok(PauseOutcome::Paused(_)) => Ok(()),
+            Ok(PauseOutcome::Accepted(operation)) => {
+                self.await_archive(caller, id, *operation, &mut wait).await
+            }
+            Err(error) => Err(error),
+        };
+        match paused {
+            Err(FacadeError::Native { kind, source, .. })
+                if matrix::e2b_status(source.answer(kind)) == CONFLICT =>
+            {
+                self.settle_refused_pause(caller, id, source, &mut wait)
+                    .await
+            }
+            other => other,
+        }
+    }
+
+    /// What a pause answers whose native call met a conflict, `refused`: the conflict where the sandbox is
+    /// paused, a refusal the SDK raises where it goes on.
+    async fn settle_refused_pause(
+        &self,
+        caller: &Caller,
+        id: SandboxId,
+        refused: NativeError,
+        wait: &mut Wait,
+    ) -> Result<()> {
+        loop {
+            let record = self.read(caller, id).await?;
+            // Every state is named: one added later fails the build here, and is not read as paused.
+            match record.state {
+                NativeState::Paused => {
+                    return Err(FacadeError::native("pause", OperationKind::Other, refused));
+                }
+                // The archive holds it, and its restore is pending.
+                NativeState::Restoring if record.archived => {
+                    return Err(FacadeError::native("pause", OperationKind::Other, refused));
+                }
+                NativeState::Pausing | NativeState::Archiving => {}
+                NativeState::Killing | NativeState::Quarantined => {
+                    return SandboxNotFoundSnafu { id: id.to_string() }.fail();
+                }
+                NativeState::Creating
+                | NativeState::Restoring
+                | NativeState::Running
+                | NativeState::Snapshotting
+                | NativeState::Forking
+                | NativeState::Resuming
+                | NativeState::RollingBack => {
+                    return Err(PauseRefusedSnafu { id }.into_error(refused));
+                }
+            }
+            if !wait.pause().await {
+                return Err(still(id, transition(record.state), wait));
+            }
         }
     }
 
@@ -280,8 +354,8 @@ impl<B: FacadeBackend> Facade<B> {
         caller: &Caller,
         id: SandboxId,
         mut operation: native::Operation,
+        wait: &mut Wait,
     ) -> Result<()> {
-        let mut wait = Wait::new(&self.config);
         loop {
             match operation.state {
                 OperationState::Succeeded => return Ok(()),
@@ -308,12 +382,7 @@ impl<B: FacadeBackend> Facade<B> {
                 OperationState::Accepted | OperationState::Running => {}
             }
             if !wait.pause().await {
-                return StillTransitioningSnafu {
-                    id: id.to_string(),
-                    what: "archiving",
-                    waited_secs: wait.waited_secs(),
-                }
-                .fail();
+                return Err(still(id, "archiving", wait));
             }
             operation = self
                 .backend
@@ -327,6 +396,9 @@ impl<B: FacadeBackend> Facade<B> {
     /// (whatever its auto-resume setting) or joins a restore in flight, extends the deadline where the
     /// timeout reaches past it, and answers a fresh ticket. All of the waiting ends before the SDK gives
     /// its request up; a restore goes on after it, and the next connect joins it.
+    ///
+    /// What the SDK cannot use is refused before anything changes: a sandbox whose daemon cannot be named stays
+    /// as it was. One whose state changes under the call (it pauses at its deadline) is read again.
     pub(crate) async fn connect(
         &self,
         caller: &Caller,
@@ -336,46 +408,54 @@ impl<B: FacadeBackend> Facade<B> {
         let id = self.sandbox_id(caller, raw)?;
         let mut wait = Wait::new(&self.config);
         let mut record = self.read(caller, id).await?;
-        let (connected, record) = loop {
-            match record.state {
-                NativeState::Running
-                | NativeState::Snapshotting
-                | NativeState::Forking
-                | NativeState::RollingBack => break (Connected::Running, record),
-                NativeState::Paused | NativeState::Restoring | NativeState::Resuming => {
-                    let resume = self
-                        .backend
-                        .resume(caller, id, ResumeRequest::new(), mint_key()?);
-                    let Ok(resumed) = tokio::time::timeout_at(wait.deadline, resume).await else {
-                        return StillTransitioningSnafu {
-                            id: id.to_string(),
-                            what: "restoring",
-                            waited_secs: wait.waited_secs(),
-                        }
-                        .fail();
-                    };
-                    let resumed = resumed
-                        .map_err(|e| FacadeError::native("resume", OperationKind::Other, e))?;
-                    break (Connected::Resumed, resumed);
-                }
+        if Shown::of_record(&record).read().is_none() {
+            return SandboxNotFoundSnafu { id: id.to_string() }.fail();
+        }
+        let envd_version = self.release(&record)?;
+        let mut connected = Connected::Running;
+        let mut overtaken = 0;
+        let record = loop {
+            let running = match record.state {
                 NativeState::Pausing | NativeState::Archiving | NativeState::Creating => {
                     if !wait.pause().await {
-                        return StillTransitioningSnafu {
-                            id: id.to_string(),
-                            what: transition(record.state),
-                            waited_secs: wait.waited_secs(),
-                        }
-                        .fail();
+                        return Err(still(id, transition(record.state), &wait));
                     }
                     record = self.read(caller, id).await?;
+                    continue;
                 }
                 NativeState::Killing | NativeState::Quarantined => {
                     return SandboxNotFoundSnafu { id: id.to_string() }.fail();
                 }
+                NativeState::Running
+                | NativeState::Snapshotting
+                | NativeState::Forking
+                | NativeState::RollingBack => Ok(record),
+                NativeState::Paused | NativeState::Restoring | NativeState::Resuming => {
+                    let resumed = self.resume_within(caller, id, &wait).await;
+                    if resumed.is_ok() {
+                        connected = Connected::Resumed;
+                    }
+                    resumed
+                }
+            };
+            let extended = match running {
+                Ok(running) => self.extend(caller, id, running, timeout).await,
+                Err(error) => Err(error),
+            };
+            match extended {
+                Ok(extended) => break extended,
+                Err(error) => {
+                    overtaken += 1;
+                    let is_passing = overtaken <= OVERTAKEN_MAX || error.answer().should_retry;
+                    if !(error.is_conflict() && is_passing && wait.pause().await) {
+                        return Err(error);
+                    }
+                    record = self.read(caller, id).await?;
+                }
             }
         };
-        let record = self.extend(caller, id, record, timeout).await?;
-        let envd_version = self.envd_version(&record)?;
+        // The run that a resume began names its own tools.
+        let envd_version = self.release(&record).unwrap_or(envd_version);
         let token = self.ticket(caller, id).await?;
         Ok((
             connected,
@@ -389,6 +469,24 @@ impl<B: FacadeBackend> Facade<B> {
                 domain: self.config.sdk_domain.as_str().to_owned(),
             },
         ))
+    }
+
+    /// Resumes a paused sandbox, or joins its restore, until the end of `wait`.
+    async fn resume_within(
+        &self,
+        caller: &Caller,
+        id: SandboxId,
+        wait: &Wait,
+    ) -> Result<native::Sandbox> {
+        let resume = self
+            .backend
+            .resume(caller, id, ResumeRequest::new(), mint_key()?);
+        match tokio::time::timeout_at(wait.deadline, resume).await {
+            Ok(resumed) => {
+                resumed.map_err(|e| FacadeError::native("resume", OperationKind::Other, e))
+            }
+            Err(_) => Err(still(id, "restoring", wait)),
+        }
     }
 
     /// Moves the deadline to now plus `timeout` where that is later than the deadline the sandbox holds; a
@@ -431,15 +529,26 @@ impl<B: FacadeBackend> Facade<B> {
         if body.timeout == 0 {
             return invalid("timeout: 0 is refused");
         }
-        let record = self.read(caller, id).await?;
-        match Shown::of_record(&record).read() {
-            Some(SandboxState::Running) => {}
-            Some(SandboxState::Paused) => return SandboxPausedSnafu { id: id.to_string() }.fail(),
-            None => return SandboxNotFoundSnafu { id: id.to_string() }.fail(),
+        let mut is_overtaken = false;
+        loop {
+            let record = self.read(caller, id).await?;
+            match Shown::of_record(&record).read() {
+                Some(SandboxState::Running) => {}
+                Some(SandboxState::Paused) => {
+                    return SandboxPausedSnafu { id: id.to_string() }.fail();
+                }
+                None => return SandboxNotFoundSnafu { id: id.to_string() }.fail(),
+            }
+            let moved = match self.set_ttl(caller, id, &record, body.timeout).await {
+                Ok(()) => self.touch(caller, id).await.map(|_| ()),
+                Err(error) => Err(error),
+            };
+            match moved {
+                // It paused or ended since it was read: the next read says which.
+                Err(error) if error.is_conflict() && !is_overtaken => is_overtaken = true,
+                other => return other,
+            }
         }
-        self.set_ttl(caller, id, &record, body.timeout).await?;
-        self.touch(caller, id).await?;
-        Ok(())
     }
 
     /// `GET /sandboxes/{sandboxID}/metrics`: one sample of the SDK daemon's figures, taken at the call.
@@ -512,30 +621,49 @@ impl<B: FacadeBackend> Facade<B> {
             .map_err(|e| FacadeError::native("read", OperationKind::Other, e))
     }
 
-    /// A data-plane ticket for the SDK daemon's port, which lives 24 h.
     async fn ticket(&self, caller: &Caller, id: SandboxId) -> Result<String> {
-        let mut request = IngressTicketRequest::new(ENVD_PORT);
-        request.ttl_secs = Some(ENVD_TICKET_TTL_SECS);
-        self.backend
-            .issue_ticket(caller, id, request)
+        self.issue(caller, id)
             .await
-            .map(|ticket| ticket.ticket)
             .map_err(|e| FacadeError::native("ticket issue", OperationKind::Other, e))
     }
 
-    /// The SDK daemon release of the tools the sandbox runs, from the tools catalog. A release the catalog
-    /// does not know yet answers `503`.
-    fn envd_version(&self, record: &native::Sandbox) -> Result<String> {
-        record
-            .tools_image
-            .as_deref()
-            .and_then(|image| self.backend.envd_release(image))
-            .ok_or_else(|| {
-                UnknownReleaseSnafu {
-                    id: record.sandbox_id.clone(),
-                }
-                .build()
-            })
+    /// A data-plane ticket for the SDK daemon's port, which lives 24 h.
+    async fn issue(
+        &self,
+        caller: &Caller,
+        id: SandboxId,
+    ) -> std::result::Result<String, NativeError> {
+        let mut request = IngressTicketRequest::new(ENVD_PORT);
+        request.ttl_secs = Some(ENVD_TICKET_TTL_SECS);
+        let ticket = self.backend.issue_ticket(caller, id, request).await?;
+        Ok(ticket.ticket)
+    }
+
+    /// The SDK daemon of the tools the sandbox runs, from the tools catalog.
+    fn daemon(&self, record: &native::Sandbox) -> ImageDaemon {
+        match record.tools_image.as_deref() {
+            Some(image) => self.backend.image_daemon(image),
+            None => ImageDaemon::Unknown,
+        }
+    }
+
+    /// The release of the SDK daemon that the sandbox runs. The SDK cannot use a sandbox that runs none; one the
+    /// catalog does not know yet answers `503`.
+    fn release(&self, record: &native::Sandbox) -> Result<String> {
+        let id = record.sandbox_id.clone();
+        match self.daemon(record) {
+            ImageDaemon::Release(release) => Ok(release),
+            ImageDaemon::Absent => RunsNoEnvdSnafu { id }.fail(),
+            ImageDaemon::Unknown => UnknownReleaseSnafu { id }.fail(),
+        }
+    }
+
+    /// The release a read shows: a sandbox is read whatever it runs.
+    fn shown_release(&self, record: &native::Sandbox) -> String {
+        match self.daemon(record) {
+            ImageDaemon::Release(release) => release,
+            ImageDaemon::Absent | ImageDaemon::Unknown => NO_RELEASE.to_owned(),
+        }
     }
 }
 
@@ -558,7 +686,17 @@ fn end_at(record: &native::Sandbox, state: SandboxState) -> String {
     }
 }
 
-/// The name of a transition a connect waits out.
+/// The error of a call that waited out `wait` while sandbox `id` was still `what`.
+fn still(id: SandboxId, what: &'static str, wait: &Wait) -> FacadeError {
+    StillTransitioningSnafu {
+        id: id.to_string(),
+        what,
+        waited_secs: wait.waited_secs(),
+    }
+    .build()
+}
+
+/// The name of a transition a call waits out.
 fn transition(state: NativeState) -> &'static str {
     match state {
         NativeState::Archiving => "archiving",

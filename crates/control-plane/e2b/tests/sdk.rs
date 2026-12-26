@@ -2,15 +2,15 @@
 
 //! The official E2B SDKs, the Python and the JavaScript one, against the facade over the in-memory
 //! backend (templates `base`, `snap` and `plain`), served on a loopback listener: the same suites that a
-//! cell runs, against a target with no guest and with a clock, native creates, tenants and a rate verdict
-//! that a suite reads and sets.
+//! cell runs, against a target with no guest and with a clock, native creates, tenants, a rate verdict and
+//! native refusals that a suite reads and sets.
 //!
 //! A suite runs only where the environment names its SDK: `AGENTRUN_E2B_SDK_PYTHON` a Python interpreter
 //! with the pinned one installed, `AGENTRUN_E2B_SDK_JS` a directory whose `node_modules` holds it (the
 //! verification script makes both); elsewhere the test reports that it did not run. Beside
 //! the facade, the server answers a few simulator routes under `/_sim` that the suite drives: the clock
-//! (advancing it acts on every passed deadline), the native creates the facade made, the rate verdict and
-//! a sandbox's native record.
+//! (advancing it acts on every passed deadline), the native creates the facade made, the rate verdict, the
+//! refusal of the next native pause and a sandbox's native record.
 
 #[allow(dead_code)]
 mod support;
@@ -21,7 +21,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use agentrun_cp_e2b::{RateDecision, RateHeaders, RateVerdict};
+use agentrun_cp_e2b::{NativeError, RateDecision, RateHeaders, RateVerdict};
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path as UrlPath, State};
@@ -78,6 +78,16 @@ async fn rate(State(sim): State<Sim>, Json(body): Json<Value>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+/// Has the next native pause refused with `code`, its sandbox running on.
+async fn refuse_pause(State(sim): State<Sim>, Json(body): Json<Value>) -> StatusCode {
+    let Some(code) = body["code"].as_str().and_then(|code| code.parse().ok()) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let message = body["message"].as_str().unwrap_or("refused");
+    sim.fail("pause", NativeError::code(code, message));
+    StatusCode::NO_CONTENT
+}
+
 async fn sandbox(State(sim): State<Sim>, UrlPath(id): UrlPath<String>) -> Response {
     match sim.sandbox(&id) {
         Some(record) => Json(serde_json::to_value(record).unwrap()).into_response(),
@@ -94,6 +104,7 @@ fn simulator(sim: Sim) -> Router {
         .route("/_sim/advance", post(advance))
         .route("/_sim/creates", get(creates))
         .route("/_sim/rate", post(rate))
+        .route("/_sim/refuse-pause", post(refuse_pause))
         .route("/_sim/sandboxes/{id}", get(sandbox))
         .with_state(sim)
 }
@@ -132,7 +143,10 @@ fn passes(program: &OsStr, file: &str, arguments: &[&str]) {
         .env("E2B_COMPAT_TEMPLATE", "base")
         .env("E2B_COMPAT_PLAIN_TEMPLATE", "plain")
         .env("E2B_COMPAT_SNAPSHOT_TEMPLATE", "snap")
-        .env("E2B_COMPAT_CAPABILITIES", "clock,native,tenants,rate")
+        .env(
+            "E2B_COMPAT_CAPABILITIES",
+            "clock,native,tenants,rate,refusals",
+        )
         .env("AGENTRUN_E2B_SIM_URL", format!("http://{address}"))
         .env("AGENTRUN_E2B_OTHER_KEY", bob())
         .env("AGENTRUN_E2B_REVOKED_KEY", revoked())

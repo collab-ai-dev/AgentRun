@@ -331,6 +331,20 @@ impl Default for CellSetup {
     }
 }
 
+/// The start of a template that runs the SDK daemon, on the run's backend.
+fn sdk_start() -> serde_json::Value {
+    if !crate::real::is_real() {
+        return stand_in_start();
+    }
+    // The application idles; the guest's agent runs the readiness command.
+    json!({
+        "argv": ["/bin/sleep", "86400"],
+        "env": {},
+        "readiness": {"probe": {"kind": "exec", "argv": ["/bin/true"]}, "period_ms": 100, "timeout_secs": 60},
+        "envd": true
+    })
+}
+
 /// How a registered template starts over the simulated backend: the guest double answers the
 /// application running, and a guest's ports are the host's, so readiness is a command the host
 /// runs.
@@ -776,6 +790,13 @@ impl Cell {
         self.register_root(name, None, envd_version, None)
     }
 
+    /// Registers a template as [`Cell::register_envd_template`] does, whose guests hold `hooks`.
+    pub fn register_hooked_template(&self, name: &str, hooks: &serde_json::Value) -> Outcome {
+        let mut start = sdk_start();
+        start["hooks"] = hooks.clone();
+        self.register_root(name, None, "0.2.0", Some(start))
+    }
+
     /// Publishes the overlay root whose upper manifest is `manifest` (in a complete-local
     /// origin's directory) as template `name` of the tenant `acme`, starting with `start` where
     /// given, and registers it beside the tools release [`Cell::register_envd_template`] stages.
@@ -906,19 +927,7 @@ impl Cell {
             )
         };
         let release = self.activate_tools(name, &tools)?;
-        let start = if let Some(start) = start {
-            start
-        } else if crate::real::is_real() {
-            // The application idles; the guest's agent runs the readiness command.
-            json!({
-                "argv": ["/bin/sleep", "86400"],
-                "env": {},
-                "readiness": {"probe": {"kind": "exec", "argv": ["/bin/true"]}, "period_ms": 100, "timeout_secs": 60},
-                "envd": true
-            })
-        } else {
-            stand_in_start()
-        };
+        let start = start.unwrap_or_else(sdk_start);
         let registration: agentrun_sdk::models::TemplateRegistration =
             crate::steps::model(json!({
                 "backend": crate::real::backend().node_file_name(),
@@ -935,14 +944,18 @@ impl Cell {
         let template = agentrun_sdk::TemplateName::new(tenant, name).ctx("template name")?;
         let client = self.client(0)?;
         self.block_on(async {
-            // Each replica reads the new release at its next policy poll; poll now, so its
-            // tools catalog names the image's SDK daemon before the first create.
+            // Each replica reads the policies and the tools releases in rounds of seconds; read both
+            // now, so its tools catalog names the image's SDK daemon before the first call.
             for replica in &self.replicas {
                 if let Some(server) = &replica.server {
                     server
                         .refresh_policies()
                         .await
                         .ctx("a replica's policy poll")?;
+                    server
+                        .refresh_tools()
+                        .await
+                        .ctx("a replica's read of the tools releases")?;
                 }
             }
             client

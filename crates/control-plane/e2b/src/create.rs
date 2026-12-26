@@ -42,7 +42,7 @@ pub struct CreatePlan {
 impl CreatePlan {
     /// Translates a create's body for `caller`.
     pub fn new(body: NewSandbox, caller: TenantId) -> Result<Self> {
-        if body.mcp.is_some() {
+        if body.mcp.as_ref().is_some_and(asks_something) {
             return FieldNotServedSnafu { field: "mcp" }.fail();
         }
         if let Some(network) = &body.network {
@@ -52,7 +52,7 @@ impl CreatePlan {
                 }
                 .fail();
             }
-            if network.rules.is_some() {
+            if network.rules.as_ref().is_some_and(asks_something) {
                 return FieldNotServedSnafu {
                     field: "network.rules",
                 }
@@ -131,6 +131,11 @@ pub fn restore(reference: String) -> CreateSource {
         RestoreFrom::StartupRestore(StartupRestore::new(startup_restore::Kind::Startup)),
         reference,
     ))
+}
+
+/// Whether the value of a field that is not served asks for anything: a map with no entry does not.
+fn asks_something(value: &serde_json::Value) -> bool {
+    value.as_object().is_none_or(|map| !map.is_empty())
 }
 
 fn lifecycle(body: &NewSandbox) -> Result<LifecycleRequest> {

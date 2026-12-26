@@ -202,6 +202,29 @@ pub enum FacadeError {
         location: Location,
     },
 
+    /// The template version runs the SDK daemon and names no release of it, which the SDK reads from the answer
+    /// of a create.
+    #[snafu(display(
+        "the template version {template} pins no tools image that names its SDK daemon (envd) release: \
+         register it again on a tools release that does"
+    ))]
+    NoRelease {
+        template: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A connect to a sandbox that runs no SDK daemon.
+    #[snafu(display(
+        "sandbox {id} runs no SDK daemon (envd): its template's start does not set envd, so the native API \
+         serves it"
+    ))]
+    RunsNoEnvd {
+        id: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// A body above the limit.
     #[snafu(display("the body is larger than {limit} bytes"))]
     TooLarge {
@@ -256,6 +279,27 @@ pub enum FacadeError {
     Native {
         operation: &'static str,
         kind: OperationKind,
+        source: NativeError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A create whose sandbox runs, cannot be reached and could not be ended.
+    #[snafu(display(
+        "{}; the create left the sandbox {id}, which could not be ended (a kill of it is safe)",
+        source.message()
+    ))]
+    LeftBehind {
+        id: SandboxId,
+        source: NativeError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A pause was refused and the sandbox goes on.
+    #[snafu(display("sandbox {id} was not paused and still runs: {}", source.message()))]
+    PauseRefused {
+        id: SandboxId,
         source: NativeError,
         #[snafu(implicit)]
         location: Location,
@@ -324,7 +368,13 @@ pub enum FacadeError {
     },
 }
 
-/// What the facade answers for an error: the E2B status, the body's message and the `Retry-After` seconds.
+/// How long a client is told to wait after a call that waited out its [`crate::WaitPolicy`]: longer than what is
+/// left of the SDK's own bound of 60 s. With less, the SDK sends the call once more, gives it up in the middle,
+/// and its caller reads of a timeout and not of the sandbox's state.
+const WAITED_IN_VAIN: Duration = Duration::from_secs(15);
+
+/// What the facade answers for an error: the E2B status, the body's message, the `Retry-After` seconds and
+/// whether the call may be sent again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct E2bAnswer {
     /// The HTTP status, which is also the body's `code`.
@@ -333,6 +383,9 @@ pub struct E2bAnswer {
     pub message: String,
     /// `Retry-After` in whole seconds; set on 429 and 503 only.
     pub retry_after_secs: Option<u64>,
+    /// `Should-Retry`: whether the same call, sent again as it is, can succeed and does nothing twice. A later
+    /// release of the SDK sends a refused call again by itself, and without the header it goes by the status.
+    pub should_retry: bool,
 }
 
 impl FacadeError {
@@ -346,9 +399,23 @@ impl FacadeError {
         NativeSnafu { operation, kind }.into_error(source)
     }
 
+    /// Whether a native operation refused because the sandbox is in another state than the call found it in.
+    pub(crate) fn is_conflict(&self) -> bool {
+        let FacadeError::Native { kind, source, .. } = self else {
+            return false;
+        };
+        matches!(
+            source.answer(*kind).code,
+            PublicCode::LifecycleConflict
+                | PublicCode::ExplicitResumeRequired
+                | PublicCode::OperationSuperseded
+        )
+    }
+
     /// The E2B answer of this error.
     pub fn answer(&self) -> E2bAnswer {
-        let (status, message, wait) = match self {
+        let second = Some(Duration::from_secs(1));
+        let (status, message, wait, should_retry) = match self {
             FacadeError::Invalid { .. }
             | FacadeError::InvalidField { .. }
             | FacadeError::InvalidIdentity { .. }
@@ -356,25 +423,44 @@ impl FacadeError {
             | FacadeError::FieldNotServed { .. }
             | FacadeError::UnknownField { .. }
             | FacadeError::NoEnvd { .. }
+            | FacadeError::NoRelease { .. }
+            | FacadeError::RunsNoEnvd { .. }
             | FacadeError::MalformedKey { .. }
-            | FacadeError::Config { .. } => (400, self.to_string(), None),
-            FacadeError::TooLarge { .. } => (413, self.to_string(), None),
-            FacadeError::Unauthenticated { .. } => (401, self.to_string(), None),
+            | FacadeError::Config { .. } => (400, self.to_string(), None, false),
+            FacadeError::TooLarge { .. } => (413, self.to_string(), None, false),
+            FacadeError::Unauthenticated { .. } => (401, self.to_string(), None, false),
             FacadeError::SandboxNotFound { .. } | FacadeError::SandboxPaused { .. } => {
-                (404, self.to_string(), None)
+                (404, self.to_string(), None, false)
             }
-            FacadeError::NotServed { .. } => (501, self.to_string(), None),
+            FacadeError::NotServed { .. } => (501, self.to_string(), None, false),
             FacadeError::RateLimited {
                 retry_after_secs, ..
             } => (
                 429,
                 self.to_string(),
                 Some(Duration::from_secs(*retry_after_secs)),
+                true,
             ),
             FacadeError::Native { kind, source, .. } => {
-                let status = matrix::e2b_status(source.answer(*kind));
-                (status, native_message(source), source.retry_after())
+                let answer = source.answer(*kind);
+                (
+                    matrix::e2b_status(answer),
+                    native_message(source),
+                    source.retry_after(),
+                    answer.retryable,
+                )
             }
+            // A second create would leave a second sandbox: no release of the SDK sends a call again for a 500,
+            // and some do for a 503 without a look at `Should-Retry`.
+            FacadeError::LeftBehind { .. } => (500, self.to_string(), None, false),
+            // Never the 409 that the SDK reads as success. A refusal that does not pass by itself (the guest's
+            // own hook said no) is the program's to look at, not the SDK's to repeat.
+            FacadeError::PauseRefused { source, .. } => (
+                503,
+                self.to_string(),
+                source.retry_after(),
+                source.answer(OperationKind::Other).retryable,
+            ),
             FacadeError::ArchiveFailed {
                 retryable,
                 retry_after,
@@ -383,18 +469,22 @@ impl FacadeError {
                 if *retryable { 503 } else { 500 },
                 self.to_string(),
                 *retry_after,
+                *retryable,
             ),
-            FacadeError::StillTransitioning { .. } => (503, self.to_string(), None),
-            FacadeError::UnknownRelease { .. } | FacadeError::NoDaemonFigures { .. } => {
-                (503, self.to_string(), Some(Duration::from_secs(1)))
+            FacadeError::StillTransitioning { .. } => {
+                (503, self.to_string(), Some(WAITED_IN_VAIN), true)
             }
-            FacadeError::Derive { .. } => (500, self.to_string(), None),
+            FacadeError::UnknownRelease { .. } | FacadeError::NoDaemonFigures { .. } => {
+                (503, self.to_string(), second, true)
+            }
+            FacadeError::Derive { .. } => (500, self.to_string(), None, false),
         };
         let retry_after_secs = matches!(status, 429 | 503).then(|| retry_after_secs(wait));
         E2bAnswer {
             status,
             message,
             retry_after_secs,
+            should_retry,
         }
     }
 }
@@ -429,6 +519,8 @@ impl ErrorExt for FacadeError {
             | FacadeError::FieldNotServed { .. }
             | FacadeError::UnknownField { .. }
             | FacadeError::NoEnvd { .. }
+            | FacadeError::NoRelease { .. }
+            | FacadeError::RunsNoEnvd { .. }
             | FacadeError::TooLarge { .. }
             | FacadeError::InvalidEgress { .. }
             | FacadeError::MalformedKey { .. }
@@ -441,7 +533,9 @@ impl ErrorExt for FacadeError {
             }
             FacadeError::NotServed { .. } => public(PublicCode::UnsupportedCombination),
             FacadeError::RateLimited { .. } => public(PublicCode::RateLimited),
-            FacadeError::Native { source, .. } => source.status_code(),
+            FacadeError::Native { source, .. }
+            | FacadeError::LeftBehind { source, .. }
+            | FacadeError::PauseRefused { source, .. } => source.status_code(),
             FacadeError::ArchiveFailed { retryable, .. } => StatusCode::Public(if *retryable {
                 PublicAnswer::DEPENDENCY_AWAY
             } else {
@@ -463,8 +557,11 @@ impl ErrorExt for FacadeError {
             FacadeError::RateLimited {
                 retry_after_secs, ..
             } => Some(Duration::from_secs(*retry_after_secs)),
-            FacadeError::Native { source, .. } => source.retry_after(),
+            FacadeError::Native { source, .. }
+            | FacadeError::LeftBehind { source, .. }
+            | FacadeError::PauseRefused { source, .. } => source.retry_after(),
             FacadeError::ArchiveFailed { retry_after, .. } => *retry_after,
+            FacadeError::StillTransitioning { .. } => Some(WAITED_IN_VAIN),
             FacadeError::UnknownRelease { .. } | FacadeError::NoDaemonFigures { .. } => {
                 Some(Duration::from_secs(1))
             }

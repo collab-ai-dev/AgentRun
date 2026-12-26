@@ -50,6 +50,18 @@ fn a_volume_url_names_provider_volume_subpath_and_options() {
     assert_eq!(url.access, Some(MountAccess::Exclusive));
     assert_eq!(url.cache, Some(true));
 
+    // A slash at the end is a way to write a directory.
+    for (text, subpath) in [
+        ("nfs://vol/", None),
+        ("nfs://vol//", None),
+        ("nfs://vol/data/set/", Some("data/set")),
+        ("nfs://vol/data/?cache=true", Some("data")),
+    ] {
+        let url = VolumeUrl::parse(text).unwrap();
+        assert_eq!(url.volume.as_str(), "vol", "{text}");
+        assert_eq!(url.subpath.as_deref(), subpath, "{text}");
+    }
+
     let bare = VolumeUrl::parse("nfs://vol").unwrap();
     assert_eq!(bare.subpath, None);
     assert_eq!(bare.secret, None);
@@ -64,7 +76,9 @@ fn a_malformed_volume_url_is_refused() {
         "://vol",
         "S3://vol",
         "s3://",
-        "s3://vol/",
+        "s3:///",
+        "s3:///a",
+        "s3://vol//b",
         "s3://vol/a//b",
         "s3://vol/../b",
         "s3://vol?",

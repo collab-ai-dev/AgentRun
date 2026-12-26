@@ -35,6 +35,10 @@ const DEFAULT_TIMEOUT_SECS_V2: u64 = 300;
 /// The header of the next page's token.
 pub const NEXT_TOKEN_HEADER: &str = "x-next-token";
 
+/// The header by which a release of the SDK from 2.60.0 on decides whether it sends a refused call again; where
+/// it is absent, any 429, 502, 503 and 504 is sent again.
+pub const SHOULD_RETRY_HEADER: &str = "should-retry";
+
 const RATE_LIMIT_LIMIT: HeaderName = HeaderName::from_static("ratelimit-limit");
 const RATE_LIMIT_REMAINING: HeaderName = HeaderName::from_static("ratelimit-remaining");
 const RATE_LIMIT_RESET: HeaderName = HeaderName::from_static("ratelimit-reset");
@@ -113,10 +117,13 @@ impl IntoResponse for FacadeError {
         if let Some(public) = self.status_code().public_answer(OperationKind::Other) {
             response.extensions_mut().insert(public.code);
         }
+        let headers = response.headers_mut();
+        headers.insert(
+            HeaderName::from_static(SHOULD_RETRY_HEADER),
+            HeaderValue::from_static(if answer.should_retry { "true" } else { "false" }),
+        );
         if let Some(secs) = answer.retry_after_secs {
-            response
-                .headers_mut()
-                .insert(RETRY_AFTER, HeaderValue::from(secs));
+            headers.insert(RETRY_AFTER, HeaderValue::from(secs));
         }
         response
     }

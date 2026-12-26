@@ -174,7 +174,7 @@ fn resolved(startup: Startup) -> ResolvedTemplate {
         version: TemplateVersion::parse("tenant01/base@2").unwrap(),
         artifact_id: "art1-tenant01-0123456789ab7123a123456789abcdef0".to_owned(),
         envd: true,
-        envd_version: "0.5.28".to_owned(),
+        envd_version: Some("0.5.28".to_owned()),
         startup,
         mount_slots: MountSlots::default(),
     }

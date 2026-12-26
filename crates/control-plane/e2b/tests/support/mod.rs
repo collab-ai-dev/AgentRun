@@ -13,9 +13,9 @@ use agentrun_api::models::{
     SandboxUsage,
 };
 use agentrun_cp_e2b::{
-    Caller, E2bKey, FacadeBackend, FacadeConfig, NativeError, NativeListQuery, PathPrefix,
-    PauseOutcome, RateDecision, RateGroup, RateHeaders, RateVerdict, ResolvedTemplate, SdkDomain,
-    Startup, router,
+    Caller, E2bKey, FacadeBackend, FacadeConfig, ImageDaemon, NativeError, NativeListQuery,
+    PathPrefix, PauseOutcome, RateDecision, RateGroup, RateHeaders, RateVerdict, ResolvedTemplate,
+    SdkDomain, Startup, router,
 };
 use agentrun_domain::{IdempotencyKey, TemplatePin};
 use agentrun_error::PublicCode;
@@ -30,11 +30,15 @@ use tower::ServiceExt;
 pub const SDK_DOMAIN: &str = "sdk.cell.example";
 pub const TOOLS_IMAGE: &str =
     "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+/// A tools image without the SDK daemon.
+pub const PLAIN_IMAGE: &str =
+    "sha256:2222222222222222222222222222222222222222222222222222222222222222";
 pub const ENVD_RELEASE: &str = "0.5.28";
 pub const BASE_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef0";
 pub const SNAP_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef1";
 pub const PLAIN_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef2";
 pub const SLOTTED_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef3";
+pub const UNNAMED_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef4";
 /// The start of the in-memory clock, in Unix milliseconds.
 pub const START_MS: u64 = 1_780_000_000_000;
 
@@ -95,6 +99,8 @@ struct State {
     is_crowded: bool,
     rate_checks: Vec<RateGroup>,
     failures: HashMap<&'static str, VecDeque<NativeError>>,
+    /// The states that sandboxes come to just before a call of an operation; none is its end.
+    overtaken: HashMap<&'static str, VecDeque<Option<SandboxState>>>,
     calls: Vec<Call>,
     creates: Vec<CreateSandboxRequest>,
     pauses: Vec<PauseRequest>,
@@ -163,12 +169,20 @@ impl Memory {
                 json!([]),
             ),
             ("slotted", SLOTTED_ARTIFACT, true, Startup::Unprepared, work),
+            // Its pin names no release of the daemon that its start runs.
+            (
+                "unnamed",
+                UNNAMED_ARTIFACT,
+                true,
+                Startup::Unprepared,
+                json!([]),
+            ),
         ] {
             let resolved = ResolvedTemplate {
                 version: TemplateVersion::parse(&format!("tenant01/{name}@2")).unwrap(),
                 artifact_id: artifact.to_owned(),
                 envd,
-                envd_version: ENVD_RELEASE.to_owned(),
+                envd_version: (envd && name != "unnamed").then(|| ENVD_RELEASE.to_owned()),
                 startup,
                 mount_slots: serde_json::from_value(slots).unwrap(),
             };
@@ -245,6 +259,16 @@ impl Memory {
                 s.ended.push(id);
             }
         }
+    }
+
+    /// Makes the next call of `op` find its sandbox in `state`, which it came to since it was read.
+    pub fn overtake(&self, op: &'static str, state: Option<SandboxState>) {
+        self.state
+            .lock()
+            .overtaken
+            .entry(op)
+            .or_default()
+            .push_back(state);
     }
 
     /// Makes the next call of `op` fail with `error`.
@@ -380,6 +404,22 @@ impl Memory {
             sandbox: sandbox.map(|id| id.to_string()),
             key: key.map(|k| k.as_str().to_owned()),
         });
+        if let (Some(id), Some(state)) = (
+            sandbox,
+            s.overtaken.get_mut(op).and_then(VecDeque::pop_front),
+        ) {
+            let id = id.to_string();
+            match state {
+                Some(state) => {
+                    let now = self.now();
+                    set_state(s.sandboxes.get_mut(&id).unwrap(), state, now);
+                }
+                None => {
+                    s.sandboxes.remove(&id);
+                    s.ended.push(id);
+                }
+            }
+        }
         if let Some(error) = s.failures.get_mut(op).and_then(VecDeque::pop_front) {
             return Err(error);
         }
@@ -499,8 +539,14 @@ impl FacadeBackend for Memory {
         self.now()
     }
 
-    fn envd_release(&self, tools_image: &str) -> Option<String> {
-        self.state.lock().releases.get(tools_image).cloned()
+    fn image_daemon(&self, tools_image: &str) -> ImageDaemon {
+        if tools_image == PLAIN_IMAGE {
+            return ImageDaemon::Absent;
+        }
+        match self.state.lock().releases.get(tools_image) {
+            Some(release) => ImageDaemon::Release(release.clone()),
+            None => ImageDaemon::Unknown,
+        }
     }
 
     async fn resolve_template(

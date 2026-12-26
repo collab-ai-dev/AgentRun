@@ -5,12 +5,15 @@ target whose native side the run can read, whose clock it can move, or whose ten
 import json
 import secrets
 
+import e2b
 from e2b import ALL_TRAFFIC, RateLimitException, Sandbox, SandboxException, SandboxNotFoundException, SandboxState
 
 import target
 from target import Failed, check, equal, needs, raises
 
 RUNNING, PAUSED = SandboxState.RUNNING, SandboxState.PAUSED
+# What the SDK raises for a 503: later releases have a class for it, which is no SandboxException.
+BUSY = getattr(e2b, "ServiceBusyException", SandboxException)
 
 
 def creates():
@@ -191,6 +194,19 @@ def case_another_tenants_sandbox_is_not_found():
     equal(sbx.get_info().state, RUNNING, "the state after it")
 
 
+@needs("refusals")
+def case_a_refused_pause_raises():
+    sbx = target.create()
+    reason = "the hook before a checkpoint said no"
+    target.sim("POST", "/_sim/refuse-pause", {"code": "lifecycle_conflict", "message": reason})
+    # One pause alone is refused: an SDK that sent it again would raise nothing.
+    error = str(raises(BUSY, sbx.pause, "503:", exactly=True))
+    check(reason in error, f"the refusal does not say why: {error}")
+    equal(sbx.get_info().state, RUNNING, "the state after a refused pause")
+    sbx.pause()
+    equal(sbx.get_info().state, PAUSED, "the state after the next pause")
+
+
 @needs("rate")
 def case_a_spent_rate_budget():
     target.sim("POST", "/_sim/rate", {"limited": True})
@@ -215,5 +231,6 @@ CASES = [
     case_a_refused_create_makes_no_native_one,
     case_a_revoked_tenant,
     case_another_tenants_sandbox_is_not_found,
+    case_a_refused_pause_raises,
     case_a_spent_rate_budget,
 ]
