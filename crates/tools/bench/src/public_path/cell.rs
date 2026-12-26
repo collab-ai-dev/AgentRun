@@ -40,6 +40,10 @@ pub const ID: &str = "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6";
 
 /// The sandboxes of the node: the one of [`ID`] and its neighbours.
 pub const SANDBOXES: u128 = 48;
+/// A connection to the owner, its TLS handshake included. Both hops, the guests and the clients
+/// share this host's CPUs here: the time an ingress ships with, for an owner on a host of its
+/// own, would refuse requests on a small or busy host for want of a CPU.
+const OWNER_CONNECT_WITHIN: Duration = Duration::from_secs(10);
 pub const PORT: u16 = 8080;
 const FORWARDING_KEY: [u8; 32] = [9; 32];
 
@@ -324,7 +328,7 @@ async fn ingress(origin: String, identity: Option<HopIdentity>) -> Result<Socket
             stop: example.stop_bounds(),
             clients: Arc::new(OwnerClients::new(
                 identity,
-                example.owner_connect_timeout(),
+                OWNER_CONNECT_WITHIN,
                 on_this_host(),
             )),
         },

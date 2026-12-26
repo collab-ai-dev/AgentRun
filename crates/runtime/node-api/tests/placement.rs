@@ -1694,12 +1694,15 @@ async fn a_create_that_waited_its_budget_for_a_worker_starts_nothing() {
     let mut request = try_create(&node, &late, &replica);
     request.budget_ms = 50;
     accepted(&create(&node, request).await);
-    for expected in [&slow, &late] {
+    // The slow one gives its worker back before it is settled: either may be told first.
+    let mut unsettled = vec![slow.to_string(), late.to_string()];
+    while !unsettled.is_empty() {
         let wire::node_frame::Payload::CreateSettled(settled) = channel.event().await else {
             panic!("settled");
         };
-        assert_eq!(settled.operation_id, expected.to_string());
-        if *expected == late {
+        let of = unsettled.iter().position(|id| *id == settled.operation_id);
+        let settled_id = unsettled.remove(of.expect("each is settled once"));
+        if settled_id == late.to_string() {
             // It never had a worker: its deadline passed, and the node is not at fault.
             let expired = wire::RejectionCode::RequestDeadlineExceeded;
             assert_eq!(rejection(&settled).0, expired);

@@ -228,8 +228,9 @@ async fn echo(path: &PublicPath, n: u128) {
     client.write_all(&body).await.unwrap();
     let mut answer = Vec::new();
     client.read_to_end(&mut answer).await.unwrap();
-    assert!(answer.starts_with(b"HTTP/1.1 200"));
-    assert!(answer.ends_with(&body));
+    let head = String::from_utf8_lossy(&answer[..answer.len().min(1_024)]);
+    assert!(head.starts_with("HTTP/1.1 200"), "neighbour {n}: {head}");
+    assert!(answer.ends_with(&body), "neighbour {n}: {}", answer.len());
 }
 
 /// The sandboxes of a node share a few connections. One whose streams stand still, up and down,
