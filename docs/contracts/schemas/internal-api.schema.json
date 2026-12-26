@@ -1788,6 +1788,18 @@
    }
   },
   {
+   "path": "/internal/v1/origins/{origin_id}/condemnations/{condemnation_id}",
+   "method": "GET",
+   "summary": "Read a condemnation with all it took, the list of a dry run too",
+   "credential": [
+    "internalBearer"
+   ],
+   "request": null,
+   "answers": {
+    "200": "Condemnation"
+   }
+  },
+  {
    "path": "/internal/v1/origins/{origin_id}/condemnations/{condemnation_id}/decision",
    "method": "PUT",
    "summary": "Decide what a condemnation deletes, from every admitted node's acknowledgement",
@@ -6462,6 +6474,10 @@
     "updated_at": {
      "type": "integer",
      "format": "int64"
+    },
+    "template_write": {
+     "description": "Of a completed build, the name whose version it made startable, as the store has it at this answer.",
+     "$ref": "#/$defs/StoreTemplateWrite"
     }
    }
   },
@@ -15261,6 +15277,29 @@
     },
     "startup": {
      "$ref": "#/$defs/TemplateStartup"
+    }
+   }
+  },
+  "StoreTemplateWrite": {
+   "description": "The last write of a template's name. What was read of the name at a lower template generation than its mark may be of before the write.",
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "owner",
+    "name",
+    "mark"
+   ],
+   "properties": {
+    "owner": {
+     "$ref": "#/$defs/TenantId"
+    },
+    "name": {
+     "type": "string"
+    },
+    "mark": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
     }
    }
   },
