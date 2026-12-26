@@ -33,7 +33,7 @@ pub const TOOLS_IMAGE: &str =
 /// A tools image without the SDK daemon.
 pub const PLAIN_IMAGE: &str =
     "sha256:2222222222222222222222222222222222222222222222222222222222222222";
-pub const ENVD_RELEASE: &str = "0.5.28";
+pub const ENVD_RELEASE: &str = "0.8.0";
 pub const BASE_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef0";
 pub const SNAP_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef1";
 pub const PLAIN_ARTIFACT: &str = "art1-tenant01-0123456789ab7123a123456789abcdef2";

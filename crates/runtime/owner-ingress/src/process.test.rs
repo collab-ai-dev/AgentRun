@@ -36,16 +36,21 @@ async fn a_failed_candidate_is_killed_and_the_process_serves_on() {
         async move { process.run(listeners, inherited, receiver, stop).await }
     });
     upgrades.send(()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The request is taken and its candidate started in one step of the process; how long the
+    // candidate lives is the host's.
+    let given_back = async {
+        while upgrades.capacity() == 0 || !process.guard.try_begin() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), given_back)
+        .await
+        .expect("the failed upgrade gave its right back");
     assert!(
         !running.is_finished(),
         "a candidate that never answers changes nothing"
     );
     assert!(tokio::net::TcpStream::connect(data).await.is_ok());
-    assert!(
-        process.guard.try_begin(),
-        "the failed upgrade gave its right back"
-    );
     process.guard.release();
     stop.cancel();
     tokio::time::timeout(Duration::from_secs(15), running)

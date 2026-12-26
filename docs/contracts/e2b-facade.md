@@ -97,9 +97,9 @@ The start is a restore where a startup checkpoint of the version is ready under 
 creates restores it, else a boot; `agentrun_e2b_starts_total{from}` counts each and why it was a boot. A failed restore never falls back to
 a boot.
 
-The SDK's commands and its files run in the template's image, not in the tools. For the SDK's commands the image holds `/bin/bash`,
-`/usr/bin/nice` and `/usr/bin/ionice`, and the account that they run as: the one that the call names, else the start's `user`, else the
-daemon's default. A sandbox of an image without them starts, and its commands end with exit code 127 or name an unknown user.
+The SDK's commands and its files run in the template's image, not in the tools, as the account that the call names, else the start's `user`, else
+the daemon's default. [What the daemon needs from an image](#what-the-daemon-needs-from-an-image) says what the image holds for them, and what
+happens without it.
 
 `Sandbox` answer: `templateID` (the template version's artifact ID), `sandboxID`, `alias` (the
 `templateID` as sent), `clientID` `""`, `envdVersion` (the daemon release the version pins),
@@ -250,7 +250,7 @@ error of the facade carries its status there.
 
 | Item | Rule |
 |---|---|
-| Daemon | The unmodified upstream E2B envd, version **0.5.28**, built statically from the public E2B infrastructure repository at its tag `2026.21` with Go 1.26.3; its digest is pinned in the tools release ([guest/boot-contract.md](../guest/boot-contract.md#tools-drive)) |
+| Daemon | The unmodified upstream E2B envd, version **0.8.0**, built statically from the public E2B infrastructure repository at its tag `2026.30` with Go 1.26.6; its digest is pinned in the tools release ([guest/boot-contract.md](../guest/boot-contract.md#tools-drive)) |
 | When it runs | Only when the template version sets `start.envd: true` |
 | Start | The node asks the guest agent to execute `/run/agentrun-tools/bin/envd -port 49983`, named `e2b-envd`, with a liveness check `GET /health` and no restart |
 | Initialization | The node sends `POST /init {accessToken, defaultUser, defaultWorkdir, envVars}` |
@@ -267,7 +267,7 @@ nothing of the kind, so an image that runs well without the daemon may lack one 
 |---|---|---|
 | `/bin/sh` | Every command: the daemon's wrapper | Every command fails |
 | `/bin/bash` | `commands.run` and terminals | Both fail |
-| `/usr/bin/ionice`, `/usr/bin/nice` | The wrapper of the pinned release, by these paths (`ionice` is in the package `util-linux` of Debian and Alpine; a busybox image has one elsewhere). Upstream releases from 0.8.0 on do without | Every command fails |
+| `ionice`, `nice` | The wrapper, which looks for them on `PATH` | It works, and the command keeps the daemon's priority. Release 0.5.28 needs both under `/usr/bin`: without one every command fails |
 | The template's user, in `/etc/passwd` | Every call of the default user | `401`: invalid default user |
 | That user's home directory, or the template's `cwd` | Commands without a directory of their own | `400`: the directory does not exist |
 | A quick login profile | `commands.run` starts a login shell each time | It works, and every command pays for it |

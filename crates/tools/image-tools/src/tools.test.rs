@@ -89,13 +89,13 @@ fn image_entries_follow_their_attestations() {
     let sdk = drive_manifest(ZERO).replace(
         "envd_sha256=none\n",
         &format!(
-            "envd_sha256={ZERO}\nguest_envd=/run/agentrun-tools/bin/envd\nenvd_version=0.5.28\n\
+            "envd_sha256={ZERO}\nguest_envd=/run/agentrun-tools/bin/envd\nenvd_version=0.8.0\n\
              envd_commit={commit}\n"
         ),
     );
     let entry = image_entry(&ToolsAttestation::parse(&sdk).unwrap(), 4 << 20).unwrap();
     assert_eq!(entry.flavor, tools_image::Flavor::Envd);
-    assert_eq!(entry.envd_version.as_deref(), Some("0.5.28"));
+    assert_eq!(entry.envd_version.as_deref(), Some("0.8.0"));
     assert_eq!(entry.envd_commit, Some(commit));
     let no_arch =
         ToolsAttestation::parse(&drive_manifest(ZERO).replace("arch=aarch64\n", "")).unwrap();

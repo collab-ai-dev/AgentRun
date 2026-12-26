@@ -315,7 +315,12 @@ mod linux {
                 }
             }
         });
-        let forwarder = Forwarder::new(AgentBounds::DEFAULT.forwards, ForwardTimings::default());
+        let forwarder = Forwarder::new(AgentBounds::DEFAULT.forwards, ForwardTimings::default())
+            .waking(Arc::clone(agent.rest()));
+        tokio::spawn({
+            let agent = agent.clone();
+            async move { agent.keep_rest().await }
+        });
         let forward_loop = supervise(FORWARD_PORT, forwards, move |stream: FdStream| {
             let forwarder = forwarder.clone();
             async move { forwarder.serve(stream).await }

@@ -24,6 +24,8 @@ use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, sleep, timeout};
 
+use crate::rest::Rest;
+
 /// Reads a prelude: the parsed line and the bytes read past its newline.
 pub async fn read_prelude<R: AsyncRead + Unpin>(
     reader: &mut R,
@@ -130,11 +132,13 @@ async fn refuse<S: AsyncWrite + Unpin>(stream: &mut S, refusal: ForwardRefusal) 
 }
 
 /// Serves one forward connection. Without a slot (`None`), the agent is at its bound: it waits
-/// for the prelude, then refuses.
+/// for the prelude, then refuses. One to the port of a daemon that `rest` holds wakes it before
+/// the dial, and keeps it awake to its end.
 pub async fn serve_forward<S>(
     mut stream: S,
     slot: Option<OwnedSemaphorePermit>,
     timings: ForwardTimings,
+    rest: Option<&Arc<Rest>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -148,6 +152,7 @@ pub async fn serve_forward<S>(
         Ok(Err(refusal)) => return refuse(&mut stream, refusal).await,
         Err(_) => return refuse(&mut stream, ForwardRefusal::InvalidPrelude).await,
     };
+    let _talk = rest.and_then(|rest| rest.talk(prelude.port));
     let wait = prelude
         .wait_ms
         .map(|ms| Duration::from_millis(u64::from(ms)));
@@ -174,6 +179,7 @@ pub async fn serve_forward<S>(
 pub struct Forwarder {
     slots: Arc<Semaphore>,
     timings: ForwardTimings,
+    rest: Option<Arc<Rest>>,
 }
 
 impl Forwarder {
@@ -182,13 +188,22 @@ impl Forwarder {
         Forwarder {
             slots: Arc::new(Semaphore::new(bound)),
             timings,
+            rest: None,
+        }
+    }
+
+    /// Wakes the daemon that `rest` holds for each forward to its port.
+    pub fn waking(self, rest: Arc<Rest>) -> Forwarder {
+        Forwarder {
+            rest: Some(rest),
+            ..self
         }
     }
 
     /// Serves one forward connection.
     pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: S) {
         let slot = Arc::clone(&self.slots).try_acquire_owned().ok();
-        serve_forward(stream, slot, self.timings).await;
+        serve_forward(stream, slot, self.timings, self.rest.as_ref()).await;
     }
 }
 

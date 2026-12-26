@@ -10,8 +10,10 @@ use crate::error::{EngineError, Result, UnsupportedSnafu};
 /// fetches, boots and restores no other. A new release is added here, and the nodes with it are
 /// rolled out, before a tools release names it; an old one stays as long as a checkpoint may name
 /// it.
-pub const QUALIFIED_DAEMONS: &[(&str, &str)] =
-    &[("0.5.28", "fe7bd8d15ecf67775096ee18a1f85340d635e7af")];
+pub const QUALIFIED_DAEMONS: &[(&str, &str)] = &[
+    ("0.8.0", "f32ee8a2a50052f32e3632ceb451111a98dd5104"),
+    ("0.5.28", "fe7bd8d15ecf67775096ee18a1f85340d635e7af"),
+];
 
 /// Refuses a daemon that this node was not tested with, by the name of what holds it.
 pub fn check_release(release: &EnvdRelease, holder: &str) -> Result<()> {

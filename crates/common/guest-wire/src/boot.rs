@@ -34,6 +34,11 @@ pub const ENVIRONMENT_FILE: &str = "/run/agentrun/environment.env";
 pub const SDK_CGROUP: &str = "/sys/fs/cgroup/user/sdk";
 /// The SDK daemon's program on the tools drive that holds one, as the guest's root sees it.
 pub const ENVD_PATH: &str = "/run/agentrun-tools/bin/envd";
+/// The name the SDK daemon runs under: the daemon of a restored guest is found by it, and the
+/// agent lets the process of this name rest while nobody talks to it.
+pub const ENVD_NAME: &str = "e2b-envd";
+/// The SDK daemon's port in the guest.
+pub const SDK_PORT: u16 = 49_983;
 /// The host name of every Linux guest on a cold boot.
 pub const HOST_NAME: &str = "sandbox";
 /// The status every checked failure of the init exits PID 1 with, which panics the guest.

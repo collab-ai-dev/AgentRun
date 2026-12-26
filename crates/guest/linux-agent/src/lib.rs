@@ -27,6 +27,7 @@ pub mod placeholders;
 pub mod platform;
 pub mod reaper;
 pub mod reclaim;
+pub mod sdk_group;
 pub mod seed;
 pub mod sentry;
 pub mod spawn;

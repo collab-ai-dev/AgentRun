@@ -217,6 +217,10 @@ impl Metadata {
 }
 
 impl GuestPlatform for LinuxGuest {
+    fn daemon_group(&self) -> Option<Box<dyn agentrun_agent_core::DaemonGroup>> {
+        Some(Box::new(crate::sdk_group::SdkGroup::of_guest()))
+    }
+
     fn build(&self) -> String {
         BUILD.to_string()
     }

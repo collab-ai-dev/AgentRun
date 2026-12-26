@@ -429,11 +429,13 @@ marks.
 ## The SDK daemon
 
 A template whose start sets `envd: true` runs the pinned upstream E2B daemon ([contracts/e2b-facade.md](../contracts/e2b-facade.md)),
-version 0.5.28, at `/run/agentrun-tools/bin/envd`, port 49983.
+version 0.8.0, at `/run/agentrun-tools/bin/envd`, port 49983.
 
 **Which daemon.** A node keeps the list of the releases it was tested with, by version and upstream commit, beside the code that speaks to
 the daemon. A tools release names both for an image that holds the daemon, and the node checks them before it fetches a byte of the image;
-its own SDK drive it checks at its start. A new release goes into the list first, then the nodes with that list are rolled out, then a
+its own SDK drive it checks at its start. The list holds 0.8.0 and 0.5.28, the release before it: 0.5.28 keeps about 5 KiB of memory for each command
+a sandbox ever ran, adds the variables of an update to the ones it has instead of replacing them, and needs more of an image, so a new tools release
+names 0.8.0. The upstream releases after it wake an idle guest three times as often (0.14.0). A new release goes into the list first, then the nodes with that list are rolled out, then a
 tools release names it. An old one stays in the list as long as a checkpoint may name it.
 
 **Admission.** A start that asks for the daemon is refused before any work of its guest:
@@ -480,6 +482,21 @@ phase, its execution and whether the guest held variables that the daemon had no
 
 **Beside the application.** Where a boot, or a resume from a disk pause, starts both the template's application and the daemon, the two start at the
 same time, the daemon on a thread of its own; the start waits for both. The application's failure is told first and does not wait for the daemon's bound.
+
+**Rest.** The daemon looks at the guest's ports every second, for a feature nothing here uses, and its runtime has timers of its own: natively it wakes
+18 to 23 times a second while it does nothing. Every call from outside the guest reaches it through the agent's forward, so the agent stops it with
+the cgroup freezer of `user/sdk` 5 s after the last forward to its port ended, and lets it go on before the next one dials.
+
+| Rule | Reason |
+|---|---|
+| At a forward: count it, write `0` to `cgroup.freeze`, then dial | The kernel takes a connection for a stopped listener: a dial that came first would succeed and then wait |
+| It rests only as the one process of its cgroup and with no directory watch (`inotify` in its `/proc/<pid>/fdinfo`) | A command, a terminal and what a command left behind run on beside it; a stopped daemon's watch would lose events. Where one keeps it awake it is looked at again after 5 s |
+| No liveness check while it rests, and no rest during a check | A stopped daemon answers nothing, and that is no failure |
+| `0` again at every end of the daemon, before every start and before a signal a client asks for | It can be killed while it rests, and the cgroup stays stopped: the next daemon would stop in its first shell |
+| A capture takes it as it is | The agent's record of it is in the same memory. The first call of a restored guest wakes it |
+
+A program of the guest that connects to port 49983 itself waits until the next call from outside. A process stopped this way looks like a sleeping one
+(state `S`); `cgroup.events` of the group says `frozen 1`. A guest whose kernel refuses the freezer runs its daemon through.
 
 **Replacement.** A daemon that ended (its own exit, or its liveness's) is replaced a step at a time, each a due of the sandbox in one table
 that 4 workers take from:

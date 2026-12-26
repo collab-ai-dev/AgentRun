@@ -1024,8 +1024,8 @@ async fn a_request_that_reached_the_guest_and_got_no_answer_has_an_unknown_outco
 #[tokio::test]
 async fn an_upload_longer_than_the_head_bound_gets_the_guests_answer() {
     let config = IngressConfig {
-        response_header_timeout: Duration::from_millis(300),
-        stream_idle_timeout: Duration::from_secs(1),
+        response_header_timeout: Duration::from_millis(800),
+        stream_idle_timeout: Duration::from_millis(1_200),
         ..IngressConfig::default()
     };
     let h = harness_with(config, FakeGuest::default());
@@ -1036,7 +1036,7 @@ async fn an_upload_longer_than_the_head_bound_gets_the_guests_answer() {
         let (mut sender, body) = http_body_util::Channel::<Bytes, BodyError>::new(1);
         tokio::spawn(async move {
             for _ in 0..frames {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 if sender
                     .send_data(Bytes::from_static(b"piece "))
                     .await
@@ -1063,7 +1063,7 @@ async fn an_upload_longer_than_the_head_bound_gets_the_guests_answer() {
     let (status, code, _) = code_of(Arc::clone(&h.ingress).handle(upload(1)).await).await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(code.as_deref(), Some("outcome_unknown"));
-    assert!(started.elapsed() >= Duration::from_millis(1_200));
+    assert!(started.elapsed() >= Duration::from_millis(1_450));
 }
 
 /// The caller of a port stream names its bound, within the node's most; without a word of it the

@@ -50,6 +50,7 @@ mod releases;
 mod replace;
 mod watches;
 
+pub use agentrun_guest_wire::boot::{ENVD_NAME, SDK_PORT};
 pub use captured::CapturedEnvd;
 pub(crate) use captured::still_up;
 pub use command::CommandAnswer;
@@ -60,12 +61,6 @@ pub(crate) use replace::after_running;
 #[cfg(test)]
 pub use watches::DueKind;
 pub use watches::{EnvdWatches, WORKERS};
-
-/// The daemon's port in the guest.
-pub const SDK_PORT: u16 = 49_983;
-
-/// The name the daemon runs under: a restored guest's daemon is found by it.
-pub const ENVD_NAME: &str = "e2b-envd";
 
 /// The `PATH` the daemon starts with, which it gives the SDK's processes that name none.
 const BASE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
