@@ -140,6 +140,17 @@ the old keys stay then.
 
 4. On every node leave the new key alone in the file, and `SIGHUP`.
 
+## An SDK user is not served
+
+Four conditions cover most of what a user of the E2B SDK sees. The numbers are where to start, not measured limits.
+
+| Condition | Query | First look |
+|---|---|---|
+| A daemon does not come up | `agentrun_envd_route_closed_oldest_seconds > 60` | The warnings of that node that name the sandbox: why the replacement does not start. Calls to the sandbox answer `503` until it does |
+| Daemons end often | `sum by (instance) (increase(agentrun_envd_routes_closed_total[1h])) / sum by (instance) (agentrun_sandboxes{state="running"}) > 0.01` | The label `reason`: `oom_killed` is a guest whose memory is too small, `gone` a guest under load whose daemon did not answer its check, `exited` the daemon's own end, whose last words the log has |
+| Creates fail | `sum(rate(agentrun_api_requests_total{route=~"e2b_createSandbox.*",code=~"internal\|.*ambiguous\|.*unavailable"}[5m])) / sum(rate(agentrun_api_requests_total{route=~"e2b_createSandbox.*"}[5m])) > 0.01` | The label `code`, then the same create through `/v1` |
+| Calls that nothing serves | `sum(rate(agentrun_api_requests_total{route="unknown"}[1h])) / sum(rate(agentrun_e2b_sdk_requests_total[1h])) > 0.01` | The log line "does not serve": the method, the path and the SDK. A release that is newer than the qualified one is run as a candidate first ([contracts/e2b-facade.md](../contracts/e2b-facade.md#qualification)) |
+
 ## Stage and activate a tools release
 
 1. Build the images, publish them (`agentrun-remote-image publish-tools`), and stage the release (`PUT /internal/v1/tools-releases/{name}`).
