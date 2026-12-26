@@ -41,8 +41,8 @@ def ask(connection, method, path, headers, body=None):
 
 
 def native(method, path, body=None):
-    key = {} if body is None else {"Idempotency-Key": f"cost-{next(keys)}"}
-    return ask(API, method, path, {**BEARER, **key}, body)
+    """A native call that changes a sandbox; each has a key of its own."""
+    return ask(API, method, path, {**BEARER, "Idempotency-Key": f"cost-{next(keys)}"}, body)
 
 
 def create(source, template):
