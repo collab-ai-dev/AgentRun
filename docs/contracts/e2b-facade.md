@@ -440,6 +440,7 @@ The facade shares the native rate groups ([control-plane/api-servers.md](../cont
 | Traffic auto-resume | Only on the owner node, only with `auto_resume` true and a pause that kept memory; otherwise the SDK reads that the sandbox does not run. The public ingress never resumes, so an archived sandbox is resumed only by connect. |
 | Filesystem-only pause | `memory: false` and `autoPauseMemory: false` take a filesystem-only pause; its resume boots, so processes are lost |
 | Daemon credential | The ticket in `envdAccessToken` expires after 24 h; the SDK calls `connect` again for a fresh one |
+| First call after a restore | The daemon's memory comes from the checkpoint page by page as it is first used, so the first call of a sandbox that was created by restore or resumed is slower than the next: 61 ms against 2.3 ms on a nested host, about 940 page faults of the guest (M-377). A create by restore waits for the daemon's initialization, which meets the same faults |
 | Metadata | Cannot change after create: no route serves it |
 | Browsers | Every port on the SDK origin needs a ticket in `X-Access-Token`; a browser uses the path origin's `?cap=` URL from the native ingress route instead. A page of another origin cannot call the SDK origin: the check that its browser sends first carries no ticket, and is refused |
 | Resize, MCP, volumes API, snapshots, network update | Not served |

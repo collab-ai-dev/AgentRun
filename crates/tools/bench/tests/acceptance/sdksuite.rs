@@ -226,13 +226,26 @@ fn cost() -> Outcome {
         .arg(suite.join("cost.py"))
         .env("SDK_COST_TENANT", tenant.as_str());
     run(&cell, runner, &suite)?;
-    // The parts of the daemon's own starts, summed over the run.
-    let scraped = crate::cell::scrape();
-    for line in scraped.lines().filter(|line| {
-        line.contains("envd_phase_seconds_sum") || line.contains("envd_phase_seconds_count")
+    // Where a start's time went, the daemon's own parts among them, summed over the run.
+    let scraped = cell.nodes[0].metrics()?;
+    let parts = [
+        "envd_phase_seconds",
+        "envd_init_tries",
+        "start_phase_seconds",
+    ];
+    let mut told = false;
+    for line in scraped.0.lines().filter(|line| {
+        parts.iter().any(|part| line.contains(part))
+            && !line.starts_with('#')
+            && !line.contains("_bucket")
     }) {
+        told |= line.contains("envd_phase_seconds_count");
         eprintln!("{line}");
     }
+    ensure!(
+        told,
+        "the node's metrics tell no part of the daemon's starts"
+    );
     Ok(())
 }
 
