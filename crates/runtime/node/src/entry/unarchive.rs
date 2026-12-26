@@ -108,6 +108,11 @@ fn run_is_over(row: &SandboxEntry) -> bool {
         )
 }
 
+/// Whether `row` is of the run `execution` at `tenancy`.
+fn is_run(row: &SandboxEntry, tenancy: Tenancy, execution: ExecutionId) -> bool {
+    row.record.tenancy == tenancy && row.record.execution_id == Some(execution)
+}
+
 /// What the records of a sandbox's shard say of its restore at `tenancy`: the row of that
 /// tenancy first, then the attempt, then a refusal still kept.
 fn judge(
@@ -629,15 +634,24 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<DiscardOutcome> {
         let core = &self.core;
         core.check_alive()?;
-        let the_run = |row: &agentrun_node_store::SandboxEntry| {
-            row.record.tenancy == tenancy && row.record.execution_id == Some(execution)
-        };
-        if let Some(row) = core.row_any(&sandbox)?
-            && row.state == NodeState::Restoring
-            && the_run(&row)
-        {
-            core.attempts.cancel(&sandbox);
-        }
+        let restoring = core.row_any(&sandbox)?.is_some_and(|row| {
+            row.state == NodeState::Restoring && is_run(&row, tenancy, execution)
+        });
+        let cancelled = restoring && core.attempts.cancel(&sandbox);
+        self.end_superseded(sandbox, tenancy, execution, cancelled)
+    }
+
+    /// Ends what the node holds of a superseded run. `cancelled` says that this discard cancelled
+    /// the run's restore: that one may end at any moment from then on, and its end is the
+    /// discard's own wherever it is found.
+    fn end_superseded(
+        &self,
+        sandbox: SandboxId,
+        tenancy: Tenancy,
+        execution: ExecutionId,
+        cancelled: bool,
+    ) -> Result<DiscardOutcome> {
+        let core = &self.core;
         // A restore of that tenancy still fetches: it ends before it writes a row.
         if self.end_accepted_restore(sandbox, Some(tenancy), "its sandbox runs elsewhere")? {
             core.attempts.cancel(&sandbox);
@@ -648,18 +662,21 @@ impl<D: Driver + 'static> Engine<D> {
             execution,
         };
         let operation = OperationId::internal_kill(&kill, sandbox);
-        let Some(row) = core.row_any(&sandbox)? else {
-            return Ok(DiscardOutcome::AlreadyEnded);
-        };
-        if row.state == NodeState::Ended {
+        let held = core.row_any(&sandbox)?;
+        let Some(row) = held.filter(|row| row.state != NodeState::Ended) else {
+            // The cancelled restore was faster than this read. Its row names no run any more.
+            if cancelled {
+                self.refuse_restores(sandbox, tenancy)?;
+                return Ok(DiscardOutcome::Discarded);
+            }
             // A repeat of a discard that ended the run answers as the first did.
             return Ok(if core.operation(&sandbox, &operation)?.is_some() {
                 DiscardOutcome::Discarded
             } else {
                 DiscardOutcome::AlreadyEnded
             });
-        }
-        if !the_run(&row) {
+        };
+        if !is_run(&row, tenancy, execution) {
             return Ok(DiscardOutcome::Stale);
         }
         if self
@@ -681,7 +698,12 @@ impl<D: Driver + 'static> Engine<D> {
                 EngineError::NotHeld { .. }
                 | EngineError::Ended { .. }
                 | EngineError::NotFound { .. },
-            ) => Ok(DiscardOutcome::AlreadyEnded),
+            ) => Ok(if cancelled {
+                // The cancelled restore ended before the kill had its lock.
+                DiscardOutcome::Discarded
+            } else {
+                DiscardOutcome::AlreadyEnded
+            }),
             Err(error) => Err(error),
         }
     }
