@@ -11,9 +11,9 @@ What a verdict means and which steps may be `UNPORTED` is designed in `docs/impl
 nodes each takes; the head of the script explains every option.
 
 The first run of the whole list from this text was on 2026-12-26, on one shared host that is itself a virtual machine (12 CPUs, 62 GB,
-one virtual disk); the times here are of that host. Four of the 43 drills could not run there, for the two reasons section 1 gives. Two parts of the text were not done there: `--setup-host` (the host had run it
-before), and the scripts of busybox, bubblewrap, the base image and envd (files of an earlier build served). A step that is wrong is a
-defect of this file: correct it with the run.
+one virtual disk); the times here are of that host. Four of the 44 drills could not run there, for the two reasons section 1 gives. Two
+parts of the text were not done there: `--setup-host` (the host had run it before), and the scripts of busybox, bubblewrap, the base
+image and envd (files of an earlier build served). A step that is wrong is a defect of this file: correct it with the run.
 
 ## 1. The host
 
@@ -82,9 +82,10 @@ sudo -E env PATH="$PATH" scripts/regression.sh --source /srv/ar/profile --envd /
 - Lanes cost accuracy: `ci` takes every CPU it finds, and a drill with bounds in seconds beside it can miss one. A failure in a lane is
   read only after the drill ran alone (`--drills NAME --lanes 1`).
 - `ci` runs tests under other accounts: `--ci-tmpdir`, where given, is a directory that every account can enter.
-- Times of the host above, in two lanes: the 39 drills it can run, 1 h 32 min; the longest are `cell-renewals` (17 min), `cell-host-loss`
-  (12 to 18 min), `cell-join` (11 min) and `cell-warm` (10 min), and most take 1 to 8 min. `ci` alone takes 55 min, of which the tests
-  are 34. Before the drills: the release build 10 to 20 min, the sentry and the tools drive about 1 min each.
+- Times of the host above: the 39 drills it can run beside others, in two lanes, 1 h 32 min; the longest are `cell-renewals` (17 min),
+  `cell-host-loss` (12 to 18 min), `cell-join` (11 min) and `cell-warm` (10 min), and most take 1 to 8 min. `aio` alone takes 27 min,
+  half of it to write and encode its image, and `ci` alone 55 min, of which the tests are 34. Before the drills: the release build 10
+  to 20 min, the sentry and the tools drive about 1 min each.
 
 The report directory holds `summary.txt`, `regression.tsv` (a row for each drill: status, seconds, slot, counts, its result),
 `<drill>.log` and `<drill>/` with the processes' logs and their metrics at exit.
