@@ -108,7 +108,7 @@ pub fn full_targets() -> Outcome {
     let (source, targets) = (&cell.nodes[0], [&cell.nodes[1], &cell.nodes[2]]);
     // One guest says what a guest that moves is charged; then the source gets as many as the
     // targets will have memory for beside what the others ask for, or as many as its own
-    // processors take where the host has few for its memory.
+    // processors and theirs take where the host has few for its memory.
     for node in targets {
         drain(node, "POST")?;
     }
@@ -121,11 +121,18 @@ pub fn full_targets() -> Outcome {
     let mut movers = vec![made(MOVER_MIB)?];
     let charge = before - memory(source)?.1;
     let of_processors = processors - room(source, Charge::vcpu_millicores)?.1;
-    let mut places = 0;
+    let of_processors = of_processors.max(1);
+    let (mut places, mut processors_left) = (0, 0);
     for node in targets {
-        places += memory(node)?.0 * (1_000 - FULL_PERMILLE) / 1_000 / charge;
+        let sold = memory(node)?.0;
+        places += sold * (1_000 - FULL_PERMILLE) / 1_000 / charge;
+        // The guests that fill the target take processors of it too: the big ones, and a few
+        // smaller ones for the rest.
+        let fillers = sold / FILLER_MIB + 8;
+        let left = room(node, Charge::vcpu_millicores)?.1 / of_processors;
+        processors_left += left.saturating_sub(fillers);
     }
-    places = places.min(processors / of_processors.max(1));
+    places = places.min(processors / of_processors).min(processors_left);
     ensure!(
         places >= 20,
         "the targets keep room for {places} guests alone"

@@ -668,9 +668,19 @@ pub fn sim_room() -> String {
     if crate::real::is_real() {
         String::new()
     } else {
-        "\n[capacity.cpu]\novercommit = 32\nreserved = 0\n[capacity.disk]\novercommit = 16\n"
-            .to_owned()
+        format!(
+            "\n[capacity.cpu]\novercommit = {SIM_CPU_FACTOR}\nreserved = 0\n[capacity.disk]\novercommit = 16\n"
+        )
     }
+}
+
+/// How many vCPUs a node with [`sim_room`] sells for each CPU of the host: the most there may be.
+const SIM_CPU_FACTOR: usize = 32;
+
+/// The vCPUs that a node with [`sim_room`] sells on this host. A scenario that fills one node asks
+/// it: a host of three or four CPUs sells about a hundred.
+pub fn sim_vcpus() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) * SIM_CPU_FACTOR
 }
 
 /// The lines with which one node of any backend has the disk of a cell's nine default sandboxes

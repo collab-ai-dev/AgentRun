@@ -15,7 +15,7 @@
 //! |---|---|
 //! | `AGENTRUN_PROTECTION_SECS` | How long the guests are watched (120) |
 //! | `AGENTRUN_PROTECTION_PERIOD_SECS` | The period that their tenant is promised (30) |
-//! | `AGENTRUN_PROTECTION_GUESTS` | How many there are (100) |
+//! | `AGENTRUN_PROTECTION_GUESTS` | How many there are (100), as far as the host's CPUs let the node sell them |
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -65,7 +65,9 @@ pub fn busy_guests() -> Outcome {
     crate::real::needs_sim("the host says how much CPU its guests use")?;
     let period = Duration::from_secs(number("PERIOD_SECS", 30));
     let watched = Duration::from_secs(number("SECS", 120));
+    // Each guest takes one vCPU, and a create past what the node sells would wait for ever.
     let count = usize::try_from(number("GUESTS", 100)).unwrap_or(100);
+    let count = count.min(crate::node::sim_vcpus());
     // A tenth of the period for the round itself, and the time between two looks at the anchors.
     let allowed = period + (period / 10).max(Duration::from_secs(5)) + EVERY;
     let cell = Cell::new(&CellSetup {
@@ -86,7 +88,7 @@ pub fn busy_guests() -> Outcome {
                 tokio::spawn(async move {
                     let _turn = at_once.acquire_owned().await.ctx("a create's turn")?;
                     let request = model(json!({"source": {
-                        "kind": "boot", "template": crate::node::TEMPLATE, "mem_mib": 128,
+                        "kind": "boot", "template": crate::node::TEMPLATE, "vcpus": 1, "mem_mib": 128,
                     }}))?;
                     let created = client.create_sandbox(&request).await.ctx("create")?;
                     ensure!(
