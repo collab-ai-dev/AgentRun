@@ -2034,7 +2034,7 @@ components:
           $ref: "#/components/schemas/SandboxClass"
           description: "Absent: the tenant's default class. Above the tenant's highest class the create is refused, never lowered."
         limits: {$ref: "#/components/schemas/LimitsRequest"}
-        env: {$ref: "#/components/schemas/Env", description: "With warm stock, only with `restart_application: true`.", x-agentrun-secret: true}
+        env: {$ref: "#/components/schemas/Env", description: "Warm stock serves it where the result is that of a create without stock: a restore, a template whose start has no command, or `restart_application: true`.", x-agentrun-secret: true}
         timeout_secs:
           type: integer
           format: int64

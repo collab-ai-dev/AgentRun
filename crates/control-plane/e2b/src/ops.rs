@@ -236,7 +236,7 @@ impl<B: FacadeBackend> Facade<B> {
             Err(error) => {
                 // The SDK never learns of a sandbox it cannot reach: kill it, then answer the issue's error.
                 let killed = self.kill_sandbox(caller, id).await;
-                unanswered.is_told();
+                unanswered.told();
                 return Err(match killed {
                     Ok(()) => FacadeError::native("ticket issue", OperationKind::Other, error),
                     // It has ended by itself.
@@ -250,7 +250,7 @@ impl<B: FacadeBackend> Facade<B> {
                 });
             }
         };
-        unanswered.is_told();
+        unanswered.told();
         Ok(Sandbox {
             template_id: template.artifact_id,
             sandbox_id: record.sandbox_id,
@@ -790,7 +790,7 @@ impl<B: FacadeBackend> Unanswered<B> {
     }
 
     /// The caller has its answer, or the sandbox its end.
-    fn is_told(mut self) {
+    fn told(mut self) {
         self.id = None;
     }
 }

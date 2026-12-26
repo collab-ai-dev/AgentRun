@@ -85,8 +85,19 @@ pub fn catalog() -> Vec<Scenario> {
         )
         .within(BOUND + Duration::from_secs(300))
         .apart(),
+        Scenario::run(
+            "r2.e2b.cost",
+            "R2",
+            "What the SDK's daemon adds to a start, a resume and a call of a real guest is told, beside the same template without it",
+            cost,
+        )
+        .within(BOUND + Duration::from_secs(300))
+        .apart(),
     ]
 }
+
+/// The measurement: `SDK_COST_ROUNDS` and `SDK_COST_CALLS` say how much of it.
+const COST: &str = include_str!("sdkcost.py");
 
 /// A process that ends with its value.
 struct Stopped(Child);
@@ -177,6 +188,52 @@ fn conformance(runner: impl Fn(&Path) -> Command) -> Outcome {
     let ingress = Ingress::start(&cell, DOMAIN)?;
     let _front = front(&cell, &suite, &ingress)?;
     run(&cell, runner(&suite), &suite)
+}
+
+/// Two templates that differ in the daemon alone, and what each start of them takes.
+fn cost() -> Outcome {
+    crate::real::needs_real("it measures guests")?;
+    let cell = Cell::new(&CellSetup {
+        e2b: format!("sdk_domain = \"{DOMAIN}\"\n"),
+        ..CellSetup::default()
+    })?;
+    let sdk_root = &crate::real::kit()?.sdk_root_manifest;
+    for (name, envd) in [("with", true), ("without", false)] {
+        let start = serde_json::json!({
+            "argv": ["/bin/sleep", "86400"],
+            "env": {},
+            "readiness": {"probe": {"kind": "exec", "argv": ["/bin/true"]}, "period_ms": 100, "timeout_secs": 60},
+            "envd": envd,
+        });
+        cell.register_root_template(name, sdk_root, Some(start))?;
+        crate::r2::prepare_registered(&cell, name)?;
+    }
+    let suite = cell.root.join("suite");
+    std::fs::create_dir_all(&suite).ctx("the measurement's directory")?;
+    for (name, text) in SUITE
+        .into_iter()
+        .filter(|(name, _)| *name == "tls_front.py")
+    {
+        std::fs::write(suite.join(name), text).ctx("write the TLS front")?;
+    }
+    std::fs::write(suite.join("cost.py"), COST).ctx("write the measurement")?;
+    let ingress = Ingress::start(&cell, DOMAIN)?;
+    let _front = front(&cell, &suite, &ingress)?;
+    let tenant = cell.tenant.ok_or("the cell names no tenant `acme`")?;
+    let mut runner = Command::new("python3");
+    runner
+        .arg("-I")
+        .arg(suite.join("cost.py"))
+        .env("SDK_COST_TENANT", tenant.as_str());
+    run(&cell, runner, &suite)?;
+    // The parts of the daemon's own starts, summed over the run.
+    let scraped = crate::cell::scrape();
+    for line in scraped.lines().filter(|line| {
+        line.contains("envd_phase_seconds_sum") || line.contains("envd_phase_seconds_count")
+    }) {
+        eprintln!("{line}");
+    }
+    Ok(())
 }
 
 /// Runs the suite and prints its lines; every case that ran has to pass.
